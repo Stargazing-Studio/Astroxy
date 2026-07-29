@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -229,7 +230,15 @@ func TestGoldenFile(t *testing.T) {
 		want, err = os.ReadFile(golden)
 		require.NoError(t, err)
 	}
-	assert.Equal(t, string(want), string(out))
+	// Normalize line endings to LF before comparing so the golden test is
+	// stable across platforms regardless of git's autocrlf behavior.
+	assert.Equal(t, normalizeLF(string(want)), normalizeLF(string(out)))
+}
+
+// normalizeLF converts CRLF/CR to LF for cross-platform golden-file comparison.
+func normalizeLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
 }
 
 // groupNames returns the names of all groups.

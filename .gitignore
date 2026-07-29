@@ -36,3 +36,11 @@ Thumbs.db
 
 # Config secrets
 configs/config.local.yaml
+
+# Agent harness / worktrees
+.claude/
+
+# Scratch artifacts (coverage reports, build outputs)
+/artifacts/
+/bin/
+/internal/web/dist/
