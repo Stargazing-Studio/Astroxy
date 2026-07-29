@@ -1,0 +1,275 @@
+// Package checker verifies proxies: TCP reachability, proxy request latency,
+// download speed, anonymity classification, and country attribution.
+//
+// All network I/O is abstracted behind Dialer and Doer interfaces so tests can
+// simulate alive/dead/slow/anonymity scenarios deterministically without any
+// real network.
+package checker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/proxypool/proxypool/internal/geo"
+	"github.com/proxypool/proxypool/internal/model"
+)
+
+// Dialer abstracts the TCP dial step. Implementations may simulate timeouts.
+type Dialer interface {
+	// DialContext dials host:port within the given timeout. Returning a
+	// non-nil Conn means the proxy is TCP-reachable.
+	DialContext(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error)
+}
+
+// Doer abstracts a single proxy request. The implementation performs an HTTP
+// request through the proxy to the configured speedtest URL and returns the
+// measured latency, the number of download bytes received, and the response
+// headers (used for anonymity classification). An error means the proxy failed
+// the proxied request.
+type Doer interface {
+	Do(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (Result, error)
+}
+
+// Result captures the outcome of a proxied request.
+type Result struct {
+	LatencyMs     int
+	DownloadBytes int
+	Headers       http.Header
+	EgressIP      string // the IP the speedtest endpoint saw (used for geo)
+}
+
+// Checker orchestrates a worker pool that checks proxies.
+type Checker struct {
+	dialer      Dialer
+	doer        Doer
+	geo         geo.Resolver
+	concurrency int
+	timeout     time.Duration
+	speedtest   string
+	dlBytes     int
+}
+
+// Option configures a Checker.
+type Option func(*Checker)
+
+// WithDialer overrides the default dialer.
+func WithDialer(d Dialer) Option { return func(c *Checker) { c.dialer = d } }
+
+// WithDoer overrides the default proxied-request doer.
+func WithDoer(d Doer) Option { return func(c *Checker) { c.doer = d } }
+
+// WithGeoResolver overrides the geo resolver.
+func WithGeoResolver(r geo.Resolver) Option { return func(c *Checker) { c.geo = r } }
+
+// New creates a Checker with the supplied worker pool / request settings.
+func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts ...Option) *Checker {
+	c := &Checker{
+		concurrency: concurrency,
+		timeout:     time.Duration(timeoutS) * time.Second,
+		speedtest:   speedtestURL,
+		dlBytes:     downloadBytes,
+		geo:         noopGeo{},
+	}
+	for _, o := range opts {
+		o(c)
+	}
+	if c.dialer == nil {
+		c.dialer = realDialer{}
+	}
+	if c.doer == nil {
+		c.doer = &realDoer{}
+	}
+	if c.concurrency <= 0 {
+		c.concurrency = 10
+	}
+	return c
+}
+
+// Check runs the worker pool over the given proxies and returns the enriched
+// proxies (one per input, with Alive set accordingly). Cancellation via ctx
+// aborts remaining work.
+func (c *Checker) Check(ctx context.Context, ps []model.Proxy) []model.Proxy {
+	if len(ps) == 0 {
+		return ps
+	}
+	if c.concurrency > len(ps) {
+		c.concurrency = len(ps)
+	}
+
+	jobs := make(chan model.Proxy, len(ps))
+	results := make(chan model.Proxy, len(ps))
+
+	var wg sync.WaitGroup
+	for i := 0; i < c.concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range jobs {
+				results <- c.checkOne(ctx, p)
+			}
+		}()
+	}
+
+	for _, p := range ps {
+		jobs <- p
+	}
+	close(jobs)
+	go func() { wg.Wait(); close(results) }()
+
+	out := make([]model.Proxy, 0, len(ps))
+	for r := range results {
+		out = append(out, r)
+	}
+	return out
+}
+
+// checkOne performs the full verification for a single proxy.
+func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
+	now := time.Now()
+	p.LastCheck = now
+
+	// Step 1: TCP reachability.
+	conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), c.timeout)
+	if err != nil {
+		p.Alive = false
+		return p
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
+
+	// Step 2: proxied request. For schemes we can't drive through an HTTP
+	// proxy in-process (ss, vmess, trojan), we treat a successful TCP dial as
+	// enough to mark the proxy alive.
+	if !supportsHTTPRequest(p.Scheme) {
+		p.Alive = true
+		p.LastSeen = now
+		return p
+	}
+
+	res, err := c.doer.Do(ctx, p, c.speedtest, c.dlBytes, c.timeout)
+	if err != nil {
+		p.Alive = false
+		return p
+	}
+	p.Alive = true
+	p.LastSeen = now
+	p.LatencyMs = res.LatencyMs
+	if res.DownloadBytes > 0 {
+		// KBps = bytes / 1024 / seconds; use measured latency for the divisor.
+		secs := float64(res.LatencyMs) / 1000.0
+		if secs > 0 {
+			p.SpeedKBps = float64(res.DownloadBytes) / 1024.0 / secs
+		}
+	}
+	p.Anonymity = classifyAnonymity(res.Headers)
+
+	// Step 3: country attribution from the egress IP.
+	if c.geo != nil && res.EgressIP != "" {
+		if code, name, err := c.geo.Country(ctx, res.EgressIP); err == nil && code != "" {
+			p.Country = code
+			p.CountryName = name
+		}
+	}
+	return p
+}
+
+// addr formats host:port for the dialer.
+func addr(p model.Proxy) string {
+	return fmt.Sprintf("%s:%d", p.Host, p.Port)
+}
+
+// supportsHTTPRequest reports whether the scheme can be exercised through a
+// standard HTTP CONNECT / proxy request.
+func supportsHTTPRequest(scheme string) bool {
+	switch scheme {
+	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyAnonymity inspects the response headers to classify the proxy.
+//   transparent: X-Forwarded-For present (the origin IP is leaked)
+//   anonymous:   Via / X-Proxies present but no X-Forwarded-For
+//   elite:       none of the proxy headers present
+func classifyAnonymity(h http.Header) string {
+	xff := h.Get("X-Forwarded-For")
+	if xff != "" {
+		return model.AnonymityTransparent
+	}
+	if h.Get("Via") != "" || h.Get("X-Proxies") != "" {
+		return model.AnonymityAnonymous
+	}
+	return model.AnonymityElite
+}
+
+// --- Default (real) implementations ----------------------------------------
+
+// realDialer uses net.Dialer.
+type realDialer struct{}
+
+// DialContext dials the address with the supplied timeout.
+func (realDialer) DialContext(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout}
+	return d.DialContext(ctx, network, address)
+}
+
+// realDoer performs an HTTP request through the proxy. It is used in
+// production; tests inject a stub Doer.
+type realDoer struct{}
+
+// Do issues a GET through the proxy and measures latency / downloaded bytes.
+func (*realDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (Result, error) {
+	client := &http.Client{Timeout: timeout}
+	client.Transport = proxyTransport(p)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedtestURL, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return Result{}, err
+	}
+	defer resp.Body.Close()
+	latency := int(time.Since(start).Milliseconds())
+	buf := make([]byte, downloadBytes)
+	n, _ := io.ReadFull(resp.Body, buf)
+	return Result{LatencyMs: latency, DownloadBytes: n, Headers: resp.Header}, nil
+}
+
+// proxyTransport returns an http.Transport routed through the given proxy.
+func proxyTransport(p model.Proxy) http.RoundTripper {
+	tr := &http.Transport{}
+	switch p.Scheme {
+	case model.SchemeHTTP, model.SchemeHTTPS:
+		tr.Proxy = http.ProxyURL(proxyURL(p))
+	case model.SchemeSocks5, model.SchemeSocks4:
+		tr.Proxy = http.ProxyURL(proxyURL(p))
+	}
+	return tr
+}
+
+// proxyURL builds the proxy URL including credentials when present.
+func proxyURL(p model.Proxy) *urlURL {
+	// Defined in helpers.go to keep this file focused.
+	return buildProxyURL(p)
+}
+
+// noopGeo is the zero-value Resolver that returns no country and no error.
+type noopGeo struct{}
+
+func (noopGeo) Country(context.Context, string) (string, string, error) {
+	return "", "", nil
+}
+
+// errGeo is returned when no resolver is configured; unused but kept for clarity.
+var _ = errors.New

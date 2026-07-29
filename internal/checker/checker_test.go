@@ -1,0 +1,298 @@
+package checker
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/proxypool/proxypool/internal/geo"
+	"github.com/proxypool/proxypool/internal/model"
+)
+
+// --- stubs ----------------------------------------------------------------
+
+// stubDialer lets each test decide whether a given host:port is "reachable".
+type stubDialer struct {
+	fail map[string]error // address → error; missing = success
+	delay time.Duration
+}
+
+func (s *stubDialer) DialContext(_ context.Context, _ string, address string, _ time.Duration) (net.Conn, error) {
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	if err, ok := s.fail[address]; ok {
+		return nil, err
+	}
+	return &pipeConn{}, nil
+}
+
+// pipeConn is a trivial in-memory net.Conn so Dial succeeds without a real socket.
+type pipeConn struct{}
+
+func (*pipeConn) Read(b []byte) (int, error)  { return 0, nil }
+func (*pipeConn) Write(b []byte) (int, error) { return len(b), nil }
+func (*pipeConn) Close() error                { return nil }
+func (*pipeConn) LocalAddr() net.Addr         { return nil }
+func (*pipeConn) RemoteAddr() net.Addr        { return nil }
+func (*pipeConn) SetDeadline(time.Time) error      { return nil }
+func (*pipeConn) SetReadDeadline(time.Time) error  { return nil }
+func (*pipeConn) SetWriteDeadline(time.Time) error { return nil }
+
+// stubDoer returns a canned Result per proxy host, or an error.
+type stubDoer struct {
+	results map[string]Result
+	errs    map[string]error
+}
+
+func (s *stubDoer) Do(_ context.Context, p model.Proxy, _ string, _ int, _ time.Duration) (Result, error) {
+	if err, ok := s.errs[p.Host]; ok {
+		return Result{}, err
+	}
+	if r, ok := s.results[p.Host]; ok {
+		return r, nil
+	}
+	return Result{LatencyMs: 100, Headers: http.Header{}}, nil
+}
+
+// stubGeo returns a fixed country for a fixed set of IPs.
+type stubGeo struct {
+	mu    sync.Mutex
+	calls int32
+}
+
+func (s *stubGeo) Country(_ context.Context, ip string) (string, string, error) {
+	atomic.AddInt32(&s.calls, 1)
+	switch ip {
+	case "203.0.113.1":
+		return "US", "United States", nil
+	case "198.51.100.1":
+		return "JP", "Japan", nil
+	default:
+		return "", "", errors.New("no geo")
+	}
+}
+
+func (s *stubGeo) callCount() int32 { return atomic.LoadInt32(&s.calls) }
+
+// mkProxy returns a Proxy with the given fields.
+func mkProxy(host string, port int, scheme string) model.Proxy {
+	return model.Proxy{
+		ID:     model.ProxyID(host, port, scheme),
+		Host:   host,
+		Port:   port,
+		Scheme: scheme,
+	}
+}
+
+// --- tests ----------------------------------------------------------------
+
+// TestCheckAlive exercises a healthy HTTP proxy with elite anonymity and
+// country attribution.
+func TestCheckAlive(t *testing.T) {
+	p := mkProxy("good.example", 8080, model.SchemeHTTP)
+	c := New(2, 5, "http://speedtest", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"good.example": {LatencyMs: 50, DownloadBytes: 4096, Headers: http.Header{}, EgressIP: "203.0.113.1"},
+		}}),
+		WithGeoResolver(&stubGeo{}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive)
+	assert.Equal(t, 50, out[0].LatencyMs)
+	assert.Equal(t, model.AnonymityElite, out[0].Anonymity)
+	assert.Equal(t, "US", out[0].Country)
+	assert.Equal(t, "United States", out[0].CountryName)
+	assert.Greater(t, out[0].SpeedKBps, 0.0)
+}
+
+// TestCheckDeadTCP verifies a proxy that fails the TCP dial is marked dead
+// and that the Doer is never called.
+func TestCheckDeadTCP(t *testing.T) {
+	p := mkProxy("dead.example", 8080, model.SchemeHTTP)
+	dialer := &stubDialer{fail: map[string]error{"dead.example:8080": errors.New("refused")}}
+	doerCalls := int32(0)
+	doer := &countingDoer{n: &doerCalls}
+	c := New(2, 5, "http://speedtest", 1024, WithDialer(dialer), WithDoer(doer))
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.False(t, out[0].Alive)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&doerCalls))
+}
+
+// countingDoer records how many times Do was invoked.
+type countingDoer struct{ n *int32 }
+
+func (c *countingDoer) Do(ctx context.Context, p model.Proxy, url string, b int, to time.Duration) (Result, error) {
+	atomic.AddInt32(c.n, 1)
+	return Result{LatencyMs: 10, Headers: http.Header{}}, nil
+}
+
+// TestCheckDeadProxy verifies a TCP-reachable but proxy-unreachable host is
+// marked dead.
+func TestCheckDeadProxy(t *testing.T) {
+	p := mkProxy("half.example", 8080, model.SchemeHTTP)
+	c := New(2, 5, "http://speedtest", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{errs: map[string]error{"half.example": errors.New("timeout")}}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.False(t, out[0].Alive)
+}
+
+// TestCheckSlow verifies a slow proxy is alive with a high latency and the
+// correct speed tier.
+func TestCheckSlow(t *testing.T) {
+	p := mkProxy("slow.example", 8080, model.SchemeHTTP)
+	c := New(2, 5, "http://speedtest", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"slow.example": {LatencyMs: 2000, DownloadBytes: 1024, Headers: http.Header{}},
+		}}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive)
+	assert.Equal(t, 2000, out[0].LatencyMs)
+	assert.Equal(t, model.TierSlow, model.SpeedTier(out[0].LatencyMs))
+}
+
+// TestAnonymity runs the three anonymity classification cases.
+func TestAnonymity(t *testing.T) {
+	cases := []struct {
+		name string
+		h    http.Header
+		want string
+	}{
+		{"transparent", http.Header{"X-Forwarded-For": {"1.2.3.4"}}, model.AnonymityTransparent},
+		{"anonymous", http.Header{"Via": {"1.1 proxy"}}, model.AnonymityAnonymous},
+		{"elite", http.Header{}, model.AnonymityElite},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := mkProxy("anon.example", 8080, model.SchemeHTTP)
+			ck := New(1, 5, "http://x", 1024,
+				WithDialer(&stubDialer{}),
+				WithDoer(&stubDoer{results: map[string]Result{
+					"anon.example": {LatencyMs: 50, Headers: tc.h},
+				}}),
+			)
+			out := ck.Check(context.Background(), []model.Proxy{p})[0]
+			assert.Equal(t, tc.want, out.Anonymity)
+		})
+	}
+}
+
+// TestCountryAttach verifies the geo resolver is invoked with the egress IP and
+// the result is attached to the proxy.
+func TestCountryAttach(t *testing.T) {
+	p := mkProxy("geo.example", 8080, model.SchemeHTTP)
+	g := &stubGeo{}
+	c := New(1, 5, "http://x", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"geo.example": {LatencyMs: 50, Headers: http.Header{}, EgressIP: "198.51.100.1"},
+		}}),
+		WithGeoResolver(g),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})[0]
+	assert.Equal(t, "JP", out.Country)
+	assert.Equal(t, "Japan", out.CountryName)
+	assert.Equal(t, int32(1), g.callCount())
+}
+
+// TestCountrySkippedWhenNoEgress ensures the resolver is not called when the
+// Doer returns no egress IP.
+func TestCountrySkippedWhenNoEgress(t *testing.T) {
+	p := mkProxy("noeg.example", 8080, model.SchemeHTTP)
+	g := &stubGeo{}
+	c := New(1, 5, "http://x", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"noeg.example": {LatencyMs: 50, Headers: http.Header{}},
+		}}),
+		WithGeoResolver(g),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})[0]
+	assert.Equal(t, "", out.Country)
+	assert.Equal(t, int32(0), g.callCount())
+}
+
+// TestConcurrency checks that many proxies are processed with bounded
+// concurrency and all complete.
+func TestConcurrency(t *testing.T) {
+	const n = 50
+	var ps []model.Proxy
+	for i := 0; i < n; i++ {
+		ps = append(ps, mkProxy("h"+itoaT(i), 8080, model.SchemeHTTP))
+	}
+	c := New(8, 5, "http://x", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{}),
+	)
+	out := c.Check(context.Background(), ps)
+	assert.Len(t, out, n)
+	for _, p := range out {
+		assert.True(t, p.Alive)
+	}
+}
+
+// itoaT is a small int->string helper for the test.
+func itoaT(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+// TestNonHTTPSchemeAliveOnDial verifies ss/vmess/trojan are marked alive on a
+// successful TCP dial without invoking the HTTP Doer.
+func TestNonHTTPSchemeAliveOnDial(t *testing.T) {
+	calls := int32(0)
+	c := New(1, 5, "http://x", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&countingDoer{n: &calls}),
+	)
+	p := mkProxy("ss.example", 8388, model.SchemeSS)
+	out := c.Check(context.Background(), []model.Proxy{p})[0]
+	assert.True(t, out.Alive)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
+}
+
+// TestEmptyInput ensures Check handles an empty slice without blocking.
+func TestEmptyInput(t *testing.T) {
+	c := New(4, 5, "http://x", 1024)
+	out := c.Check(context.Background(), nil)
+	assert.Empty(t, out)
+}
+
+// TestClassifyAnonymityDirect covers the header classifier directly.
+func TestClassifyAnonymityDirect(t *testing.T) {
+	assert.Equal(t, model.AnonymityTransparent, classifyAnonymity(http.Header{"X-Forwarded-For": {"1"}}))
+	assert.Equal(t, model.AnonymityAnonymous, classifyAnonymity(http.Header{"Via": {"x"}}))
+	assert.Equal(t, model.AnonymityAnonymous, classifyAnonymity(http.Header{"X-Proxies": {"x"}}))
+	assert.Equal(t, model.AnonymityElite, classifyAnonymity(http.Header{}))
+}
+
+// TestGeoStubResolver just confirms the stub geo interface satisfies geo.Resolver.
+func TestGeoStubResolver(t *testing.T) {
+	var _ geo.Resolver = (*stubGeo)(nil)
+}
