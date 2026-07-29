@@ -1,0 +1,37 @@
+# Build artifacts
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go
+/vendor/
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+*.local
+
+# Data / runtime
+/data/
+*.db
+*.mmdb
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Config secrets
+configs/config.local.yaml
