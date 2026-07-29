@@ -21,7 +21,7 @@ import (
 
 // stubDialer lets each test decide whether a given host:port is "reachable".
 type stubDialer struct {
-	fail map[string]error // address → error; missing = success
+	fail  map[string]error // address → error; missing = success
 	delay time.Duration
 }
 
@@ -38,11 +38,11 @@ func (s *stubDialer) DialContext(_ context.Context, _ string, address string, _ 
 // pipeConn is a trivial in-memory net.Conn so Dial succeeds without a real socket.
 type pipeConn struct{}
 
-func (*pipeConn) Read(b []byte) (int, error)  { return 0, nil }
-func (*pipeConn) Write(b []byte) (int, error) { return len(b), nil }
-func (*pipeConn) Close() error                { return nil }
-func (*pipeConn) LocalAddr() net.Addr         { return nil }
-func (*pipeConn) RemoteAddr() net.Addr        { return nil }
+func (*pipeConn) Read(b []byte) (int, error)       { return 0, nil }
+func (*pipeConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (*pipeConn) Close() error                     { return nil }
+func (*pipeConn) LocalAddr() net.Addr              { return nil }
+func (*pipeConn) RemoteAddr() net.Addr             { return nil }
 func (*pipeConn) SetDeadline(time.Time) error      { return nil }
 func (*pipeConn) SetReadDeadline(time.Time) error  { return nil }
 func (*pipeConn) SetWriteDeadline(time.Time) error { return nil }

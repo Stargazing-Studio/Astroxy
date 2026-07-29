@@ -23,10 +23,10 @@ var ErrNotFound = errors.New("proxy not found")
 
 // Filter narrows a List query. A zero value returns everything.
 type Filter struct {
-	Country  string
-	Scheme   string
-	Alive    *bool // pointer so nil means "any"
-	Tier     string // matches model.SpeedTier via LatencyMs
+	Country string
+	Scheme  string
+	Alive   *bool  // pointer so nil means "any"
+	Tier    string // matches model.SpeedTier via LatencyMs
 }
 
 // Store is the proxy persistence interface.

@@ -13,13 +13,13 @@ import (
 
 // Config is the top-level configuration object.
 type Config struct {
-	Sources    []SourceConfig `yaml:"sources"`
-	Checker    CheckerConfig  `yaml:"checker"`
-	Scheduler  SchedulerConfig `yaml:"scheduler"`
-	Store      StoreConfig    `yaml:"store"`
-	API        APIConfig      `yaml:"api"`
-	Geo        GeoConfig      `yaml:"geo"`
-	UserAgent  string         `yaml:"user_agent"`
+	Sources   []SourceConfig  `yaml:"sources"`
+	Checker   CheckerConfig   `yaml:"checker"`
+	Scheduler SchedulerConfig `yaml:"scheduler"`
+	Store     StoreConfig     `yaml:"store"`
+	API       APIConfig       `yaml:"api"`
+	Geo       GeoConfig       `yaml:"geo"`
+	UserAgent string          `yaml:"user_agent"`
 }
 
 // SourceConfig describes a single fetch source. The Type selects which source
@@ -44,7 +44,7 @@ type CheckerConfig struct {
 // SchedulerConfig holds the periodic fetch / check intervals.
 type SchedulerConfig struct {
 	FetchIntervalS int `yaml:"fetch_interval_s"`
-	CheckIntervalS  int `yaml:"check_interval_s"`
+	CheckIntervalS int `yaml:"check_interval_s"`
 }
 
 // StoreConfig points at the on-disk bbolt database file.
@@ -60,9 +60,9 @@ type APIConfig struct {
 // GeoConfig configures GeoIP resolution. MMDBPath is optional; when absent the
 // online fallback resolver is used.
 type GeoConfig struct {
-	MMDBPath    string `yaml:"mmdb_path"`
-	OnlineURL   string `yaml:"online_url"`   // template, %s replaced by IP
-	TimeoutS    int    `yaml:"timeout_s"`
+	MMDBPath  string `yaml:"mmdb_path"`
+	OnlineURL string `yaml:"online_url"` // template, %s replaced by IP
+	TimeoutS  int    `yaml:"timeout_s"`
 }
 
 // Load reads and parses the YAML file at path, then applies defaults and
@@ -87,6 +87,13 @@ func Load(path string) (*Config, error) {
 // applyDefaults fills in zero values with sensible defaults. It mutates the
 // config in place.
 func (c *Config) applyDefaults() {
+	c.ApplyDefaults()
+}
+
+// ApplyDefaults fills in zero values with sensible defaults and is the exported
+// form of applyDefaults, so the API layer (and other external callers) can
+// normalize a config received over the wire before validating it.
+func (c *Config) ApplyDefaults() {
 	if c.UserAgent == "" {
 		c.UserAgent = "ProxyPool/1.0"
 	}

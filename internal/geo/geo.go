@@ -25,10 +25,10 @@ type Resolver interface {
 // httpResolver calls a JSON IP-info endpoint and caches the results in memory.
 // It is the default resolver when no mmdb file is configured.
 type httpResolver struct {
-	url     string // format string with %s for the IP
-	client  *http.Client
-	cache   map[string]result
-	mu      sync.Mutex
+	url    string // format string with %s for the IP
+	client *http.Client
+	cache  map[string]result
+	mu     sync.Mutex
 }
 
 // result is a cached resolution outcome.

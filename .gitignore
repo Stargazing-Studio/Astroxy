@@ -18,6 +18,7 @@ coverage.html
 /web/node_modules/
 /web/dist/
 /web/.vite/
+/internal/web/dist/
 *.local
 
 # Data / runtime
