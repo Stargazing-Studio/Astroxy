@@ -187,10 +187,10 @@ func parseVmess(uri string) (model.RawProxy, bool) {
 		return model.RawProxy{}, false
 	}
 	return model.RawProxy{
-		Host:   host,
-		Port:   port,
-		Scheme: model.SchemeVMess,
+		Host:     host,
+		Port:     port,
+		Scheme:   model.SchemeVMess,
 		Password: asString(v["id"]),
-		Raw:    uri,
+		Raw:      uri,
 	}, true
 }

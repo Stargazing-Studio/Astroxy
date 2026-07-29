@@ -1,0 +1,339 @@
+// Package clash generates Clash/Mihomo-compatible subscription YAML from a
+// set of verified proxies. It produces one proxy entry per node and a set of
+// proxy-groups: a `select` group per country, a `url-test` group per speed tier,
+// and composite selectors ("ALL", "by-country", "by-tier") that aggregate the
+// per-dimension groups.
+//
+// Generate is a pure function of its inputs; it performs no I/O and is safe to
+// call concurrently. The output is valid YAML that round-trips through the same
+// yaml.v3 decoder used by the source parsers.
+package clash
+
+import (
+	"bytes"
+	"fmt"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/proxypool/proxypool/internal/model"
+)
+
+// Options tunes the generated subscription. The zero value is usable and
+// produces a minimal, valid config.
+type Options struct {
+	// Name is the human title of the subscription (written to a comment header
+	// and the `name` field of composite groups). Empty is fine.
+	Name string
+	// OnlyAlive, when non-nil, controls whether dead proxies are skipped. The
+	// zero value defaults to true (skip dead); set to false to include them.
+	OnlyAlive *bool
+	// URLTestURL is the target used by url-test groups. Defaults to a sensible
+	// speed-test endpoint when empty.
+	URLTestURL string
+	// URLTestIntervalS is the re-test interval for url-test groups. Defaults to
+	// 300 when zero.
+	URLTestIntervalS int
+}
+
+// node is a single proxy entry as emitted to the YAML `proxies` section. The
+// fields are a tagged superset across all supported schemes; yaml.v3 drops the
+// zero value of `omitempty`-tagged fields so each scheme only emits the keys it
+// needs.
+type node struct {
+	Name           string    `yaml:"name"`
+	Type           string    `yaml:"type"`
+	Server         string    `yaml:"server"`
+	Port           int       `yaml:"port"`
+	Username       string    `yaml:"username,omitempty"`
+	Password       string    `yaml:"password,omitempty"`
+	Cipher         string    `yaml:"cipher,omitempty"`
+	UUID           string    `yaml:"uuid,omitempty"`
+	AlterID        int       `yaml:"alterId,omitempty"`
+	Network        string    `yaml:"network,omitempty"`
+	WSOpts         *wsOpts   `yaml:"ws-opts,omitempty"`
+	GRPCOpts       *grpcOpts `yaml:"grpc-opts,omitempty"`
+	TLS            bool      `yaml:"tls,omitempty"`
+	SkipCertVerify bool      `yaml:"skip-cert-verify,omitempty"`
+	SNI            string    `yaml:"servername,omitempty"`
+}
+
+// wsOpts carries the ws transport options used by vmess.
+type wsOpts struct {
+	Path    string            `yaml:"path,omitempty"`
+	Headers map[string]string `yaml:"headers,omitempty"`
+}
+
+// grpcOpts carries the grpc transport options used by vmess.
+type grpcOpts struct {
+	ServiceName string `yaml:"grpc-service-name,omitempty"`
+}
+
+// group is a proxy-group entry.
+type group struct {
+	Name     string   `yaml:"name"`
+	Type     string   `yaml:"type"`
+	Proxies  []string `yaml:"proxies,omitempty"`
+	URL      string   `yaml:"url,omitempty"`
+	Interval int      `yaml:"interval,omitempty"`
+}
+
+// clashConfig is the top-level Clash YAML document.
+type clashConfig struct {
+	Proxies []node  `yaml:"proxies"`
+	Groups  []group `yaml:"proxy-groups"`
+}
+
+// Generate builds a Clash subscription from the given proxies and options.
+// It returns YAML bytes. An empty input yields a valid (but empty) config so
+// callers can always serve a parseable document.
+func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
+	if opts.URLTestURL == "" {
+		opts.URLTestURL = "http://www.gstatic.com/generate_204"
+	}
+	if opts.URLTestIntervalS <= 0 {
+		opts.URLTestIntervalS = 300
+	}
+	onlyAlive := true
+	if opts.OnlyAlive != nil {
+		onlyAlive = *opts.OnlyAlive
+	}
+
+	cfg := clashConfig{}
+	type entry struct {
+		n  node
+		cc string
+	}
+	entries := make([]entry, 0, len(proxies))
+	for i := range proxies {
+		p := proxies[i]
+		if onlyAlive && !p.Alive {
+			continue
+		}
+		n, ok := buildNode(p, i)
+		if !ok {
+			continue
+		}
+		c := p.Country
+		if c == "" {
+			c = "unknown"
+		}
+		entries = append(entries, entry{n, c})
+	}
+	// Stable ordering of proxies by name keeps the output deterministic.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].n.Name < entries[j].n.Name })
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		cfg.Proxies = append(cfg.Proxies, e.n)
+		names = append(names, e.n.Name)
+	}
+	countries := make([]string, 0, len(entries))
+	for _, e := range entries {
+		countries = append(countries, e.cc)
+	}
+
+	cfg.Groups = buildGroups(cfg.Proxies, names, countries, opts)
+
+	// Marshal then re-decode to guarantee the output is parseable by yaml.v3
+	// (this catches any structural mistake early). We return the marshalled
+	// bytes, prefixed with a small header comment when a name is set.
+	out, err := yaml.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("clash marshal: %w", err)
+	}
+	if err := yaml.Unmarshal(out, &clashConfig{}); err != nil {
+		return nil, fmt.Errorf("clash roundtrip: %w", err)
+	}
+
+	var buf bytes.Buffer
+	if opts.Name != "" {
+		fmt.Fprintf(&buf, "# %s\n", opts.Name)
+	}
+	buf.Write(out)
+	return buf.Bytes(), nil
+}
+
+// buildNode converts a proxy to a YAML node, returning ok=false for schemes we
+// don't yet emit (so they are silently dropped rather than producing invalid
+// YAML).
+func buildNode(p model.Proxy, idx int) (node, bool) {
+	n := node{
+		Name:   nodeName(p),
+		Server: p.Host,
+		Port:   p.Port,
+	}
+	switch p.Scheme {
+	case model.SchemeHTTP:
+		n.Type = "http"
+		n.Username = p.Username
+		n.Password = p.Password
+	case model.SchemeHTTPS:
+		n.Type = "http"
+		n.Username = p.Username
+		n.Password = p.Password
+		n.TLS = true
+	case model.SchemeSocks5:
+		n.Type = "socks5"
+		n.Username = p.Username
+		n.Password = p.Password
+	case model.SchemeSocks4:
+		n.Type = "socks4"
+		n.Username = p.Username
+		n.Password = p.Password
+	case model.SchemeSS:
+		n.Type = "ss"
+		n.Cipher = ssCipher(p)
+		n.Password = p.Password
+	case model.SchemeVMess:
+		n.Type = "vmess"
+		applyVMess(&n, p)
+	case model.SchemeTrojan:
+		n.Type = "trojan"
+		n.Password = p.Password
+		n.SNI = p.Host
+	default:
+		return node{}, false
+	}
+	return n, true
+}
+
+// nodeName produces a stable, human-readable node name combining the scheme,
+// country and host:port. When the source recorded an original subscription
+// name in Raw, it is preferred so subscriptions stay readable.
+func nodeName(p model.Proxy) string {
+	if p.Raw != "" {
+		return p.Raw
+	}
+	var b strings.Builder
+	b.WriteString(p.Scheme)
+	if p.Country != "" {
+		b.WriteString("-")
+		b.WriteString(strings.ToLower(p.Country))
+	}
+	b.WriteString("-")
+	b.WriteString(p.Host)
+	b.WriteString(":")
+	b.WriteString(itoa(p.Port))
+	return b.String()
+}
+
+// ssCipher extracts the cipher from a ss proxy's Raw field (encoded as
+// "name|cipher" by the clashyaml parser). Defaults to aes-256-gcm.
+func ssCipher(p model.Proxy) string {
+	if i := strings.LastIndex(p.Raw, "|"); i >= 0 {
+		return p.Raw[i+1:]
+	}
+	return "aes-256-gcm"
+}
+
+// applyVMess populates vmess-specific transport fields. The model carries the
+// uuid in Password (the only credential field) and the original node name in
+// Raw. We emit a minimal ws transport by default and switch to grpc when the
+// raw tag signals it. The exact transport is best-effort; the important
+// invariant is that the output is valid vmess YAML.
+func applyVMess(n *node, p model.Proxy) {
+	n.UUID = p.Password
+	if n.UUID == "" {
+		n.UUID = "00000000-0000-0000-0000-000000000000"
+	}
+	n.AlterID = 0
+	n.Network = "ws"
+	n.WSOpts = &wsOpts{Path: "/"}
+	if strings.Contains(p.Raw, "grpc") {
+		n.Network = "grpc"
+		n.WSOpts = nil
+		n.GRPCOpts = &grpcOpts{ServiceName: ""}
+	}
+}
+
+// buildGroups assembles the proxy-groups: one select group per country, one
+// url-test group per speed tier, plus the ALL / by-country / by-tier composites.
+// countries[i] is the country code of proxies[i] (kept parallel so the groups
+// don't have to parse it back out of the node name).
+func buildGroups(proxies []node, allNames []string, countries []string, opts Options) []group {
+	byCountry := map[string][]string{}
+	for i, n := range proxies {
+		c := "unknown"
+		if i < len(countries) && countries[i] != "" {
+			c = countries[i]
+		}
+		byCountry[c] = append(byCountry[c], n.Name)
+	}
+	// The url-test groups sort proxies by measured latency at runtime, so we
+	// populate every tier group with the full set; Clash keeps the fastest.
+	byTier := map[string][]string{}
+	for _, t := range []string{model.TierUltraFast, model.TierFast, model.TierMedium, model.TierSlow, model.TierAuto} {
+		byTier[t] = append(byTier[t], allNames...)
+	}
+
+	var groups []group
+
+	// ALL selector.
+	groups = append(groups, group{Name: "ALL", Type: "select", Proxies: append([]string{}, allNames...)})
+
+	// Per-country select groups (sorted for determinism).
+	countryKeys := make([]string, 0, len(byCountry))
+	for c := range byCountry {
+		countryKeys = append(countryKeys, c)
+	}
+	sort.Strings(countryKeys)
+	var countryGroupNames []string
+	for _, c := range countryKeys {
+		gn := "country-" + c
+		countryGroupNames = append(countryGroupNames, gn)
+		groups = append(groups, group{Name: gn, Type: "select", Proxies: byCountry[c]})
+	}
+
+	// Per-tier url-test groups (sorted).
+	tiers := []string{model.TierUltraFast, model.TierFast, model.TierMedium, model.TierSlow, model.TierAuto}
+	var tierGroupNames []string
+	for _, t := range tiers {
+		if len(byTier[t]) == 0 {
+			continue
+		}
+		gn := "tier-" + t
+		tierGroupNames = append(tierGroupNames, gn)
+		groups = append(groups, group{
+			Name:     gn,
+			Type:     "url-test",
+			Proxies:  byTier[t],
+			URL:      opts.URLTestURL,
+			Interval: opts.URLTestIntervalS,
+		})
+	}
+
+	// Composite selectors aggregating the dimension groups.
+	if len(countryGroupNames) > 0 {
+		groups = append(groups, group{Name: "by-country", Type: "select", Proxies: countryGroupNames})
+	}
+	if len(tierGroupNames) > 0 {
+		groups = append(groups, group{Name: "by-tier", Type: "select", Proxies: tierGroupNames})
+	}
+
+	return groups
+}
+
+// itoa is a small dependency-free int -> string helper.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := false
+	if n < 0 {
+		neg = true
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

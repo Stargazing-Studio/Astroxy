@@ -30,8 +30,8 @@ const (
 // headers observed while requesting through the proxy.
 const (
 	AnonymityTransparent = "transparent" // original IP leaked (X-Forwarded-For == client)
-	AnonymityAnonymous    = "anonymous"   // proxy used but IP hidden (Via present, no XFF)
-	AnonymityElite        = "elite"       // no proxy headers at all
+	AnonymityAnonymous   = "anonymous"   // proxy used but IP hidden (Via present, no XFF)
+	AnonymityElite       = "elite"       // no proxy headers at all
 )
 
 // --- Speed tiers -----------------------------------------------------------
@@ -42,7 +42,7 @@ const (
 	TierFast      = "fast"      // < 500 ms
 	TierMedium    = "medium"    // < 1500 ms
 	TierSlow      = "slow"      // >= 1500 ms
-	TierAuto      = "auto"     // fallback / unknown
+	TierAuto      = "auto"      // fallback / unknown
 )
 
 // SpeedTier maps a latency in milliseconds to a symbolic speed tier. Latencies
