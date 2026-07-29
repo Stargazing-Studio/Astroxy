@@ -1,0 +1,35 @@
+{
+  "name": "proxypool-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "echarts": "5.5.1",
+    "naive-ui": "2.40.1",
+    "pinia": "2.2.6",
+    "vue": "3.5.13",
+    "vue-echarts": "7.0.3",
+    "vue-router": "4.4.5"
+  },
+  "devDependencies": {
+    "@iconify-json/carbon": "^1.1.30",
+    "@types/node": "20.16.11",
+    "@unocss/preset-icons": "0.65.2",
+    "@vitejs/plugin-vue": "5.1.4",
+    "@vue/test-utils": "2.4.6",
+    "jsdom": "25.0.1",
+    "typescript": "5.6.3",
+    "unocss": "0.65.2",
+    "vite": "5.4.10",
+    "vitest": "2.1.5",
+    "vue-tsc": "2.1.10"
+  }
+}
