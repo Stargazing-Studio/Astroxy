@@ -1,0 +1,48 @@
+# ProxyPool default configuration.
+# Copy to config.local.yaml (gitignored) for site-specific overrides.
+
+sources:
+  - name: freeproxylist
+    type: listparser
+    url: https://www.proxy-list.download/api/v1/get?type=http
+    enabled: true
+    scheme: http
+
+  - name: proxyscrape
+    type: listparser
+    url: https://api.proxyscrape.com/v2/?request=getproxies&protocol=http
+    enabled: true
+    scheme: http
+
+  - name: geonode
+    type: geonode
+    url: https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=last_checked&sort_type=desc
+    enabled: true
+
+  - name: clash-sub
+    type: clashyaml
+    url: https://example.com/clash.yaml
+    enabled: false
+
+checker:
+  concurrency: 50
+  timeout_s: 10
+  speedtest_url: http://httpbin.org/get
+  download_bytes: 1048576   # 1 MiB
+
+scheduler:
+  fetch_interval_s: 600      # 10 min
+  check_interval_s: 300      # 5 min
+
+store:
+  path: data/proxypool.db
+
+api:
+  addr: 127.0.0.1:8080
+
+geo:
+  mmdb_path: ""             # leave empty to use the online resolver
+  online_url: http://ip-api.com/json/%s
+  timeout_s: 5
+
+user_agent: ProxyPool/1.0
