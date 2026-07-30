@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/proxypool/proxypool/internal/checker"
+	"github.com/proxypool/proxypool/internal/eventbus"
 	"github.com/proxypool/proxypool/internal/model"
 	"github.com/proxypool/proxypool/internal/store"
 )
@@ -68,12 +69,13 @@ func allFilter() store.Filter { return store.Filter{} }
 
 // Event is a progress / lifecycle message published by the scheduler.
 type Event struct {
-	JobID string
-	Type  string // "check.progress" | "check.done" | "fetch.done" | "fetch.error"
-	Done  int
-	Total int
-	Alive int
-	Err   string
+	JobID  string
+	Type   string // "check.progress" | "check.done" | "fetch.done" | "fetch.error"
+	Done   int
+	Total  int
+	Alive  int
+	Err    string
+	Source string // source name for fetch events
 }
 
 // Config holds the loop intervals.
@@ -103,6 +105,37 @@ type Scheduler struct {
 
 	// afterHooks lets tests observe loop firings without parsing events.
 	afterCheck func(jobID string, alive int)
+
+	// Optional v2 dependencies. When nil the scheduler skips the corresponding
+	// side effects (event publishing, source-state persistence), keeping it
+	// backward compatible with the original tests.
+	bus        *eventbus.Bus
+	sourceStore SourceStore
+	sourceMgr   SourceManager
+	metrics     SchedulerMetrics
+}
+
+// SourceStore is the subset of the store the scheduler uses to persist source
+// runtime state (lastRefresh/nodeCount/quality/lastError). It is the same as
+// store.Store but aliased to keep the scheduler's surface minimal.
+type SourceStore interface {
+	SaveSource(ctx context.Context, s store.Source) error
+	GetSource(ctx context.Context, id string) (store.Source, error)
+	ListSources(ctx context.Context) ([]store.Source, error)
+}
+
+// SourceManager fetches a single source by id. When set, the scheduler can run
+// per-source refresh jobs (RefreshSource / RefreshAll).
+type SourceManager interface {
+	FetchSource(ctx context.Context, id string) ([]model.RawProxy, error)
+}
+
+// SchedulerMetrics is the subset of the metrics package the scheduler drives
+// (derive statuses + feed counters). Optional.
+type SchedulerMetrics interface {
+	RecordSuccess(nodeID string)
+	RecordFailure(nodeID string) int64
+	ResetFailStreak(nodeID string)
 }
 
 // Option configures a Scheduler.
@@ -120,6 +153,19 @@ func WithRawToProxy(f func(rp model.RawProxy, source string) model.Proxy) Option
 func WithAfterCheck(f func(jobID string, alive int)) Option {
 	return func(s *Scheduler) { s.afterCheck = f }
 }
+
+// WithEventBus injects an eventbus so the scheduler publishes fetch/check/log
+// events for the WS layer.
+func WithEventBus(b *eventbus.Bus) Option { return func(s *Scheduler) { s.bus = b } }
+
+// WithSourceStore injects a source CRUD store for runtime-state persistence.
+func WithSourceStore(ss SourceStore) Option { return func(s *Scheduler) { s.sourceStore = ss } }
+
+// WithSourceManager injects a per-source fetch manager enabling RefreshSource.
+func WithSourceManager(m SourceManager) Option { return func(s *Scheduler) { s.sourceMgr = m } }
+
+// WithMetrics injects a metrics recorder for status derivation.
+func WithMetrics(m SchedulerMetrics) Option { return func(s *Scheduler) { s.metrics = m } }
 
 // New builds a scheduler.
 func New(fetcher Fetcher, chk Checker, store Store, cfg Config, opts ...Option) *Scheduler {
@@ -175,7 +221,9 @@ func (s *Scheduler) Unsubscribe(ch chan Event) {
 	close(ch)
 }
 
-// publish fans an event out to every subscriber without blocking.
+// publish fans an event out to every subscriber without blocking. It also
+// forwards to the eventbus when configured so the WS layer (which subscribes
+// to the bus) receives the same progress events.
 func (s *Scheduler) publish(ev Event) {
 	s.subsMu.RLock()
 	defer s.subsMu.RUnlock()
@@ -184,6 +232,23 @@ func (s *Scheduler) publish(ev Event) {
 		case ch <- ev:
 		default:
 			// Drop on full; progress events are best-effort.
+		}
+	}
+	if s.bus != nil {
+		// Translate the scheduler-internal Event into an eventbus.Event.
+		et := eventbus.EventType(ev.Type)
+		switch ev.Type {
+		case "check.progress":
+			s.bus.Publish(eventbus.CheckProgress(ev.Done, ev.Total, ev.Alive, ev.Total-ev.Alive, ev.JobID))
+		case "check.done":
+			s.bus.Publish(eventbus.CheckDone(ev.Done, ev.Total, ev.Alive, ev.Total-ev.Alive, ev.JobID, 0))
+		case "fetch.done":
+			s.bus.Publish(eventbus.FetchDone(ev.Source, ev.Total, ev.JobID, ev.Err))
+		case "fetch.error":
+			et = eventbus.EventLog
+			s.bus.Publish(eventbus.LogEvent("error", "fetch: "+ev.Err))
+		default:
+			s.bus.Publish(eventbus.Event{Type: et, JobID: ev.JobID, Err: ev.Err, Total: ev.Total, Done: ev.Done})
 		}
 	}
 }
@@ -318,9 +383,30 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 
 	checked := s.checker.Check(ctx, ps)
 	alive := 0
-	for _, p := range checked {
+	now := s.clock.Now()
+	for i := range checked {
+		p := &checked[i]
+		// Derive the contract status from the check result. Blacklisted /
+		// disabled nodes keep their explicit status; others move to healthy /
+		// unavailable. Pending nodes with no prior check stay pending only when
+		// the checker did not actually probe them.
+		p.Status = deriveStatus(*p)
+		p.LastCheck = now
 		if p.Alive {
 			alive++
+			p.LastSuccessAt = now
+			p.SuccessCount++
+			p.LatestError = ""
+			if s.metrics != nil {
+				s.metrics.ResetFailStreak(p.ID)
+				s.metrics.RecordSuccess(p.ID)
+			}
+		} else {
+			p.LastFailureAt = now
+			p.FailureCount++
+			if s.metrics != nil {
+				s.metrics.RecordFailure(p.ID)
+			}
 		}
 	}
 	if err := s.store.BulkSave(ctx, checked); err != nil {
@@ -335,11 +421,121 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	return nil
 }
 
+// deriveStatus returns the lifecycle status for a freshly-checked node,
+// preserving explicit blacklist/disable markers.
+func deriveStatus(p model.Proxy) model.NodeStatus {
+	switch p.Status {
+	case model.StatusBlacklisted, model.StatusDisabled:
+		return p.Status
+	}
+	if !p.Alive {
+		return model.StatusUnavailable
+	}
+	return model.StatusHealthy
+}
+
 // IsRunning reports whether a check run is currently in flight.
 func (s *Scheduler) IsRunning() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.activeJob != ""
+}
+
+// RefreshSource runs a single source's fetcher by id, bulk-saves the parsed
+// nodes, and updates the source's runtime state (lastRefresh / nodeCount /
+// lastError / quality). Returns the job id and an error. When no source
+// manager is configured it returns an error.
+func (s *Scheduler) RefreshSource(ctx context.Context, id string) (string, error) {
+	if s.sourceMgr == nil {
+		return "", errors.New("no source manager")
+	}
+	jobID := newJobID()
+	var src store.Source
+	if s.sourceStore != nil {
+		got, err := s.sourceStore.GetSource(ctx, id)
+		if err != nil {
+			return jobID, err
+		}
+		src = got
+	}
+	raws, err := s.sourceMgr.FetchSource(ctx, id)
+	now := s.clock.Now()
+	if s.sourceStore != nil {
+		src.ID = id
+		src.LastRefresh = now
+		src.NextRefresh = now.Add(refreshInterval(src.RefreshInterval))
+		if err != nil {
+			src.LastError = err.Error()
+			src.Quality = "poor"
+		} else {
+			src.LastError = ""
+			src.NodeCount = len(raws)
+			src.Quality = qualityFor(len(raws))
+		}
+		_ = s.sourceStore.SaveSource(ctx, src)
+	}
+	if err != nil {
+		s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
+		return jobID, err
+	}
+	ps := make([]model.Proxy, 0, len(raws))
+	for _, rp := range raws {
+		ps = append(ps, s.rawToProxy(rp, src.Name))
+	}
+	if len(ps) > 0 {
+		if err := s.store.BulkSave(ctx, ps); err != nil {
+			s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
+			return jobID, err
+		}
+	}
+	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: len(ps), Source: src.Name})
+	return jobID, nil
+}
+
+// RefreshAll refreshes every source in the source store, returning a single
+// job id that aggregates the run.
+func (s *Scheduler) RefreshAll(ctx context.Context) (string, error) {
+	if s.sourceStore == nil {
+		return "", errors.New("no source store")
+	}
+	jobID := newJobID()
+	srcs, err := s.sourceStore.ListSources(ctx)
+	if err != nil {
+		return jobID, err
+	}
+	for _, src := range srcs {
+		if !src.Enabled {
+			continue
+		}
+		_, _ = s.RefreshSource(ctx, src.ID)
+	}
+	return jobID, nil
+}
+
+// refreshInterval parses a "6h"-style duration; defaults to 6h.
+func refreshInterval(s string) time.Duration {
+	if s == "" {
+		return 6 * time.Hour
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 6 * time.Hour
+	}
+	return d
+}
+
+// qualityFor maps a node count to a coarse quality label.
+func qualityFor(n int) string {
+	switch {
+	case n >= 100:
+		return "excellent"
+	case n >= 30:
+		return "good"
+	case n >= 5:
+		return "fair"
+	default:
+		return "poor"
+	}
 }
 
 // newJobID returns a short random hex id.

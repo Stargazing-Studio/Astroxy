@@ -32,6 +32,23 @@ const (
 	AnonymityTransparent = "transparent" // original IP leaked (X-Forwarded-For == client)
 	AnonymityAnonymous   = "anonymous"   // proxy used but IP hidden (Via present, no XFF)
 	AnonymityElite       = "elite"       // no proxy headers at all
+	AnonymityUnknown     = "unknown"     // not yet classified
+)
+
+// --- Node status -----------------------------------------------------------
+
+// NodeStatus is the lifecycle state of a proxy node as surfaced through the
+// v2 API. It is derived from the checker's Alive flag plus explicit
+// blacklist/disable markers stored on the Proxy (see StatusFromChecks).
+type NodeStatus string
+
+// Node status constants matching API_CONTRACT.md §3.
+const (
+	StatusHealthy     NodeStatus = "healthy"      // alive and reachable
+	StatusPending     NodeStatus = "pending"     // not yet checked
+	StatusUnavailable NodeStatus = "unavailable"  // checked and failed
+	StatusBlacklisted NodeStatus = "blacklisted"   // manual / auto blacklist
+	StatusDisabled    NodeStatus = "disabled"      // operator disabled
 )
 
 // --- Speed tiers -----------------------------------------------------------
@@ -77,6 +94,14 @@ type RawProxy struct {
 }
 
 // Proxy is the fully-verified, stored representation of a proxy.
+//
+// The v2 API contract distinguishes a node's lifecycle Status
+// (healthy/pending/unavailable/blacklisted/disabled) from the checker's
+// boolean Alive flag. Status is derived: blacklist and disabled are explicit
+// operator/auto markers (Blacklisted / Enabled fields), while healthy /
+// unavailable / pending come from the check history (Alive, LastCheck). The
+// traffic and connection counters are maintained by the entry listener and
+// metrics packages.
 type Proxy struct {
 	ID          string // stable hash of host:port:scheme
 	Host        string
@@ -87,6 +112,7 @@ type Proxy struct {
 	Source      string // name of the source that produced this proxy
 	Country     string // ISO-3166 alpha-2 code, e.g. "US"
 	CountryName string // human-readable country name
+	Region      string // derived region (Asia Pacific / Europe / ...)
 	Alive       bool
 	LatencyMs   int
 	SpeedKBps   float64
@@ -96,6 +122,41 @@ type Proxy struct {
 	CreatedAt   time.Time
 	Raw         string
 	Tags        []string
+
+	// --- v2 API contract fields -------------------------------------------
+
+	// Name is the human label shown in the UI; falls back to host:port when
+	// empty. For subscription-sourced nodes this is the original node name.
+	Name string
+
+	// Status is the explicit lifecycle state. It is derived via
+	// StatusFromChecks when not set, but blacklist / disabled are persisted
+	// here so they survive restarts.
+	Status NodeStatus
+
+	// Enabled reports whether the operator has enabled the node for the
+	// entry listener. Disabled nodes never serve traffic.
+	Enabled bool
+
+	// SuccessCount / FailureCount are cumulative check + forward outcomes.
+	SuccessCount int
+	FailureCount int
+
+	// UploadTotal / DownloadTotal are cumulative bytes forwarded through
+	// the entry listener for this node.
+	UploadTotal   uint64
+	DownloadTotal uint64
+
+	// ActiveConnections is the live in-flight connection count maintained
+	// by the entry listener.
+	ActiveConnections int
+
+	// LatestError is the most recent failure message (check or forward).
+	LatestError string
+
+	// LastSuccessAt / LastFailureAt timestamp the last good / bad outcome.
+	LastSuccessAt time.Time
+	LastFailureAt time.Time
 }
 
 // Health is a compact summary of a proxy's last check result, suitable for
@@ -161,4 +222,72 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// --- Status / region / rate helpers ----------------------------------------
+
+// StatusFromChecks derives a node's lifecycle Status from its explicit markers
+// (Blacklisted/Enabled take priority) and check history. A proxy with no
+// LastCheck is pending; one whose last check failed is unavailable; otherwise
+// healthy. The p.Status field is consulted first for blacklist/disabled so an
+// operator's explicit choice is preserved across check runs.
+func (p Proxy) StatusFromChecks() NodeStatus {
+	switch p.Status {
+	case StatusBlacklisted, StatusDisabled:
+		return p.Status
+	}
+	if !p.Enabled {
+		return StatusDisabled
+	}
+	if p.LastCheck.IsZero() {
+		return StatusPending
+	}
+	if p.Alive {
+		return StatusHealthy
+	}
+	return StatusUnavailable
+}
+
+// CurrentStatus returns the node's effective Status, using StatusFromChecks
+// when the explicit Status field is empty and falling back to derived state.
+// This is the value the API surfaces.
+func (p Proxy) CurrentStatus() NodeStatus {
+	if p.Status != "" {
+		// Preserve explicit blacklist / disabled; for other explicit values
+		// still re-derive so a recovered node becomes healthy again.
+		if p.Status == StatusBlacklisted || p.Status == StatusDisabled {
+			return p.Status
+		}
+	}
+	return p.StatusFromChecks()
+}
+
+// SuccessRate returns the fraction of successful outcomes in [0,1]. Returns 0
+// when there is no history. It is used by the API diagnostics + sort.
+func (p Proxy) SuccessRate() float64 {
+	total := p.SuccessCount + p.FailureCount
+	if total <= 0 {
+		return 0
+	}
+	return float64(p.SuccessCount) / float64(total)
+}
+
+// DisplayName returns the node's human label, falling back to host:port.
+func (p Proxy) DisplayName() string {
+	if p.Name != "" {
+		return p.Name
+	}
+	if p.Raw != "" {
+		return p.Raw
+	}
+	return p.Host + ":" + itoa(p.Port)
+}
+
+// AnonymityOrUnknown returns the anonymity classification, defaulting to
+// "unknown" when never set (so the API always emits a contract value).
+func (p Proxy) AnonymityOrUnknown() string {
+	if p.Anonymity == "" {
+		return AnonymityUnknown
+	}
+	return p.Anonymity
 }

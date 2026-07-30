@@ -1,0 +1,338 @@
+package entry
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/proxypool/proxypool/internal/model"
+)
+
+// stubSource returns a fixed set of healthy nodes.
+type stubSource struct {
+	mu    sync.Mutex
+	nodes []model.Proxy
+	err   error
+}
+
+func (s *stubSource) HealthyNodes(_ context.Context) ([]model.Proxy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
+	return append([]model.Proxy(nil), s.nodes...), nil
+}
+
+// stubForwarder returns canned up/down/err per node id.
+type stubForwarder struct {
+	mu     sync.Mutex
+	calls  int
+	up     uint64
+	down   uint64
+	err    error
+	errFor map[string]error // node id -> err overrides the global err
+}
+
+func (f *stubForwarder) Forward(_ context.Context, _ net.Conn, node model.Proxy, _ string) (uint64, uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if e, ok := f.errFor[node.ID]; ok {
+		return 0, 0, e
+	}
+	return f.up, f.down, f.err
+}
+
+// stubRecorder records every call for assertions.
+type stubRecorder struct {
+	mu         sync.Mutex
+	traffic    map[string][2]uint64
+	successes  map[string]int
+	failures   map[string]int
+	streaks    map[string]int64
+	actives    map[string]int
+	blacklists map[string]bool
+}
+
+func newStubRecorder() *stubRecorder {
+	return &stubRecorder{
+		traffic:    map[string][2]uint64{},
+		successes:  map[string]int{},
+		failures:   map[string]int{},
+		streaks:    map[string]int64{},
+		actives:    map[string]int{},
+		blacklists: map[string]bool{},
+	}
+}
+
+func (r *stubRecorder) RecordTraffic(id string, up, down uint64) {
+	r.mu.Lock()
+	r.traffic[id] = [2]uint64{r.traffic[id][0] + up, r.traffic[id][1] + down}
+	r.mu.Unlock()
+}
+func (r *stubRecorder) RecordSuccess(id string) {
+	r.mu.Lock()
+	r.successes[id]++
+	r.streaks[id] = 0
+	r.mu.Unlock()
+}
+func (r *stubRecorder) RecordFailure(id string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failures[id]++
+	r.streaks[id]++
+	return r.streaks[id]
+}
+func (r *stubRecorder) ResetFailStreak(id string) {
+	r.mu.Lock()
+	r.streaks[id] = 0
+	r.mu.Unlock()
+}
+func (r *stubRecorder) IncActive(id string) {
+	r.mu.Lock()
+	r.actives[id]++
+	r.mu.Unlock()
+}
+func (r *stubRecorder) DecActive(id string) {
+	r.mu.Lock()
+	r.actives[id]--
+	r.mu.Unlock()
+}
+
+// stubBlacklister records blacklists.
+type stubBlacklister struct {
+	mu   sync.Mutex
+	hits map[string]string
+}
+
+func (b *stubBlacklister) Blacklist(id, reason string) error {
+	b.mu.Lock()
+	if b.hits == nil {
+		b.hits = map[string]string{}
+	}
+	b.hits[id] = reason
+	b.mu.Unlock()
+	return nil
+}
+
+// fakeConn is a minimal net.Conn for handleConnection tests.
+type fakeConn struct{}
+
+func (*fakeConn) Read([]byte) (int, error)             { return 0, nil }
+func (*fakeConn) Write([]byte) (int, error)            { return 0, nil }
+func (*fakeConn) Close() error                         { return nil }
+func (*fakeConn) LocalAddr() net.Addr                  { return nil }
+func (*fakeConn) RemoteAddr() net.Addr                 { return nil }
+func (*fakeConn) SetDeadline(time.Time) error         { return nil }
+func (*fakeConn) SetReadDeadline(time.Time) error      { return nil }
+func (*fakeConn) SetWriteDeadline(time.Time) error     { return nil }
+
+// --- Selector tests --------------------------------------------------------
+
+// TestRoundRobin cycles through the candidates in order.
+func TestRoundRobin(t *testing.T) {
+	s := NewSelector(StrategyRoundRobin)
+	nodes := []model.Proxy{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	for i := 0; i < 6; i++ {
+		n, ok := s.Select(nodes)
+		require.True(t, ok)
+		assert.Equal(t, nodes[i%3].ID, n.ID)
+	}
+}
+
+// TestRandomAlwaysPicksFromSet verifies the random selector stays in set.
+func TestRandomAlwaysPicksFromSet(t *testing.T) {
+	s := NewSelector(StrategyRandom)
+	nodes := []model.Proxy{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		n, ok := s.Select(nodes)
+		require.True(t, ok)
+		seen[n.ID] = true
+	}
+	// With 100 picks on 3 nodes, all three should appear with overwhelming
+	// probability.
+	assert.Len(t, seen, 3)
+}
+
+// TestLeastLatency verifies the lowest-latency node wins.
+func TestLeastLatency(t *testing.T) {
+	s := NewSelector(StrategyLeastLatency)
+	nodes := []model.Proxy{{ID: "a", LatencyMs: 300}, {ID: "b", LatencyMs: 100}, {ID: "c", LatencyMs: 200}}
+	n, ok := s.Select(nodes)
+	require.True(t, ok)
+	assert.Equal(t, "b", n.ID)
+}
+
+// TestLeastConnections verifies the fewest-active-connections node wins.
+func TestLeastConnections(t *testing.T) {
+	s := NewSelector(StrategyLeastConnections)
+	nodes := []model.Proxy{{ID: "a", ActiveConnections: 5}, {ID: "b", ActiveConnections: 1}, {ID: "c", ActiveConnections: 3}}
+	n, ok := s.Select(nodes)
+	require.True(t, ok)
+	assert.Equal(t, "b", n.ID)
+}
+
+// TestWeightedStaysInSet verifies the weighted selector returns a valid node.
+func TestWeightedStaysInSet(t *testing.T) {
+	s := NewSelector(StrategyWeighted)
+	nodes := []model.Proxy{{ID: "a", LatencyMs: 100}, {ID: "b", LatencyMs: 1000}}
+	for i := 0; i < 50; i++ {
+		n, ok := s.Select(nodes)
+		require.True(t, ok)
+		assert.Contains(t, []string{"a", "b"}, n.ID)
+	}
+}
+
+// TestSelectorEmpty verifies an empty candidate set returns false.
+func TestSelectorEmpty(t *testing.T) {
+	for _, name := range []string{StrategyRoundRobin, StrategyRandom, StrategyLeastLatency, StrategyLeastConnections, StrategyWeighted, "unknown"} {
+		s := NewSelector(name)
+		_, ok := s.Select(nil)
+		assert.False(t, ok, name)
+	}
+}
+
+// --- handleConnection tests ------------------------------------------------
+
+// newTestService builds a Service with stubs.
+func newTestService(t *testing.T, cfg Config, src *stubSource, fw *stubForwarder, rec *stubRecorder, bl *stubBlacklister) *Service {
+	t.Helper()
+	return New(cfg, src,
+		WithForwarder(fw),
+		WithRecorder(rec),
+		WithBlacklister(bl),
+	)
+}
+
+// TestHandleConnectionSuccess verifies traffic + success counters update.
+func TestHandleConnectionSuccess(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{up: 100, down: 200}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
+
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	assert.Equal(t, [2]uint64{100, 200}, rec.traffic["n1"])
+	assert.Equal(t, 1, rec.successes["n1"])
+	assert.Equal(t, 0, rec.failures["n1"])
+	assert.Equal(t, 0, rec.actives["n1"], "active returned to zero after handler")
+	assert.Empty(t, bl.hits)
+}
+
+// TestHandleConnectionFailure increments failure and triggers blacklist at threshold.
+func TestHandleConnectionFailure(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{err: errors.New("refused")}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	cfg := Config{Strategy: StrategyRoundRobin, AutoBlacklist: true, UnhealthyThreshold: 3}
+	svc := newTestService(t, cfg, src, fw, rec, bl)
+
+	for i := 0; i < 3; i++ {
+		svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	}
+	assert.Equal(t, 3, rec.failures["n1"])
+	require.Contains(t, bl.hits, "n1")
+	assert.Contains(t, bl.hits["n1"], "refused")
+}
+
+// TestHandleConnectionNoBlacklistBelowThreshold verifies blacklist only fires at threshold.
+func TestHandleConnectionNoBlacklistBelowThreshold(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{err: errors.New("refused")}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	cfg := Config{Strategy: StrategyRoundRobin, AutoBlacklist: true, UnhealthyThreshold: 5}
+	svc := newTestService(t, cfg, src, fw, rec, bl)
+
+	for i := 0; i < 4; i++ {
+		svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+	}
+	assert.Empty(t, bl.hits, "no blacklist below threshold")
+}
+
+// TestHandleConnectionAutoBlacklistDisabled verifies no blacklist when disabled.
+func TestHandleConnectionAutoBlacklistDisabled(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{err: errors.New("refused")}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	cfg := Config{Strategy: StrategyRoundRobin, AutoBlacklist: false, UnhealthyThreshold: 1}
+	svc := newTestService(t, cfg, src, fw, rec, bl)
+	svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+	assert.Empty(t, bl.hits)
+}
+
+// TestHandleConnectionNoNodes verifies a healthy-node-less source is a no-op.
+func TestHandleConnectionNoNodes(t *testing.T) {
+	src := &stubSource{nodes: nil}
+	fw := &stubForwarder{}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	svc := newTestService(t, Config{}, src, fw, rec, bl)
+	svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+	assert.Empty(t, rec.traffic)
+	assert.Equal(t, 0, fw.calls)
+}
+
+// TestDisabledService verifies ports=0 is disabled and Start is a no-op.
+func TestDisabledService(t *testing.T) {
+	src := &stubSource{}
+	fw := &stubForwarder{}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	svc := newTestService(t, Config{HTTPPort: 0, SOCKSPort: 0}, src, fw, rec, bl)
+	require.True(t, svc.Disabled())
+	require.NoError(t, svc.Start(context.Background()))
+	h, socks := svc.Active()
+	assert.False(t, h)
+	assert.False(t, socks)
+}
+
+// TestStartStop verifies listeners open and close on a real port.
+func TestStartStop(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	// Use port 0 to grab an ephemeral port from the OS.
+	cfg := Config{HTTPPort: 0, SOCKSPort: 0, Strategy: StrategyRoundRobin}
+	svc := newTestService(t, cfg, src, fw, rec, bl)
+	require.True(t, svc.Disabled())
+
+	// Re-enable with real ports via constructing a service bound to an ephemeral port.
+	cfg = Config{HTTPPort: pickPort(t), SOCKSPort: 0, Strategy: StrategyRoundRobin}
+	svc = newTestService(t, cfg, src, fw, rec, bl)
+	require.False(t, svc.Disabled())
+	require.NoError(t, svc.Start(context.Background()))
+	defer svc.Stop()
+	h, socks := svc.Active()
+	assert.True(t, h)
+	assert.False(t, socks)
+}
+
+// pickPort opens and closes a listener to reserve an ephemeral port.
+func pickPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// TestNewSelectorUnknownDefaultsRoundRobin verifies an unknown strategy
+// falls back to round-robin.
+func TestNewSelectorUnknownDefaultsRoundRobin(t *testing.T) {
+	s := NewSelector("nonsense")
+	_, ok := s.Select([]model.Proxy{{ID: "x"}})
+	assert.True(t, ok)
+}

@@ -14,11 +14,15 @@ import (
 type memStore struct {
 	mu      sync.RWMutex
 	proxies map[string]model.Proxy
+	sources map[string]Source
 }
 
 // NewMemStore returns a new in-memory store.
 func NewMemStore() Store {
-	return &memStore{proxies: make(map[string]model.Proxy)}
+	return &memStore{
+		proxies: make(map[string]model.Proxy),
+		sources: make(map[string]Source),
+	}
 }
 
 // Save upserts a single proxy.
@@ -81,6 +85,50 @@ func (s *memStore) Delete(_ context.Context, id string) error {
 
 // Close is a no-op for the memory store.
 func (s *memStore) Close() error { return nil }
+
+// --- Source CRUD (mem) -----------------------------------------------------
+
+// SaveSource upserts a source record.
+func (s *memStore) SaveSource(_ context.Context, src Source) error {
+	if src.ID == "" {
+		return fmt.Errorf("source has empty ID")
+	}
+	s.mu.Lock()
+	s.sources[src.ID] = src
+	s.mu.Unlock()
+	return nil
+}
+
+// GetSource reads a single source by ID.
+func (s *memStore) GetSource(_ context.Context, id string) (Source, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	src, ok := s.sources[id]
+	if !ok {
+		return Source{}, ErrSourceNotFound
+	}
+	return src, nil
+}
+
+// ListSources returns all sources sorted by ID.
+func (s *memStore) ListSources(_ context.Context) ([]Source, error) {
+	s.mu.RLock()
+	out := make([]Source, 0, len(s.sources))
+	for _, src := range s.sources {
+		out = append(out, src)
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// DeleteSource removes a source by ID.
+func (s *memStore) DeleteSource(_ context.Context, id string) error {
+	s.mu.Lock()
+	delete(s.sources, id)
+	s.mu.Unlock()
+	return nil
+}
 
 // Compile-time interface checks.
 var (

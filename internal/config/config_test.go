@@ -152,3 +152,119 @@ func TestIntervals(t *testing.T) {
 	assert.Equal(t, 120*time.Second, cfg.FetchInterval())
 	assert.Equal(t, 60*time.Second, cfg.CheckInterval())
 }
+
+// TestV2Defaults verifies the v2 settings defaults are applied.
+func TestV2Defaults(t *testing.T) {
+	p := writeConfig(t, "sources: []\n")
+	cfg, err := Load(p)
+	require.NoError(t, err)
+	assert.Equal(t, "admin", cfg.Auth.Password)
+	assert.Equal(t, "round-robin", cfg.Strategy)
+	assert.Equal(t, 3, cfg.UnhealthyThreshold)
+	assert.True(t, cfg.AutoBlacklist)
+	assert.Equal(t, 6, cfg.RefreshIntervalH)
+	assert.Equal(t, "ProxyPool", cfg.SystemName)
+	assert.Equal(t, "info", cfg.LogLevel)
+	assert.True(t, cfg.EnableMetrics)
+	assert.Equal(t, "maxmind", cfg.GeoIPDatabase)
+	assert.Equal(t, "0.0.0.0", cfg.Entry.BindAddress)
+}
+
+// TestValidateV2 covers the v2 validation rules.
+func TestValidateV2(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{"bad strategy", "strategy: not-a-strategy\n"},
+		{"bad http port", "entry:\n  http_port: 99999\n"},
+		{"bad socks port", "entry:\n  socks_port: -1\n"},
+		{"bad log level", "log_level: notalevel\n"},
+		{"bad geoip db", "geoip_database: notadb\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeConfig(t, tc.yaml)
+			_, err := Load(p)
+			assert.Error(t, err)
+		})
+	}
+}
+
+// TestToSettings verifies the Config -> Settings conversion maps every field.
+func TestToSettings(t *testing.T) {
+	cfg := &Config{
+		SystemName: "X", LogLevel: "warn", EnableMetrics: true,
+		Entry: EntryConfig{HTTPPort: 8080, SOCKSPort: 1080, BindAddress: "0.0.0.0", AllowLan: true, EnableMultiPort: true, PortRangeStart: 30000, PortRangeEnd: 30100},
+		Strategy: "least-latency", MaxRetries: 2, RetryDelayMs: 100, UnhealthyThreshold: 5, AutoBlacklist: true, AutoRefresh: true, RefreshIntervalH: 12, RefreshOnStartup: true, EnableGeoIP: true, GeoIPDatabase: "ipinfo", PreferredRegions: "Europe",
+		Checker: CheckerConfig{TimeoutS: 7},
+		Scheduler: SchedulerConfig{CheckIntervalS: 120},
+		Auth: AuthConfig{Password: "pw"},
+	}
+	s := ToSettings(cfg)
+	assert.Equal(t, "X", s.SystemName)
+	assert.Equal(t, 8080, s.HTTPPort)
+	assert.Equal(t, 1080, s.SOCKSPort)
+	assert.Equal(t, "least-latency", s.Strategy)
+	assert.Equal(t, 5, s.UnhealthyThreshold)
+	assert.Equal(t, 12, s.RefreshInterval)
+	assert.Equal(t, 120, s.HealthCheckInterval)
+	assert.Equal(t, 7, s.HealthCheckTimeout)
+	assert.Equal(t, "ipinfo", s.GeoIPDatabase)
+	assert.True(t, s.HasPassword)
+}
+
+// TestApplySettings verifies the Settings -> Config merge + reload detection.
+func TestApplySettings(t *testing.T) {
+	cfg := &Config{}
+	reload := ApplySettings(cfg, Settings{
+		SystemName: "X", HTTPPort: 8080, Strategy: "weighted", HealthCheckInterval: 60,
+		UnhealthyThreshold: 7, RefreshInterval: 12, LogLevel: "debug",
+	})
+	assert.True(t, reload)
+	assert.Equal(t, 8080, cfg.Entry.HTTPPort)
+	assert.Equal(t, "weighted", cfg.Strategy)
+	assert.Equal(t, 60, cfg.Scheduler.CheckIntervalS)
+	assert.Equal(t, 7, cfg.UnhealthyThreshold)
+	assert.Equal(t, 12, cfg.RefreshIntervalH)
+	assert.Equal(t, "debug", cfg.LogLevel)
+}
+
+// TestApplySettingsNoReload verifies reload=false when nothing live changes.
+func TestApplySettingsNoReload(t *testing.T) {
+	cfg := &Config{}
+	reload := ApplySettings(cfg, Settings{SystemName: "X", LogLevel: "info"})
+	assert.False(t, reload)
+	assert.Equal(t, "X", cfg.SystemName)
+}
+
+// TestSettingsJSONRoundtrip verifies the JSON encode/decode round-trips.
+func TestSettingsJSONRoundtrip(t *testing.T) {
+	s := Settings{SystemName: "X", HTTPPort: 8080, HasPassword: true}
+	b, err := SettingsJSON(s)
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `"hasPassword": true`)
+	got, err := ParseSettingsJSON(b)
+	require.NoError(t, err)
+	assert.Equal(t, s.SystemName, got.SystemName)
+	assert.True(t, got.HasPassword)
+}
+
+// TestPersist verifies the config is written to disk as YAML.
+func TestPersist(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := &Config{SystemName: "X", Strategy: "weighted", API: APIConfig{Addr: ":8080"}, Store: StoreConfig{Path: "x.db"}}
+	require.NoError(t, Persist(cfg, path))
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "X", loaded.SystemName)
+	assert.Equal(t, "weighted", loaded.Strategy)
+}
+
+// TestSetPassword verifies the password setter.
+func TestSetPassword(t *testing.T) {
+	cfg := &Config{}
+	SetPassword(cfg, "new")
+	assert.Equal(t, "new", cfg.Auth.Password)
+}

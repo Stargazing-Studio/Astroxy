@@ -1,0 +1,153 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Settings is the wire JSON object saved by the settings page (API_CONTRACT.md
+// §8). Field names are camelCase and match the contract exactly. It is the
+// view the GET/PUT /api/config handlers marshal; conversion to/from the
+// internal Config is via ToSettings / ApplySettings.
+//
+// Note the field-name discrepancies vs the internal Config that the conversion
+// reconciles:
+//   - retryDelay is in ms (Config.RetryDelayMs) — identity mapping.
+//   - healthCheckInterval/healthCheckTimeout map to Checker/health-check
+//     timing; we keep them in seconds here matching the contract.
+//   - refreshInterval is in hours (Config.RefreshIntervalH).
+type Settings struct {
+	SystemName          string `json:"systemName"`
+	LogLevel            string `json:"logLevel"`
+	EnableMetrics       bool   `json:"enableMetrics"`
+	HTTPPort            int    `json:"httpPort"`
+	SOCKSPort           int    `json:"socksPort"`
+	BindAddress         string `json:"bindAddress"`
+	AllowLan            bool   `json:"allowLan"`
+	EnableMultiPort     bool   `json:"enableMultiPort"`
+	PortRangeStart      int    `json:"portRangeStart"`
+	PortRangeEnd        int    `json:"portRangeEnd"`
+	Strategy            string `json:"strategy"`
+	MaxRetries          int    `json:"maxRetries"`
+	RetryDelay          int    `json:"retryDelay"`
+	HealthCheckInterval int    `json:"healthCheckInterval"`
+	HealthCheckTimeout  int    `json:"healthCheckTimeout"`
+	UnhealthyThreshold  int    `json:"unhealthyThreshold"`
+	AutoBlacklist       bool   `json:"autoBlacklist"`
+	AutoRefresh         bool   `json:"autoRefresh"`
+	RefreshInterval     int    `json:"refreshInterval"`
+	RefreshOnStartup    bool   `json:"refreshOnStartup"`
+	EnableGeoIP         bool   `json:"enableGeoIP"`
+	GeoIPDatabase       string `json:"geoIPDatabase"`
+	PreferredRegions    string `json:"preferredRegions"`
+
+	// HasPassword is set on GET responses to indicate an auth password is
+	// configured (the password itself is never returned).
+	HasPassword bool `json:"hasPassword,omitempty"`
+}
+
+// ToSettings converts an internal Config into the wire Settings DTO. It maps
+// health check timing from the Checker section (timeout_s) and the scheduler
+// check interval. hasPassword is set when a non-empty password is configured.
+func ToSettings(c *Config) Settings {
+	s := Settings{
+		SystemName:          c.SystemName,
+		LogLevel:            c.LogLevel,
+		EnableMetrics:       c.EnableMetrics,
+		HTTPPort:            c.Entry.HTTPPort,
+		SOCKSPort:           c.Entry.SOCKSPort,
+		BindAddress:         c.Entry.BindAddress,
+		AllowLan:            c.Entry.AllowLan,
+		EnableMultiPort:     c.Entry.EnableMultiPort,
+		PortRangeStart:      c.Entry.PortRangeStart,
+		PortRangeEnd:        c.Entry.PortRangeEnd,
+		Strategy:            c.Strategy,
+		MaxRetries:          c.MaxRetries,
+		RetryDelay:          c.RetryDelayMs,
+		HealthCheckTimeout:  c.Checker.TimeoutS,
+		UnhealthyThreshold:  c.UnhealthyThreshold,
+		AutoBlacklist:       c.AutoBlacklist,
+		AutoRefresh:         c.AutoRefresh,
+		RefreshInterval:     c.RefreshIntervalH,
+		RefreshOnStartup:    c.RefreshOnStartup,
+		EnableGeoIP:         c.EnableGeoIP,
+		GeoIPDatabase:       c.GeoIPDatabase,
+		PreferredRegions:    c.PreferredRegions,
+		HasPassword:         c.Auth.Password != "",
+	}
+	// Health check interval comes from the scheduler check interval (seconds).
+	s.HealthCheckInterval = c.Scheduler.CheckIntervalS
+	return s
+}
+
+// ApplySettings merges a wire Settings DTO into an internal Config, applying
+// the values that map to v2 fields. It does NOT touch the password (the wire
+// form never carries it); callers update the password via a separate path. The
+// returned bool indicates whether the change requires a listener/scheduler
+// restart (port/strategy/health-check changes).
+func ApplySettings(c *Config, s Settings) bool {
+	c.SystemName = s.SystemName
+	c.LogLevel = s.LogLevel
+	c.EnableMetrics = s.EnableMetrics
+	c.Entry.HTTPPort = s.HTTPPort
+	c.Entry.SOCKSPort = s.SOCKSPort
+	c.Entry.BindAddress = s.BindAddress
+	c.Entry.AllowLan = s.AllowLan
+	c.Entry.EnableMultiPort = s.EnableMultiPort
+	c.Entry.PortRangeStart = s.PortRangeStart
+	c.Entry.PortRangeEnd = s.PortRangeEnd
+	c.Strategy = s.Strategy
+	c.MaxRetries = s.MaxRetries
+	c.RetryDelayMs = s.RetryDelay
+	c.Checker.TimeoutS = s.HealthCheckTimeout
+	c.UnhealthyThreshold = s.UnhealthyThreshold
+	c.AutoBlacklist = s.AutoBlacklist
+	c.AutoRefresh = s.AutoRefresh
+	c.RefreshIntervalH = s.RefreshInterval
+	c.RefreshOnStartup = s.RefreshOnStartup
+	c.EnableGeoIP = s.EnableGeoIP
+	c.GeoIPDatabase = s.GeoIPDatabase
+	c.PreferredRegions = s.PreferredRegions
+	if s.HealthCheckInterval > 0 {
+		c.Scheduler.CheckIntervalS = s.HealthCheckInterval
+	}
+
+	// A reload is required when listener ports or the strategy / health-check
+	// cadence change.
+	requiresReload := s.HTTPPort != 0 || s.SOCKSPort != 0 || s.Strategy != "" || s.HealthCheckInterval > 0
+	return requiresReload
+}
+
+// SettingsJSON marshals Settings to pretty JSON for the API.
+func SettingsJSON(s Settings) ([]byte, error) {
+	return json.MarshalIndent(s, "", "  ")
+}
+
+// ParseSettingsJSON decodes a wire Settings JSON body.
+func ParseSettingsJSON(b []byte) (Settings, error) {
+	var s Settings
+	err := json.Unmarshal(b, &s)
+	return s, err
+}
+
+// Persist writes the config to path as YAML, creating parent dirs.
+func Persist(c *Config, path string) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// SetPassword updates the configured auth password in place.
+func SetPassword(c *Config, pw string) {
+	c.Auth.Password = pw
+}

@@ -1,0 +1,150 @@
+package api
+
+import (
+	"github.com/proxypool/proxypool/internal/geo"
+	"github.com/proxypool/proxypool/internal/model"
+	"github.com/proxypool/proxypool/internal/store"
+)
+
+// nodeDTO is the JSON shape for a proxy node (API_CONTRACT.md §3). Field names
+// are camelCase and match the contract exactly. Nullable timestamps use
+// omitempty + pointer helpers.
+type nodeDTO struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	Protocol    string  `json:"protocol"`
+	Host        string  `json:"host"`
+	Port        int     `json:"port"`
+	Region      string  `json:"region"`
+	Country     string  `json:"country"`
+	CountryCode string  `json:"countryCode"`
+	Status      string  `json:"status"`
+	Latency     int     `json:"latency"`
+	ActiveConns int     `json:"activeConnections"`
+	SuccessCount int    `json:"successCount"`
+	FailureCount int    `json:"failureCount"`
+	Source      string  `json:"source"`
+	LatestError *string `json:"latestError"`
+	UploadTotal uint64  `json:"uploadTotal"`
+	DownloadTotal uint64 `json:"downloadTotal"`
+	LastSuccessAt *string `json:"lastSuccessAt"`
+	LastFailureAt *string `json:"lastFailureAt"`
+	CreatedAt   string  `json:"createdAt"`
+	SpeedTier   string  `json:"speedTier"`
+	Anonymity   string  `json:"anonymity"`
+	Raw         string  `json:"raw"`
+}
+
+// toNodeDTO converts a model.Proxy to the contract DTO. Protocol is the
+// upper-cased scheme (HTTP/HTTPS/SOCKS5/SS/VMess/Trojan).
+func toNodeDTO(p model.Proxy) nodeDTO {
+	return nodeDTO{
+		ID:            p.ID,
+		Name:          p.DisplayName(),
+		Protocol:      protocolLabel(p.Scheme),
+		Host:          p.Host,
+		Port:          p.Port,
+		Region:        regionOr(p),
+		Country:       p.CountryName,
+		CountryCode:   p.Country,
+		Status:        string(p.CurrentStatus()),
+		Latency:       p.LatencyMs,
+		ActiveConns:   p.ActiveConnections,
+		SuccessCount:  p.SuccessCount,
+		FailureCount:  p.FailureCount,
+		Source:        p.Source,
+		LatestError:   strPtrOrEmpty(p.LatestError),
+		UploadTotal:   p.UploadTotal,
+		DownloadTotal: p.DownloadTotal,
+		LastSuccessAt: ptrTime(p.LastSuccessAt),
+		LastFailureAt: ptrTime(p.LastFailureAt),
+		CreatedAt:     formatTime(p.CreatedAt),
+		SpeedTier:     model.SpeedTier(p.LatencyMs),
+		Anonymity:     p.AnonymityOrUnknown(),
+		Raw:           p.Raw,
+	}
+}
+
+// protocolLabel returns the contract protocol label (upper-case scheme).
+func protocolLabel(scheme string) string {
+	switch scheme {
+	case model.SchemeHTTP:
+		return "HTTP"
+	case model.SchemeHTTPS:
+		return "HTTPS"
+	case model.SchemeSocks5:
+		return "SOCKS5"
+	case model.SchemeSS:
+		return "SS"
+	case model.SchemeVMess:
+		return "VMess"
+	case model.SchemeTrojan:
+		return "Trojan"
+	}
+	return scheme
+}
+
+// regionOr returns the proxy's stored region, deriving from the country code
+// when unset.
+func regionOr(p model.Proxy) string {
+	if p.Region != "" {
+		return p.Region
+	}
+	return geo.RegionOf(p.Country)
+}
+
+// strPtrOrEmpty returns a pointer to s when non-empty, nil otherwise.
+func strPtrOrEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// sourceDTO is the JSON shape for a source (API_CONTRACT.md §4).
+type sourceDTO struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	URL            string  `json:"url"`
+	Type           string  `json:"type"`
+	Format         string  `json:"format"`
+	Status         string  `json:"status"`
+	Enabled        bool    `json:"enabled"`
+	RefreshInterval string `json:"refreshInterval"`
+	LastRefresh    *string `json:"lastRefresh"`
+	NextRefresh    *string `json:"nextRefresh"`
+	NodeCount      int     `json:"nodeCount"`
+	Quality        string  `json:"quality"`
+	LastError      *string `json:"lastError"`
+}
+
+// toSourceDTO converts a store.Source to its DTO, deriving the runtime status.
+func toSourceDTO(s store.Source) sourceDTO {
+	return sourceDTO{
+		ID:              s.ID,
+		Name:            s.Name,
+		URL:             s.URL,
+		Type:            s.Type,
+		Format:          s.Format,
+		Status:          sourceStatus(s),
+		Enabled:         s.Enabled,
+		RefreshInterval: s.RefreshInterval,
+		LastRefresh:     ptrTime(s.LastRefresh),
+		NextRefresh:     ptrTime(s.NextRefresh),
+		NodeCount:       s.NodeCount,
+		Quality:         s.Quality,
+		LastError:       strPtrOrEmpty(s.LastError),
+	}
+}
+
+// sourceStatus derives the runtime status (active|error|refreshing). With no
+// live-refresh tracking, refreshing collapses to active when enabled.
+func sourceStatus(s store.Source) string {
+	if !s.Enabled {
+		return "error"
+	}
+	if s.LastError != "" {
+		return "error"
+	}
+	return "active"
+}

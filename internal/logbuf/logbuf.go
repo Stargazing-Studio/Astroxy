@@ -1,0 +1,106 @@
+// Package logbuf is a fixed-capacity ring buffer of recent log entries surfaced
+// through /api/logs (API_CONTRACT.md §7). Append adds entries; List returns
+// up to `limit` entries, optionally filtered by level and a case-insensitive
+// substring search.
+//
+// The buffer is safe for concurrent use. When full, the oldest entry is
+// dropped on the next Append.
+package logbuf
+
+import (
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// DefaultCapacity is the contract-suggested ring size.
+const DefaultCapacity = 1000
+
+// Entry is a single log line kept by the buffer.
+type Entry struct {
+	ID      int64     `json:"id"`
+	Time    time.Time `json:"time"`
+	Level   string    `json:"level"`
+	Message string    `json:"message"`
+}
+
+// Buffer is the ring buffer.
+type Buffer struct {
+	mu       sync.Mutex
+	entries  []Entry
+	capacity int
+	nextID   atomic.Int64
+}
+
+// New creates a buffer with the given capacity. A capacity <= 0 uses the
+// default.
+func New(capacity int) *Buffer {
+	if capacity <= 0 {
+		capacity = DefaultCapacity
+	}
+	return &Buffer{capacity: capacity, entries: make([]Entry, 0, capacity)}
+}
+
+// Append adds a log entry and returns its assigned id. The timestamp defaults
+// to now when zero. An empty level defaults to "info".
+func (b *Buffer) Append(level, message string, ts ...time.Time) Entry {
+	now := time.Now()
+	if len(ts) > 0 && !ts[0].IsZero() {
+		now = ts[0]
+	}
+	if strings.TrimSpace(level) == "" {
+		level = "info"
+	}
+	e := Entry{
+		ID:      b.nextID.Add(1),
+		Time:    now,
+		Level:   strings.ToLower(level),
+		Message: message,
+	}
+	b.mu.Lock()
+	if len(b.entries) >= b.capacity {
+		// Ring: drop the oldest.
+		b.entries = b.entries[1:]
+	}
+	b.entries = append(b.entries, e)
+	b.mu.Unlock()
+	return e
+}
+
+// List returns up to limit entries, filtered by level ("" = all, one of
+// all/info/warn/error; "all" means no level filter) and a case-insensitive
+// search substring. The result is in newest-first order so the UI renders the
+// most recent line on top. A limit <= 0 returns up to 100 entries.
+func (b *Buffer) List(limit int, level string, search string) []Entry {
+	level = strings.ToLower(strings.TrimSpace(level))
+	search = strings.ToLower(search)
+	if level == "all" {
+		level = ""
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	b.mu.Lock()
+	// Iterate newest-first.
+	out := make([]Entry, 0, limit)
+	for i := len(b.entries) - 1; i >= 0 && len(out) < limit; i-- {
+		e := b.entries[i]
+		if level != "" && e.Level != level {
+			continue
+		}
+		if search != "" && !strings.Contains(strings.ToLower(e.Message), search) {
+			continue
+		}
+		out = append(out, e)
+	}
+	b.mu.Unlock()
+	return out
+}
+
+// Len returns the current number of stored entries.
+func (b *Buffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.entries)
+}

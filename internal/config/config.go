@@ -20,6 +20,41 @@ type Config struct {
 	API       APIConfig       `yaml:"api"`
 	Geo       GeoConfig       `yaml:"geo"`
 	UserAgent string          `yaml:"user_agent"`
+
+	// --- v2 API contract fields (API_CONTRACT.md §8) ---------------------
+
+	Auth     AuthConfig     `yaml:"auth"`
+	Entry    EntryConfig    `yaml:"entry"`
+	Strategy string         `yaml:"strategy"`
+	MaxRetries int          `yaml:"max_retries"`
+	RetryDelayMs int        `yaml:"retry_delay_ms"`
+	UnhealthyThreshold int  `yaml:"unhealthy_threshold"`
+	AutoBlacklist bool      `yaml:"auto_blacklist"`
+	AutoRefresh   bool      `yaml:"auto_refresh"`
+	RefreshIntervalH int    `yaml:"refresh_interval_h"`
+	RefreshOnStartup bool   `yaml:"refresh_on_startup"`
+	EnableGeoIP    bool     `yaml:"enable_geoip"`
+	GeoIPDatabase  string   `yaml:"geoip_database"`
+	PreferredRegions string `yaml:"preferred_regions"`
+	SystemName string       `yaml:"system_name"`
+	LogLevel   string        `yaml:"log_level"`
+	EnableMetrics bool       `yaml:"enable_metrics"`
+}
+
+// AuthConfig holds the session password.
+type AuthConfig struct {
+	Password string `yaml:"password"`
+}
+
+// EntryConfig configures the entry listeners (HTTP CONNECT + SOCKS5).
+type EntryConfig struct {
+	HTTPPort        int    `yaml:"http_port"`
+	SOCKSPort        int    `yaml:"socks_port"`
+	BindAddress     string `yaml:"bind_address"`
+	AllowLan        bool   `yaml:"allow_lan"`
+	EnableMultiPort bool   `yaml:"enable_multi_port"`
+	PortRangeStart  int    `yaml:"port_range_start"`
+	PortRangeEnd    int    `yaml:"port_range_end"`
 }
 
 // SourceConfig describes a single fetch source. The Type selects which source
@@ -132,6 +167,47 @@ func (c *Config) ApplyDefaults() {
 			c.Sources[i].TimeoutS = 30
 		}
 	}
+
+	// --- v2 defaults ------------------------------------------------------
+	if c.Auth.Password == "" {
+		c.Auth.Password = "admin"
+	}
+	if c.Strategy == "" {
+		c.Strategy = "round-robin"
+	}
+	if c.MaxRetries <= 0 {
+		c.MaxRetries = 1
+	}
+	if c.RetryDelayMs <= 0 {
+		c.RetryDelayMs = 200
+	}
+	if c.UnhealthyThreshold <= 0 {
+		c.UnhealthyThreshold = 3
+	}
+	// AutoBlacklist defaults to true; only flips when explicitly set false.
+	if !c.AutoBlacklist {
+		c.AutoBlacklist = true
+	}
+	if c.RefreshIntervalH <= 0 {
+		c.RefreshIntervalH = 6
+	}
+	if c.SystemName == "" {
+		c.SystemName = "ProxyPool"
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.GeoIPDatabase == "" {
+		c.GeoIPDatabase = "maxmind"
+	}
+	if c.Entry.BindAddress == "" {
+		c.Entry.BindAddress = "0.0.0.0"
+	}
+	// EnableMetrics defaults to true; EnableGeoIP/AutoRefresh/RefreshOnStartup
+	// default to false (zero value) unless set.
+	if !c.EnableMetrics {
+		c.EnableMetrics = true
+	}
 }
 
 // Validate checks the config for internal consistency. It is called after
@@ -171,6 +247,33 @@ func (c *Config) Validate() error {
 		if needsURL(s.Type) && s.URL == "" {
 			return fmt.Errorf("sources[%d].url is required for type %q", i, s.Type)
 		}
+	}
+	// v2 validation.
+	switch c.Strategy {
+	case "", "round-robin", "random", "least-latency", "least-connections", "weighted":
+	default:
+		return fmt.Errorf("strategy %q is not supported", c.Strategy)
+	}
+	if c.Entry.HTTPPort < 0 || c.Entry.HTTPPort > 65535 {
+		return fmt.Errorf("entry.http_port out of range")
+	}
+	if c.Entry.SOCKSPort < 0 || c.Entry.SOCKSPort > 65535 {
+		return fmt.Errorf("entry.socks_port out of range")
+	}
+	if c.Entry.EnableMultiPort {
+		if c.Entry.PortRangeStart > c.Entry.PortRangeEnd {
+			return fmt.Errorf("entry.port_range_start > port_range_end")
+		}
+	}
+	switch c.LogLevel {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log_level %q is not supported", c.LogLevel)
+	}
+	switch c.GeoIPDatabase {
+	case "", "maxmind", "ipinfo", "ip2location":
+	default:
+		return fmt.Errorf("geoip_database %q is not supported", c.GeoIPDatabase)
 	}
 	return nil
 }
