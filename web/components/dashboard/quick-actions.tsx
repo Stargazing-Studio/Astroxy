@@ -1,0 +1,240 @@
+'use client'
+
+import { useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Progress } from '@/components/ui/progress'
+import { cn } from '@/lib/utils'
+import { toast } from 'sonner'
+import {
+  Zap,
+  RefreshCw,
+  Download,
+  Settings,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react'
+
+interface ActionResult {
+  success: boolean
+  message: string
+  details?: string
+}
+
+const actions = [
+  {
+    id: 'probe',
+    label: 'Batch Probe',
+    description: 'Check all nodes',
+    icon: Zap,
+    variant: 'default' as const,
+    confirmTitle: 'Batch Probe All Nodes',
+    confirmDescription: 'This will probe all healthy nodes to check their availability.',
+  },
+  {
+    id: 'refresh',
+    label: 'Refresh Sources',
+    description: 'Update subscriptions',
+    icon: RefreshCw,
+    variant: 'secondary' as const,
+    confirmTitle: 'Refresh All Sources',
+    confirmDescription: 'This will refresh all active subscription sources.',
+  },
+  {
+    id: 'import',
+    label: 'Import Nodes',
+    description: 'Add new nodes',
+    icon: Download,
+    variant: 'secondary' as const,
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    description: 'Configure system',
+    icon: Settings,
+    variant: 'secondary' as const,
+  },
+]
+
+export function QuickActions() {
+  const router = useRouter()
+  const [loadingId, setLoadingId] = useState<string | null>(null)
+  const [confirmDialog, setConfirmDialog] = useState<{
+    open: boolean
+    actionId: string | null
+    title: string
+    description: string
+  }>({ open: false, actionId: null, title: '', description: '' })
+  const [progress, setProgress] = useState(0)
+  const [result, setResult] = useState<ActionResult | null>(null)
+
+  const handleAction = async (id: string) => {
+    const action = actions.find(a => a.id === id)
+    
+    if (id === 'settings') {
+      router.push('/settings')
+      return
+    }
+    
+    if (id === 'import') {
+      router.push('/sources?tab=import')
+      return
+    }
+
+    if (action?.confirmTitle) {
+      setConfirmDialog({
+        open: true,
+        actionId: id,
+        title: action.confirmTitle,
+        description: action.confirmDescription || '',
+      })
+      return
+    }
+  }
+
+  const executeAction = async () => {
+    const id = confirmDialog.actionId
+    if (!id) return
+
+    setConfirmDialog(prev => ({ ...prev, open: false }))
+    setLoadingId(id)
+    setProgress(0)
+    setResult(null)
+
+    const progressInterval = setInterval(() => {
+      setProgress(prev => {
+        if (prev >= 90) {
+          clearInterval(progressInterval)
+          return prev
+        }
+        return prev + Math.random() * 15
+      })
+    }, 300)
+
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    
+    clearInterval(progressInterval)
+    setProgress(100)
+
+    const success = Math.random() > 0.2
+    const actionResult: ActionResult = success
+      ? {
+          success: true,
+          message: id === 'probe' 
+            ? 'Batch probe completed'
+            : 'Sources refreshed',
+          details: id === 'probe'
+            ? '12 nodes probed, 11 healthy'
+            : '5 sources updated',
+        }
+      : {
+          success: false,
+          message: 'Operation failed',
+          details: 'Check logs for details.',
+        }
+
+    setResult(actionResult)
+
+    if (actionResult.success) {
+      toast.success(actionResult.message, { description: actionResult.details })
+    } else {
+      toast.error(actionResult.message, { description: actionResult.details })
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 2000))
+    setLoadingId(null)
+    setProgress(0)
+    setResult(null)
+  }
+
+  return (
+    <>
+      <div className="h-full rounded-2xl border border-border bg-card p-5">
+        <div className="mb-3">
+          <h3 className="text-sm font-medium text-foreground">Quick Actions</h3>
+          <p className="text-xs text-muted-foreground">Common operations</p>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          {actions.map((action) => {
+            const isLoading = loadingId === action.id
+            const isSuccess = result?.success && loadingId === action.id
+            const isError = result && !result.success && loadingId === action.id
+            
+            return (
+              <Button
+                key={action.id}
+                variant={action.variant}
+                className={cn(
+                  'h-auto flex-col items-start gap-0.5 p-3 transition-all duration-200',
+                  action.id === 'probe' && 'bg-primary hover:bg-primary/90',
+                  isSuccess && 'bg-status-healthy hover:bg-status-healthy/90',
+                  isError && 'bg-destructive hover:bg-destructive/90'
+                )}
+                onClick={() => handleAction(action.id)}
+                disabled={loadingId !== null && loadingId !== action.id}
+              >
+                {isLoading && !result ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : isSuccess ? (
+                  <CheckCircle2 className="h-4 w-4" />
+                ) : isError ? (
+                  <AlertCircle className="h-4 w-4" />
+                ) : (
+                  <action.icon className="h-4 w-4" />
+                )}
+                <span className="text-xs font-medium">{action.label}</span>
+                <span
+                  className={cn(
+                    'text-[10px] leading-tight',
+                    action.id === 'probe' || isSuccess || isError
+                      ? 'text-primary-foreground/70'
+                      : 'text-muted-foreground'
+                  )}
+                >
+                  {isLoading && !result
+                    ? `${Math.round(progress)}%`
+                    : action.description}
+                </span>
+              </Button>
+            )
+          })}
+        </div>
+        
+        {loadingId && !result && (
+          <div className="mt-3 animate-fade-in">
+            <Progress value={progress} className="h-1" />
+            <p className="mt-1 text-xs text-muted-foreground text-center">
+              Processing... {Math.round(progress)}%
+            </p>
+          </div>
+        )}
+      </div>
+
+      <Dialog open={confirmDialog.open} onOpenChange={(open) => setConfirmDialog(prev => ({ ...prev, open }))}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{confirmDialog.title}</DialogTitle>
+            <DialogDescription>{confirmDialog.description}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setConfirmDialog(prev => ({ ...prev, open: false }))}>
+              Cancel
+            </Button>
+            <Button onClick={executeAction}>
+              Confirm
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+}

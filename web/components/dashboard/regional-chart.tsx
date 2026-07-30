@@ -1,0 +1,70 @@
+'use client'
+
+import { Bar, BarChart, ResponsiveContainer, XAxis, YAxis, Tooltip } from 'recharts'
+import { regionalDistribution } from '@/lib/mock-data'
+
+export function RegionalChart() {
+  return (
+    <div className="flex h-[280px] flex-col rounded-2xl border border-border bg-card p-5">
+      <div className="mb-4">
+        <h3 className="text-sm font-medium text-foreground">Regional Distribution</h3>
+        <p className="text-xs text-muted-foreground">Nodes by region</p>
+      </div>
+      <div className="flex-1 min-h-0">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart
+            data={regionalDistribution}
+            layout="vertical"
+            margin={{ top: 0, right: 0, left: 0, bottom: 0 }}
+          >
+            <XAxis type="number" hide />
+            <YAxis
+              type="category"
+              dataKey="region"
+              axisLine={false}
+              tickLine={false}
+              tick={{ fontSize: 11, fill: 'oklch(0.6 0 0)' }}
+              width={100}
+            />
+            <Tooltip
+              content={({ active, payload }) => {
+                if (!active || !payload || !payload[0]) return null
+                const data = payload[0].payload
+                return (
+                  <div className="rounded-lg border border-border bg-popover px-3 py-2 shadow-lg">
+                    <p className="text-xs font-medium text-foreground">{data.region}</p>
+                    <p className="text-xs text-muted-foreground">
+                      Total: {data.count} | Healthy: {data.healthy}
+                    </p>
+                  </div>
+                )
+              }}
+            />
+            <Bar
+              dataKey="count"
+              fill="oklch(0.7 0.15 260 / 0.3)"
+              radius={[0, 4, 4, 0]}
+              barSize={20}
+            />
+            <Bar
+              dataKey="healthy"
+              fill="oklch(0.7 0.18 145)"
+              radius={[0, 4, 4, 0]}
+              barSize={20}
+            />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="mt-3 flex items-center justify-center gap-4">
+        <div className="flex items-center gap-2">
+          <div className="h-2 w-2 rounded-full bg-primary/30" />
+          <span className="text-xs text-muted-foreground">Total</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="h-2 w-2 rounded-full bg-status-healthy" />
+          <span className="text-xs text-muted-foreground">Healthy</span>
+        </div>
+      </div>
+    </div>
+  )
+}

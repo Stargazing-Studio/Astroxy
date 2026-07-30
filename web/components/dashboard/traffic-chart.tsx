@@ -1,0 +1,107 @@
+'use client'
+
+import { useMemo } from 'react'
+import {
+  Area,
+  AreaChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
+import { generateTrafficData, formatBytes } from '@/lib/mock-data'
+
+export function TrafficChart() {
+  const data = useMemo(() => {
+    return generateTrafficData().map((item) => ({
+      ...item,
+      time: new Date(item.timestamp).toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }),
+    }))
+  }, [])
+
+  return (
+    <div className="rounded-2xl border border-border bg-card p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <div>
+          <h3 className="text-sm font-medium text-foreground">Traffic Trend</h3>
+          <p className="text-xs text-muted-foreground">Last 24 hours</p>
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2">
+            <div className="h-2 w-2 rounded-full bg-chart-1" />
+            <span className="text-xs text-muted-foreground">Upload</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="h-2 w-2 rounded-full bg-chart-2" />
+            <span className="text-xs text-muted-foreground">Download</span>
+          </div>
+        </div>
+      </div>
+      <div className="h-[200px]">
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart data={data} margin={{ top: 5, right: 5, left: 0, bottom: 0 }}>
+            <defs>
+              <linearGradient id="uploadGradient" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0.3} />
+                <stop offset="100%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0} />
+              </linearGradient>
+              <linearGradient id="downloadGradient" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0.3} />
+                <stop offset="100%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <XAxis
+              dataKey="time"
+              axisLine={false}
+              tickLine={false}
+              tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
+              interval="preserveStartEnd"
+            />
+            <YAxis
+              axisLine={false}
+              tickLine={false}
+              tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
+              tickFormatter={(value) => formatBytes(value).split(' ')[0]}
+              width={40}
+            />
+            <Tooltip
+              content={({ active, payload, label }) => {
+                if (!active || !payload) return null
+                return (
+                  <div className="rounded-lg border border-border bg-popover px-3 py-2 shadow-lg">
+                    <p className="text-xs font-medium text-foreground">{label}</p>
+                    {payload.map((entry, index) => (
+                      <p key={index} className="text-xs text-muted-foreground">
+                        {entry.name}: {formatBytes(entry.value as number)}
+                      </p>
+                    ))}
+                  </div>
+                )
+              }}
+            />
+            <Area
+              type="monotone"
+              dataKey="upload"
+              name="Upload"
+              stroke="oklch(0.7 0.15 260)"
+              strokeWidth={2}
+              fill="url(#uploadGradient)"
+            />
+            <Area
+              type="monotone"
+              dataKey="download"
+              name="Download"
+              stroke="oklch(0.7 0.18 145)"
+              strokeWidth={2}
+              fill="url(#downloadGradient)"
+            />
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  )
+}
