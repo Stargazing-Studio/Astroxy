@@ -24,6 +24,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { LanguageSwitcher } from '@/components/language-switcher'
+import { useI18n } from '@/lib/i18n'
+import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { clearSession, getSession } from '@/lib/session'
@@ -35,6 +38,7 @@ interface TopBarProps {
 
 export function TopBar({ title, subtitle }: TopBarProps) {
   const router = useRouter()
+  const { t, locale } = useI18n()
   const [isConnected, setIsConnected] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date())
@@ -55,8 +59,8 @@ export function TopBar({ title, subtitle }: TopBarProps) {
   const handleRefresh = () => {
     setIsRefreshing(true)
     setLastUpdated(new Date())
-    toast.success('Data refreshed', {
-      description: 'All data has been updated',
+    toast.success(t('topbar.refreshSuccess'), {
+      description: t('topbar.refreshSuccessDesc'),
     })
     setTimeout(() => setIsRefreshing(false), 1500)
   }
@@ -68,16 +72,16 @@ export function TopBar({ title, subtitle }: TopBarProps) {
       // best-effort
     }
     clearSession()
-    toast.success('Logged out', {
-      description: 'You have been signed out successfully',
+    toast.success(t('topbar.logoutSuccess'), {
+      description: t('topbar.logoutSuccessDesc'),
     })
     router.push('/')
   }
 
   const formatTimeRemaining = () => {
-    if (!sessionExpiry) return 'Unknown'
+    if (!sessionExpiry) return t('topbar.sessionUnknown')
     const remaining = sessionExpiry.getTime() - Date.now()
-    if (remaining <= 0) return 'Expired'
+    if (remaining <= 0) return t('topbar.sessionExpired')
     const hours = Math.floor(remaining / (1000 * 60 * 60))
     const minutes = Math.floor((remaining % (1000 * 60 * 60)) / (1000 * 60))
     if (hours > 24) {
@@ -88,15 +92,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     return `${minutes}m`
   }
 
-  const formatLastUpdated = () => {
-    const diff = Date.now() - lastUpdated.getTime()
-    const seconds = Math.floor(diff / 1000)
-    if (seconds < 60) return 'Just now'
-    const minutes = Math.floor(seconds / 60)
-    if (minutes < 60) return `${minutes}m ago`
-    const hours = Math.floor(minutes / 60)
-    return `${hours}h ago`
-  }
+  const formatLastUpdated = () => formatRelativeTimeI18n(lastUpdated, locale)
 
   return (
     <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-border bg-background/80 px-6 backdrop-blur-sm">
@@ -113,7 +109,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
         {/* Last updated */}
         <div className="hidden md:flex items-center gap-1.5 text-xs text-muted-foreground">
           <Clock className="h-3.5 w-3.5" />
-          <span>Updated {formatLastUpdated()}</span>
+          <span>{t('topbar.updated', { time: formatLastUpdated() })}</span>
         </div>
 
         {/* Search */}
@@ -121,7 +117,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             type="search"
-            placeholder="Search..."
+            placeholder={t('common.search')}
             className="h-9 w-[200px] pl-9 text-sm"
           />
         </div>
@@ -141,14 +137,17 @@ export function TopBar({ title, subtitle }: TopBarProps) {
           />
         </Button>
 
+        {/* Language */}
+        <LanguageSwitcher />
+
         {/* Connection Status */}
         <Button
           variant="ghost"
           size="icon"
           onClick={() => {
             setIsConnected(!isConnected)
-            toast(isConnected ? 'Disconnected' : 'Connected', {
-              description: isConnected ? 'Backend connection lost' : 'Backend connection restored',
+            toast(isConnected ? t('topbar.connDisconnected') : t('topbar.connConnected'), {
+              description: isConnected ? t('topbar.connLostDesc') : t('topbar.connRestoredDesc'),
             })
           }}
           className="h-9 w-9"
@@ -169,18 +168,18 @@ export function TopBar({ title, subtitle }: TopBarProps) {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-[300px]">
-            <div className="px-3 py-2 text-sm font-medium">Notifications</div>
+            <div className="px-3 py-2 text-sm font-medium">{t('topbar.notifications')}</div>
             <DropdownMenuItem className="flex flex-col items-start gap-1 py-3">
-              <span className="text-sm">Node London-UK-02 went offline</span>
-              <span className="text-xs text-muted-foreground">2 minutes ago</span>
+              <span className="text-sm">{t('topbar.notif1Title')}</span>
+              <span className="text-xs text-muted-foreground">{t('topbar.notif1Time')}</span>
             </DropdownMenuItem>
             <DropdownMenuItem className="flex flex-col items-start gap-1 py-3">
-              <span className="text-sm">Source US Pool refresh failed</span>
-              <span className="text-xs text-muted-foreground">15 minutes ago</span>
+              <span className="text-sm">{t('topbar.notif2Title')}</span>
+              <span className="text-xs text-muted-foreground">{t('topbar.notif2Time')}</span>
             </DropdownMenuItem>
             <DropdownMenuItem className="flex flex-col items-start gap-1 py-3">
-              <span className="text-sm">Node Taiwan-TW-02 blacklisted</span>
-              <span className="text-xs text-muted-foreground">32 minutes ago</span>
+              <span className="text-sm">{t('topbar.notif3Title')}</span>
+              <span className="text-xs text-muted-foreground">{t('topbar.notif3Time')}</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -198,26 +197,26 @@ export function TopBar({ title, subtitle }: TopBarProps) {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-[220px]">
             <div className="px-3 py-2">
-              <p className="text-sm font-medium">Admin</p>
-              <p className="text-xs text-muted-foreground">admin@localhost</p>
+              <p className="text-sm font-medium">{t('topbar.admin')}</p>
+              <p className="text-xs text-muted-foreground">{t('topbar.adminEmail')}</p>
             </div>
             <DropdownMenuSeparator />
             <DropdownMenuItem className="gap-2">
               <User className="h-4 w-4" />
-              <span>Profile</span>
+              <span>{t('topbar.profile')}</span>
             </DropdownMenuItem>
             <DropdownMenuItem className="gap-2" onClick={() => router.push('/settings')}>
               <Settings className="h-4 w-4" />
-              <span>Settings</span>
+              <span>{t('topbar.settings')}</span>
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <div className="px-3 py-2 text-xs text-muted-foreground">
-              Session expires in: {formatTimeRemaining()}
+              {t('topbar.sessionExpiresIn', { time: formatTimeRemaining() })}
             </div>
             <DropdownMenuSeparator />
             <DropdownMenuItem className="gap-2 text-destructive focus:text-destructive" onClick={handleLogout}>
               <LogOut className="h-4 w-4" />
-              <span>Log out</span>
+              <span>{t('topbar.logOut')}</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

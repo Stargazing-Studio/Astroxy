@@ -9,6 +9,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Zap, Eye, EyeOff, Loader2, Server, CheckCircle2, AlertCircle } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { getSession, setSession, clearSession } from '@/lib/session'
+import { useI18n } from '@/lib/i18n'
 
 const REMEMBER_KEY = 'ep_remember'
 
@@ -22,6 +23,7 @@ interface ValidationError {
 
 export default function LoginPage() {
   const router = useRouter()
+  const { t } = useI18n()
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [rememberMe, setRememberMe] = useState(false)
@@ -55,9 +57,9 @@ export default function LoginPage() {
     const newErrors: ValidationError[] = []
 
     if (!password.trim()) {
-      newErrors.push({ field: 'password', message: 'Password is required' })
+      newErrors.push({ field: 'password', message: t('login.passwordRequired') })
     } else if (password.length < 1) {
-      newErrors.push({ field: 'password', message: 'Password must be at least 1 character' })
+      newErrors.push({ field: 'password', message: t('login.passwordTooShort') })
     }
 
     setErrors(newErrors)
@@ -96,10 +98,10 @@ export default function LoginPage() {
     } catch (err) {
       const msg =
         err instanceof ApiError
-          ? err.message || 'Invalid password. Please try again.'
+          ? err.message || t('login.invalidPassword')
           : err instanceof Error
             ? err.message
-            : 'Login failed. Please try again.'
+            : t('login.loginFailed')
       setLoginState('error')
       setErrorMessage(msg)
       clearSession()
@@ -138,10 +140,10 @@ export default function LoginPage() {
               <Zap className="h-7 w-7 text-primary-foreground" />
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              Easy Proxies
+              {t('login.brand')}
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Proxy Pool Control Panel
+              {t('login.tagline')}
             </p>
           </div>
 
@@ -150,8 +152,8 @@ export default function LoginPage() {
             <div className="mb-6 flex items-center gap-3 rounded-xl bg-status-healthy/10 p-4 animate-fade-in">
               <CheckCircle2 className="h-5 w-5 text-status-healthy" />
               <div>
-                <p className="text-sm font-medium text-foreground">Login successful</p>
-                <p className="text-xs text-muted-foreground">Redirecting to dashboard...</p>
+                <p className="text-sm font-medium text-foreground">{t('login.successTitle')}</p>
+                <p className="text-xs text-muted-foreground">{t('login.successDesc')}</p>
               </div>
             </div>
           )}
@@ -161,7 +163,7 @@ export default function LoginPage() {
             <div className="mb-6 flex items-center gap-3 rounded-xl bg-destructive/10 p-4 animate-fade-in">
               <AlertCircle className="h-5 w-5 text-destructive" />
               <div>
-                <p className="text-sm font-medium text-foreground">Login failed</p>
+                <p className="text-sm font-medium text-foreground">{t('login.errorTitle')}</p>
                 <p className="text-xs text-muted-foreground">{errorMessage}</p>
               </div>
             </div>
@@ -174,7 +176,7 @@ export default function LoginPage() {
                 htmlFor="password"
                 className="text-sm font-medium text-foreground"
               >
-                Password
+                {t('login.passwordLabel')}
               </label>
               <div className="relative">
                 <Input
@@ -191,7 +193,7 @@ export default function LoginPage() {
                       setErrorMessage('')
                     }
                   }}
-                  placeholder="Enter your password"
+                  placeholder={t('login.passwordPlaceholder')}
                   className={cn(
                     'h-11 pr-10 transition-all duration-200',
                     passwordError && 'border-destructive focus-visible:ring-destructive'
@@ -229,7 +231,7 @@ export default function LoginPage() {
                 htmlFor="remember"
                 className="text-sm text-muted-foreground cursor-pointer select-none"
               >
-                Remember me for 7 days
+                {t('login.remember')}
               </label>
             </div>
 
@@ -244,15 +246,15 @@ export default function LoginPage() {
               {isLoading ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  {loginState === 'success' ? 'Redirecting...' : 'Connecting...'}
+                  {loginState === 'success' ? t('login.redirecting') : t('login.connecting')}
                 </>
               ) : loginState === 'success' ? (
                 <>
                   <CheckCircle2 className="mr-2 h-4 w-4" />
-                  Success
+                  {t('login.success')}
                 </>
               ) : (
-                'Sign In'
+                t('login.signIn')
               )}
             </Button>
           </form>
@@ -260,14 +262,14 @@ export default function LoginPage() {
           {/* System status */}
           <div className="mt-8 flex items-center justify-center gap-2 rounded-xl bg-muted/50 px-4 py-3">
             <Server className="h-4 w-4 text-muted-foreground" />
-            <span className="text-xs text-muted-foreground">Backend connected</span>
+            <span className="text-xs text-muted-foreground">{t('login.backendConnected')}</span>
             <span className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
           </div>
         </div>
 
         {/* Footer text */}
         <p className="mt-6 text-center text-xs text-muted-foreground">
-          Personal proxy pool operations dashboard
+          {t('login.footer')}
         </p>
       </div>
     </div>

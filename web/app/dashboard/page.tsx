@@ -23,6 +23,7 @@ import {
   WSTrafficEvent,
 } from '@/lib/types'
 import { formatBytes, formatSpeed } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import {
   Network,
   CheckCircle,
@@ -37,6 +38,7 @@ import {
 
 // System health banner component
 function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
+  const { t } = useI18n()
   const [isVisible, setIsVisible] = useState(true)
 
   const criticalEvents = useMemo(
@@ -60,7 +62,7 @@ function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
           </div>
           <div>
             <p className="text-sm font-medium text-foreground">
-              {criticalEvents.length} node{criticalEvents.length > 1 ? 's' : ''} require attention
+              {t(criticalEvents.length > 1 ? 'dashboard.bannerAttentionPlural' : 'dashboard.bannerAttention', { n: criticalEvents.length })}
             </p>
             <p className="text-xs text-muted-foreground">
               {criticalEvents.map((e) => e.nodeName).join(', ')}
@@ -69,7 +71,7 @@ function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" size="sm" className="h-8 text-xs" asChild>
-            <a href="/nodes?status=unavailable">View Issues</a>
+            <a href="/nodes?status=unavailable">{t('dashboard.viewIssues')}</a>
           </Button>
           <Button
             variant="ghost"
@@ -87,35 +89,30 @@ function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
 
 // Last updated indicator
 function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
-  const [lastUpdate, setLastUpdate] = useState<string | null>(null)
+  const { t, locale } = useI18n()
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
 
   useEffect(() => {
-    setLastUpdate(
-      new Date().toLocaleTimeString('en-US', {
-        hour: '2-digit',
-        minute: '2-digit',
-      }),
-    )
+    setLastUpdate(new Date())
   }, [])
 
   const handleRefresh = () => {
     setIsRefreshing(true)
     onRefresh()
     setTimeout(() => {
-      setLastUpdate(
-        new Date().toLocaleTimeString('en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-      )
+      setLastUpdate(new Date())
       setIsRefreshing(false)
     }, 800)
   }
 
+  const timeStr = lastUpdate
+    ? lastUpdate.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+    : '--:--'
+
   return (
     <div className="flex items-center gap-2 text-xs text-muted-foreground">
-      <span>Last updated: {lastUpdate ?? '--:--'}</span>
+      <span>{t('dashboard.lastUpdated', { time: timeStr })}</span>
       <button
         onClick={handleRefresh}
         disabled={isRefreshing}
@@ -128,6 +125,7 @@ function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
 }
 
 export default function DashboardPage() {
+  const { t } = useI18n()
   const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [])
   const eventsFetch = useFetch<HealthEvent[]>(() => api.events.list(50), [])
   const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [])
@@ -158,7 +156,7 @@ export default function DashboardPage() {
   const downloadSpeed = liveTraffic.download ?? stats?.currentDownloadSpeed ?? 0
 
   return (
-    <AppShell title="Dashboard" subtitle="System overview">
+    <AppShell title={t('dashboard.title')} subtitle={t('dashboard.subtitle')}>
       <div className="space-y-6">
         {/* System health banner */}
         <SystemHealthBanner events={eventsFetch.data} />
@@ -173,7 +171,7 @@ export default function DashboardPage() {
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 lg:gap-4">
           <div className="animate-stagger-in stagger-1">
             <KPICard
-              title="Total Nodes"
+              title={t('dashboard.kpi.totalNodes')}
               value={stats?.totalNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Network}
               variant="info"
@@ -182,7 +180,7 @@ export default function DashboardPage() {
           </div>
           <div className="animate-stagger-in stagger-2">
             <KPICard
-              title="Healthy"
+              title={t('dashboard.kpi.healthy')}
               value={stats?.healthyNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={CheckCircle}
               variant="healthy"
@@ -191,7 +189,7 @@ export default function DashboardPage() {
           </div>
           <div className="animate-stagger-in stagger-3">
             <KPICard
-              title="Blacklisted"
+              title={t('dashboard.kpi.blacklisted')}
               value={stats?.blacklistedNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Ban}
               variant="danger"
@@ -200,7 +198,7 @@ export default function DashboardPage() {
           </div>
           <div className="animate-stagger-in stagger-4">
             <KPICard
-              title="Pending"
+              title={t('dashboard.kpi.pending')}
               value={stats?.pendingNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Clock}
               variant="warning"
@@ -209,7 +207,7 @@ export default function DashboardPage() {
           </div>
           <div className="animate-stagger-in stagger-5">
             <KPICard
-              title="Upload"
+              title={t('dashboard.kpi.upload')}
               value={formatSpeed(uploadSpeed)}
               subtitle={formatBytes(stats?.totalUpload ?? 0)}
               icon={ArrowUpRight}
@@ -219,7 +217,7 @@ export default function DashboardPage() {
           </div>
           <div className="animate-stagger-in stagger-6">
             <KPICard
-              title="Download"
+              title={t('dashboard.kpi.download')}
               value={formatSpeed(downloadSpeed)}
               subtitle={formatBytes(stats?.totalDownload ?? 0)}
               icon={ArrowDownRight}
