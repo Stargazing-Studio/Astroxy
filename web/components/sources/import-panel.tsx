@@ -7,6 +7,8 @@ import { Textarea } from '@/components/ui/textarea'
 import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { api, ApiError } from '@/lib/api'
+import { ImportParseResult, ImportResult } from '@/lib/types'
 import {
   Upload,
   FileText,
@@ -31,13 +33,14 @@ const supportedFormats = [
 ]
 
 interface ParsedResult {
+  detectedFormat?: string
   valid: number
   invalid: number
   duplicate: number
   errors: { line: number; content: string; reason: string }[]
 }
 
-interface ImportResult {
+interface ImportResultDisplay {
   success: boolean
   message: string
   parsed?: ParsedResult
@@ -52,7 +55,7 @@ export function ImportPanel() {
   const [parseProgress, setParseProgress] = useState(0)
   const [detectedFormat, setDetectedFormat] = useState<string | null>(null)
   const [parsedResult, setParsedResult] = useState<ParsedResult | null>(null)
-  const [importResult, setImportResult] = useState<ImportResult | null>(null)
+  const [importResult, setImportResult] = useState<ImportResultDisplay | null>(null)
 
   // Detect format when content changes
   const detectFormat = (text: string) => {
@@ -104,31 +107,29 @@ export function ImportPanel() {
     setImportResult(null)
     setParseProgress(0)
 
-    // Simulate parsing progress
     const interval = setInterval(() => {
-      setParseProgress(prev => Math.min(prev + 10, 90))
+      setParseProgress((prev) => Math.min(prev + 10, 90))
     }, 100)
 
-    await new Promise(resolve => setTimeout(resolve, 1500))
-
-    clearInterval(interval)
-    setParseProgress(100)
-
-    const lines = content.trim().split('\n').filter(l => l.trim())
-    
-    // Simulate parse results
-    const valid = Math.floor(lines.length * 0.8)
-    const invalid = Math.floor(lines.length * 0.1)
-    const duplicate = lines.length - valid - invalid
-
-    const errors = Array.from({ length: invalid }, (_, i) => ({
-      line: Math.floor(Math.random() * lines.length) + 1,
-      content: lines[Math.floor(Math.random() * lines.length)]?.substring(0, 50) + '...',
-      reason: ['Invalid URI format', 'Unsupported protocol', 'Missing required field'][i % 3],
-    }))
-
-    setParsedResult({ valid, invalid, duplicate, errors })
-    setIsParsing(false)
+    try {
+      const res: ImportParseResult = await api.importer.parse(content, detectedFormat || undefined)
+      setParsedResult({
+        detectedFormat: res.detectedFormat,
+        valid: res.valid,
+        invalid: res.invalid,
+        duplicate: res.duplicate,
+        errors: res.errors || [],
+      })
+      // Update detected format from the server's detection.
+      if (res.detectedFormat) setDetectedFormat(res.detectedFormat)
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Parse failed'
+      toast.error('Parse failed', { description: msg })
+    } finally {
+      clearInterval(interval)
+      setParseProgress(100)
+      setIsParsing(false)
+    }
   }
 
   const handleImport = async () => {
@@ -136,20 +137,29 @@ export function ImportPanel() {
 
     setIsImporting(true)
 
-    await new Promise(resolve => setTimeout(resolve, 2000))
+    try {
+      const res: ImportResult = await api.importer.import(content, detectedFormat || undefined)
+      setImportResult({
+        success: true,
+        message: 'Import completed successfully',
+        parsed: parsedResult,
+        imported: res.imported,
+      })
 
-    setImportResult({
-      success: true,
-      message: 'Import completed successfully',
-      parsed: parsedResult,
-      imported: parsedResult.valid,
-    })
-
-    toast.success('Import completed', {
-      description: `${parsedResult.valid} nodes have been imported`,
-    })
-
-    setIsImporting(false)
+      toast.success('Import completed', {
+        description: `${res.imported} nodes have been imported`,
+      })
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Import failed'
+      setImportResult({
+        success: false,
+        message: msg,
+        imported: 0,
+      })
+      toast.error('Import failed', { description: msg })
+    } finally {
+      setIsImporting(false)
+    }
   }
 
   const handleReset = () => {
@@ -384,7 +394,27 @@ export function ImportPanel() {
               Download your current node configuration
             </p>
           </div>
-          <Button variant="outline" size="sm" className="gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="gap-2"
+            onClick={async () => {
+              try {
+                const text = await api.sub.download({ format: 'plain' })
+                const blob = new Blob([text], { type: 'text/plain' })
+                const url = URL.createObjectURL(blob)
+                const a = document.createElement('a')
+                a.href = url
+                a.download = `proxies-${new Date().toISOString().split('T')[0]}.txt`
+                a.click()
+                URL.revokeObjectURL(url)
+                toast.success('Nodes exported', { description: 'Plain URI list downloaded' })
+              } catch (err) {
+                const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Export failed'
+                toast.error('Export failed', { description: msg })
+              }
+            }}
+          >
             <Download className="h-4 w-4" />
             Export All Nodes
           </Button>

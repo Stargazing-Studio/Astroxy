@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react'
 import { cn } from '@/lib/utils'
 import { Source, formatRelativeTime } from '@/lib/mock-data'
+import { api, ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import {
@@ -39,6 +40,7 @@ interface SourceCardProps {
   source: Source
   onEdit?: (source: Source) => void
   onDelete?: (sourceId: string) => void
+  onChanged?: () => void
 }
 
 const statusIcons = {
@@ -72,7 +74,7 @@ const qualityStyles = {
   poor: 'bg-status-unavailable/10 text-status-unavailable border-status-unavailable/20',
 }
 
-export function SourceCard({ source, onEdit, onDelete }: SourceCardProps) {
+export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardProps) {
   const StatusIcon = statusIcons[source.status]
   const statusStyle = statusStyles[source.status]
   
@@ -84,25 +86,33 @@ export function SourceCard({ source, onEdit, onDelete }: SourceCardProps) {
   // Calculate countdown to next refresh
   useEffect(() => {
     const updateCountdown = () => {
+      if (!source.nextRefresh) {
+        setCountdown('-')
+        return
+      }
       const now = Date.now()
       const nextRefreshDate = new Date(source.nextRefresh)
       const diff = nextRefreshDate.getTime() - now
-      
+
+      if (Number.isNaN(nextRefreshDate.getTime())) {
+        setCountdown('-')
+        return
+      }
       if (diff <= 0) {
         setCountdown('Due now')
         return
       }
-      
+
       const hours = Math.floor(diff / (1000 * 60 * 60))
       const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60))
-      
+
       if (hours > 0) {
         setCountdown(`${hours}h ${minutes}m`)
       } else {
         setCountdown(`${minutes}m`)
       }
     }
-    
+
     updateCountdown()
     const interval = setInterval(updateCountdown, 60000)
     return () => clearInterval(interval)
@@ -111,10 +121,10 @@ export function SourceCard({ source, onEdit, onDelete }: SourceCardProps) {
   const handleRefresh = async () => {
     setIsRefreshing(true)
     setRefreshProgress(0)
-    
-    // Simulate refresh progress
+
+    // Visual progress while the refresh job runs in the background.
     const interval = setInterval(() => {
-      setRefreshProgress(prev => {
+      setRefreshProgress((prev) => {
         if (prev >= 90) {
           clearInterval(interval)
           return prev
@@ -122,39 +132,44 @@ export function SourceCard({ source, onEdit, onDelete }: SourceCardProps) {
         return prev + Math.random() * 20
       })
     }, 200)
-    
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    
-    clearInterval(interval)
-    setRefreshProgress(100)
-    
-    setTimeout(() => {
-      setIsRefreshing(false)
-      setRefreshProgress(0)
-      
-      const success = Math.random() > 0.2
-      if (success) {
-        toast.success('Source refreshed', {
-          description: `${source.name} updated with ${Math.floor(Math.random() * 5 + 1)} new nodes`,
-        })
-      } else {
-        toast.error('Refresh failed', {
-          description: `Failed to refresh ${source.name}`,
-        })
-      }
-    }, 500)
+
+    try {
+      await api.sources.refresh(source.id)
+      setRefreshProgress(100)
+      toast.success('Source refresh started', {
+        description: `${source.name} is refreshing`,
+      })
+      onChanged?.()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Refresh failed'
+      toast.error('Refresh failed', { description: msg })
+    } finally {
+      clearInterval(interval)
+      setTimeout(() => {
+        setIsRefreshing(false)
+        setRefreshProgress(0)
+      }, 500)
+    }
   }
 
   const handleOpenUrl = () => {
     window.open(source.url, '_blank')
   }
 
-  const handleDelete = () => {
-    onDelete?.(source.id)
-    setShowDeleteDialog(false)
-    toast.success('Source deleted', {
-      description: `${source.name} has been removed`,
-    })
+  const handleDelete = async () => {
+    try {
+      await api.sources.remove(source.id)
+      onDelete?.(source.id)
+      setShowDeleteDialog(false)
+      toast.success('Source deleted', {
+        description: `${source.name} has been removed`,
+      })
+      onChanged?.()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Delete failed'
+      toast.error('Delete failed', { description: msg })
+      setShowDeleteDialog(false)
+    }
   }
 
   return (

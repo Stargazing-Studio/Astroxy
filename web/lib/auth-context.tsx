@@ -1,27 +1,40 @@
 'use client'
 
-import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react'
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+  ReactNode,
+} from 'react'
 import { useRouter, usePathname } from 'next/navigation'
+import { api } from '@/lib/api'
+import {
+  SESSION_KEY,
+  REMEMBER_KEY,
+  clearSession,
+  getSession,
+  setSession,
+} from '@/lib/session'
 
 interface AuthContextType {
   isAuthenticated: boolean
   isLoading: boolean
   login: (password: string, rememberMe: boolean) => Promise<{ success: boolean; error?: string }>
-  logout: () => void
+  logout: () => Promise<void>
   sessionExpiry: Date | null
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
-const SESSION_KEY = 'ep_session'
-const REMEMBER_KEY = 'ep_remember'
 const SESSION_DURATION = 30 * 60 * 1000 // 30 minutes
 const REMEMBER_DURATION = 7 * 24 * 60 * 60 * 1000 // 7 days
 
-interface Session {
-  authenticated: boolean
-  expiry: number
-  remembered: boolean
+const PUBLIC_ROUTES = new Set(['/', '/session-expired', '/unauthorized'])
+
+function isPublicRoute(path: string): boolean {
+  return PUBLIC_ROUTES.has(path)
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -31,113 +44,110 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true)
   const [sessionExpiry, setSessionExpiry] = useState<Date | null>(null)
 
-  // Check session on mount
-  useEffect(() => {
-    const checkSession = () => {
-      try {
-        const sessionData = localStorage.getItem(SESSION_KEY)
-        if (sessionData) {
-          const session: Session = JSON.parse(sessionData)
-          if (session.authenticated && session.expiry > Date.now()) {
-            setIsAuthenticated(true)
-            setSessionExpiry(new Date(session.expiry))
-            // Extend session on activity if not remembered
-            if (!session.remembered) {
-              extendSession()
-            }
-          } else {
-            // Session expired
-            clearSession()
-            if (pathname !== '/' && pathname !== '/unauthorized' && pathname !== '/session-expired') {
-              router.push('/session-expired')
-            }
-          }
-        }
-      } catch (e) {
-        clearSession()
-      }
+  // Validate the stored session on mount. Client-side expiry is bookkeeping;
+  // a backend 401 is authoritative and handled globally by lib/api.ts.
+  const checkSession = useCallback(async () => {
+    const stored = getSession()
+    if (!stored || stored.expiry <= Date.now()) {
+      if (stored) clearSession()
+      setIsAuthenticated(false)
+      setSessionExpiry(null)
       setIsLoading(false)
+      if (pathname && !isPublicRoute(pathname)) {
+        router.replace('/session-expired')
+      }
+      return
     }
 
-    checkSession()
-  }, [pathname, router])
-
-  // Session expiry check interval
-  useEffect(() => {
-    if (!isAuthenticated) return
-
-    const interval = setInterval(() => {
-      const sessionData = localStorage.getItem(SESSION_KEY)
-      if (sessionData) {
-        const session: Session = JSON.parse(sessionData)
-        if (session.expiry <= Date.now()) {
-          clearSession()
-          setIsAuthenticated(false)
-          router.push('/session-expired')
+    // Revalidate against the backend. If the backend says we're still
+    // authenticated, trust its expiry; otherwise fall back to local bookkeeping.
+    try {
+      const sess = await api.auth.session()
+      if (sess?.authenticated) {
+        // Sync local expiry to backend's when available.
+        const remoteExpiry = new Date(sess.expires_at).getTime()
+        const newExpiry = Number.isFinite(remoteExpiry) ? remoteExpiry : stored.expiry
+        setSession({ token: stored.token, expiry: newExpiry, remembered: stored.remembered })
+        setIsAuthenticated(true)
+        setSessionExpiry(new Date(newExpiry))
+      } else {
+        clearSession()
+        setIsAuthenticated(false)
+        setSessionExpiry(null)
+      }
+    } catch {
+      // Network error / 401 from backend. If the local session is still
+      // valid by time, keep the UI usable; the next protected call will
+      // redirect if the backend truly rejected it. A 401 already cleared
+      // the session via lib/api.ts.
+      if (getSession()) {
+        setIsAuthenticated(true)
+        setSessionExpiry(new Date(stored.expiry))
+      } else {
+        setIsAuthenticated(false)
+        setSessionExpiry(null)
+        if (pathname && !isPublicRoute(pathname)) {
+          router.replace('/session-expired')
         }
       }
-    }, 60000) // Check every minute
+    } finally {
+      setIsLoading(false)
+    }
+  }, [pathname, router])
 
+  useEffect(() => {
+    checkSession()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Periodic local-expiry check.
+  useEffect(() => {
+    if (!isAuthenticated) return
+    const interval = setInterval(() => {
+      const s = getSession()
+      if (!s || s.expiry <= Date.now()) {
+        clearSession()
+        setIsAuthenticated(false)
+        setSessionExpiry(null)
+        router.replace('/session-expired')
+      }
+    }, 60000)
     return () => clearInterval(interval)
   }, [isAuthenticated, router])
 
-  const extendSession = useCallback(() => {
-    const sessionData = localStorage.getItem(SESSION_KEY)
-    if (sessionData) {
-      const session: Session = JSON.parse(sessionData)
-      if (!session.remembered) {
-        const newExpiry = Date.now() + SESSION_DURATION
-        session.expiry = newExpiry
-        localStorage.setItem(SESSION_KEY, JSON.stringify(session))
-        setSessionExpiry(new Date(newExpiry))
+  const login = useCallback(
+    async (password: string, rememberMe: boolean): Promise<{ success: boolean; error?: string }> => {
+      try {
+        const res = await api.auth.login(password, rememberMe)
+        const remoteExpiry = new Date(res.expires_at).getTime()
+        const expiry = Number.isFinite(remoteExpiry)
+          ? remoteExpiry
+          : Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
+        setSession({ token: res.token, expiry, remembered: rememberMe })
+        setIsAuthenticated(true)
+        setSessionExpiry(new Date(expiry))
+        return { success: true }
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message ? err.message : 'Login failed'
+        clearSession()
+        return { success: false, error: msg }
       }
+    },
+    [],
+  )
+
+  const logout = useCallback(async () => {
+    try {
+      await api.auth.logout()
+    } catch {
+      // best-effort
     }
-  }, [])
-
-  const clearSession = useCallback(() => {
-    localStorage.removeItem(SESSION_KEY)
-    setSessionExpiry(null)
-  }, [])
-
-  const login = useCallback(async (password: string, rememberMe: boolean): Promise<{ success: boolean; error?: string }> => {
-    // Simulate API call
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-
-    // Mock validation - in production this would be a real API call
-    if (password.length < 4) {
-      return { success: false, error: 'Password must be at least 4 characters' }
-    }
-
-    if (password !== 'admin' && password !== 'password' && password.length < 4) {
-      return { success: false, error: 'Invalid password' }
-    }
-
-    const expiry = Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
-    const session: Session = {
-      authenticated: true,
-      expiry,
-      remembered: rememberMe,
-    }
-
-    localStorage.setItem(SESSION_KEY, JSON.stringify(session))
-    if (rememberMe) {
-      localStorage.setItem(REMEMBER_KEY, 'true')
-    } else {
-      localStorage.removeItem(REMEMBER_KEY)
-    }
-
-    setIsAuthenticated(true)
-    setSessionExpiry(new Date(expiry))
-
-    return { success: true }
-  }, [])
-
-  const logout = useCallback(() => {
     clearSession()
-    localStorage.removeItem(REMEMBER_KEY)
     setIsAuthenticated(false)
-    router.push('/')
-  }, [clearSession, router])
+    setSessionExpiry(null)
+    router.replace('/')
+  }, [router])
 
   return (
     <AuthContext.Provider value={{ isAuthenticated, isLoading, login, logout, sessionExpiry }}>
@@ -154,7 +164,7 @@ export function useAuth() {
   return context
 }
 
-// Protected route wrapper
+// Protected route wrapper.
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { isAuthenticated, isLoading } = useAuth()
   const router = useRouter()
@@ -162,7 +172,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
-      router.push(`/unauthorized?from=${encodeURIComponent(pathname)}`)
+      router.replace(`/unauthorized?from=${encodeURIComponent(pathname || '/dashboard')}`)
     }
   }, [isAuthenticated, isLoading, router, pathname])
 
@@ -183,3 +193,6 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 
   return <>{children}</>
 }
+
+// Keep these exported for components (e.g. top-bar) that read the session.
+export { SESSION_KEY, REMEMBER_KEY }
