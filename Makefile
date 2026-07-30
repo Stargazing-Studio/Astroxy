@@ -13,12 +13,12 @@ all: web build
 build:
 	$(GOPROXY_ENV) $(GO) build -tags $(BUILD_TAGS) -o bin/proxypool ./cmd/proxypool
 
-# web installs deps and builds the Vue frontend, then mirrors the dist output
-# into internal/web/dist so the embed directive can pick it up.
+# web installs deps and builds the Next.js frontend (static export), then
+# mirrors web/out into internal/web/dist so the embed directive picks it up.
 web:
 	cd web && npm ci && npm run build
 	@mkdir -p internal/web/dist
-	@cp -r web/dist/* internal/web/dist/
+	@cp -r web/out/. internal/web/dist/
 
 # run builds and runs the server with the default config.
 run: build

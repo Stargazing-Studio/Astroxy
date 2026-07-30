@@ -9,6 +9,11 @@
 *.css  text eol=lf
 *.html text eol=lf
 
+# Shell scripts must stay LF (CRLF breaks bash) and executable.
+*.sh    text eol=lf
+*.ps1   text eol=lf
+Makefile text eol=lf
+
 # Binary
 *.exe binary
 *.db  binary
