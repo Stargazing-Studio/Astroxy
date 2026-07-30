@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -48,6 +50,13 @@ type bboltStore struct {
 // NewBoltStore opens (or creates) the bbolt database at path and ensures the
 // proxies bucket exists.
 func NewBoltStore(path string) (Store, error) {
+	// bbolt does not create the parent directory; create it so the configured
+	// store path (e.g. data/proxypool.db) works on a fresh checkout.
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("create store dir %s: %w", dir, err)
+		}
+	}
 	db, err := bbolt.Open(path, 0o600, &bbolt.Options{Timeout: 2 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("open bbolt: %w", err)

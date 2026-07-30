@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -93,4 +94,24 @@ func TestBoltStore(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close()
 	runStoreTests(t, s)
+}
+
+// TestBoltStoreCreatesParentDir verifies NewBoltStore creates the parent
+// directory of the configured path when it does not yet exist.
+func TestBoltStoreCreatesParentDir(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "nested", "deeper")
+	path := filepath.Join(nested, "proxypool.db")
+
+	// Sanity: the nested dir must not exist beforehand.
+	_, err := os.Stat(nested)
+	require.True(t, os.IsNotExist(err))
+
+	s, err := NewBoltStore(path)
+	require.NoError(t, err)
+	defer s.Close()
+
+	_, err = os.Stat(nested)
+	assert.NoError(t, err)
+	assert.FileExists(t, path)
 }
