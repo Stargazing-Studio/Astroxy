@@ -2,7 +2,9 @@
 // interface is backed by a bbolt database (default) and an in-memory
 // implementation used by tests and benchmarks.
 //
-// Bucket layout: a single "proxies" bucket maps Proxy.ID → JSON-encoded Proxy.
+// Bucket layout: a single "proxies" bucket maps Proxy.ID → JSON-encoded Proxy,
+// and a "sources" bucket maps Source.ID → JSON-encoded Source (config + runtime
+// state) so CRUD survives restarts.
 package store
 
 import (
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"go.etcd.io/bbolt"
@@ -23,15 +26,43 @@ import (
 // ErrNotFound is returned by Get when no proxy has the given ID.
 var ErrNotFound = errors.New("proxy not found")
 
+// ErrSourceNotFound is returned by GetSource when no source has the given ID.
+var ErrSourceNotFound = errors.New("source not found")
+
 // Filter narrows a List query. A zero value returns everything.
 type Filter struct {
 	Country string
 	Scheme  string
 	Alive   *bool  // pointer so nil means "any"
 	Tier    string // matches model.SpeedTier via LatencyMs
+	// Status filters by the derived node status (healthy/pending/unavailable/
+	// blacklisted/disabled). Empty means any.
+	Status string
+	// Region filters by the derived region label.
+	Region string
+	// Search is a case-insensitive substring match across host/name/source/country.
+	Search string
 }
 
-// Store is the proxy persistence interface.
+// Source is a fetch source record persisted alongside its runtime state so the
+// sources page (API_CONTRACT.md §4) survives restarts. The ID is a stable hash
+// of name+url so re-adding the same source is idempotent.
+type Source struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	URL            string    `json:"url"`
+	Type           string    `json:"type"`           // subscription|manual|list|geonode|clash|base64
+	Format         string    `json:"format"`        // auto|base64|clash|json|raw|csv
+	Enabled        bool      `json:"enabled"`
+	RefreshInterval string  `json:"refresh_interval"` // e.g. "6h"
+	LastRefresh    time.Time `json:"last_refresh"`
+	NextRefresh    time.Time `json:"next_refresh"`
+	NodeCount      int       `json:"node_count"`
+	Quality        string    `json:"quality"` // excellent|good|fair|poor
+	LastError      string    `json:"last_error"`
+}
+
+// Store is the proxy + source persistence interface.
 type Store interface {
 	Save(ctx context.Context, p model.Proxy) error
 	Get(ctx context.Context, id string) (model.Proxy, error)
@@ -39,16 +70,23 @@ type Store interface {
 	Delete(ctx context.Context, id string) error
 	BulkSave(ctx context.Context, ps []model.Proxy) error
 	Close() error
+
+	// Source CRUD.
+	SaveSource(ctx context.Context, s Source) error
+	GetSource(ctx context.Context, id string) (Source, error)
+	ListSources(ctx context.Context) ([]Source, error)
+	DeleteSource(ctx context.Context, id string) error
 }
 
-// bboltStore persists proxies to a single BoltDB file.
+// bboltStore persists proxies and sources to a single BoltDB file.
 type bboltStore struct {
-	db     *bbolt.DB
-	bucket []byte
+	db           *bbolt.DB
+	bucket       []byte
+	sourceBucket []byte
 }
 
 // NewBoltStore opens (or creates) the bbolt database at path and ensures the
-// proxies bucket exists.
+// proxies and sources buckets exist.
 func NewBoltStore(path string) (Store, error) {
 	// bbolt does not create the parent directory; create it so the configured
 	// store path (e.g. data/proxypool.db) works on a fresh checkout.
@@ -62,14 +100,19 @@ func NewBoltStore(path string) (Store, error) {
 		return nil, fmt.Errorf("open bbolt: %w", err)
 	}
 	err = db.Update(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists([]byte("proxies"))
-		return err
+		if _, err := tx.CreateBucketIfNotExists([]byte("proxies")); err != nil {
+			return err
+		}
+		if _, err := tx.CreateBucketIfNotExists([]byte("sources")); err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return &bboltStore{db: db, bucket: []byte("proxies")}, nil
+	return &bboltStore{db: db, bucket: []byte("proxies"), sourceBucket: []byte("sources")}, nil
 }
 
 // Save upserts a single proxy.
@@ -164,5 +207,73 @@ func matches(p model.Proxy, f Filter) bool {
 			return false
 		}
 	}
+	if f.Status != "" && string(p.CurrentStatus()) != f.Status {
+		return false
+	}
+	if f.Region != "" && p.Region != f.Region {
+		return false
+	}
+	if f.Search != "" {
+		needle := strings.ToLower(f.Search)
+		if !strings.Contains(strings.ToLower(p.Host), needle) &&
+			!strings.Contains(strings.ToLower(p.Name), needle) &&
+			!strings.Contains(strings.ToLower(p.Source), needle) &&
+			!strings.Contains(strings.ToLower(p.Country), needle) {
+			return false
+		}
+	}
 	return true
+}
+
+// --- Source CRUD (bbolt) ---------------------------------------------------
+
+// SaveSource upserts a source record by ID.
+func (s *bboltStore) SaveSource(_ context.Context, src Source) error {
+	if src.ID == "" {
+		return fmt.Errorf("source has empty ID")
+	}
+	data, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(s.sourceBucket).Put([]byte(src.ID), data)
+	})
+}
+
+// GetSource reads a single source by ID.
+func (s *bboltStore) GetSource(_ context.Context, id string) (Source, error) {
+	var src Source
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		data := tx.Bucket(s.sourceBucket).Get([]byte(id))
+		if data == nil {
+			return ErrSourceNotFound
+		}
+		return json.Unmarshal(data, &src)
+	})
+	return src, err
+}
+
+// ListSources returns all sources sorted by ID for determinism.
+func (s *bboltStore) ListSources(_ context.Context) ([]Source, error) {
+	var out []Source
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(s.sourceBucket).ForEach(func(_, v []byte) error {
+			var src Source
+			if err := json.Unmarshal(v, &src); err != nil {
+				return err
+			}
+			out = append(out, src)
+			return nil
+		})
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, err
+}
+
+// DeleteSource removes a source by ID.
+func (s *bboltStore) DeleteSource(_ context.Context, id string) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(s.sourceBucket).Delete([]byte(id))
+	})
 }

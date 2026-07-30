@@ -115,3 +115,76 @@ func TestBoltStoreCreatesParentDir(t *testing.T) {
 	assert.NoError(t, err)
 	assert.FileExists(t, path)
 }
+
+// sampleSources returns a small set of Source records.
+func sampleSources() []Source {
+	return []Source{
+		{ID: SourceID("free", "https://x/list"), Name: "free", URL: "https://x/list", Type: "list", Format: "auto", Enabled: true, RefreshInterval: "6h", NodeCount: 3, Quality: "good"},
+		{ID: SourceID("clash", "https://x/c.yaml"), Name: "clash", URL: "https://x/c.yaml", Type: "clash", Format: "clash", Enabled: false, Quality: "fair"},
+	}
+}
+
+// runSourceTests exercises Source CRUD against an arbitrary Store.
+func runSourceTests(t *testing.T, s Store) {
+	t.Helper()
+	ctx := context.Background()
+	srcs := sampleSources()
+	for _, src := range srcs {
+		require.NoError(t, s.SaveSource(ctx, src))
+	}
+
+	// Get.
+	got, err := s.GetSource(ctx, srcs[0].ID)
+	require.NoError(t, err)
+	assert.Equal(t, "free", got.Name)
+
+	// Get miss.
+	_, err = s.GetSource(ctx, "nope")
+	assert.ErrorIs(t, err, ErrSourceNotFound)
+
+	// List.
+	all, err := s.ListSources(ctx)
+	require.NoError(t, err)
+	assert.Len(t, all, 2)
+
+	// Update.
+	upd := srcs[0]
+	upd.NodeCount = 42
+	upd.LastError = "boom"
+	require.NoError(t, s.SaveSource(ctx, upd))
+	got, err = s.GetSource(ctx, upd.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 42, got.NodeCount)
+	assert.Equal(t, "boom", got.LastError)
+
+	// Delete.
+	require.NoError(t, s.DeleteSource(ctx, srcs[1].ID))
+	all, err = s.ListSources(ctx)
+	require.NoError(t, err)
+	assert.Len(t, all, 1)
+
+	// Empty ID rejected.
+	assert.Error(t, s.SaveSource(ctx, Source{}))
+}
+
+// TestMemStoreSources runs Source CRUD against the in-memory store.
+func TestMemStoreSources(t *testing.T) {
+	runSourceTests(t, NewMemStore())
+}
+
+// TestBoltStoreSources runs Source CRUD against the bbolt store.
+func TestBoltStoreSources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "src.db")
+	s, err := NewBoltStore(path)
+	require.NoError(t, err)
+	defer s.Close()
+	runSourceTests(t, s)
+}
+
+// TestSourceID verifies determinism + case handling.
+func TestSourceID(t *testing.T) {
+	a := SourceID("free", "https://x")
+	b := SourceID("Free", "https://x")
+	assert.Equal(t, a, b, "name case should be normalized")
+	assert.NotEqual(t, a, SourceID("free", "https://y"))
+}

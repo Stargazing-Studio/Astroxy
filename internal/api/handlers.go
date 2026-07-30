@@ -1,0 +1,176 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/proxypool/proxypool/internal/geo"
+	"github.com/proxypool/proxypool/internal/model"
+	"github.com/proxypool/proxypool/internal/store"
+)
+
+// --- Auth (§1) -------------------------------------------------------------
+
+// loginBody is the POST /api/auth/login body.
+type loginBody struct {
+	Password string `json:"password"`
+	Remember bool   `json:"remember"`
+}
+
+// handleLogin validates the password and returns a session token + expiry.
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body loginBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.auth == nil {
+		// Dev mode: no auth configured; return a dummy token.
+		writeJSON(w, http.StatusOK, map[string]any{"token": "dev", "expires_at": "2099-01-01T00:00:00Z"})
+		return
+	}
+	tok, exp, err := s.auth.Login(body.Password, body.Remember)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, err)
+		return
+	}
+	// Also set a session cookie for browsers that prefer it.
+	http.SetCookie(w, &http.Cookie{
+		Name: "session", Value: tok, Path: "/", HttpOnly: true,
+		Expires: exp, SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
+}
+
+// handleLogout revokes the caller's session.
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if s.auth != nil {
+		s.auth.Logout(bearerToken(r))
+	}
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleSession reports the authenticated session's expiry (rehydration).
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	// The middleware already validated the token; we report a far-future expiry
+	// as the authenticator does not expose per-token expiry to the API. The
+	// frontend only needs authenticated=true.
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "expires_at": "2099-01-01T00:00:00Z"})
+}
+
+// --- System (§10) ----------------------------------------------------------
+
+// handleHealth returns the unauth health probe.
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	var httpOK, socksOK bool
+	if s.entry != nil {
+		httpOK, socksOK = s.entry.Active()
+	} else {
+		s.cfgMu.RLock()
+		httpOK = s.cfg.Entry.HTTPPort > 0
+		socksOK = s.cfg.Entry.SOCKSPort > 0
+		s.cfgMu.RUnlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"version":  version,
+		"uptime_s": int(s.nowT().Sub(startTime).Seconds()),
+		"listener": map[string]any{"http": httpOK, "socks": socksOK},
+	})
+}
+
+// handleVersion returns the build identifiers (unauth).
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	gv := goVersion
+	if gv == "" {
+		gv = "go1.26"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"version": version, "build": build, "goVersion": gv})
+}
+
+// --- Stats (§2) ------------------------------------------------------------
+
+// statsDTO matches the v2 contract stats shape.
+type statsDTO struct {
+	TotalNodes           int            `json:"totalNodes"`
+	HealthyNodes         int            `json:"healthyNodes"`
+	PendingNodes         int            `json:"pendingNodes"`
+	UnavailableNodes     int            `json:"unavailableNodes"`
+	BlacklistedNodes     int            `json:"blacklistedNodes"`
+	DisabledNodes        int            `json:"disabledNodes"`
+	CurrentUploadSpeed   float64        `json:"currentUploadSpeed"`
+	CurrentDownloadSpeed float64        `json:"currentDownloadSpeed"`
+	TotalUpload          uint64         `json:"totalUpload"`
+	TotalDownload        uint64         `json:"totalDownload"`
+	ByStatus             map[string]int `json:"byStatus"`
+	ByProtocol           map[string]int `json:"byProtocol"`
+	ByRegion             map[string]int `json:"byRegion"`
+	ByCountry            map[string]int `json:"byCountry"`
+	ByTier               map[string]int `json:"byTier"`
+}
+
+// handleStats aggregates the store + metrics into the v2 stats shape.
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	ps, err := s.store.List(r.Context(), store.Filter{})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	stats := statsDTO{
+		ByStatus:   map[string]int{},
+		ByProtocol: map[string]int{},
+		ByRegion:   map[string]int{},
+		ByCountry:  map[string]int{},
+		ByTier:     map[string]int{},
+	}
+	for _, region := range geo.Regions {
+		stats.ByRegion[region] = 0
+	}
+	for _, p := range ps {
+		stats.TotalNodes++
+		st := string(p.CurrentStatus())
+		stats.ByStatus[st]++
+		switch model.NodeStatus(st) {
+		case model.StatusHealthy:
+			stats.HealthyNodes++
+		case model.StatusPending:
+			stats.PendingNodes++
+		case model.StatusUnavailable:
+			stats.UnavailableNodes++
+		case model.StatusBlacklisted:
+			stats.BlacklistedNodes++
+		case model.StatusDisabled:
+			stats.DisabledNodes++
+		}
+		proto := protocolLabel(p.Scheme)
+		stats.ByProtocol[proto]++
+		region := p.Region
+		if region == "" {
+			region = geo.RegionOf(p.Country)
+		}
+		stats.ByRegion[region]++
+		c := p.Country
+		if c == "" {
+			c = "unknown"
+		}
+		stats.ByCountry[c]++
+		stats.ByTier[model.SpeedTier(p.LatencyMs)]++
+	}
+	if s.metrics != nil {
+		stats.TotalUpload, stats.TotalDownload = s.metrics.Totals()
+		if s.listenerActive() {
+			stats.CurrentUploadSpeed, stats.CurrentDownloadSpeed = s.metrics.CurrentSpeeds()
+		}
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
+// decodeJSON decodes a JSON request body into v.
+func decodeJSON(r *http.Request, v any) error {
+	if r.Body == nil {
+		return errors.New("empty body")
+	}
+	return json.NewDecoder(r.Body).Decode(v)
+}

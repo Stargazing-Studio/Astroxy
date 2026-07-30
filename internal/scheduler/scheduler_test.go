@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/proxypool/proxypool/internal/eventbus"
 	"github.com/proxypool/proxypool/internal/model"
 	"github.com/proxypool/proxypool/internal/store"
 )
@@ -268,4 +269,200 @@ func TestDefaultRawToProxy(t *testing.T) {
 	assert.Equal(t, 80, p.Port)
 	assert.False(t, p.Alive)
 	assert.Equal(t, "src", p.Source)
+}
+
+// fakeSourceManager is a SourceManager returning canned raws per source id.
+type fakeSourceManager struct {
+	raws map[string][]model.RawProxy
+	err  map[string]error
+}
+
+func (m *fakeSourceManager) FetchSource(_ context.Context, id string) ([]model.RawProxy, error) {
+	if e, ok := m.err[id]; ok {
+		return nil, e
+	}
+	return m.raws[id], nil
+}
+
+// fakeMetrics is a SchedulerMetrics recorder for the status-derivation tests.
+type fakeMetrics struct {
+	succ, fail map[string]int
+	streaks   map[string]int64
+}
+
+func newFakeMetrics() *fakeMetrics {
+	return &fakeMetrics{succ: map[string]int{}, fail: map[string]int{}, streaks: map[string]int64{}}
+}
+
+func (m *fakeMetrics) RecordSuccess(id string) { m.succ[id]++ ; m.streaks[id] = 0 }
+func (m *fakeMetrics) RecordFailure(id string) int64 { m.fail[id]++; m.streaks[id]++; return m.streaks[id] }
+func (m *fakeMetrics) ResetFailStreak(id string) { m.streaks[id] = 0 }
+
+// TestRefreshSource verifies a single-source refresh saves nodes + updates the
+// source record and publishes a fetch.done event on the bus.
+func TestRefreshSource(t *testing.T) {
+	bus := eventbus.New()
+	ch, cancel := bus.Subscribe()
+	defer cancel()
+	st := store.NewMemStore()
+	srcStore := st.(store.Store)
+	require.NoError(t, srcStore.SaveSource(context.Background(), store.Source{
+		ID: store.SourceID("free", "u"), Name: "free", URL: "u", Enabled: true, RefreshInterval: "1h",
+	}))
+	mgr := &fakeSourceManager{raws: map[string][]model.RawProxy{
+		store.SourceID("free", "u"): {{Host: "h", Port: 80, Scheme: "http", Raw: "h:80"}},
+	}}
+	s := New(&fakeFetcher{}, &fakeChecker{markAllAlive: true}, st, Config{
+		FetchInterval: time.Hour, CheckInterval: time.Hour,
+	}, WithClock(newFakeClock()), WithEventBus(bus), WithSourceStore(srcStore), WithSourceManager(mgr))
+
+	id := store.SourceID("free", "u")
+	jobID, err := s.RefreshSource(context.Background(), id)
+	require.NoError(t, err)
+	assert.NotEmpty(t, jobID)
+
+	// Node saved.
+	ps, err := st.List(context.Background(), store.Filter{})
+	require.NoError(t, err)
+	require.Len(t, ps, 1)
+
+	// Source runtime state updated.
+	src, err := srcStore.GetSource(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, 1, src.NodeCount)
+	assert.False(t, src.LastRefresh.IsZero())
+	assert.False(t, src.NextRefresh.IsZero())
+	assert.Equal(t, "poor", src.Quality)
+
+	// fetch.done on the bus.
+	require.Eventually(t, func() bool {
+		select {
+		case ev := <-ch:
+			return ev.Type == eventbus.EventFetchDone && ev.Source == "free" && ev.Count == 1
+		default:
+			return false
+		}
+	}, time.Second, 5*time.Millisecond)
+}
+
+// TestRefreshSourceError verifies a failing fetch updates the source error.
+func TestRefreshSourceError(t *testing.T) {
+	bus := eventbus.New()
+	st := store.NewMemStore()
+	srcStore := st.(store.Store)
+	id := store.SourceID("bad", "u")
+	require.NoError(t, srcStore.SaveSource(context.Background(), store.Source{ID: id, Name: "bad", Enabled: true}))
+	mgr := &fakeSourceManager{err: map[string]error{id: errors.New("boom")}}
+	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour},
+		WithClock(newFakeClock()), WithEventBus(bus), WithSourceStore(srcStore), WithSourceManager(mgr))
+
+	_, err := s.RefreshSource(context.Background(), id)
+	require.Error(t, err)
+	src, _ := srcStore.GetSource(context.Background(), id)
+	assert.Equal(t, "poor", src.Quality)
+	assert.Contains(t, src.LastError, "boom")
+}
+
+// TestRefreshAll skips disabled sources and refreshes the rest.
+func TestRefreshAll(t *testing.T) {
+	st := store.NewMemStore()
+	srcStore := st.(store.Store)
+	id1 := store.SourceID("a", "u1")
+	id2 := store.SourceID("b", "u2")
+	require.NoError(t, srcStore.SaveSource(context.Background(), store.Source{ID: id1, Name: "a", Enabled: true}))
+	require.NoError(t, srcStore.SaveSource(context.Background(), store.Source{ID: id2, Name: "b", Enabled: false}))
+	mgr := &fakeSourceManager{raws: map[string][]model.RawProxy{id1: {{Host: "h", Port: 80, Scheme: "http", Raw: "h:80"}}}}
+	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour},
+		WithClock(newFakeClock()), WithSourceStore(srcStore), WithSourceManager(mgr))
+	_, err := s.RefreshAll(context.Background())
+	require.NoError(t, err)
+	ps, _ := st.List(context.Background(), store.Filter{})
+	assert.Len(t, ps, 1) // only enabled source contributed
+}
+
+// TestRefreshSourceNoManager verifies an error when no manager is configured.
+func TestRefreshSourceNoManager(t *testing.T) {
+	s := New(&fakeFetcher{}, &fakeChecker{}, store.NewMemStore(), Config{})
+	_, err := s.RefreshSource(context.Background(), "x")
+	assert.Error(t, err)
+}
+
+// TestRefreshAllNoStore verifies an error when no source store is configured.
+func TestRefreshAllNoStore(t *testing.T) {
+	s := New(&fakeFetcher{}, &fakeChecker{}, store.NewMemStore(), Config{})
+	_, err := s.RefreshAll(context.Background())
+	assert.Error(t, err)
+}
+
+// TestCheckDerivesStatus verifies the check run derives healthy/unavailable
+// statuses and feeds metrics.
+func TestCheckDerivesStatus(t *testing.T) {
+	st := store.NewMemStore()
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
+		{ID: "ok", Host: "h", Port: 80, Scheme: "http", Enabled: true},
+		{ID: "bad", Host: "h2", Port: 80, Scheme: "http", Enabled: true},
+		{ID: "bl", Host: "h3", Port: 80, Scheme: "http", Enabled: true, Status: model.StatusBlacklisted},
+	}))
+	chk := &fakeChecker{markAllAlive: true}
+	m := newFakeMetrics()
+	// Mark "bad" as dead via a selective checker.
+	chk2 := &selectiveChecker{alive: map[string]bool{"ok": true, "bad": false, "bl": true}}
+	s2 := New(&fakeFetcher{}, chk2, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour},
+		WithClock(newFakeClock()), WithMetrics(m))
+	_ = chk
+	_, err := s2.TriggerCheck(context.Background())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return !s2.IsRunning() }, time.Second, 5*time.Millisecond)
+	got, _ := st.Get(context.Background(), "ok")
+	assert.Equal(t, model.StatusHealthy, got.Status)
+	bad, _ := st.Get(context.Background(), "bad")
+	assert.Equal(t, model.StatusUnavailable, bad.Status)
+	bl, _ := st.Get(context.Background(), "bl")
+	assert.Equal(t, model.StatusBlacklisted, bl.Status)
+	// Metrics fed.
+	assert.Equal(t, 1, m.succ["ok"])
+	assert.Equal(t, 1, m.fail["bad"])
+}
+
+// TestPublishToBus verifies scheduler progress events reach the eventbus.
+func TestPublishToBus(t *testing.T) {
+	bus := eventbus.New()
+	ch, cancel := bus.Subscribe()
+	defer cancel()
+	st := store.NewMemStore()
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{{ID: "x", Host: "h", Port: 80, Scheme: "http"}}))
+	s := New(&fakeFetcher{}, &fakeChecker{markAllAlive: true}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour},
+		WithClock(newFakeClock()), WithEventBus(bus))
+	_, _ = s.TriggerCheck(context.Background())
+	require.Eventually(t, func() bool {
+		select {
+		case ev := <-ch:
+			return ev.Type == eventbus.EventCheckDone
+		default:
+			return false
+		}
+	}, time.Second, 5*time.Millisecond)
+}
+
+// TestRefreshIntervalAndQuality covers the small helpers.
+func TestRefreshIntervalAndQuality(t *testing.T) {
+	assert.Equal(t, time.Hour, refreshInterval("1h"))
+	assert.Equal(t, 6*time.Hour, refreshInterval("bad"))
+	assert.Equal(t, 6*time.Hour, refreshInterval(""))
+	assert.Equal(t, "excellent", qualityFor(100))
+	assert.Equal(t, "good", qualityFor(30))
+	assert.Equal(t, "fair", qualityFor(5))
+	assert.Equal(t, "poor", qualityFor(1))
+}
+
+// selectiveChecker marks each proxy alive per the provided map.
+type selectiveChecker struct{ alive map[string]bool }
+
+func (c *selectiveChecker) Check(_ context.Context, ps []model.Proxy) []model.Proxy {
+	out := make([]model.Proxy, len(ps))
+	for i, p := range ps {
+		p.Alive = c.alive[p.ID]
+		out[i] = p
+	}
+	return out
 }
