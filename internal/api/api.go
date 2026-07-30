@@ -229,7 +229,9 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 
 // authMiddleware validates the bearer token or session cookie on every
 // protected route. When no authenticator is configured (dev), all requests
-// pass.
+// pass. The token may be supplied via the Authorization: Bearer header, the
+// session cookie, or (for WebSocket, which cannot set custom headers in the
+// browser) a ?token= query parameter.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.auth == nil {
@@ -241,6 +243,9 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if c, err := r.Cookie("session"); err == nil {
 				tok = c.Value
 			}
+		}
+		if tok == "" {
+			tok = r.URL.Query().Get("token")
 		}
 		if tok == "" || !s.auth.Validate(tok) {
 			writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))

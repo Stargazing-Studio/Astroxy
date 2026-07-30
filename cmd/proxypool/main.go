@@ -21,10 +21,15 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/proxypool/proxypool/internal/api"
+	"github.com/proxypool/proxypool/internal/auth"
 	"github.com/proxypool/proxypool/internal/checker"
 	"github.com/proxypool/proxypool/internal/clash"
 	"github.com/proxypool/proxypool/internal/config"
+	"github.com/proxypool/proxypool/internal/entry"
+	"github.com/proxypool/proxypool/internal/eventbus"
 	"github.com/proxypool/proxypool/internal/geo"
+	"github.com/proxypool/proxypool/internal/logbuf"
+	"github.com/proxypool/proxypool/internal/metrics"
 	"github.com/proxypool/proxypool/internal/model"
 	"github.com/proxypool/proxypool/internal/scheduler"
 	"github.com/proxypool/proxypool/internal/source"
@@ -101,15 +106,57 @@ func run(args []string) int {
 		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
 		checker.WithGeoResolver(resolver))
 
+	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.
+	bus := eventbus.New()
+	mtr := metrics.New(24) // 24-bucket traffic time-series.
+	logs := logbuf.New(logbuf.DefaultCapacity)
+
+	// Bridge bus log events into the log buffer so /api/logs surfaces runtime
+	// messages (fetch/check failures emitted by the scheduler).
+	go bridgeLogs(bus, logs)
+
+	// Authenticator: cfg.Auth.Password defaults to "admin" in config.ApplyDefaults,
+	// so protected routes always require a login unless the password is empty
+	// (explicitly set to "" in config disables auth).
+	var authenticator *auth.Authenticator
+	if cfg.Auth.Password != "" {
+		authenticator = auth.New(cfg.Auth.Password)
+	}
+
+	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the
+	// health endpoint reports listener state; Start is a no-op when disabled.
+	entrySvc := entry.New(entry.Config{
+		BindAddress:        cfg.Entry.BindAddress,
+		HTTPPort:           cfg.Entry.HTTPPort,
+		SOCKSPort:          cfg.Entry.SOCKSPort,
+		AllowLan:           cfg.Entry.AllowLan,
+		EnableMultiPort:    cfg.Entry.EnableMultiPort,
+		PortRangeStart:     cfg.Entry.PortRangeStart,
+		PortRangeEnd:       cfg.Entry.PortRangeEnd,
+		Strategy:           cfg.Strategy,
+		MaxRetries:         cfg.MaxRetries,
+		RetryDelayMs:       cfg.RetryDelayMs,
+		UnhealthyThreshold: cfg.UnhealthyThreshold,
+		AutoBlacklist:      cfg.AutoBlacklist,
+	}, storeNodeSource{st: st},
+		entry.WithRecorder(mtr),
+		entry.WithBlacklister(storeBlacklister{st: st}),
+	)
+
 	// Scheduler.
 	sched := scheduler.New(mf, chk, st, scheduler.Config{
 		FetchInterval: cfg.FetchInterval(),
 		CheckInterval: cfg.CheckInterval(),
-	})
+	}, scheduler.WithEventBus(bus))
 
 	// API server.
 	srv := api.New(st, sched, cfg, *cfgPath,
 		api.WithClashOptions(clash.Options{URLTestURL: cfg.Checker.SpeedtestURL}),
+		api.WithAuth(authenticator),
+		api.WithEventBus(bus),
+		api.WithLogBuffer(logs),
+		api.WithMetrics(mtr),
+		api.WithEntry(entrySvc),
 	)
 	router := chi.NewRouter()
 	router.Mount("/", srv.APIRouter())
@@ -141,6 +188,13 @@ func run(args []string) int {
 		}
 	}()
 
+	// Start the entry listeners (no-op when disabled).
+	go func() {
+		if err := entrySvc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("entry: %v", err)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Println("shutting down…")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -148,6 +202,53 @@ func run(args []string) int {
 	_ = httpServer.Shutdown(shutCtx)
 	wg.Wait()
 	return 0
+}
+
+// storeNodeSource adapts the store to the entry service's NodeSource interface,
+// returning nodes that are both healthy (derived status) and enabled.
+type storeNodeSource struct{ st store.Store }
+
+func (s storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, error) {
+	ps, err := s.st.List(ctx, store.Filter{Status: "healthy"})
+	if err != nil {
+		return nil, err
+	}
+	out := ps[:0]
+	for _, p := range ps {
+		if p.Enabled {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// storeBlacklister persists auto-blacklist decisions from the entry listener.
+type storeBlacklister struct{ st store.Store }
+
+func (b storeBlacklister) Blacklist(nodeID, reason string) error {
+	p, err := b.st.Get(context.Background(), nodeID)
+	if err != nil {
+		return err
+	}
+	p.Status = model.StatusBlacklisted
+	p.LatestError = reason
+	return b.st.Save(context.Background(), p)
+}
+
+// bridgeLogs appends bus log events to the log buffer so /api/logs surfaces
+// runtime messages published by the scheduler and (future) other producers.
+func bridgeLogs(bus *eventbus.Bus, logs *logbuf.Buffer) {
+	ch, cancel := bus.Subscribe(128)
+	defer cancel()
+	for ev := range ch {
+		if ev.Type == eventbus.EventLog {
+			level := ev.Level
+			if level == "" {
+				level = "info"
+			}
+			logs.Append(level, ev.Message, ev.Timestamp)
+		}
+	}
 }
 
 // mountSPA wires the embedded SPA as the catch-all for non-/api paths.

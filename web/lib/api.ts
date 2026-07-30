@@ -416,8 +416,12 @@ export class WSClient {
     if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
       return
     }
+    // Browsers cannot set custom headers on WebSocket, so the session token is
+    // passed as a ?token= query param (the backend authMiddleware accepts it).
+    const token = getToken()
+    const url = token ? `${this.url}?token=${encodeURIComponent(token)}` : this.url
     try {
-      this.socket = new WebSocket(this.url)
+      this.socket = new WebSocket(url)
     } catch {
       this.scheduleReconnect()
       return
