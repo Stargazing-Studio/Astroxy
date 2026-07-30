@@ -25,6 +25,8 @@ import {
 } from '@/components/ui/alert-dialog'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { api, ApiError } from '@/lib/api'
+import { Settings as SettingsType } from '@/lib/types'
 import {
   Settings,
   Server,
@@ -158,32 +160,122 @@ const initialSettings = {
   preferredRegions: 'Asia Pacific',
 }
 
+// Map the backend Settings JSON (numbers) to the form's mixed string/array shape.
+type FormSettings = typeof initialSettings
+function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
+  const num = (v: unknown, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fallback
+  return {
+    systemName: cfg.systemName ?? initialSettings.systemName,
+    logLevel: (cfg.logLevel as FormSettings['logLevel']) ?? initialSettings.logLevel,
+    enableMetrics: cfg.enableMetrics ?? initialSettings.enableMetrics,
+    httpPort: String(num(cfg.httpPort, 8080)),
+    socksPort: String(num(cfg.socksPort, 1080)),
+    bindAddress: cfg.bindAddress ?? initialSettings.bindAddress,
+    allowLan: cfg.allowLan ?? initialSettings.allowLan,
+    enableMultiPort: cfg.enableMultiPort ?? initialSettings.enableMultiPort,
+    portRangeStart: String(num(cfg.portRangeStart, 10000)),
+    portRangeEnd: String(num(cfg.portRangeEnd, 10100)),
+    strategy: (cfg.strategy as FormSettings['strategy']) ?? initialSettings.strategy,
+    maxRetries: [num(cfg.maxRetries, 3)],
+    retryDelay: [num(cfg.retryDelay, 1000)],
+    healthCheckInterval: String(num(cfg.healthCheckInterval, 60)),
+    healthCheckTimeout: String(num(cfg.healthCheckTimeout, 10)),
+    unhealthyThreshold: [num(cfg.unhealthyThreshold, 3)],
+    autoBlacklist: cfg.autoBlacklist ?? initialSettings.autoBlacklist,
+    autoRefresh: cfg.autoRefresh ?? initialSettings.autoRefresh,
+    refreshInterval: String(num(cfg.refreshInterval, 6)),
+    refreshOnStartup: cfg.refreshOnStartup ?? initialSettings.refreshOnStartup,
+    enableGeoIP: cfg.enableGeoIP ?? initialSettings.enableGeoIP,
+    geoIPDatabase: (cfg.geoIPDatabase as FormSettings['geoIPDatabase']) ?? initialSettings.geoIPDatabase,
+    preferredRegions: cfg.preferredRegions ?? initialSettings.preferredRegions,
+  }
+}
+
+// Map the form back to the contract Settings JSON (numbers where required).
+function mapFormToConfig(s: FormSettings): SettingsType {
+  return {
+    systemName: s.systemName,
+    logLevel: s.logLevel,
+    enableMetrics: s.enableMetrics,
+    httpPort: parseInt(s.httpPort) || 0,
+    socksPort: parseInt(s.socksPort) || 0,
+    bindAddress: s.bindAddress,
+    allowLan: s.allowLan,
+    enableMultiPort: s.enableMultiPort,
+    portRangeStart: parseInt(s.portRangeStart) || 0,
+    portRangeEnd: parseInt(s.portRangeEnd) || 0,
+    strategy: s.strategy,
+    maxRetries: s.maxRetries[0] ?? 0,
+    retryDelay: s.retryDelay[0] ?? 0,
+    healthCheckInterval: parseInt(s.healthCheckInterval) || 0,
+    healthCheckTimeout: parseInt(s.healthCheckTimeout) || 0,
+    unhealthyThreshold: s.unhealthyThreshold[0] ?? 1,
+    autoBlacklist: s.autoBlacklist,
+    autoRefresh: s.autoRefresh,
+    refreshInterval: parseInt(s.refreshInterval) || 0,
+    refreshOnStartup: s.refreshOnStartup,
+    enableGeoIP: s.enableGeoIP,
+    geoIPDatabase: s.geoIPDatabase,
+    preferredRegions: s.preferredRegions,
+  }
+}
+
 export default function SettingsPage() {
   const [isSaving, setIsSaving] = useState(false)
+  const [isLoading, setIsLoading] = useState(true)
   const [saveSuccess, setSaveSuccess] = useState(false)
   const [showUnsavedDialog, setShowUnsavedDialog] = useState(false)
   const [pendingNavigation, setPendingNavigation] = useState<string | null>(null)
   const [validationErrors, setValidationErrors] = useState<ValidationError[]>([])
   const [changedFields, setChangedFields] = useState<Set<string>>(new Set())
+  const [requiresReload, setRequiresReload] = useState(false)
+  const [isReloading, setIsReloading] = useState(false)
 
   // Settings state
   const [settings, setSettings] = useState(initialSettings)
+  // The baseline loaded from the backend — used to compute "changed" fields.
+  const [baseline, setBaseline] = useState<typeof initialSettings | null>(null)
 
-  // Track if there are unsaved changes
+  // Track if there are unsaved changes (relative to the loaded baseline).
   const hasChanges = changedFields.size > 0
 
-  // Helper to update settings and track changes
+  // Load settings from the backend on mount.
+  useEffect(() => {
+    let mounted = true
+    api.config
+      .get()
+      .then((cfg) => {
+        if (!mounted) return
+        const mapped = mapConfigToForm(cfg)
+        setSettings(mapped)
+        setBaseline(mapped)
+        setChangedFields(new Set())
+        setRequiresReload(false)
+      })
+      .catch((err) => {
+        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Failed to load settings'
+        toast.error('Failed to load settings', { description: msg })
+      })
+      .finally(() => {
+        if (mounted) setIsLoading(false)
+      })
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  // Helper to update settings and track changes relative to baseline.
   const updateSetting = useCallback(<K extends keyof typeof initialSettings>(
     key: K,
     value: typeof initialSettings[K]
   ) => {
-    setSettings(prev => ({ ...prev, [key]: value }))
-    
-    // Check if value differs from initial
-    const initial = initialSettings[key]
-    const changed = JSON.stringify(value) !== JSON.stringify(initial)
-    
-    setChangedFields(prev => {
+    setSettings((prev) => ({ ...prev, [key]: value }))
+
+    const base = baseline ? baseline[key] : initialSettings[key]
+    const changed = JSON.stringify(value) !== JSON.stringify(base)
+
+    setChangedFields((prev) => {
       const newSet = new Set(prev)
       if (changed) {
         newSet.add(key)
@@ -192,10 +284,9 @@ export default function SettingsPage() {
       }
       return newSet
     })
-    
-    // Clear validation error for this field
-    setValidationErrors(prev => prev.filter(e => e.field !== key))
-  }, [])
+
+    setValidationErrors((prev) => prev.filter((e) => e.field !== key))
+  }, [baseline])
 
   // Warn before leaving with unsaved changes
   useEffect(() => {
@@ -274,50 +365,79 @@ export default function SettingsPage() {
       })
       return
     }
-    
+
     setIsSaving(true)
     setSaveSuccess(false)
-    
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-    
-    setIsSaving(false)
-    setSaveSuccess(true)
-    setChangedFields(new Set())
-    
-    // Build summary of changed fields
-    const changedCount = changedFields.size
-    
-    toast.success('Settings saved', {
-      description: `${changedCount} setting(s) updated successfully`,
-    })
-    
-    setTimeout(() => setSaveSuccess(false), 3000)
+
+    try {
+      const payload = mapFormToConfig(settings)
+      const res = await api.config.save(payload)
+      setRequiresReload(!!res.requiresReload)
+      setBaseline(settings)
+      setChangedFields(new Set())
+      setSaveSuccess(true)
+
+      const changedCount = changedFields.size
+      toast.success('Settings saved', {
+        description: res.requiresReload
+          ? `${changedCount} setting(s) saved — reload required to apply listener changes`
+          : `${changedCount} setting(s) updated successfully`,
+      })
+      setTimeout(() => setSaveSuccess(false), 3000)
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Save failed'
+      toast.error('Save failed', { description: msg })
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  const handleReload = async () => {
+    setIsReloading(true)
+    try {
+      await api.config.reload()
+      setRequiresReload(false)
+      toast.success('Config reloaded', {
+        description: 'Listeners and scheduler restarted with new config',
+      })
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Reload failed'
+      toast.error('Reload failed', { description: msg })
+    } finally {
+      setIsReloading(false)
+    }
   }
 
   const handleReset = () => {
-    setSettings(initialSettings)
+    if (baseline) {
+      setSettings(baseline)
+      setBaseline(baseline)
+    } else {
+      setSettings(initialSettings)
+    }
     setChangedFields(new Set())
     setValidationErrors([])
     toast.info('Settings reset', {
-      description: 'All settings restored to defaults',
+      description: 'All settings restored to last loaded values',
     })
   }
 
   const resetSection = (keys: (keyof typeof initialSettings)[]) => {
+    const source = baseline || initialSettings
     const newSettings = { ...settings }
-    keys.forEach(key => {
-      newSettings[key] = initialSettings[key] as any
+    keys.forEach((key) => {
+      newSettings[key] = source[key] as any
     })
     setSettings(newSettings)
-    
-    setChangedFields(prev => {
+
+    setChangedFields((prev) => {
       const newSet = new Set(prev)
-      keys.forEach(key => newSet.delete(key))
+      keys.forEach((key) => newSet.delete(key))
       return newSet
     })
-    
+
     toast.info('Section reset', {
-      description: 'Section settings restored to defaults',
+      description: 'Section settings restored to loaded values',
     })
   }
 
@@ -348,12 +468,31 @@ export default function SettingsPage() {
                 Settings saved
               </span>
             )}
+            {requiresReload && (
+              <span className="flex items-center gap-1.5 rounded-full bg-status-pending/10 px-2.5 py-1 text-xs font-medium text-status-pending">
+                <AlertTriangle className="h-3 w-3" />
+                Reload required
+              </span>
+            )}
             {validationErrors.length > 0 && (
               <span className="flex items-center gap-1.5 text-sm text-destructive">
                 <AlertCircle className="h-4 w-4" />
                 {validationErrors.length} error(s)
               </span>
             )}
+            <Button
+              variant="outline"
+              onClick={handleReload}
+              className="gap-2"
+              disabled={isReloading || isSaving || !requiresReload}
+            >
+              {isReloading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <RefreshCw className="h-4 w-4" />
+              )}
+              {isReloading ? 'Reloading...' : 'Reload'}
+            </Button>
             <Button variant="outline" onClick={handleReset} className="gap-2" disabled={isSaving}>
               <RotateCcw className="h-4 w-4" />
               Reset All
@@ -373,6 +512,13 @@ export default function SettingsPage() {
             </Button>
           </div>
         </div>
+
+        {/* Loading state */}
+        {isLoading && (
+          <div className="flex items-center justify-center rounded-2xl border border-border bg-card py-12">
+            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          </div>
+        )}
 
         {/* Validation errors summary */}
         {validationErrors.length > 0 && (

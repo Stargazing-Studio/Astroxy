@@ -2,7 +2,8 @@
 
 import { useState, useEffect } from 'react'
 import { cn } from '@/lib/utils'
-import { Source, formatRelativeTime } from '@/lib/mock-data'
+import { Source } from '@/lib/types'
+import { formatRelativeTime } from '@/lib/format'
 import { api, ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'

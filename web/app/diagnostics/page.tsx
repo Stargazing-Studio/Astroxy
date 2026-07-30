@@ -14,15 +14,16 @@ import {
   Tooltip,
   Cell,
 } from 'recharts'
+import { api, getWSClient } from '@/lib/api'
 import {
-  mockNodes,
-  mockHealthEvents,
-  errorDistribution,
-  generateTrafficData,
-  formatBytes,
-  formatSpeed,
-  formatRelativeTime,
-} from '@/lib/mock-data'
+  ProxyNode,
+  HealthEvent,
+  TrafficData,
+  ErrorDistribution,
+  LatencyDistribution,
+  LogEntry,
+} from '@/lib/types'
+import { formatBytes, formatSpeed, formatRelativeTime } from '@/lib/format'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -67,21 +68,24 @@ import {
   AlertTriangle,
 } from 'lucide-react'
 
-// Generate real-time traffic values
+// Real-time traffic values, driven by /api/ws "traffic" events (falls back to
+// 0 while the entry listener is disabled).
 function useRealtimeTraffic() {
-  const [traffic, setTraffic] = useState({
-    upload: 45.6e6,
-    download: 182.3e6,
-  })
+  const [traffic, setTraffic] = useState({ upload: 0, download: 0 })
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      setTraffic({
-        upload: (40 + Math.random() * 20) * 1e6,
-        download: (150 + Math.random() * 80) * 1e6,
+    let unsub: (() => void) | undefined
+    try {
+      const ws = getWSClient()
+      unsub = ws.onTraffic((p) => {
+        setTraffic({ upload: p.upload ?? 0, download: p.download ?? 0 })
       })
-    }, 2000)
-    return () => clearInterval(interval)
+    } catch {
+      // WS not available (e.g. static export without backend) — stay at 0.
+    }
+    return () => {
+      if (unsub) unsub()
+    }
   }, [])
 
   return traffic
@@ -95,20 +99,6 @@ interface LogEvent {
   level: 'info' | 'warn' | 'error'
   message: string
 }
-
-// Initial event log
-const initialEventLog: LogEvent[] = [
-  { id: 1, time: '10:32:45', timestamp: new Date(), level: 'info', message: 'Health check completed for 12 nodes' },
-  { id: 2, time: '10:32:30', timestamp: new Date(), level: 'error', message: 'Node London-UK-02: Connection refused' },
-  { id: 3, time: '10:32:15', timestamp: new Date(), level: 'warn', message: 'Node LA-US-03: High latency detected (180ms)' },
-  { id: 4, time: '10:32:00', timestamp: new Date(), level: 'info', message: 'Source Premium Asia refreshed successfully' },
-  { id: 5, time: '10:31:45', timestamp: new Date(), level: 'error', message: 'Node Taiwan-TW-02: Blacklisted due to failures' },
-  { id: 6, time: '10:31:30', timestamp: new Date(), level: 'info', message: 'Pool reload completed' },
-  { id: 7, time: '10:31:15', timestamp: new Date(), level: 'info', message: 'Connection established: 192.168.1.50:8080' },
-  { id: 8, time: '10:31:00', timestamp: new Date(), level: 'warn', message: 'Source US Pool: Refresh timeout, retrying...' },
-  { id: 9, time: '10:30:45', timestamp: new Date(), level: 'info', message: 'Node Singapore-SG-01: Recovered, now healthy' },
-  { id: 10, time: '10:30:30', timestamp: new Date(), level: 'info', message: 'System startup complete' },
-]
 
 const levelStyles = {
   info: 'text-muted-foreground',
@@ -126,7 +116,7 @@ export default function DiagnosticsPage() {
   const traffic = useRealtimeTraffic()
   const [isConnected, setIsConnected] = useState(true)
   const [isReconnecting, setIsReconnecting] = useState(false)
-  
+
   // Health check state
   const [isRunningHealthCheck, setIsRunningHealthCheck] = useState(false)
   const [healthCheckProgress, setHealthCheckProgress] = useState(0)
@@ -138,37 +128,109 @@ export default function DiagnosticsPage() {
     checked: number
   } | null>(null)
 
+  // Data from the backend.
+  const [nodes, setNodes] = useState<ProxyNode[]>([])
+  const [events, setEvents] = useState<HealthEvent[]>([])
+  const [trafficData, setTrafficData] = useState<TrafficData[]>([])
+  const [errorDist, setErrorDist] = useState<ErrorDistribution[]>([])
+  const [latencyDist, setLatencyDist] = useState<LatencyDistribution[]>([])
+
   // Event log state
-  const [eventLog, setEventLog] = useState<LogEvent[]>(initialEventLog)
+  const [eventLog, setEventLog] = useState<LogEvent[]>([])
   const [logFilter, setLogFilter] = useState<'all' | 'info' | 'warn' | 'error'>('all')
   const [logSearch, setLogSearch] = useState('')
   const [isLogPaused, setIsLogPaused] = useState(false)
-  const [nextLogId, setNextLogId] = useState(11)
+  const [nextLogId, setNextLogId] = useState(1)
 
-  const trafficData = useMemo(() => generateTrafficData(), [])
+  // Load diagnostics data once on mount.
+  const loadAll = useCallback(async () => {
+    try {
+      const [n, ev, tr, ed, ld, lg] = await Promise.all([
+        api.diagnostics.problematic(100),
+        api.events.list(20),
+        api.traffic.list(24),
+        api.diagnostics.errorDistribution(),
+        api.diagnostics.latencyDistribution(),
+        api.logs.list({ limit: 100 }),
+      ])
+      setNodes(n || [])
+      setEvents(ev || [])
+      setTrafficData(tr || [])
+      setErrorDist(ed || [])
+      setLatencyDist(ld || [])
+      const logItems: LogEntry[] =
+        (lg as { items?: LogEntry[] })?.items || (lg as LogEntry[]) || []
+      setEventLog(
+        logItems.map((l, i) => ({
+          id: i + 1,
+          time: l.time,
+          level: l.level,
+          message: l.message,
+          timestamp: new Date(l.time.length <= 8 ? Date.now() : l.time),
+        })),
+      )
+    } catch {
+      // ignore — keep empty states
+    }
+  }, [])
 
-  const totalRequests = mockNodes.reduce((acc, n) => acc + n.successCount + n.failureCount, 0)
-  const successfulRequests = mockNodes.reduce((acc, n) => acc + n.successCount, 0)
-  const successRate = Math.round((successfulRequests / totalRequests) * 100)
+  useEffect(() => {
+    loadAll()
+  }, [loadAll])
 
-  // Problematic nodes (highest failure rate)
-  const problematicNodes = useMemo(() => 
-    [...mockNodes]
-      .map((n) => ({
-        ...n,
-        failureRate: n.failureCount / (n.successCount + n.failureCount),
-      }))
-      .sort((a, b) => b.failureRate - a.failureRate)
-      .slice(0, 5),
-    []
+  // Subscribe to live log events over WS and prepend them.
+  useEffect(() => {
+    let unsub: (() => void) | undefined
+    try {
+      const ws = getWSClient()
+      unsub = ws.onLog((e) => {
+        if (isLogPaused) return
+        setEventLog((prev) =>
+          [
+            {
+              id: nextLogId,
+              time: e.timestamp ? new Date(e.timestamp).toLocaleTimeString('en-US', { hour12: false }) : '',
+              timestamp: e.timestamp ? new Date(e.timestamp) : new Date(),
+              level: e.level,
+              message: e.message,
+            },
+            ...prev,
+          ].slice(0, 100),
+        )
+        setNextLogId((p) => p + 1)
+      })
+    } catch {
+      // WS unavailable
+    }
+    return () => {
+      if (unsub) unsub()
+    }
+  }, [isLogPaused, nextLogId])
+
+  const totalRequests = nodes.reduce((acc, n) => acc + n.successCount + n.failureCount, 0)
+  const successfulRequests = nodes.reduce((acc, n) => acc + n.successCount, 0)
+  const successRate = totalRequests > 0 ? Math.round((successfulRequests / totalRequests) * 100) : 0
+
+  // Problematic nodes (highest failure rate) from backend-ranked list.
+  const problematicNodes = useMemo(
+    () =>
+      nodes
+        .map((n) => ({
+          ...n,
+          failureRate:
+            n.successCount + n.failureCount > 0
+              ? n.failureCount / (n.successCount + n.failureCount)
+              : 0,
+        }))
+        .sort((a, b) => b.failureRate - a.failureRate)
+        .slice(0, 5),
+    [nodes],
   )
 
-  // Top traffic nodes
-  const topTrafficNodes = useMemo(() =>
-    [...mockNodes]
-      .sort((a, b) => b.downloadTotal - a.downloadTotal)
-      .slice(0, 5),
-    []
+  // Top traffic nodes by download volume.
+  const topTrafficNodes = useMemo(
+    () => [...nodes].sort((a, b) => (b.downloadTotal ?? 0) - (a.downloadTotal ?? 0)).slice(0, 5),
+    [nodes],
   )
 
   // Filtered event log
@@ -180,112 +242,111 @@ export default function DiagnosticsPage() {
     })
   }, [eventLog, logFilter, logSearch])
 
-  // Simulate real-time log entries
-  useEffect(() => {
-    if (isLogPaused) return
-
-    const messages = [
-      { level: 'info' as const, message: 'Health check ping sent to node pool' },
-      { level: 'info' as const, message: 'Connection keepalive: 192.168.1.50:8080' },
-      { level: 'warn' as const, message: 'Node latency spike detected: Tokyo-JP-01 (95ms)' },
-      { level: 'info' as const, message: 'Traffic stats updated' },
-      { level: 'error' as const, message: 'Node connection timeout: Frankfurt-DE-01' },
-      { level: 'info' as const, message: 'Pool rotation completed' },
-    ]
-
-    const interval = setInterval(() => {
-      const randomMsg = messages[Math.floor(Math.random() * messages.length)]
-      const now = new Date()
-      const time = now.toLocaleTimeString('en-US', { hour12: false })
-      
-      setEventLog(prev => [{
-        id: nextLogId,
-        time,
-        timestamp: now,
-        level: randomMsg.level,
-        message: randomMsg.message,
-      }, ...prev.slice(0, 99)])
-      
-      setNextLogId(prev => prev + 1)
-    }, 5000)
-
-    return () => clearInterval(interval)
-  }, [isLogPaused, nextLogId])
-
-  // Handle reconnection
+  // Handle reconnection (polls the backend health endpoint).
   const handleReconnect = async () => {
     setIsReconnecting(true)
-    
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    
-    const success = Math.random() > 0.3
-    
-    if (success) {
+    try {
+      await api.system.health()
       setIsConnected(true)
       toast.success('Connection restored', {
         description: 'Successfully reconnected to the proxy pool',
       })
-    } else {
+    } catch {
       toast.error('Connection failed', {
         description: 'Unable to connect. Please check your network.',
       })
+    } finally {
+      setIsReconnecting(false)
     }
-    
-    setIsReconnecting(false)
   }
 
-  // Handle health check
+  // Handle health check: start a backend job and stream progress over WS.
   const handleHealthCheck = async () => {
     setShowHealthCheckDialog(true)
     setIsRunningHealthCheck(true)
     setHealthCheckProgress(0)
-    setHealthCheckResults({
-      total: mockNodes.length,
-      healthy: 0,
-      unhealthy: 0,
-      checked: 0,
-    })
+    setHealthCheckResults({ total: 0, healthy: 0, unhealthy: 0, checked: 0 })
 
-    // Simulate health check progress
-    const totalNodes = mockNodes.length
-    let checked = 0
-    let healthy = 0
-    let unhealthy = 0
-
-    const interval = setInterval(() => {
-      checked++
-      const isHealthy = Math.random() > 0.2
-      if (isHealthy) healthy++
-      else unhealthy++
-
-      setHealthCheckProgress((checked / totalNodes) * 100)
-      setHealthCheckResults({
-        total: totalNodes,
-        healthy,
-        unhealthy,
-        checked,
-      })
-
-      // Add log entry
-      const nodeName = mockNodes[checked - 1]?.name || `Node-${checked}`
-      setEventLog(prev => [{
-        id: nextLogId + checked,
-        time: new Date().toLocaleTimeString('en-US', { hour12: false }),
-        timestamp: new Date(),
-        level: isHealthy ? 'info' : 'warn',
-        message: `Health check: ${nodeName} - ${isHealthy ? 'Healthy' : 'Unhealthy'}`,
-      }, ...prev.slice(0, 99)])
-
-      if (checked >= totalNodes) {
-        clearInterval(interval)
-        setIsRunningHealthCheck(false)
-        setNextLogId(prev => prev + totalNodes + 1)
-        
-        toast.success('Health check complete', {
-          description: `${healthy}/${totalNodes} nodes healthy`,
+    let unsubDone: (() => void) | undefined
+    let unsubProg: (() => void) | undefined
+    try {
+      const ws = getWSClient()
+      unsubProg = ws.onCheckProgress((e) => {
+        const total = e.total || 0
+        const done = e.done || 0
+        setHealthCheckProgress(total > 0 ? (done / total) * 100 : 0)
+        setHealthCheckResults({
+          total,
+          healthy: e.healthy || 0,
+          unhealthy: e.unhealthy || 0,
+          checked: done,
         })
+      })
+      unsubDone = ws.onCheckDone((e) => {
+        const total = e.total || 0
+        setHealthCheckProgress(total > 0 ? (e.done / total) * 100 : 100)
+        setHealthCheckResults({
+          total,
+          healthy: e.healthy || 0,
+          unhealthy: e.unhealthy || 0,
+          checked: e.done || total,
+        })
+        setIsRunningHealthCheck(false)
+        toast.success('Health check complete', {
+          description: `${e.healthy || 0}/${total} nodes healthy`,
+        })
+        loadAll()
+      })
+    } catch {
+      // WS unavailable; rely on polling below.
+    }
+
+    try {
+      await api.check.start()
+    } catch (err) {
+      setIsRunningHealthCheck(false)
+      toast.error('Health check failed', {
+        description: err instanceof Error ? err.message : 'Unknown error',
+      })
+      if (unsubProg) unsubProg()
+      if (unsubDone) unsubDone()
+      return
+    }
+
+    // Fallback poll for active job in case WS events never arrive.
+    const poll = setInterval(async () => {
+      try {
+        const active = await api.check.active()
+        if (active && 'job_id' in active && active.job_id) {
+          const total = active.total || 0
+          const done = active.done || 0
+          setHealthCheckProgress(total > 0 ? (done / total) * 100 : 0)
+          setHealthCheckResults({
+            total,
+            healthy: active.healthy || 0,
+            unhealthy: active.unhealthy || 0,
+            checked: done,
+          })
+          if (done >= total && total > 0) {
+            clearInterval(poll)
+          }
+        } else {
+          clearInterval(poll)
+          setIsRunningHealthCheck(false)
+        }
+      } catch {
+        clearInterval(poll)
+        setIsRunningHealthCheck(false)
       }
-    }, 150)
+    }, 2000)
+
+    // Cleanup if dialog closes while running.
+    const stopAll = () => {
+      clearInterval(poll)
+      if (unsubProg) unsubProg()
+      if (unsubDone) unsubDone()
+    }
+    ;(window as unknown as { __diagStop?: () => void }).__diagStop = stopAll
   }
 
   // Export logs
@@ -544,7 +605,7 @@ export default function DiagnosticsPage() {
             </div>
             <div className="h-[200px]">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={errorDistribution} layout="vertical">
+                <BarChart data={errorDist} layout="vertical">
                   <XAxis type="number" hide />
                   <YAxis
                     type="category"
@@ -567,7 +628,7 @@ export default function DiagnosticsPage() {
                     }}
                   />
                   <Bar dataKey="count" radius={[0, 4, 4, 0]} barSize={16}>
-                    {errorDistribution.map((_, i) => (
+                    {errorDist.map((_, i) => (
                       <Cell
                         key={i}
                         fill={
@@ -750,7 +811,7 @@ export default function DiagnosticsPage() {
             <p className="text-xs text-muted-foreground">Recent health check events</p>
           </div>
           <div className="flex gap-4 overflow-x-auto pb-2">
-            {mockHealthEvents.map((event) => (
+            {events.map((event) => (
               <div
                 key={event.id}
                 className="flex shrink-0 items-start gap-3 rounded-xl border border-border bg-muted/30 p-4 min-w-[280px] cursor-pointer transition-colors hover:bg-muted/50"

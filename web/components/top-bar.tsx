@@ -25,13 +25,13 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import { clearSession, getSession } from '@/lib/session'
 
 interface TopBarProps {
   title: string
   subtitle?: string
 }
-
-const SESSION_KEY = 'ep_session'
 
 export function TopBar({ title, subtitle }: TopBarProps) {
   const router = useRouter()
@@ -42,14 +42,9 @@ export function TopBar({ title, subtitle }: TopBarProps) {
 
   useEffect(() => {
     const checkSession = () => {
-      const sessionData = localStorage.getItem(SESSION_KEY)
-      if (sessionData) {
-        try {
-          const session = JSON.parse(sessionData)
-          setSessionExpiry(new Date(session.expiry))
-        } catch (e) {
-          // Ignore
-        }
+      const session = getSession()
+      if (session) {
+        setSessionExpiry(new Date(session.expiry))
       }
     }
     checkSession()
@@ -66,9 +61,13 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     setTimeout(() => setIsRefreshing(false), 1500)
   }
 
-  const handleLogout = () => {
-    localStorage.removeItem(SESSION_KEY)
-    localStorage.removeItem('ep_remember')
+  const handleLogout = async () => {
+    try {
+      await api.auth.logout()
+    } catch {
+      // best-effort
+    }
+    clearSession()
     toast.success('Logged out', {
       description: 'You have been signed out successfully',
     })

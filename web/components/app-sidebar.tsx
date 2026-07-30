@@ -10,12 +10,16 @@ import {
   Activity,
   Settings,
   Zap,
+  Rss,
+  LayoutGrid,
 } from 'lucide-react'
 
 const navigation = [
   { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
   { name: 'Nodes', href: '/nodes', icon: Network },
   { name: 'Sources', href: '/sources', icon: FolderInput },
+  { name: 'Groups', href: '/groups', icon: LayoutGrid },
+  { name: 'Subscriptions', href: '/subscriptions', icon: Rss },
   { name: 'Diagnostics', href: '/diagnostics', icon: Activity },
   { name: 'Settings', href: '/settings', icon: Settings },
 ]
