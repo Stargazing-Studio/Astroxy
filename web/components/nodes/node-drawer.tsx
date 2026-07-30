@@ -5,7 +5,10 @@ import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
-import { ProxyNode, formatBytes, formatRelativeTime, mockHealthEvents } from '@/lib/mock-data'
+import { ProxyNode, HealthEvent } from '@/lib/types'
+import { formatBytes, formatRelativeTime } from '@/lib/format'
+import { api, ApiError } from '@/lib/api'
+import { useFetch } from '@/hooks/use-fetch'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import {
@@ -50,17 +53,28 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
   const [confirmAction, setConfirmAction] = useState<ActionType | null>(null)
   const [loadingAction, setLoadingAction] = useState<ActionType | null>(null)
 
-  if (!node) return null
-
-  const successRate = Math.round(
-    (node.successCount / (node.successCount + node.failureCount)) * 100
+  // Fetch events relevant to this node whenever it changes.
+  const eventsFetch = useFetch<HealthEvent[]>(
+    () => (node ? api.events.list(100) : Promise.resolve([])),
+    [node?.id],
   )
 
-  // Generate timeline events for this node
-  const nodeEvents = mockHealthEvents.filter(e => e.nodeName === node.name).slice(0, 10)
+  if (!node) return null
+
+  const successRate =
+    node.successCount + node.failureCount > 0
+      ? Math.round((node.successCount / (node.successCount + node.failureCount)) * 100)
+      : 0
+
+  // Filter timeline events for this node (match by name or id).
+  const nodeEvents = (eventsFetch.data || [])
+    .filter((e) => e.nodeName === node.name || e.nodeId === node.id)
+    .slice(0, 10)
 
   const handleCopyUri = async () => {
-    const uri = `${node.protocol.toLowerCase()}://${node.name}@example.com:443`
+    const host = node.host || node.name
+    const port = node.port || 443
+    const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
     await navigator.clipboard.writeText(uri)
     toast.success('URI copied to clipboard')
   }
@@ -76,19 +90,32 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
   const executeAction = async (action: ActionType) => {
     setLoadingAction(action)
     setConfirmAction(null)
-    
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    
-    const messages: Record<ActionType, { title: string; desc: string }> = {
-      probe: { title: 'Probe completed', desc: `${node.name} responded in ${Math.round(Math.random() * 100 + 50)}ms` },
-      blacklist: { title: 'Node blacklisted', desc: `${node.name} has been added to blacklist` },
-      remove: { title: 'Node removed', desc: `${node.name} has been removed` },
-      enable: { title: 'Node enabled', desc: `${node.name} is now active` },
+
+    try {
+      if (action === 'probe') {
+        const res = await api.nodes.probe(node.id)
+        toast.success('Probe completed', {
+          description: res.healthy
+            ? `${node.name} responded in ${res.latency}ms`
+            : res.error || `${node.name} did not respond`,
+        })
+      } else if (action === 'blacklist') {
+        await api.nodes.blacklist(node.id)
+        toast.success('Node blacklisted', { description: `${node.name} has been added to blacklist` })
+      } else if (action === 'remove') {
+        await api.nodes.remove(node.id)
+        toast.success('Node removed', { description: `${node.name} has been removed` })
+      } else if (action === 'enable') {
+        await api.nodes.enable(node.id)
+        toast.success('Node enabled', { description: `${node.name} is now active` })
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Action failed'
+      toast.error('Action failed', { description: msg })
+    } finally {
+      setLoadingAction(null)
     }
-    
-    toast.success(messages[action].title, { description: messages[action].desc })
-    setLoadingAction(null)
-    
+
     if (action === 'remove') {
       onClose()
     }
@@ -109,7 +136,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     {node.name}
                   </SheetTitle>
                   <p className="text-xs text-muted-foreground">
-                    {node.protocol} · {node.country}
+                    {node.protocol} · {node.country || node.countryCode || '-'}
                   </p>
                 </div>
               </div>
@@ -165,7 +192,8 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     </div>
                     <p className={cn(
                       "mt-2 text-xl font-semibold",
-                      node.latency < 100 ? 'text-status-healthy' : 
+                      node.latency === 0 ? 'text-muted-foreground' :
+                      node.latency < 100 ? 'text-status-healthy' :
                       node.latency < 200 ? 'text-status-pending' : 'text-status-unavailable'
                     )}>
                       {node.latency > 0 ? `${node.latency}ms` : '-'}
@@ -226,11 +254,11 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
                       <span className="text-muted-foreground">Region</span>
-                      <span className="text-foreground">{node.region}</span>
+                      <span className="text-foreground">{node.region || '-'}</span>
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
                       <span className="text-muted-foreground">Source</span>
-                      <span className="text-foreground">{node.source}</span>
+                      <span className="text-foreground">{node.source || '-'}</span>
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
                       <span className="text-muted-foreground">Created</span>

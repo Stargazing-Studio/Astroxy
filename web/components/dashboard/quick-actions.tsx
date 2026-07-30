@@ -14,6 +14,7 @@ import {
 import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { api, ApiError } from '@/lib/api'
 import {
   Zap,
   RefreshCw,
@@ -77,14 +78,14 @@ export function QuickActions() {
   const [progress, setProgress] = useState(0)
   const [result, setResult] = useState<ActionResult | null>(null)
 
-  const handleAction = async (id: string) => {
-    const action = actions.find(a => a.id === id)
-    
+  const handleAction = (id: string) => {
+    const action = actions.find((a) => a.id === id)
+
     if (id === 'settings') {
       router.push('/settings')
       return
     }
-    
+
     if (id === 'import') {
       router.push('/sources?tab=import')
       return
@@ -105,13 +106,13 @@ export function QuickActions() {
     const id = confirmDialog.actionId
     if (!id) return
 
-    setConfirmDialog(prev => ({ ...prev, open: false }))
+    setConfirmDialog((prev) => ({ ...prev, open: false }))
     setLoadingId(id)
     setProgress(0)
     setResult(null)
 
     const progressInterval = setInterval(() => {
-      setProgress(prev => {
+      setProgress((prev) => {
         if (prev >= 90) {
           clearInterval(progressInterval)
           return prev
@@ -120,28 +121,32 @@ export function QuickActions() {
       })
     }, 300)
 
-    await new Promise(resolve => setTimeout(resolve, 3000))
-    
+    let actionResult: ActionResult
+    try {
+      if (id === 'probe') {
+        await api.check.start()
+        actionResult = {
+          success: true,
+          message: 'Health check started',
+          details: 'Running health checks on all nodes',
+        }
+      } else if (id === 'refresh') {
+        await api.sources.refreshAll()
+        actionResult = {
+          success: true,
+          message: 'Sources refresh started',
+          details: 'Refreshing all subscription sources',
+        }
+      } else {
+        actionResult = { success: true, message: 'Done', details: '' }
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Operation failed'
+      actionResult = { success: false, message: msg, details: 'Check logs for details.' }
+    }
+
     clearInterval(progressInterval)
     setProgress(100)
-
-    const success = Math.random() > 0.2
-    const actionResult: ActionResult = success
-      ? {
-          success: true,
-          message: id === 'probe' 
-            ? 'Batch probe completed'
-            : 'Sources refreshed',
-          details: id === 'probe'
-            ? '12 nodes probed, 11 healthy'
-            : '5 sources updated',
-        }
-      : {
-          success: false,
-          message: 'Operation failed',
-          details: 'Check logs for details.',
-        }
-
     setResult(actionResult)
 
     if (actionResult.success) {
@@ -150,7 +155,7 @@ export function QuickActions() {
       toast.error(actionResult.message, { description: actionResult.details })
     }
 
-    await new Promise(resolve => setTimeout(resolve, 2000))
+    await new Promise((resolve) => setTimeout(resolve, 2000))
     setLoadingId(null)
     setProgress(0)
     setResult(null)
@@ -168,7 +173,7 @@ export function QuickActions() {
             const isLoading = loadingId === action.id
             const isSuccess = result?.success && loadingId === action.id
             const isError = result && !result.success && loadingId === action.id
-            
+
             return (
               <Button
                 key={action.id}
@@ -208,7 +213,7 @@ export function QuickActions() {
             )
           })}
         </div>
-        
+
         {loadingId && !result && (
           <div className="mt-3 animate-fade-in">
             <Progress value={progress} className="h-1" />
@@ -219,14 +224,14 @@ export function QuickActions() {
         )}
       </div>
 
-      <Dialog open={confirmDialog.open} onOpenChange={(open) => setConfirmDialog(prev => ({ ...prev, open }))}>
+      <Dialog open={confirmDialog.open} onOpenChange={(open) => setConfirmDialog((prev) => ({ ...prev, open }))}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{confirmDialog.title}</DialogTitle>
             <DialogDescription>{confirmDialog.description}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setConfirmDialog(prev => ({ ...prev, open: false }))}>
+            <Button variant="ghost" onClick={() => setConfirmDialog((prev) => ({ ...prev, open: false }))}>
               Cancel
             </Button>
             <Button onClick={executeAction}>

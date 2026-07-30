@@ -40,6 +40,9 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { toast } from 'sonner'
+import { api, ApiError } from '@/lib/api'
+import { useFetch } from '@/hooks/use-fetch'
+import { ProxyNode } from '@/lib/types'
 import { Plus, Trash2, Pencil, AlertTriangle, RefreshCw, X, Loader2 } from 'lucide-react'
 
 interface ManualNode {
@@ -58,21 +61,31 @@ interface FormErrors {
   protocol?: string
 }
 
-const mockManualNodes: ManualNode[] = [
-  { id: '1', name: 'Custom-JP-01', protocol: 'VMess', address: '192.168.1.100', port: 443, enabled: true },
-  { id: '2', name: 'Backup-HK-01', protocol: 'Trojan', address: '10.0.0.50', port: 8443, enabled: true },
-  { id: '3', name: 'Test-Node', protocol: 'SS', address: '172.16.0.1', port: 1080, enabled: false },
-]
-
 export function ManualNodesPanel() {
-  const [nodes, setNodes] = useState<ManualNode[]>(mockManualNodes)
   const [selectedNodes, setSelectedNodes] = useState<string[]>([])
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [editingNode, setEditingNode] = useState<ManualNode | null>(null)
-  const [hasChanges, setHasChanges] = useState(false)
-  const [showBanner, setShowBanner] = useState(true)
+  const [showBanner, setShowBanner] = useState(false)
   const [isReloading, setIsReloading] = useState(false)
   const [deleteConfirm, setDeleteConfirm] = useState<string[] | null>(null)
+
+  // Fetch manual nodes. Manual nodes are nodes whose source is "manual".
+  const nodesFetch = useFetch<ProxyNode[]>(async () => {
+    const res = await api.nodes.list({ size: 1000 })
+    return (res.items || []).filter((n) => (n.source || '').toLowerCase() === 'manual')
+  }, [])
+
+  // Map ProxyNode -> the ManualNode row shape used by the form/table.
+  const toManual = (n: ProxyNode): ManualNode => ({
+    id: n.id,
+    name: n.name,
+    protocol: n.protocol,
+    address: n.host || '',
+    port: n.port || 0,
+    enabled: n.status !== 'disabled',
+  })
+
+  const nodes = (nodesFetch.data || []).map(toManual)
   
   // Form state
   const [formData, setFormData] = useState({
@@ -126,37 +139,54 @@ export function ManualNodesPanel() {
     )
   }
 
-  const handleToggleEnabled = (id: string) => {
-    setNodes((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, enabled: !n.enabled } : n))
-    )
-    setHasChanges(true)
-    setShowBanner(true)
+  const handleToggleEnabled = async (id: string) => {
+    const node = nodes.find((n) => n.id === id)
+    if (!node) return
+    try {
+      if (node.enabled) {
+        await api.nodes.disable(id)
+      } else {
+        await api.nodes.enable(id)
+      }
+      nodesFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Toggle failed'
+      toast.error('Toggle failed', { description: msg })
+    }
   }
 
-  const handleDelete = (ids: string[]) => {
+  const handleDelete = async (ids: string[]) => {
     const count = ids.length
-    setNodes((prev) => prev.filter((n) => !ids.includes(n.id)))
-    setSelectedNodes([])
-    setHasChanges(true)
-    setShowBanner(true)
-    setDeleteConfirm(null)
-    
-    toast.success(`${count} node${count > 1 ? 's' : ''} deleted`, {
-      description: 'Changes will take effect after pool reload',
-    })
+    try {
+      await api.nodes.bulk(ids, 'remove')
+      setSelectedNodes([])
+      setDeleteConfirm(null)
+      toast.success(`${count} node${count > 1 ? 's' : ''} deleted`, {
+        description: 'Changes will take effect after pool reload',
+      })
+      nodesFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Delete failed'
+      toast.error('Delete failed', { description: msg })
+      setDeleteConfirm(null)
+    }
   }
 
   const handleReload = async () => {
     setIsReloading(true)
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    setIsReloading(false)
-    setHasChanges(false)
-    setShowBanner(false)
-    
-    toast.success('Pool reloaded', {
-      description: 'All changes are now active',
-    })
+    try {
+      await api.config.reload()
+      setShowBanner(false)
+      toast.success('Pool reloaded', {
+        description: 'All changes are now active',
+      })
+      nodesFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Reload failed'
+      toast.error('Reload failed', { description: msg })
+    } finally {
+      setIsReloading(false)
+    }
   }
 
   const openAddDialog = () => {
@@ -180,44 +210,45 @@ export function ManualNodesPanel() {
 
   const handleSave = async () => {
     if (!validateForm()) return
-    
+
     setIsSaving(true)
-    await new Promise(resolve => setTimeout(resolve, 800))
-    
-    if (editingNode) {
-      setNodes(prev => prev.map(n => 
-        n.id === editingNode.id 
-          ? { ...n, ...formData, port: parseInt(formData.port) }
-          : n
-      ))
-      toast.success('Node updated', {
-        description: `${formData.name} has been updated`,
-      })
-    } else {
-      const newNode: ManualNode = {
-        id: Date.now().toString(),
-        name: formData.name,
-        protocol: formData.protocol,
-        address: formData.address,
-        port: parseInt(formData.port),
-        enabled: true,
+    try {
+      if (editingNode) {
+        await api.nodes.update(editingNode.id, {
+          name: formData.name,
+          protocol: formData.protocol as ProxyNode['protocol'],
+          host: formData.address,
+          port: parseInt(formData.port),
+        })
+        toast.success('Node updated', {
+          description: `${formData.name} has been updated`,
+        })
+      } else {
+        await api.nodes.create({
+          name: formData.name,
+          protocol: formData.protocol as ProxyNode['protocol'],
+          host: formData.address,
+          port: parseInt(formData.port),
+        })
+        toast.success('Node added', {
+          description: `${formData.name} has been added`,
+        })
       }
-      setNodes(prev => [...prev, newNode])
-      toast.success('Node added', {
-        description: `${formData.name} has been added`,
-      })
+      setShowBanner(true)
+      setIsDialogOpen(false)
+      nodesFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Save failed'
+      toast.error('Save failed', { description: msg })
+    } finally {
+      setIsSaving(false)
     }
-    
-    setIsSaving(false)
-    setIsDialogOpen(false)
-    setHasChanges(true)
-    setShowBanner(true)
   }
 
   return (
     <div className="space-y-6">
       {/* Notice banner */}
-      {showBanner && hasChanges && (
+      {showBanner && (
         <div className="flex items-start gap-3 rounded-2xl border border-status-pending/20 bg-status-pending/5 p-4 animate-fade-in">
           <AlertTriangle className="h-5 w-5 shrink-0 text-status-pending" />
           <div className="flex-1">
@@ -364,7 +395,13 @@ export function ManualNodesPanel() {
           </TableBody>
         </Table>
 
-        {nodes.length === 0 && (
+        {nodesFetch.loading && (
+          <div className="flex items-center justify-center py-12">
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          </div>
+        )}
+
+        {!nodesFetch.loading && nodes.length === 0 && (
           <div className="flex flex-col items-center justify-center py-12">
             <p className="text-sm text-muted-foreground">No manual nodes configured</p>
             <Button

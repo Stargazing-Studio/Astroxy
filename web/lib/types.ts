@@ -1,0 +1,285 @@
+// Type definitions for Easy Proxies UI.
+// These mirror the JSON shapes defined in docs/API_CONTRACT.md (v2).
+// Fields the backend may omit are marked optional so the UI degrades gracefully.
+
+export type NodeStatus =
+  | 'healthy'
+  | 'pending'
+  | 'unavailable'
+  | 'blacklisted'
+  | 'disabled'
+
+export type Protocol = 'HTTP' | 'HTTPS' | 'SOCKS5' | 'SS' | 'VMess' | 'Trojan'
+
+export type SpeedTier = 'ultrafast' | 'fast' | 'medium' | 'slow' | 'auto'
+
+export type Anonymity = 'transparent' | 'anonymous' | 'elite' | 'unknown'
+
+export type SourceType =
+  | 'subscription'
+  | 'manual'
+  | 'list'
+  | 'geonode'
+  | 'clash'
+  | 'base64'
+
+export type SourceFormat = 'auto' | 'base64' | 'clash' | 'json' | 'raw' | 'csv'
+
+export type SourceStatus = 'active' | 'error' | 'refreshing'
+
+export type SourceQuality = 'excellent' | 'good' | 'fair' | 'poor'
+
+export type ImportFormat = 'auto' | 'raw' | 'base64' | 'clash' | 'json' | 'csv'
+
+export type HealthEventType =
+  | 'healthy'
+  | 'unhealthy'
+  | 'recovered'
+  | 'blacklisted'
+
+export type LogLevel = 'info' | 'warn' | 'error'
+
+export interface ProxyNode {
+  id: string
+  name: string
+  protocol: Protocol
+  host?: string
+  port?: number
+  region?: string
+  country?: string
+  countryCode?: string
+  status: NodeStatus
+  latency: number
+  activeConnections?: number
+  successCount: number
+  failureCount: number
+  source?: string
+  latestError?: string | null
+  uploadTotal?: number
+  downloadTotal?: number
+  lastSuccessAt?: string | null
+  lastFailureAt?: string | null
+  createdAt?: string
+  speedTier?: SpeedTier
+  anonymity?: Anonymity
+  raw?: string
+}
+
+export interface Source {
+  id: string
+  name: string
+  url: string
+  type?: SourceType
+  format?: SourceFormat
+  status: SourceStatus
+  enabled?: boolean
+  refreshInterval?: string
+  lastRefresh?: string | null
+  nextRefresh?: string | null
+  nodeCount: number
+  quality?: SourceQuality
+  lastError?: string | null
+}
+
+export interface TrafficData {
+  timestamp: string
+  upload: number
+  download: number
+}
+
+export interface HealthEvent {
+  id: string
+  nodeId: string
+  nodeName: string
+  type: HealthEventType
+  timestamp: string
+  message: string
+}
+
+export interface DashboardStats {
+  totalNodes: number
+  healthyNodes: number
+  pendingNodes: number
+  unavailableNodes: number
+  blacklistedNodes: number
+  disabledNodes?: number
+  currentUploadSpeed: number
+  currentDownloadSpeed: number
+  totalUpload: number
+  totalDownload: number
+  byStatus?: Record<string, number>
+  byProtocol?: Record<string, number>
+  byRegion?: Record<string, number>
+  byCountry?: Record<string, number>
+  byTier?: Record<string, number>
+}
+
+// Settings (contract section 8). Numbers/strings kept as the form needs them.
+export type LogLevelSetting = 'debug' | 'info' | 'warn' | 'error'
+export type Strategy =
+  | 'round-robin'
+  | 'random'
+  | 'least-latency'
+  | 'least-connections'
+  | 'weighted'
+export type GeoIPDatabase = 'maxmind' | 'ipinfo' | 'ip2location'
+
+export interface Settings {
+  systemName: string
+  logLevel: LogLevelSetting
+  enableMetrics: boolean
+  httpPort: number
+  socksPort: number
+  bindAddress: string
+  allowLan: boolean
+  enableMultiPort: boolean
+  portRangeStart: number
+  portRangeEnd: number
+  strategy: Strategy
+  maxRetries: number
+  retryDelay: number // ms
+  healthCheckInterval: number // seconds
+  healthCheckTimeout: number // seconds
+  unhealthyThreshold: number
+  autoBlacklist: boolean
+  autoRefresh: boolean
+  refreshInterval: number // hours
+  refreshOnStartup: boolean
+  enableGeoIP: boolean
+  geoIPDatabase: GeoIPDatabase
+  preferredRegions: string
+}
+
+// Paginated list response (contract: lists that paginate use { items, total }).
+export interface Paginated<T> {
+  items: T[]
+  total: number
+}
+
+// Log entry from /api/logs
+export interface LogEntry {
+  id: string | number
+  time: string
+  level: LogLevel
+  message: string
+}
+
+// Import parse result
+export interface ImportParseResult {
+  detectedFormat?: string
+  valid: number
+  invalid: number
+  duplicate: number
+  errors: { line: number; content: string; reason: string }[]
+}
+
+export interface ImportResult {
+  imported: number
+  valid: number
+  invalid: number
+  duplicate: number
+}
+
+// Health check job
+export interface ActiveCheck {
+  job_id?: string
+  done: number
+  total: number
+  healthy: number
+  unhealthy: number
+}
+
+// Diagnostics distributions
+export interface ErrorDistribution {
+  type: string
+  count: number
+}
+
+export interface LatencyDistribution {
+  range: string
+  count: number
+}
+
+// Groups
+export interface CountryTierGroup {
+  country?: string
+  countryCode?: string
+  tier?: string
+  count: number
+}
+
+export interface RegionGroup {
+  region?: string
+  count: number
+  healthy: number
+}
+
+export interface SubGroup {
+  name: string
+  type?: string
+  count: number
+}
+
+export interface SubMeta {
+  clashUrl: string
+  plainUrl: string
+  groups: SubGroup[]
+}
+
+// System
+export interface SystemHealth {
+  ok: boolean
+  version?: string
+  uptime_s?: number
+  listener?: { http: boolean; socks: boolean }
+}
+
+export interface VersionInfo {
+  version: string
+  build?: string
+  goVersion?: string
+}
+
+// WebSocket event payloads (contract section 6)
+export interface WSCheckProgress {
+  done: number
+  total: number
+  healthy: number
+  unhealthy: number
+  job_id?: string
+}
+export interface WSCheckDone extends WSCheckProgress {
+  duration_ms?: number
+}
+export interface WSLogEvent {
+  level: LogLevel
+  message: string
+  timestamp: string
+}
+export interface WSTrafficEvent {
+  upload: number
+  download: number
+  ts: number
+}
+export interface WSNodeEvent {
+  nodeId: string
+  nodeName?: string
+  status: NodeStatus
+  message?: string
+  timestamp: string
+}
+export interface WSFetchDone {
+  source: string
+  count: number
+  job_id?: string
+  err?: string
+}
+
+export type WSEvent =
+  | { type: 'check.progress'; payload: WSCheckProgress }
+  | { type: 'check.done'; payload: WSCheckDone }
+  | { type: 'log'; payload: WSLogEvent }
+  | { type: 'traffic'; payload: WSTrafficEvent }
+  | { type: 'node.event'; payload: WSNodeEvent }
+  | { type: 'fetch.done'; payload: WSFetchDone }
+  | { type: string; payload: unknown }

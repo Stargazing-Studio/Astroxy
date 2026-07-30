@@ -1,10 +1,11 @@
 'use client'
 
+import { Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { ShieldX, ArrowLeft, LogIn } from 'lucide-react'
 
-export default function UnauthorizedPage() {
+function UnauthorizedContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const from = searchParams.get('from') || '/dashboard'
@@ -14,7 +15,7 @@ export default function UnauthorizedPage() {
       {/* Background effects */}
       <div className="pointer-events-none absolute inset-0">
         <div className="absolute left-1/4 top-1/4 h-[500px] w-[500px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-destructive/5 blur-3xl" />
-        <div className="absolute bottom-1/4 right-1/4 h-[400px] w-[400px] translate-x-1/2 translate-y-1/2 rounded-full bg-muted/20 blur-3xl" />
+        <div className="absolute bottom-1/4 right-1/4 h-[400px] w-[400px] translate-x-1/2 translate-y/1/2 rounded-full bg-muted/20 blur-3xl" />
       </div>
 
       <div className="relative z-10 w-full max-w-[420px] px-4">
@@ -59,5 +60,13 @@ export default function UnauthorizedPage() {
         </div>
       </div>
     </div>
+  )
+}
+
+export default function UnauthorizedPage() {
+  return (
+    <Suspense fallback={null}>
+      <UnauthorizedContent />
+    </Suspense>
   )
 }

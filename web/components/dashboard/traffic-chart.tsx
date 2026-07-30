@@ -9,11 +9,21 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { generateTrafficData, formatBytes } from '@/lib/mock-data'
+import { formatBytes } from '@/lib/format'
+import { TrafficData } from '@/lib/types'
+import { Skeleton } from '@/components/ui/skeleton'
 
-export function TrafficChart() {
-  const data = useMemo(() => {
-    return generateTrafficData().map((item) => ({
+interface TrafficChartProps {
+  data?: TrafficData[] | null
+  loading?: boolean
+  liveUpload?: number
+  liveDownload?: number
+}
+
+export function TrafficChart({ data, loading, liveUpload, liveDownload }: TrafficChartProps) {
+  const chartData = useMemo(() => {
+    const src = data && data.length > 0 ? data : []
+    return src.map((item) => ({
       ...item,
       time: new Date(item.timestamp).toLocaleTimeString('en-US', {
         hour: '2-digit',
@@ -21,7 +31,20 @@ export function TrafficChart() {
         hour12: false,
       }),
     }))
-  }, [])
+  }, [data])
+
+  // When we have live WS values, append/replace the latest bucket so the
+  // chart reflects real-time traffic without waiting for the next poll.
+  const displayData = useMemo(() => {
+    if (liveUpload === undefined && liveDownload === undefined) return chartData
+    if (chartData.length === 0) return chartData
+    const now = new Date().toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    return [...chartData.slice(0, -1), { ...chartData[chartData.length - 1], time: now, upload: liveUpload ?? chartData[chartData.length - 1].upload, download: liveDownload ?? chartData[chartData.length - 1].download }]
+  }, [chartData, liveUpload, liveDownload])
 
   return (
     <div className="rounded-2xl border border-border bg-card p-5">
@@ -42,65 +65,69 @@ export function TrafficChart() {
         </div>
       </div>
       <div className="h-[200px]">
-        <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={data} margin={{ top: 5, right: 5, left: 0, bottom: 0 }}>
-            <defs>
-              <linearGradient id="uploadGradient" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0.3} />
-                <stop offset="100%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0} />
-              </linearGradient>
-              <linearGradient id="downloadGradient" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0.3} />
-                <stop offset="100%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0} />
-              </linearGradient>
-            </defs>
-            <XAxis
-              dataKey="time"
-              axisLine={false}
-              tickLine={false}
-              tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
-              interval="preserveStartEnd"
-            />
-            <YAxis
-              axisLine={false}
-              tickLine={false}
-              tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
-              tickFormatter={(value) => formatBytes(value).split(' ')[0]}
-              width={40}
-            />
-            <Tooltip
-              content={({ active, payload, label }) => {
-                if (!active || !payload) return null
-                return (
-                  <div className="rounded-lg border border-border bg-popover px-3 py-2 shadow-lg">
-                    <p className="text-xs font-medium text-foreground">{label}</p>
-                    {payload.map((entry, index) => (
-                      <p key={index} className="text-xs text-muted-foreground">
-                        {entry.name}: {formatBytes(entry.value as number)}
-                      </p>
-                    ))}
-                  </div>
-                )
-              }}
-            />
-            <Area
-              type="monotone"
-              dataKey="upload"
-              name="Upload"
-              stroke="oklch(0.7 0.15 260)"
-              strokeWidth={2}
-              fill="url(#uploadGradient)"
-            />
-            <Area
-              type="monotone"
-              dataKey="download"
-              name="Download"
-              stroke="oklch(0.7 0.18 145)"
-              strokeWidth={2}
-              fill="url(#downloadGradient)"
-            />
-          </AreaChart>
-        </ResponsiveContainer>
+        {loading ? (
+          <Skeleton className="h-full w-full" />
+        ) : (
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={displayData} margin={{ top: 5, right: 5, left: 0, bottom: 0 }}>
+              <defs>
+                <linearGradient id="uploadGradient" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0.3} />
+                  <stop offset="100%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0} />
+                </linearGradient>
+                <linearGradient id="downloadGradient" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0.3} />
+                  <stop offset="100%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <XAxis
+                dataKey="time"
+                axisLine={false}
+                tickLine={false}
+                tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
+                interval="preserveStartEnd"
+              />
+              <YAxis
+                axisLine={false}
+                tickLine={false}
+                tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
+                tickFormatter={(value) => formatBytes(value).split(' ')[0]}
+                width={40}
+              />
+              <Tooltip
+                content={({ active, payload, label }) => {
+                  if (!active || !payload) return null
+                  return (
+                    <div className="rounded-lg border border-border bg-popover px-3 py-2 shadow-lg">
+                      <p className="text-xs font-medium text-foreground">{label}</p>
+                      {payload.map((entry, index) => (
+                        <p key={index} className="text-xs text-muted-foreground">
+                          {entry.name}: {formatBytes(entry.value as number)}
+                        </p>
+                      ))}
+                    </div>
+                  )
+                }}
+              />
+              <Area
+                type="monotone"
+                dataKey="upload"
+                name="Upload"
+                stroke="oklch(0.7 0.15 260)"
+                strokeWidth={2}
+                fill="url(#uploadGradient)"
+              />
+              <Area
+                type="monotone"
+                dataKey="download"
+                name="Download"
+                stroke="oklch(0.7 0.18 145)"
+                strokeWidth={2}
+                fill="url(#downloadGradient)"
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        )}
       </div>
     </div>
   )

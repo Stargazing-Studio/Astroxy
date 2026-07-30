@@ -1,0 +1,533 @@
+// Typed fetch client for the Easy Proxies backend (docs/API_CONTRACT.md v2).
+//
+// Base URL: same origin `/api`, overridable via `NEXT_PUBLIC_API_BASE`.
+// Auth: bearer token read from localStorage `ep_session.token`.
+// On 401 the session is cleared and the user is redirected to `/session-expired`.
+
+import {
+  ActiveCheck,
+  CountryTierGroup,
+  DashboardStats,
+  ErrorDistribution,
+  HealthEvent,
+  ImportParseResult,
+  ImportResult,
+  LatencyDistribution,
+  LogEntry,
+  NodeStatus,
+  Paginated,
+  ProxyNode,
+  RegionGroup,
+  Settings,
+  Source,
+  SubMeta,
+  SystemHealth,
+  TrafficData,
+  VersionInfo,
+  WSCheckDone,
+  WSCheckProgress,
+  WSLogEvent,
+  WSNodeEvent,
+  WSTrafficEvent,
+} from '@/lib/types'
+import { clearSession } from '@/lib/session'
+
+const API_BASE =
+  (typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_BASE) || '/api'
+
+// Public (no auth) endpoints from the contract.
+const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/health', '/api/version'])
+
+function isPublic(path: string): boolean {
+  // /api/sub and /api/auth/* (except logout) are public per contract.
+  return (
+    PUBLIC_PATHS.has(path) ||
+    path.startsWith('/api/sub') ||
+    path === '/api/health' ||
+    path === '/api/version' ||
+    path === '/api/auth/login' ||
+    path === '/api/auth/session'
+  )
+}
+
+export class ApiError extends Error {
+  status: number
+  body?: unknown
+  constructor(message: string, status: number, body?: unknown) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.body = body
+  }
+}
+
+function getToken(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem('ep_session')
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed?.token ?? null
+  } catch {
+    return null
+  }
+}
+
+function handle401(): void {
+  if (typeof window === 'undefined') return
+  clearSession()
+  // Avoid redirect loops if already on an auth page.
+  const p = window.location.pathname
+  if (p !== '/' && p !== '/session-expired' && p !== '/unauthorized') {
+    window.location.assign('/session-expired')
+  }
+}
+
+interface RequestOptions {
+  method?: string
+  body?: unknown
+  // when true, return raw Response text (for text/plain sub endpoints)
+  raw?: boolean
+  // query params
+  query?: Record<string, string | number | boolean | undefined | null>
+  // skip auth header (e.g. login). Public paths already skip automatically.
+  noAuth?: boolean
+  signal?: AbortSignal
+}
+
+function buildUrl(path: string, query?: RequestOptions['query']): string {
+  // `path` may be absolute ("/api/...") or relative ("nodes/123").
+  const base = path.startsWith('/api') ? '' : API_BASE + '/'
+  const url = base + path.replace(/^\//, '')
+  if (!query) return url
+  const params = new URLSearchParams()
+  for (const [k, v] of Object.entries(query)) {
+    if (v === undefined || v === null || v === '') continue
+    params.append(k, String(v))
+  }
+  const qs = params.toString()
+  return qs ? `${url}${url.includes('?') ? '&' : '?'}${qs}` : url
+}
+
+async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const url = buildUrl(path, opts.query)
+  const headers: Record<string, string> = {}
+  const skipAuth = opts.noAuth || isPublic(path.startsWith('/api') ? path : `/api/${path}`)
+  if (!skipAuth) {
+    const token = getToken()
+    if (token) headers['Authorization'] = `Bearer ${token}`
+  }
+  let body: BodyInit | undefined
+  if (opts.body !== undefined) {
+    if (typeof opts.body === 'string' && opts.raw) {
+      body = opts.body
+      if (!headers['Content-Type']) headers['Content-Type'] = 'text/plain'
+    } else {
+      headers['Content-Type'] = 'application/json'
+      body = JSON.stringify(opts.body)
+    }
+  }
+
+  let resp: Response
+  try {
+    resp = await fetch(url, {
+      method: opts.method || 'GET',
+      headers,
+      body,
+      signal: opts.signal,
+    })
+  } catch (err) {
+    // Network error / abort. Re-throw aborts as-is; wrap others.
+    if (err instanceof DOMException && err.name === 'AbortError') throw err
+    throw new ApiError(
+      err instanceof Error ? err.message : 'Network request failed',
+      0,
+    )
+  }
+
+  if (resp.status === 401 && !skipAuth) {
+    handle401()
+  }
+
+  if (opts.raw) {
+    const text = await resp.text()
+    if (!resp.ok) {
+      throw new ApiError(text || `Request failed: ${resp.status}`, resp.status, text)
+    }
+    return text as unknown as T
+  }
+
+  if (resp.status === 204) {
+    return undefined as unknown as T
+  }
+
+  const ct = resp.headers.get('content-type') || ''
+  let parsed: unknown
+  if (ct.includes('application/json')) {
+    parsed = await resp.json()
+  } else {
+    const text = await resp.text()
+    try {
+      parsed = text ? JSON.parse(text) : undefined
+    } catch {
+      parsed = text
+    }
+  }
+
+  if (!resp.ok) {
+    const msg =
+      (parsed && typeof parsed === 'object' && 'error' in parsed
+        ? String((parsed as Record<string, unknown>).error)
+        : `Request failed: ${resp.status}`)
+    throw new ApiError(msg, resp.status, parsed)
+  }
+
+  return parsed as T
+}
+
+// ---------------------------------------------------------------------------
+// 1. Auth
+// ---------------------------------------------------------------------------
+export const auth = {
+  login: (password: string, remember: boolean) =>
+    request<{ token: string; expires_at: string }>('auth/login', {
+      method: 'POST',
+      body: { password, remember },
+    }),
+  logout: () =>
+    request<{ ok: true }>('auth/logout', { method: 'POST' }),
+  session: () =>
+    request<{ authenticated: true; expires_at: string }>('auth/session'),
+}
+
+// ---------------------------------------------------------------------------
+// 2. Stats
+// ---------------------------------------------------------------------------
+export const stats = {
+  get: (signal?: AbortSignal) =>
+    request<DashboardStats>('stats', { signal }),
+}
+
+// ---------------------------------------------------------------------------
+// 3. Nodes
+// ---------------------------------------------------------------------------
+export interface NodeListParams {
+  search?: string
+  protocol?: string
+  region?: string
+  country?: string
+  status?: NodeStatus | string
+  tier?: string
+  sort?: string
+  dir?: 'asc' | 'desc'
+  page?: number
+  size?: number
+}
+
+export const nodes = {
+  list: (params: NodeListParams = {}, signal?: AbortSignal) =>
+    request<Paginated<ProxyNode>>('nodes', { query: params as Record<string, unknown>, signal }),
+  get: (id: string, signal?: AbortSignal) =>
+    request<ProxyNode>(`nodes/${encodeURIComponent(id)}`, { signal }),
+  create: (body: Partial<ProxyNode> & { name: string; protocol: string; host: string; port: number }) =>
+    request<ProxyNode>('nodes', { method: 'POST', body }),
+  update: (id: string, body: Partial<ProxyNode>) =>
+    request<ProxyNode>(`nodes/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+  remove: (id: string) =>
+    request<void>(`nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  probe: (id: string) =>
+    request<{ latency: number; healthy: boolean; error?: string }>(
+      `nodes/${encodeURIComponent(id)}/probe`,
+      { method: 'POST' },
+    ),
+  blacklist: (id: string) =>
+    request<ProxyNode>(`nodes/${encodeURIComponent(id)}/blacklist`, { method: 'POST' }),
+  enable: (id: string) =>
+    request<ProxyNode>(`nodes/${encodeURIComponent(id)}/enable`, { method: 'POST' }),
+  disable: (id: string) =>
+    request<ProxyNode>(`nodes/${encodeURIComponent(id)}/disable`, { method: 'POST' }),
+  bulk: (ids: string[], action: 'probe' | 'blacklist' | 'enable' | 'disable' | 'remove') =>
+    request<{ affected: number }>('nodes/bulk', {
+      method: 'POST',
+      body: { ids, action },
+    }),
+  regions: (signal?: AbortSignal) =>
+    request<string[]>('nodes/regions', { signal }),
+}
+
+// ---------------------------------------------------------------------------
+// 4. Sources
+// ---------------------------------------------------------------------------
+export interface SourceInput {
+  name: string
+  url: string
+  format?: string
+  refreshInterval?: string
+  enabled?: boolean
+}
+
+export const sources = {
+  list: (signal?: AbortSignal) => request<Source[]>('sources', { signal }),
+  create: (body: SourceInput) =>
+    request<Source>('sources', { method: 'POST', body }),
+  update: (id: string, body: Partial<SourceInput>) =>
+    request<Source>(`sources/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+  remove: (id: string) =>
+    request<void>(`sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  refresh: (id: string) =>
+    request<{ job_id: string }>(`sources/${encodeURIComponent(id)}/refresh`, {
+      method: 'POST',
+    }),
+  refreshAll: () =>
+    request<{ job_id: string }>('sources/refresh-all', { method: 'POST' }),
+}
+
+// ---------------------------------------------------------------------------
+// 5. Import
+// ---------------------------------------------------------------------------
+export const importer = {
+  parse: (content: string, format?: string) =>
+    request<ImportParseResult>('import/parse', {
+      method: 'POST',
+      body: { content, format },
+    }),
+  import: (content: string, format?: string) =>
+    request<ImportResult>('import', {
+      method: 'POST',
+      body: { content, format },
+    }),
+}
+
+// ---------------------------------------------------------------------------
+// 6. Health Check / Diagnostics jobs
+// ---------------------------------------------------------------------------
+export const check = {
+  start: () => request<{ job_id: string }>('check', { method: 'POST' }),
+  active: () =>
+    request<ActiveCheck | Record<string, never>>('check/active'),
+}
+
+// ---------------------------------------------------------------------------
+// 7. Events / Logs / Traffic / Diagnostics
+// ---------------------------------------------------------------------------
+export const events = {
+  list: (limit = 50, signal?: AbortSignal) =>
+    request<HealthEvent[]>('events', { query: { limit }, signal }),
+}
+
+export const logs = {
+  list: (params: { limit?: number; level?: string; search?: string } = {}, signal?: AbortSignal) =>
+    request<Paginated<LogEntry>>('logs', { query: params as Record<string, unknown>, signal }),
+}
+
+export const traffic = {
+  list: (hours = 24, signal?: AbortSignal) =>
+    request<TrafficData[]>('traffic', { query: { hours }, signal }),
+}
+
+export const diagnostics = {
+  problematic: (limit = 5) =>
+    request<ProxyNode[]>('diagnostics/problematic', { query: { limit } }),
+  topTraffic: (limit = 5) =>
+    request<ProxyNode[]>('diagnostics/top-traffic', { query: { limit } }),
+  errorDistribution: (signal?: AbortSignal) =>
+    request<ErrorDistribution[]>('diagnostics/error-distribution', { signal }),
+  latencyDistribution: (signal?: AbortSignal) =>
+    request<LatencyDistribution[]>('diagnostics/latency-distribution', { signal }),
+  reconnect: () =>
+    request<{ ok: true }>('diagnostics/reconnect', { method: 'POST' }),
+}
+
+// ---------------------------------------------------------------------------
+// 8. Config
+// ---------------------------------------------------------------------------
+export const config = {
+  get: (signal?: AbortSignal) => request<Settings & { hasPassword?: boolean }>('config', { signal }),
+  save: (body: Settings) =>
+    request<{ ok: true; requiresReload: boolean }>('config', {
+      method: 'PUT',
+      body,
+    }),
+  reload: () => request<{ ok: true }>('config/reload', { method: 'POST' }),
+}
+
+// ---------------------------------------------------------------------------
+// 9. Groups / Subscriptions
+// ---------------------------------------------------------------------------
+export const groups = {
+  byCountry: (signal?: AbortSignal) =>
+    request<CountryTierGroup[]>('groups', { query: { by: 'country' }, signal }),
+  byTier: (signal?: AbortSignal) =>
+    request<CountryTierGroup[]>('groups', { query: { by: 'tier' }, signal }),
+  byRegion: (signal?: AbortSignal) =>
+    request<RegionGroup[]>('groups', { query: { by: 'region' }, signal }),
+}
+
+export const sub = {
+  meta: (signal?: AbortSignal) => request<SubMeta>('sub/meta', { signal }),
+  // Returns text (clash YAML or plain uri list).
+  download: (params: {
+    format: 'clash' | 'plain'
+    group?: string
+    country?: string
+    tier?: string
+    alive?: boolean
+  }) =>
+    request<string>('sub', { query: params as Record<string, unknown>, raw: true }),
+}
+
+// ---------------------------------------------------------------------------
+// 10. System
+// ---------------------------------------------------------------------------
+export const system = {
+  health: () => request<SystemHealth>('health'),
+  version: () => request<VersionInfo>('version'),
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket client for /api/ws
+// ---------------------------------------------------------------------------
+type WSEventHandler = (type: string, payload: unknown) => void
+
+export class WSClient {
+  private url: string
+  private socket: WebSocket | null = null
+  private handlers = new Set<WSEventHandler>()
+  private reconnectDelay = 1000
+  private maxReconnectDelay = 15000
+  private shouldReconnect = true
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(path = '/api/ws') {
+    if (typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_BASE) {
+      const base = process.env.NEXT_PUBLIC_API_BASE
+      // Turn into ws(s) URL.
+      this.url = base.replace(/^http/, 'ws').replace(/\/$/, '') + '/' + path.replace(/^\//, '')
+    } else if (typeof window !== 'undefined') {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      this.url = `${proto}//${window.location.host}/${path.replace(/^\//, '')}`
+    } else {
+      this.url = path
+    }
+  }
+
+  connect(): void {
+    if (typeof window === 'undefined') return
+    if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
+      return
+    }
+    try {
+      this.socket = new WebSocket(this.url)
+    } catch {
+      this.scheduleReconnect()
+      return
+    }
+    this.socket.onopen = () => {
+      this.reconnectDelay = 1000
+    }
+    this.socket.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(typeof ev.data === 'string' ? ev.data : '{}')
+        const type = typeof data === 'object' && data ? data.type : undefined
+        const payload = typeof data === 'object' && data ? data : null
+        if (type) {
+          this.handlers.forEach((h) => h(type, payload))
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    }
+    this.socket.onclose = () => {
+      this.socket = null
+      if (this.shouldReconnect) this.scheduleReconnect()
+    }
+    this.socket.onerror = () => {
+      this.socket?.close()
+    }
+  }
+
+  private scheduleReconnect() {
+    if (this.reconnectTimer) return
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay)
+      this.connect()
+    }, this.reconnectDelay)
+  }
+
+  subscribe(handler: WSEventHandler): () => void {
+    this.handlers.add(handler)
+    if (this.handlers.size === 1) this.connect()
+    return () => {
+      this.handlers.delete(handler)
+      if (this.handlers.size === 0) this.disconnect()
+    }
+  }
+
+  disconnect(): void {
+    this.shouldReconnect = false
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.socket) {
+      this.socket.onclose = null
+      this.socket.close()
+      this.socket = null
+    }
+  }
+
+  // Typed convenience helpers.
+  onCheckProgress(h: (e: WSCheckProgress) => void) {
+    return this.subscribe((type, payload) => {
+      if (type === 'check.progress') h(payload as WSCheckProgress)
+    })
+  }
+  onCheckDone(h: (e: WSCheckDone) => void) {
+    return this.subscribe((type, payload) => {
+      if (type === 'check.done') h(payload as WSCheckDone)
+    })
+  }
+  onLog(h: (e: WSLogEvent) => void) {
+    return this.subscribe((type, payload) => {
+      if (type === 'log') h(payload as WSLogEvent)
+    })
+  }
+  onTraffic(h: (e: WSTrafficEvent) => void) {
+    return this.subscribe((type, payload) => {
+      if (type === 'traffic') h(payload as WSTrafficEvent)
+    })
+  }
+  onNodeEvent(h: (e: WSNodeEvent) => void) {
+    return this.subscribe((type, payload) => {
+      if (type === 'node.event') h(payload as WSNodeEvent)
+    })
+  }
+}
+
+// Singleton WS client for app-wide use.
+let _wsClient: WSClient | null = null
+export function getWSClient(): WSClient {
+  if (!_wsClient) _wsClient = new WSClient()
+  return _wsClient
+}
+
+// Aggregated API surface.
+export const api = {
+  auth,
+  stats,
+  nodes,
+  sources,
+  importer,
+  check,
+  events,
+  logs,
+  traffic,
+  diagnostics,
+  config,
+  groups,
+  sub,
+  system,
+}
+
+export default api

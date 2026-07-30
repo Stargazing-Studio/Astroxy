@@ -1,5 +1,5 @@
 import { cn } from '@/lib/utils'
-import type { NodeStatus } from '@/lib/mock-data'
+import type { NodeStatus } from '@/lib/types'
 
 interface StatusBadgeProps {
   status: NodeStatus

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { Suspense, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { AppShell } from '@/components/app-shell'
 import { SourceCard } from '@/components/sources/source-card'
@@ -25,21 +25,40 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { mockSources, Source } from '@/lib/mock-data'
+import { api, ApiError } from '@/lib/api'
+import { useFetch } from '@/hooks/use-fetch'
+import { Source } from '@/lib/types'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { Plus, RefreshCw, Rss, Upload, Database, Loader2 } from 'lucide-react'
 
 export default function SourcesPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-background">
+          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+        </div>
+      }
+    >
+      <SourcesPageInner />
+    </Suspense>
+  )
+}
+
+function SourcesPageInner() {
   const searchParams = useSearchParams()
   const defaultTab = searchParams.get('tab') || 'subscriptions'
-  
+
   const [activeTab, setActiveTab] = useState(defaultTab)
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
   const [editingSource, setEditingSource] = useState<Source | null>(null)
   const [isRefreshingAll, setIsRefreshingAll] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
-  
+
+  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [])
+  const sources = sourcesFetch.data || []
+
   // Form state
   const [formData, setFormData] = useState({
     name: '',
@@ -50,16 +69,17 @@ export default function SourcesPage() {
   })
   const [formErrors, setFormErrors] = useState<Record<string, string>>({})
 
-  const activeSources = mockSources.filter((s) => s.status === 'active').length
-  const totalNodes = mockSources.reduce((acc, s) => acc + s.nodeCount, 0)
+  const activeSources = sources.filter((s) => s.status === 'active').length
+  const totalNodes = sources.reduce((acc, s) => acc + (s.nodeCount || 0), 0)
+  const errorSources = sources.filter((s) => s.status === 'error').length
 
   const validateForm = (): boolean => {
     const errors: Record<string, string> = {}
-    
+
     if (!formData.name.trim()) {
       errors.name = 'Name is required'
     }
-    
+
     if (!formData.url.trim()) {
       errors.url = 'URL is required'
     } else {
@@ -69,19 +89,25 @@ export default function SourcesPage() {
         errors.url = 'Invalid URL format'
       }
     }
-    
+
     setFormErrors(errors)
     return Object.keys(errors).length === 0
   }
 
   const handleRefreshAll = async () => {
     setIsRefreshingAll(true)
-    await new Promise(resolve => setTimeout(resolve, 3000))
-    setIsRefreshingAll(false)
-    
-    toast.success('All sources refreshed', {
-      description: `${activeSources} sources updated`,
-    })
+    try {
+      await api.sources.refreshAll()
+      toast.success('All sources refresh started', {
+        description: `${activeSources} active sources updating`,
+      })
+      sourcesFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Refresh failed'
+      toast.error('Refresh failed', { description: msg })
+    } finally {
+      setIsRefreshingAll(false)
+    }
   }
 
   const openAddDialog = () => {
@@ -102,9 +128,9 @@ export default function SourcesPage() {
     setFormData({
       name: source.name,
       url: source.url,
-      refreshInterval: '6h',
-      format: 'auto',
-      enabled: source.status === 'active',
+      refreshInterval: source.refreshInterval || '6h',
+      format: source.format || 'auto',
+      enabled: source.enabled ?? source.status === 'active',
     })
     setFormErrors({})
     setIsAddDialogOpen(true)
@@ -112,26 +138,44 @@ export default function SourcesPage() {
 
   const handleSave = async () => {
     if (!validateForm()) return
-    
+
     setIsSaving(true)
-    await new Promise(resolve => setTimeout(resolve, 1000))
-    setIsSaving(false)
-    setIsAddDialogOpen(false)
-    
-    if (editingSource) {
-      toast.success('Source updated', {
-        description: `${formData.name} has been updated`,
-      })
-    } else {
-      toast.success('Source added', {
-        description: `${formData.name} has been added and will refresh shortly`,
-      })
+    try {
+      if (editingSource) {
+        await api.sources.update(editingSource.id, {
+          name: formData.name,
+          url: formData.url,
+          format: formData.format,
+          refreshInterval: formData.refreshInterval,
+          enabled: formData.enabled,
+        })
+        toast.success('Source updated', {
+          description: `${formData.name} has been updated`,
+        })
+      } else {
+        await api.sources.create({
+          name: formData.name,
+          url: formData.url,
+          format: formData.format,
+          refreshInterval: formData.refreshInterval,
+          enabled: formData.enabled,
+        })
+        toast.success('Source added', {
+          description: `${formData.name} has been added and will refresh shortly`,
+        })
+      }
+      setIsAddDialogOpen(false)
+      sourcesFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Save failed'
+      toast.error('Save failed', { description: msg })
+    } finally {
+      setIsSaving(false)
     }
   }
 
-  const handleDeleteSource = (sourceId: string) => {
-    // In a real app, this would remove the source from state/backend
-    console.log('Delete source:', sourceId)
+  const handleDeleteSource = (_sourceId: string) => {
+    sourcesFetch.refresh()
   }
 
   return (
@@ -144,7 +188,7 @@ export default function SourcesPage() {
               <div>
                 <p className="text-sm text-muted-foreground">Total Sources</p>
                 <p className="mt-1 text-2xl font-semibold text-foreground">
-                  {mockSources.length}
+                  {sourcesFetch.loading ? '…' : sources.length}
                 </p>
               </div>
               <div className="h-10 w-px bg-border" />
@@ -165,18 +209,18 @@ export default function SourcesPage() {
               <div>
                 <p className="text-sm text-muted-foreground">Errors</p>
                 <p className="mt-1 text-2xl font-semibold text-status-unavailable">
-                  {mockSources.filter((s) => s.status === 'error').length}
+                  {errorSources}
                 </p>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <Button 
-                variant="outline" 
+              <Button
+                variant="outline"
                 className="gap-2"
                 onClick={handleRefreshAll}
                 disabled={isRefreshingAll}
               >
-                <RefreshCw className={cn("h-4 w-4", isRefreshingAll && "animate-spin")} />
+                <RefreshCw className={cn('h-4 w-4', isRefreshingAll && 'animate-spin')} />
                 {isRefreshingAll ? 'Refreshing...' : 'Refresh All'}
               </Button>
               <Button className="gap-2" onClick={openAddDialog}>
@@ -206,16 +250,31 @@ export default function SourcesPage() {
 
           {/* Subscriptions Tab */}
           <TabsContent value="subscriptions" className="mt-6">
-            <div className="grid grid-cols-2 gap-4">
-              {mockSources.map((source) => (
-                <SourceCard 
-                  key={source.id} 
-                  source={source}
-                  onEdit={openEditDialog}
-                  onDelete={handleDeleteSource}
-                />
-              ))}
-            </div>
+            {sourcesFetch.loading ? (
+              <div className="flex items-center justify-center rounded-2xl border border-border bg-card py-16">
+                <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+              </div>
+            ) : sources.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border py-16 text-center">
+                <p className="text-sm font-medium text-foreground">No sources yet</p>
+                <p className="mt-1 text-sm text-muted-foreground">Add a subscription to get started</p>
+                <Button variant="outline" size="sm" className="mt-4" onClick={openAddDialog}>
+                  Add Source
+                </Button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-4">
+                {sources.map((source) => (
+                  <SourceCard
+                    key={source.id}
+                    source={source}
+                    onEdit={openEditDialog}
+                    onDelete={handleDeleteSource}
+                    onChanged={() => sourcesFetch.refresh()}
+                  />
+                ))}
+              </div>
+            )}
           </TabsContent>
 
           {/* Import Tab */}
@@ -236,7 +295,7 @@ export default function SourcesPage() {
           <DialogHeader>
             <DialogTitle>{editingSource ? 'Edit Source' : 'Add New Source'}</DialogTitle>
             <DialogDescription>
-              {editingSource 
+              {editingSource
                 ? 'Update your subscription source settings.'
                 : 'Add a subscription URL to automatically fetch and update proxy nodes.'
               }
@@ -247,12 +306,12 @@ export default function SourcesPage() {
               <label className="text-sm font-medium text-foreground">
                 Name <span className="text-destructive">*</span>
               </label>
-              <Input 
-                placeholder="My Premium Subscription" 
+              <Input
+                placeholder="My Premium Subscription"
                 value={formData.name}
                 onChange={(e) => {
-                  setFormData(prev => ({ ...prev, name: e.target.value }))
-                  if (formErrors.name) setFormErrors(prev => ({ ...prev, name: '' }))
+                  setFormData((prev) => ({ ...prev, name: e.target.value }))
+                  if (formErrors.name) setFormErrors((prev) => ({ ...prev, name: '' }))
                 }}
                 className={cn(formErrors.name && 'border-destructive')}
               />
@@ -264,12 +323,12 @@ export default function SourcesPage() {
               <label className="text-sm font-medium text-foreground">
                 Subscription URL <span className="text-destructive">*</span>
               </label>
-              <Input 
-                placeholder="https://example.com/subscribe?token=xxx" 
+              <Input
+                placeholder="https://example.com/subscribe?token=xxx"
                 value={formData.url}
                 onChange={(e) => {
-                  setFormData(prev => ({ ...prev, url: e.target.value }))
-                  if (formErrors.url) setFormErrors(prev => ({ ...prev, url: '' }))
+                  setFormData((prev) => ({ ...prev, url: e.target.value }))
+                  if (formErrors.url) setFormErrors((prev) => ({ ...prev, url: '' }))
                 }}
                 className={cn(formErrors.url && 'border-destructive')}
               />
@@ -282,9 +341,9 @@ export default function SourcesPage() {
                 <label className="text-sm font-medium text-foreground">
                   Refresh Interval
                 </label>
-                <Select 
+                <Select
                   value={formData.refreshInterval}
-                  onValueChange={(v) => setFormData(prev => ({ ...prev, refreshInterval: v }))}
+                  onValueChange={(v) => setFormData((prev) => ({ ...prev, refreshInterval: v }))}
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -300,9 +359,9 @@ export default function SourcesPage() {
               </div>
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">Format</label>
-                <Select 
+                <Select
                   value={formData.format}
-                  onValueChange={(v) => setFormData(prev => ({ ...prev, format: v }))}
+                  onValueChange={(v) => setFormData((prev) => ({ ...prev, format: v }))}
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -323,9 +382,9 @@ export default function SourcesPage() {
                   Automatically refresh this source
                 </p>
               </div>
-              <Switch 
+              <Switch
                 checked={formData.enabled}
-                onCheckedChange={(v) => setFormData(prev => ({ ...prev, enabled: v }))}
+                onCheckedChange={(v) => setFormData((prev) => ({ ...prev, enabled: v }))}
               />
             </div>
           </div>

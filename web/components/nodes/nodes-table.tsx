@@ -2,7 +2,8 @@
 
 import { useState } from 'react'
 import { cn } from '@/lib/utils'
-import { ProxyNode } from '@/lib/mock-data'
+import { ProxyNode } from '@/lib/types'
+import { api, ApiError } from '@/lib/api'
 import { StatusBadge } from '@/components/status-badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -55,6 +56,7 @@ interface NodesTableProps {
   sortColumn?: string
   sortDirection?: 'asc' | 'desc'
   onSort?: (column: string) => void
+  onChanged?: () => void
 }
 
 type ConfirmAction = {
@@ -72,6 +74,7 @@ export function NodesTable({
   sortColumn,
   sortDirection,
   onSort,
+  onChanged,
 }: NodesTableProps) {
   const allSelected = nodes.length > 0 && selectedNodes.length === nodes.length
   const someSelected = selectedNodes.length > 0 && selectedNodes.length < nodes.length
@@ -92,7 +95,9 @@ export function NodesTable({
   }
 
   const handleCopyUri = async (node: ProxyNode) => {
-    const uri = `${node.protocol.toLowerCase()}://${node.name}@example.com:443`
+    const host = node.host || node.name
+    const port = node.port || 443
+    const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
     await navigator.clipboard.writeText(uri)
     toast.success('URI copied to clipboard', {
       description: `${node.name} connection string copied`,
@@ -101,39 +106,56 @@ export function NodesTable({
 
   const handleProbe = async (nodeId: string, nodeName: string) => {
     setLoadingNodeId(nodeId)
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    setLoadingNodeId(null)
-    
-    const success = Math.random() > 0.3
-    if (success) {
-      toast.success('Probe completed', {
-        description: `${nodeName} is responding normally (${Math.round(Math.random() * 100 + 50)}ms)`,
-      })
-    } else {
-      toast.error('Probe failed', {
-        description: `${nodeName} is not responding`,
-      })
+    try {
+      const res = await api.nodes.probe(nodeId)
+      if (res.healthy) {
+        toast.success('Probe completed', {
+          description: `${nodeName} is responding normally (${res.latency}ms)`,
+        })
+      } else {
+        toast.error('Probe failed', {
+          description: res.error || `${nodeName} is not responding`,
+        })
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Probe failed'
+      toast.error('Probe failed', { description: msg })
+    } finally {
+      setLoadingNodeId(null)
+      onChanged?.()
     }
   }
 
   const executeConfirmAction = async () => {
     if (!confirmAction) return
-    
+
     setLoadingNodeId(confirmAction.nodeId)
-    await new Promise(resolve => setTimeout(resolve, 1500))
-    setLoadingNodeId(null)
-    
-    const actionMessages = {
-      blacklist: { success: 'Node blacklisted', desc: `${confirmAction.nodeName} has been added to blacklist` },
-      remove: { success: 'Node removed', desc: `${confirmAction.nodeName} has been removed` },
-      enable: { success: 'Node enabled', desc: `${confirmAction.nodeName} is now active` },
-      disable: { success: 'Node disabled', desc: `${confirmAction.nodeName} is now disabled` },
-      probe: { success: 'Probe completed', desc: `${confirmAction.nodeName} check finished` },
+    try {
+      const { type, nodeId, nodeName } = confirmAction
+      if (type === 'blacklist') {
+        await api.nodes.blacklist(nodeId)
+        toast.success('Node blacklisted', { description: `${nodeName} has been added to blacklist` })
+      } else if (type === 'remove') {
+        await api.nodes.remove(nodeId)
+        toast.success('Node removed', { description: `${nodeName} has been removed` })
+      } else if (type === 'enable') {
+        await api.nodes.enable(nodeId)
+        toast.success('Node enabled', { description: `${nodeName} is now active` })
+      } else if (type === 'disable') {
+        await api.nodes.disable(nodeId)
+        toast.success('Node disabled', { description: `${nodeName} is now disabled` })
+      } else if (type === 'probe') {
+        await api.nodes.probe(nodeId)
+        toast.success('Probe completed', { description: `${nodeName} check finished` })
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Action failed'
+      toast.error('Action failed', { description: msg })
+    } finally {
+      setLoadingNodeId(null)
+      setConfirmAction(null)
+      onChanged?.()
     }
-    
-    const msg = actionMessages[confirmAction.type]
-    toast.success(msg.success, { description: msg.desc })
-    setConfirmAction(null)
   }
 
   return (
@@ -217,7 +239,7 @@ export function NodesTable({
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
-                      <span className="text-lg">{getFlagEmoji(node.countryCode)}</span>
+                      <span className="text-lg">{getFlagEmoji(node.countryCode || '')}</span>
                       <span className="text-sm font-medium text-foreground">
                         {node.name}
                       </span>
@@ -345,6 +367,7 @@ export function NodesTable({
 
 // Helper function to get flag emoji from country code
 function getFlagEmoji(countryCode: string): string {
+  if (!countryCode || countryCode.length < 2) return ''
   const codePoints = countryCode
     .toUpperCase()
     .split('')

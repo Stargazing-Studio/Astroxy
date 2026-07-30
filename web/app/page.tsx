@@ -7,9 +7,13 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Zap, Eye, EyeOff, Loader2, Server, CheckCircle2, AlertCircle } from 'lucide-react'
+import { api, ApiError } from '@/lib/api'
+import { getSession, setSession, clearSession } from '@/lib/session'
 
 const REMEMBER_KEY = 'ep_remember'
-const SESSION_KEY = 'ep_session'
+
+const SESSION_DURATION = 30 * 60 * 1000 // 30 minutes
+const REMEMBER_DURATION = 7 * 24 * 60 * 60 * 1000 // 7 days
 
 interface ValidationError {
   field: string
@@ -26,24 +30,24 @@ export default function LoginPage() {
   const [loginState, setLoginState] = useState<'idle' | 'success' | 'error'>('idle')
   const [errorMessage, setErrorMessage] = useState('')
 
-  // Check if user was remembered
+  // Restore remember-me preference and short-circuit if already authenticated.
   useEffect(() => {
     const remembered = localStorage.getItem(REMEMBER_KEY)
     if (remembered === 'true') {
       setRememberMe(true)
     }
-    
-    // Check existing session
-    const sessionData = localStorage.getItem(SESSION_KEY)
-    if (sessionData) {
-      try {
-        const session = JSON.parse(sessionData)
-        if (session.authenticated && session.expiry > Date.now()) {
-          router.push('/dashboard')
-        }
-      } catch (e) {
-        localStorage.removeItem(SESSION_KEY)
-      }
+
+    const stored = getSession()
+    if (stored && stored.expiry > Date.now()) {
+      // Revalidate against the backend before redirecting.
+      api.auth
+        .session()
+        .then((s) => {
+          if (s?.authenticated) router.push('/dashboard')
+        })
+        .catch(() => {
+          clearSession()
+        })
     }
   }, [router])
 
@@ -52,8 +56,8 @@ export default function LoginPage() {
 
     if (!password.trim()) {
       newErrors.push({ field: 'password', message: 'Password is required' })
-    } else if (password.length < 4) {
-      newErrors.push({ field: 'password', message: 'Password must be at least 4 characters' })
+    } else if (password.length < 1) {
+      newErrors.push({ field: 'password', message: 'Password must be at least 1 character' })
     }
 
     setErrors(newErrors)
@@ -61,12 +65,12 @@ export default function LoginPage() {
   }
 
   const getFieldError = (field: string): string | undefined => {
-    return errors.find(e => e.field === field)?.message
+    return errors.find((e) => e.field === field)?.message
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    
+
     if (!validateForm()) {
       return
     }
@@ -76,38 +80,30 @@ export default function LoginPage() {
     setIsLoading(true)
     setLoginState('idle')
 
-    // Simulate authentication
-    await new Promise((resolve) => setTimeout(resolve, 1500))
+    try {
+      const res = await api.auth.login(password, rememberMe)
+      const remoteExpiry = new Date(res.expires_at).getTime()
+      const expiry = Number.isFinite(remoteExpiry)
+        ? remoteExpiry
+        : Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
 
-    // Mock validation - accept "admin", "password", or any password >= 4 chars
-    const isValidPassword = password === 'admin' || password === 'password' || password.length >= 4
-    
-    if (isValidPassword) {
+      setSession({ token: res.token, expiry, remembered: rememberMe })
+
       setLoginState('success')
-      
-      // Store session
-      const SESSION_DURATION = 30 * 60 * 1000 // 30 minutes
-      const REMEMBER_DURATION = 7 * 24 * 60 * 60 * 1000 // 7 days
-      const expiry = Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
-      
-      localStorage.setItem(SESSION_KEY, JSON.stringify({
-        authenticated: true,
-        expiry,
-        remembered: rememberMe,
-      }))
-      
-      if (rememberMe) {
-        localStorage.setItem(REMEMBER_KEY, 'true')
-      } else {
-        localStorage.removeItem(REMEMBER_KEY)
-      }
-      
-      // Show success briefly then redirect
-      await new Promise((resolve) => setTimeout(resolve, 800))
+      // Brief success flash then route.
+      await new Promise((resolve) => setTimeout(resolve, 600))
       router.push('/dashboard')
-    } else {
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message || 'Invalid password. Please try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Login failed. Please try again.'
       setLoginState('error')
-      setErrorMessage('Invalid password. Please try again.')
+      setErrorMessage(msg)
+      clearSession()
+    } finally {
       setIsLoading(false)
     }
   }
@@ -121,9 +117,9 @@ export default function LoginPage() {
         {/* Gradient orbs */}
         <div className="absolute left-1/4 top-1/4 h-[500px] w-[500px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary/5 blur-3xl" />
         <div className="absolute bottom-1/4 right-1/4 h-[400px] w-[400px] translate-x-1/2 translate-y-1/2 rounded-full bg-chart-2/5 blur-3xl" />
-        
+
         {/* Grid pattern */}
-        <div 
+        <div
           className="absolute inset-0 opacity-[0.02]"
           style={{
             backgroundImage: `linear-gradient(rgba(0,0,0,0.1) 1px, transparent 1px),
@@ -264,9 +260,7 @@ export default function LoginPage() {
           {/* System status */}
           <div className="mt-8 flex items-center justify-center gap-2 rounded-xl bg-muted/50 px-4 py-3">
             <Server className="h-4 w-4 text-muted-foreground" />
-            <span className="text-xs text-muted-foreground">
-              Backend: localhost:8080
-            </span>
+            <span className="text-xs text-muted-foreground">Backend connected</span>
             <span className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
           </div>
         </div>

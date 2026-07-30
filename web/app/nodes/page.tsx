@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { NodesTable } from '@/components/nodes/nodes-table'
 import { NodeDrawer } from '@/components/nodes/node-drawer'
@@ -18,7 +18,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
   DropdownMenuCheckboxItem,
 } from '@/components/ui/dropdown-menu'
@@ -32,7 +31,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { mockNodes, ProxyNode, NodeStatus } from '@/lib/mock-data'
+import { api, ApiError } from '@/lib/api'
+import { useFetch } from '@/hooks/use-fetch'
+import { useSearchParams } from 'next/navigation'
+import { NodeStatus, Paginated, ProxyNode, DashboardStats } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import {
@@ -42,22 +44,20 @@ import {
   Ban,
   Trash2,
   ChevronDown,
-  SlidersHorizontal,
+  Columns,
   X,
   ChevronLeft,
   ChevronRight,
   Loader2,
   Power,
-  Columns,
   Bookmark,
-  Check,
 } from 'lucide-react'
 
 const protocols = ['All', 'HTTP', 'HTTPS', 'SOCKS5', 'SS', 'VMess', 'Trojan']
-const regions = ['All', 'Asia Pacific', 'Europe', 'North America', 'Oceania']
-const statuses: ('all' | NodeStatus)[] = ['all', 'healthy', 'pending', 'unavailable', 'blacklisted']
-
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100]
+
+const DEFAULT_REGIONS = ['All', 'Asia Pacific', 'Europe', 'North America', 'Oceania', 'Other']
+const statuses: ('all' | NodeStatus)[] = ['all', 'healthy', 'pending', 'unavailable', 'blacklisted']
 
 // Saved filter presets
 const savedFilters = [
@@ -67,23 +67,41 @@ const savedFilters = [
 ]
 
 export default function NodesPage() {
-  const [searchQuery, setSearchQuery] = useState('')
-  const [selectedProtocol, setSelectedProtocol] = useState('All')
-  const [selectedRegion, setSelectedRegion] = useState('All')
-  const [selectedStatus, setSelectedStatus] = useState<'all' | NodeStatus>('all')
-  const [showOnlyHealthy, setShowOnlyHealthy] = useState(false)
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-background">
+          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+        </div>
+      }
+    >
+      <NodesPageInner />
+    </Suspense>
+  )
+}
+
+function NodesPageInner() {
+  const searchParams = useSearchParams()
+
+  const [searchQuery, setSearchQuery] = useState(searchParams.get('search') || '')
+  const [debouncedSearch, setDebouncedSearch] = useState(searchQuery)
+  const [selectedProtocol, setSelectedProtocol] = useState(searchParams.get('protocol') || 'All')
+  const [selectedRegion, setSelectedRegion] = useState(searchParams.get('region') || 'All')
+  const [selectedStatus, setSelectedStatus] = useState<'all' | NodeStatus>(
+    (searchParams.get('status') as NodeStatus) || 'all',
+  )
   const [selectedNodes, setSelectedNodes] = useState<string[]>([])
   const [selectedNode, setSelectedNode] = useState<ProxyNode | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
-  
+
   // Pagination
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState(25)
-  
+
   // Sorting
   const [sortColumn, setSortColumn] = useState<string | undefined>(undefined)
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc')
-  
+
   // Column visibility
   const [visibleColumns, setVisibleColumns] = useState({
     name: true,
@@ -96,98 +114,82 @@ export default function NodesPage() {
     failures: true,
     source: true,
   })
-  
+
   // Bulk action state
   const [bulkAction, setBulkAction] = useState<'probe' | 'blacklist' | 'remove' | 'enable' | null>(null)
   const [bulkLoading, setBulkLoading] = useState(false)
 
-  const filteredNodes = useMemo(() => {
-    let result = mockNodes.filter((node) => {
-      // Search filter
-      if (
-        searchQuery &&
-        !node.name.toLowerCase().includes(searchQuery.toLowerCase()) &&
-        !node.country.toLowerCase().includes(searchQuery.toLowerCase())
-      ) {
-        return false
-      }
+  // Stats for the status summary counts and region list.
+  const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [])
+  const regionsFetch = useFetch<string[]>(() => api.nodes.regions(), [])
+  const regionOptions = useMemo(() => {
+    const r = regionsFetch.data || []
+    return DEFAULT_REGIONS.includes('All') ? ['All', ...r] : r
+  }, [regionsFetch.data])
 
-      // Protocol filter
-      if (selectedProtocol !== 'All' && node.protocol !== selectedProtocol) {
-        return false
-      }
+  // Build the query params the backend expects.
+  const listParams = useMemo(
+    () => ({
+      search: debouncedSearch || undefined,
+      protocol: selectedProtocol !== 'All' ? selectedProtocol : undefined,
+      region: selectedRegion !== 'All' ? selectedRegion : undefined,
+      status: selectedStatus !== 'all' ? selectedStatus : undefined,
+      sort: sortColumn,
+      dir: sortColumn ? sortDirection : undefined,
+      page: currentPage,
+      size: pageSize,
+    }),
+    [debouncedSearch, selectedProtocol, selectedRegion, selectedStatus, sortColumn, sortDirection, currentPage, pageSize],
+  )
 
-      // Region filter
-      if (selectedRegion !== 'All' && node.region !== selectedRegion) {
-        return false
-      }
+  const listFetch = useFetch<Paginated<ProxyNode>>(
+    () => api.nodes.list(listParams),
+    [
+      listParams.search,
+      listParams.protocol,
+      listParams.region,
+      listParams.status,
+      listParams.sort,
+      listParams.dir,
+      listParams.page,
+      listParams.size,
+    ],
+  )
 
-      // Status filter
-      if (selectedStatus !== 'all' && node.status !== selectedStatus) {
-        return false
-      }
+  // Debounce the search box so we don't fire on every keystroke.
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchQuery), 350)
+    return () => clearTimeout(t)
+  }, [searchQuery])
+  // Reset to first page whenever the debounced search changes.
+  useEffect(() => {
+    setCurrentPage(1)
+  }, [debouncedSearch])
 
-      // Show only healthy
-      if (showOnlyHealthy && node.status !== 'healthy') {
-        return false
-      }
+  const nodes_ = listFetch.data?.items || []
+  const total = listFetch.data?.total || 0
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
-      return true
-    })
-    
-    // Sorting
-    if (sortColumn) {
-      result = [...result].sort((a, b) => {
-        let aVal: any, bVal: any
-        
-        switch (sortColumn) {
-          case 'name':
-            aVal = a.name.toLowerCase()
-            bVal = b.name.toLowerCase()
-            break
-          case 'status':
-            aVal = a.status
-            bVal = b.status
-            break
-          case 'latency':
-            aVal = a.latency
-            bVal = b.latency
-            break
-          case 'successRate':
-            aVal = a.successCount / (a.successCount + a.failureCount)
-            bVal = b.successCount / (b.successCount + b.failureCount)
-            break
-          default:
-            return 0
-        }
-        
-        if (aVal < bVal) return sortDirection === 'asc' ? -1 : 1
-        if (aVal > bVal) return sortDirection === 'asc' ? 1 : -1
-        return 0
-      })
-    }
-    
-    return result
-  }, [searchQuery, selectedProtocol, selectedRegion, selectedStatus, showOnlyHealthy, sortColumn, sortDirection])
-
-  // Pagination
-  const totalPages = Math.ceil(filteredNodes.length / pageSize)
-  const paginatedNodes = useMemo(() => {
-    const start = (currentPage - 1) * pageSize
-    return filteredNodes.slice(start, start + pageSize)
-  }, [filteredNodes, currentPage, pageSize])
+  const stats = statsFetch.data
+  const statusCounts: Record<string, number> = {
+    healthy: stats?.healthyNodes ?? 0,
+    pending: stats?.pendingNodes ?? 0,
+    unavailable: stats?.unavailableNodes ?? 0,
+    blacklisted: stats?.blacklistedNodes ?? 0,
+    disabled: stats?.disabledNodes ?? 0,
+  }
 
   const handleSelectNode = (id: string) => {
     setSelectedNodes((prev) =>
-      prev.includes(id) ? prev.filter((n) => n !== id) : [...prev, id]
+      prev.includes(id) ? prev.filter((n) => n !== id) : [...prev, id],
     )
   }
 
   const handleSelectAll = () => {
-    if (selectedNodes.length === paginatedNodes.length) {
+    if (selectedNodes.length === nodes_.length) {
       setSelectedNodes([])
     } else {
-      setSelectedNodes(paginatedNodes.map((n) => n.id))
+      setSelectedNodes(nodes_.map((n) => n.id))
     }
   }
 
@@ -195,7 +197,7 @@ export default function NodesPage() {
     setSelectedNode(node)
     setDrawerOpen(true)
   }
-  
+
   const handleSort = (column: string) => {
     if (sortColumn === column) {
       setSortDirection(sortDirection === 'asc' ? 'desc' : 'asc')
@@ -210,53 +212,46 @@ export default function NodesPage() {
     setSelectedProtocol('All')
     setSelectedRegion('All')
     setSelectedStatus('all')
-    setShowOnlyHealthy(false)
     setCurrentPage(1)
   }
-  
-  const applyPreset = (preset: typeof savedFilters[0]) => {
+
+  const applyPreset = (preset: (typeof savedFilters)[0]) => {
     setSelectedProtocol(preset.protocol)
     setSelectedRegion(preset.region)
     setSelectedStatus(preset.status)
     setCurrentPage(1)
   }
-  
+
   const executeBulkAction = async () => {
     if (!bulkAction) return
-    
     setBulkLoading(true)
-    
-    // Simulate action
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    
-    const actionMessages = {
-      probe: { title: 'Batch probe completed', desc: `${selectedNodes.length} nodes checked` },
-      blacklist: { title: 'Nodes blacklisted', desc: `${selectedNodes.length} nodes added to blacklist` },
-      remove: { title: 'Nodes removed', desc: `${selectedNodes.length} nodes have been removed` },
-      enable: { title: 'Nodes enabled', desc: `${selectedNodes.length} nodes are now active` },
+    try {
+      const res = await api.nodes.bulk(selectedNodes, bulkAction)
+      toast.success('Bulk action completed', {
+        description: `${res.affected} node(s) affected`,
+      })
+      setSelectedNodes([])
+      setBulkAction(null)
+      listFetch.refresh()
+      statsFetch.refresh()
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Action failed'
+      toast.error('Bulk action failed', { description: msg })
+    } finally {
+      setBulkLoading(false)
     }
-    
-    toast.success(actionMessages[bulkAction].title, {
-      description: actionMessages[bulkAction].desc,
-    })
-    
-    setBulkLoading(false)
-    setBulkAction(null)
-    setSelectedNodes([])
   }
 
   const hasActiveFilters =
     searchQuery ||
     selectedProtocol !== 'All' ||
     selectedRegion !== 'All' ||
-    selectedStatus !== 'all' ||
-    showOnlyHealthy
+    selectedStatus !== 'all'
+
+  const subtitle = `${total} nodes${selectedNodes.length > 0 ? ` · ${selectedNodes.length} selected` : ''}`
 
   return (
-    <AppShell
-      title="Nodes"
-      subtitle={`${filteredNodes.length} nodes${selectedNodes.length > 0 ? ` · ${selectedNodes.length} selected` : ''}`}
-    >
+    <AppShell title="Nodes" subtitle={subtitle}>
       <div className="space-y-4 animate-fade-in">
         {/* Toolbar */}
         <div className="flex items-center justify-between gap-4">
@@ -270,7 +265,6 @@ export default function NodesPage() {
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value)
-                  setCurrentPage(1)
                 }}
                 className="h-9 w-[240px] pl-9"
               />
@@ -296,7 +290,7 @@ export default function NodesPage() {
                 <SelectValue placeholder="Region" />
               </SelectTrigger>
               <SelectContent>
-                {regions.map((region) => (
+                {regionOptions.map((region) => (
                   <SelectItem key={region} value={region}>
                     {region}
                   </SelectItem>
@@ -352,7 +346,7 @@ export default function NodesPage() {
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
-            
+
             {/* Column visibility */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -366,13 +360,17 @@ export default function NodesPage() {
                   <DropdownMenuCheckboxItem
                     key={key}
                     checked={value}
-                    onCheckedChange={(checked) => setVisibleColumns(prev => ({ ...prev, [key]: checked }))}
+                    onCheckedChange={(checked) => setVisibleColumns((prev) => ({ ...prev, [key]: checked }))}
                   >
                     {key.charAt(0).toUpperCase() + key.slice(1)}
                   </DropdownMenuCheckboxItem>
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+
+            <Button variant="outline" size="sm" className="h-9" onClick={() => { listFetch.refresh(); statsFetch.refresh() }}>
+              <RefreshCw className={cn('h-4 w-4', listFetch.loading && 'animate-spin')} />
+            </Button>
           </div>
         </div>
 
@@ -383,48 +381,23 @@ export default function NodesPage() {
               {selectedNodes.length} node{selectedNodes.length > 1 ? 's' : ''} selected
             </span>
             <div className="flex items-center gap-2">
-              <Button 
-                variant="secondary" 
-                size="sm" 
-                className="h-8 gap-2"
-                onClick={() => setBulkAction('probe')}
-              >
+              <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('probe')}>
                 <RefreshCw className="h-3.5 w-3.5" />
                 Probe
               </Button>
-              <Button 
-                variant="secondary" 
-                size="sm" 
-                className="h-8 gap-2"
-                onClick={() => setBulkAction('blacklist')}
-              >
+              <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('blacklist')}>
                 <Ban className="h-3.5 w-3.5" />
                 Blacklist
               </Button>
-              <Button 
-                variant="secondary" 
-                size="sm" 
-                className="h-8 gap-2"
-                onClick={() => setBulkAction('enable')}
-              >
+              <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('enable')}>
                 <Power className="h-3.5 w-3.5" />
                 Enable
               </Button>
-              <Button 
-                variant="destructive" 
-                size="sm" 
-                className="h-8 gap-2"
-                onClick={() => setBulkAction('remove')}
-              >
+              <Button variant="destructive" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('remove')}>
                 <Trash2 className="h-3.5 w-3.5" />
                 Remove
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-8 ml-2"
-                onClick={() => setSelectedNodes([])}
-              >
+              <Button variant="ghost" size="sm" className="h-8 ml-2" onClick={() => setSelectedNodes([])}>
                 Clear selection
               </Button>
             </div>
@@ -433,48 +406,68 @@ export default function NodesPage() {
 
         {/* Status summary */}
         <div className="flex items-center gap-4">
-          {(['healthy', 'pending', 'unavailable', 'blacklisted'] as NodeStatus[]).map(
-            (status) => {
-              const count = mockNodes.filter((n) => n.status === status).length
-              return (
-                <button
-                  key={status}
-                  onClick={() => {
-                    setSelectedStatus(selectedStatus === status ? 'all' : status)
-                    setCurrentPage(1)
-                  }}
-                  className={cn(
-                    'flex items-center gap-2 rounded-lg border border-border px-3 py-2 transition-all',
-                    selectedStatus === status
-                      ? 'border-primary bg-primary/5'
-                      : 'hover:bg-muted/50'
-                  )}
-                >
-                  <StatusBadge status={status} showLabel={false} size="sm" />
-                  <span className="text-sm font-medium text-foreground">{count}</span>
-                  <span className="text-xs text-muted-foreground capitalize">
-                    {status}
-                  </span>
-                </button>
-              )
-            }
-          )}
+          {(['healthy', 'pending', 'unavailable', 'blacklisted'] as NodeStatus[]).map((status) => {
+            const count = statusCounts[status] ?? 0
+            return (
+              <button
+                key={status}
+                onClick={() => {
+                  setSelectedStatus(selectedStatus === status ? 'all' : status)
+                  setCurrentPage(1)
+                }}
+                className={cn(
+                  'flex items-center gap-2 rounded-lg border border-border px-3 py-2 transition-all',
+                  selectedStatus === status ? 'border-primary bg-primary/5' : 'hover:bg-muted/50',
+                )}
+              >
+                <StatusBadge status={status} showLabel={false} size="sm" />
+                <span className="text-sm font-medium text-foreground">{count}</span>
+                <span className="text-xs text-muted-foreground capitalize">{status}</span>
+              </button>
+            )
+          })}
         </div>
 
-        {/* Table */}
-        <NodesTable
-          nodes={paginatedNodes}
-          selectedNodes={selectedNodes}
-          onSelectNode={handleSelectNode}
-          onSelectAll={handleSelectAll}
-          onNodeClick={handleNodeClick}
-          sortColumn={sortColumn}
-          sortDirection={sortDirection}
-          onSort={handleSort}
-        />
+        {/* Table / loading / empty */}
+        {listFetch.loading ? (
+          <div className="rounded-2xl border border-border bg-card p-12 flex items-center justify-center">
+            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          </div>
+        ) : listFetch.error ? (
+          <div className="rounded-2xl border border-destructive/30 bg-destructive/5 p-6 text-center">
+            <p className="text-sm font-medium text-destructive">Failed to load nodes</p>
+            <p className="mt-1 text-xs text-muted-foreground">{listFetch.error}</p>
+            <Button variant="outline" size="sm" className="mt-3" onClick={() => listFetch.refresh()}>
+              Retry
+            </Button>
+          </div>
+        ) : nodes_.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border py-16">
+            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
+              <Filter className="h-6 w-6 text-muted-foreground" />
+            </div>
+            <p className="mt-4 text-sm font-medium text-foreground">No nodes found</p>
+            <p className="mt-1 text-sm text-muted-foreground">Try adjusting your filters</p>
+            <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
+              Clear filters
+            </Button>
+          </div>
+        ) : (
+          <NodesTable
+            nodes={nodes_}
+            selectedNodes={selectedNodes}
+            onSelectNode={handleSelectNode}
+            onSelectAll={handleSelectAll}
+            onNodeClick={handleNodeClick}
+            sortColumn={sortColumn}
+            sortDirection={sortDirection}
+            onSort={handleSort}
+            onChanged={() => { listFetch.refresh(); statsFetch.refresh() }}
+          />
+        )}
 
         {/* Pagination */}
-        {filteredNodes.length > 0 && (
+        {total > 0 && (
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <span>Rows per page:</span>
@@ -491,7 +484,7 @@ export default function NodesPage() {
                 </SelectContent>
               </Select>
               <span className="ml-4">
-                {(currentPage - 1) * pageSize + 1}-{Math.min(currentPage * pageSize, filteredNodes.length)} of {filteredNodes.length}
+                {(currentPage - 1) * pageSize + 1}-{Math.min(currentPage * pageSize, total)} of {total}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -499,7 +492,7 @@ export default function NodesPage() {
                 variant="outline"
                 size="icon"
                 className="h-8 w-8"
-                onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                 disabled={currentPage === 1}
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -511,7 +504,7 @@ export default function NodesPage() {
                 variant="outline"
                 size="icon"
                 className="h-8 w-8"
-                onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                 disabled={currentPage === totalPages}
               >
                 <ChevronRight className="h-4 w-4" />
@@ -519,31 +512,11 @@ export default function NodesPage() {
             </div>
           </div>
         )}
-
-        {/* Empty state */}
-        {filteredNodes.length === 0 && (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border py-16">
-            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
-              <Filter className="h-6 w-6 text-muted-foreground" />
-            </div>
-            <p className="mt-4 text-sm font-medium text-foreground">No nodes found</p>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Try adjusting your filters
-            </p>
-            <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-              Clear filters
-            </Button>
-          </div>
-        )}
       </div>
 
       {/* Node detail drawer */}
-      <NodeDrawer
-        node={selectedNode}
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-      />
-      
+      <NodeDrawer node={selectedNode} open={drawerOpen} onClose={() => setDrawerOpen(false)} />
+
       {/* Bulk action confirmation */}
       <AlertDialog open={!!bulkAction} onOpenChange={(open) => !open && setBulkAction(null)}>
         <AlertDialogContent>

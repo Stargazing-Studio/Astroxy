@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { KPICard } from '@/components/dashboard/kpi-card'
 import { TrafficChart } from '@/components/dashboard/traffic-chart'
@@ -9,9 +9,20 @@ import { RegionalChart } from '@/components/dashboard/regional-chart'
 import { RecentEvents } from '@/components/dashboard/recent-events'
 import { QuickActions } from '@/components/dashboard/quick-actions'
 import { SourceSummary } from '@/components/dashboard/source-summary'
-import { dashboardStats, formatBytes, formatSpeed, mockHealthEvents } from '@/lib/mock-data'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
+import { api } from '@/lib/api'
+import { useFetch } from '@/hooks/use-fetch'
+import { getWSClient } from '@/lib/api'
+import {
+  DashboardStats,
+  HealthEvent,
+  RegionGroup,
+  Source,
+  TrafficData,
+  WSTrafficEvent,
+} from '@/lib/types'
+import { formatBytes, formatSpeed } from '@/lib/format'
 import {
   Network,
   CheckCircle,
@@ -25,13 +36,17 @@ import {
 } from 'lucide-react'
 
 // System health banner component
-function SystemHealthBanner() {
+function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
   const [isVisible, setIsVisible] = useState(true)
-  
-  const criticalEvents = mockHealthEvents.filter(e => 
-    e.type === 'unhealthy' || e.type === 'blacklisted'
-  ).slice(0, 2)
-  
+
+  const criticalEvents = useMemo(
+    () =>
+      (events || []).filter(
+        (e) => e.type === 'unhealthy' || e.type === 'blacklisted',
+      ).slice(0, 2),
+    [events],
+  )
+
   const hasIssues = criticalEvents.length > 0
 
   if (!isVisible || !hasIssues) return null
@@ -48,18 +63,18 @@ function SystemHealthBanner() {
               {criticalEvents.length} node{criticalEvents.length > 1 ? 's' : ''} require attention
             </p>
             <p className="text-xs text-muted-foreground">
-              {criticalEvents.map(e => e.nodeName).join(', ')}
+              {criticalEvents.map((e) => e.nodeName).join(', ')}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" size="sm" className="h-8 text-xs" asChild>
-            <a href="/nodes?status=unhealthy">View Issues</a>
+            <a href="/nodes?status=unavailable">View Issues</a>
           </Button>
-          <Button 
-            variant="ghost" 
-            size="icon" 
-            className="h-8 w-8" 
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8"
             onClick={() => setIsVisible(false)}
           >
             <X className="h-4 w-4" />
@@ -71,27 +86,31 @@ function SystemHealthBanner() {
 }
 
 // Last updated indicator
-function LastUpdated() {
+function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
   const [lastUpdate, setLastUpdate] = useState<string | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
 
-  // Only set time on client side to avoid hydration mismatch
   useEffect(() => {
-    setLastUpdate(new Date().toLocaleTimeString('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-    }))
+    setLastUpdate(
+      new Date().toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+    )
   }, [])
 
   const handleRefresh = () => {
     setIsRefreshing(true)
+    onRefresh()
     setTimeout(() => {
-      setLastUpdate(new Date().toLocaleTimeString('en-US', {
-        hour: '2-digit',
-        minute: '2-digit',
-      }))
+      setLastUpdate(
+        new Date().toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+      )
       setIsRefreshing(false)
-    }, 1500)
+    }, 800)
   }
 
   return (
@@ -109,16 +128,45 @@ function LastUpdated() {
 }
 
 export default function DashboardPage() {
+  const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [])
+  const eventsFetch = useFetch<HealthEvent[]>(() => api.events.list(50), [])
+  const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [])
+  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [])
+  const regionsFetch = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [])
+
+  // Live traffic via WebSocket.
+  const [liveTraffic, setLiveTraffic] = useState<{ upload?: number; download?: number }>({})
+
+  const refreshAll = useCallback(() => {
+    statsFetch.refresh()
+    eventsFetch.refresh()
+    trafficFetch.refresh()
+    sourcesFetch.refresh()
+    regionsFetch.refresh()
+  }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch])
+
+  useEffect(() => {
+    const ws = getWSClient()
+    const off = ws.onTraffic((e: WSTrafficEvent) => {
+      setLiveTraffic({ upload: e.upload, download: e.download })
+    })
+    return () => off()
+  }, [])
+
+  const stats = statsFetch.data
+  const uploadSpeed = liveTraffic.upload ?? stats?.currentUploadSpeed ?? 0
+  const downloadSpeed = liveTraffic.download ?? stats?.currentDownloadSpeed ?? 0
+
   return (
     <AppShell title="Dashboard" subtitle="System overview">
       <div className="space-y-6">
         {/* System health banner */}
-        <SystemHealthBanner />
+        <SystemHealthBanner events={eventsFetch.data} />
 
         {/* Header with last updated */}
         <div className="flex items-center justify-between">
           <div />
-          <LastUpdated />
+          <LastUpdated onRefresh={refreshAll} />
         </div>
 
         {/* KPI Cards - responsive grid */}
@@ -126,7 +174,7 @@ export default function DashboardPage() {
           <div className="animate-stagger-in stagger-1">
             <KPICard
               title="Total Nodes"
-              value={dashboardStats.totalNodes}
+              value={stats?.totalNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Network}
               variant="info"
               href="/nodes"
@@ -135,17 +183,16 @@ export default function DashboardPage() {
           <div className="animate-stagger-in stagger-2">
             <KPICard
               title="Healthy"
-              value={dashboardStats.healthyNodes}
+              value={stats?.healthyNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={CheckCircle}
               variant="healthy"
-              trend={{ value: 5.2, isPositive: true }}
               href="/nodes?status=healthy"
             />
           </div>
           <div className="animate-stagger-in stagger-3">
             <KPICard
               title="Blacklisted"
-              value={dashboardStats.blacklistedNodes}
+              value={stats?.blacklistedNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Ban}
               variant="danger"
               href="/nodes?status=blacklisted"
@@ -154,7 +201,7 @@ export default function DashboardPage() {
           <div className="animate-stagger-in stagger-4">
             <KPICard
               title="Pending"
-              value={dashboardStats.pendingNodes}
+              value={stats?.pendingNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Clock}
               variant="warning"
               href="/nodes?status=pending"
@@ -163,8 +210,8 @@ export default function DashboardPage() {
           <div className="animate-stagger-in stagger-5">
             <KPICard
               title="Upload"
-              value={formatSpeed(dashboardStats.currentUploadSpeed)}
-              subtitle={formatBytes(dashboardStats.totalUpload)}
+              value={formatSpeed(uploadSpeed)}
+              subtitle={formatBytes(stats?.totalUpload ?? 0)}
               icon={ArrowUpRight}
               variant="default"
               href="/diagnostics"
@@ -173,8 +220,8 @@ export default function DashboardPage() {
           <div className="animate-stagger-in stagger-6">
             <KPICard
               title="Download"
-              value={formatSpeed(dashboardStats.currentDownloadSpeed)}
-              subtitle={formatBytes(dashboardStats.totalDownload)}
+              value={formatSpeed(downloadSpeed)}
+              subtitle={formatBytes(stats?.totalDownload ?? 0)}
               icon={ArrowDownRight}
               variant="default"
               href="/diagnostics"
@@ -187,7 +234,12 @@ export default function DashboardPage() {
           {/* Row 1: Traffic Chart + Quick Actions */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
             <div className="lg:col-span-3 animate-stagger-in stagger-2">
-              <TrafficChart />
+              <TrafficChart
+                data={trafficFetch.data}
+                loading={trafficFetch.loading}
+                liveUpload={liveTraffic.upload}
+                liveDownload={liveTraffic.download}
+              />
             </div>
             <div className="lg:col-span-2 animate-stagger-in stagger-3">
               <QuickActions />
@@ -197,19 +249,19 @@ export default function DashboardPage() {
           {/* Row 2: Health + Regional + Source Summary */}
           <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
             <div className="animate-stagger-in stagger-4">
-              <HealthDonut />
+              <HealthDonut stats={stats} loading={statsFetch.loading} />
             </div>
             <div className="animate-stagger-in stagger-5">
-              <RegionalChart />
+              <RegionalChart data={regionsFetch.data} loading={regionsFetch.loading} />
             </div>
             <div className="md:col-span-2 lg:col-span-2 animate-stagger-in stagger-6">
-              <SourceSummary />
+              <SourceSummary sources={sourcesFetch.data} loading={sourcesFetch.loading} />
             </div>
           </div>
 
           {/* Row 3: Recent Events - full width */}
           <div className="animate-stagger-in stagger-6">
-            <RecentEvents />
+            <RecentEvents events={eventsFetch.data} loading={eventsFetch.loading} />
           </div>
         </div>
       </div>
