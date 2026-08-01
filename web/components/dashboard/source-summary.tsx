@@ -1,11 +1,12 @@
 'use client'
 
 import { useRouter } from 'next/navigation'
-import { formatRelativeTime } from '@/lib/format'
+import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { Source } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ExternalLink, AlertCircle, RefreshCw, CheckCircle, ArrowRight } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 const statusIcons: Record<string, React.ElementType> = {
   active: CheckCircle,
@@ -33,6 +34,7 @@ interface SourceSummaryProps {
 
 export function SourceSummary({ sources, loading }: SourceSummaryProps) {
   const router = useRouter()
+  const { t, locale } = useI18n()
   const list = sources && sources.length > 0 ? sources : []
   const activeSources = list.filter((s) => s.status === 'active').length
   const totalNodes = list.reduce((acc, s) => acc + (s.nodeCount || 0), 0)
@@ -41,9 +43,9 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
     <div className="h-[280px] flex flex-col rounded-2xl border border-border bg-card p-5">
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-medium text-foreground">Source Summary</h3>
+          <h3 className="text-sm font-medium text-foreground">{t('sourceSummary.title')}</h3>
           <p className="text-xs text-muted-foreground">
-            {activeSources} active / {list.length} total
+            {t('sourceSummary.activeTotal', { active: activeSources, total: list.length })}
           </p>
         </div>
         <div
@@ -52,7 +54,7 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
         >
           <p className="text-lg font-semibold text-foreground group-hover:text-primary transition-colors">{totalNodes}</p>
           <p className="text-xs text-muted-foreground flex items-center gap-1">
-            Total nodes
+            {t('sourceSummary.totalNodes')}
             <ArrowRight className="h-3 w-3 opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all" />
           </p>
         </div>
@@ -66,8 +68,8 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
       ) : list.length === 0 ? (
         <div className="flex flex-1 items-center justify-center text-center">
           <div>
-            <p className="text-sm font-medium text-foreground">No sources</p>
-            <p className="mt-1 text-xs text-muted-foreground">Add a subscription to get started</p>
+            <p className="text-sm font-medium text-foreground">{t('sourceSummary.emptyTitle')}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{t('sourceSummary.emptyDesc')}</p>
           </div>
         </div>
       ) : (
@@ -89,7 +91,7 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
                       {source.name}
                     </p>
                     <p className="text-[10px] text-muted-foreground">
-                      {formatRelativeTime(source.lastRefresh)}
+                      {formatRelativeTimeI18n(source.lastRefresh, locale)}
                     </p>
                   </div>
                 </div>
@@ -115,7 +117,7 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
         className="mt-2 w-full text-center text-xs text-primary hover:text-primary/80 transition-colors py-1"
         onClick={() => router.push('/sources')}
       >
-        View all sources
+        {t('sourceSummary.viewAll')}
       </button>
     </div>
   )

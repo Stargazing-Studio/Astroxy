@@ -27,6 +27,7 @@ import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
 import { Settings as SettingsType } from '@/lib/types'
+import { useI18n } from '@/lib/i18n'
 import {
   Settings,
   Server,
@@ -67,6 +68,7 @@ function SettingsSection({
   needsReload,
   onReset,
 }: SettingsSectionProps) {
+  const { t } = useI18n()
   return (
     <div className="rounded-2xl border border-border bg-card">
       <div className="flex items-start justify-between border-b border-border p-5">
@@ -83,13 +85,13 @@ function SettingsSection({
           {needsReload && (
             <span className="flex items-center gap-1.5 rounded-full bg-status-pending/10 px-2.5 py-1 text-[10px] font-medium text-status-pending">
               <AlertTriangle className="h-3 w-3" />
-              Requires reload
+              {t('settings.requiresReload')}
             </span>
           )}
           {onReset && (
             <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={onReset}>
               <RotateCcw className="mr-1 h-3 w-3" />
-              Reset
+              {t('settings.reset')}
             </Button>
           )}
         </div>
@@ -108,6 +110,7 @@ interface SettingRowProps {
 }
 
 function SettingRow({ label, description, recommended, error, children }: SettingRowProps) {
+  const { t } = useI18n()
   return (
     <div className="flex items-start justify-between gap-8 py-4 border-b border-border last:border-0">
       <div className="space-y-1">
@@ -118,7 +121,7 @@ function SettingRow({ label, description, recommended, error, children }: Settin
         {recommended && (
           <p className="flex items-center gap-1 text-xs text-primary">
             <Info className="h-3 w-3" />
-            Recommended: {recommended}
+            {t('settings.recommended', { value: recommended })}
           </p>
         )}
         {error && (
@@ -222,6 +225,7 @@ function mapFormToConfig(s: FormSettings): SettingsType {
 }
 
 export default function SettingsPage() {
+  const { t } = useI18n()
   const [isSaving, setIsSaving] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [saveSuccess, setSaveSuccess] = useState(false)
@@ -254,8 +258,8 @@ export default function SettingsPage() {
         setRequiresReload(false)
       })
       .catch((err) => {
-        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Failed to load settings'
-        toast.error('Failed to load settings', { description: msg })
+        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.loadFailed')
+        toast.error(t('settings.loadFailed'), { description: msg })
       })
       .finally(() => {
         if (mounted) setIsLoading(false)
@@ -307,47 +311,47 @@ export default function SettingsPage() {
     // Port validation
     const httpPort = parseInt(settings.httpPort)
     if (isNaN(httpPort) || httpPort < 1 || httpPort > 65535) {
-      errors.push({ field: 'httpPort', message: 'Port must be between 1 and 65535' })
+      errors.push({ field: 'httpPort', message: t('settings.errPortRange') })
     }
-    
+
     const socksPort = parseInt(settings.socksPort)
     if (isNaN(socksPort) || socksPort < 1 || socksPort > 65535) {
-      errors.push({ field: 'socksPort', message: 'Port must be between 1 and 65535' })
+      errors.push({ field: 'socksPort', message: t('settings.errPortRange') })
     }
-    
+
     if (httpPort === socksPort) {
-      errors.push({ field: 'socksPort', message: 'Cannot be same as HTTP port' })
+      errors.push({ field: 'socksPort', message: t('settings.errPortSame') })
     }
-    
+
     // Multi-port validation
     if (settings.enableMultiPort) {
       const start = parseInt(settings.portRangeStart)
       const end = parseInt(settings.portRangeEnd)
-      
+
       if (isNaN(start) || start < 1024 || start > 65535) {
-        errors.push({ field: 'portRangeStart', message: 'Must be between 1024 and 65535' })
+        errors.push({ field: 'portRangeStart', message: t('settings.errPortRange1024') })
       }
       if (isNaN(end) || end < 1024 || end > 65535) {
-        errors.push({ field: 'portRangeEnd', message: 'Must be between 1024 and 65535' })
+        errors.push({ field: 'portRangeEnd', message: t('settings.errPortRange1024') })
       }
       if (start >= end) {
-        errors.push({ field: 'portRangeEnd', message: 'Must be greater than start port' })
+        errors.push({ field: 'portRangeEnd', message: t('settings.errPortEndGreater') })
       }
     }
-    
+
     // Interval validation
     const healthInterval = parseInt(settings.healthCheckInterval)
     if (isNaN(healthInterval) || healthInterval < 10 || healthInterval > 3600) {
-      errors.push({ field: 'healthCheckInterval', message: 'Must be between 10 and 3600 seconds' })
+      errors.push({ field: 'healthCheckInterval', message: t('settings.errIntervalRange') })
     }
-    
+
     const timeout = parseInt(settings.healthCheckTimeout)
     if (isNaN(timeout) || timeout < 1 || timeout > 60) {
-      errors.push({ field: 'healthCheckTimeout', message: 'Must be between 1 and 60 seconds' })
+      errors.push({ field: 'healthCheckTimeout', message: t('settings.errTimeoutRange') })
     }
-    
+
     if (timeout >= healthInterval) {
-      errors.push({ field: 'healthCheckTimeout', message: 'Must be less than check interval' })
+      errors.push({ field: 'healthCheckTimeout', message: t('settings.errTimeoutLessThanInterval') })
     }
     
     setValidationErrors(errors)
@@ -360,8 +364,8 @@ export default function SettingsPage() {
 
   const handleSave = async () => {
     if (!validateSettings()) {
-      toast.error('Validation failed', {
-        description: `${validationErrors.length} field(s) have errors`,
+      toast.error(t('settings.validationFailed'), {
+        description: t('settings.validationFailedDesc', { count: validationErrors.length }),
       })
       return
     }
@@ -378,15 +382,15 @@ export default function SettingsPage() {
       setSaveSuccess(true)
 
       const changedCount = changedFields.size
-      toast.success('Settings saved', {
+      toast.success(t('settings.savedTitle'), {
         description: res.requiresReload
-          ? `${changedCount} setting(s) saved — reload required to apply listener changes`
-          : `${changedCount} setting(s) updated successfully`,
+          ? t('settings.savedReloadDesc', { count: changedCount })
+          : t('settings.savedDesc', { count: changedCount }),
       })
       setTimeout(() => setSaveSuccess(false), 3000)
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Save failed'
-      toast.error('Save failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.saveFailed')
+      toast.error(t('settings.saveFailed'), { description: msg })
     } finally {
       setIsSaving(false)
     }
@@ -397,12 +401,12 @@ export default function SettingsPage() {
     try {
       await api.config.reload()
       setRequiresReload(false)
-      toast.success('Config reloaded', {
-        description: 'Listeners and scheduler restarted with new config',
+      toast.success(t('settings.reloadTitle'), {
+        description: t('settings.reloadDesc'),
       })
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Reload failed'
-      toast.error('Reload failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.reloadFailed')
+      toast.error(t('settings.reloadFailed'), { description: msg })
     } finally {
       setIsReloading(false)
     }
@@ -417,8 +421,8 @@ export default function SettingsPage() {
     }
     setChangedFields(new Set())
     setValidationErrors([])
-    toast.info('Settings reset', {
-      description: 'All settings restored to last loaded values',
+    toast.info(t('settings.resetTitle'), {
+      description: t('settings.resetDesc'),
     })
   }
 
@@ -436,13 +440,13 @@ export default function SettingsPage() {
       return newSet
     })
 
-    toast.info('Section reset', {
-      description: 'Section settings restored to loaded values',
+    toast.info(t('settings.sectionResetTitle'), {
+      description: t('settings.sectionResetDesc'),
     })
   }
 
   return (
-    <AppShell title="Settings" subtitle="Configure system preferences">
+    <AppShell title={t('nav.settings')} subtitle={t('settings.subtitle')}>
       <div className="space-y-6 animate-fade-in">
         {/* Save bar */}
         <div className={cn(
@@ -453,11 +457,11 @@ export default function SettingsPage() {
             {hasChanges ? (
               <span className="flex items-center gap-2 text-sm text-primary">
                 <AlertTriangle className="h-4 w-4" />
-                {changedFields.size} unsaved change(s)
+                {t('settings.unsavedChanges', { count: changedFields.size })}
               </span>
             ) : (
               <p className="text-sm text-muted-foreground">
-                Configure your proxy pool settings below
+                {t('settings.configureBelow')}
               </p>
             )}
           </div>
@@ -465,19 +469,19 @@ export default function SettingsPage() {
             {saveSuccess && (
               <span className="flex items-center gap-1.5 text-sm text-status-healthy animate-fade-in">
                 <CheckCircle className="h-4 w-4" />
-                Settings saved
+                {t('settings.savedTitle')}
               </span>
             )}
             {requiresReload && (
               <span className="flex items-center gap-1.5 rounded-full bg-status-pending/10 px-2.5 py-1 text-xs font-medium text-status-pending">
                 <AlertTriangle className="h-3 w-3" />
-                Reload required
+                {t('settings.reloadRequired')}
               </span>
             )}
             {validationErrors.length > 0 && (
               <span className="flex items-center gap-1.5 text-sm text-destructive">
                 <AlertCircle className="h-4 w-4" />
-                {validationErrors.length} error(s)
+                {t('settings.errorCount', { count: validationErrors.length })}
               </span>
             )}
             <Button
@@ -491,22 +495,22 @@ export default function SettingsPage() {
               ) : (
                 <RefreshCw className="h-4 w-4" />
               )}
-              {isReloading ? 'Reloading...' : 'Reload'}
+              {isReloading ? t('settings.reloading') : t('common.refresh')}
             </Button>
             <Button variant="outline" onClick={handleReset} className="gap-2" disabled={isSaving}>
               <RotateCcw className="h-4 w-4" />
-              Reset All
+              {t('settings.resetAll')}
             </Button>
             <Button onClick={handleSave} disabled={isSaving || !hasChanges} className="gap-2">
               {isSaving ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Saving...
+                  {t('settings.saving')}
                 </>
               ) : (
                 <>
                   <Save className="h-4 w-4" />
-                  Save Changes
+                  {t('settings.saveChanges')}
                 </>
               )}
             </Button>
@@ -526,7 +530,7 @@ export default function SettingsPage() {
             <div className="flex items-start gap-3">
               <AlertCircle className="h-5 w-5 shrink-0 text-destructive" />
               <div>
-                <p className="text-sm font-medium text-destructive">Please fix the following errors:</p>
+                <p className="text-sm font-medium text-destructive">{t('settings.fixErrorsTitle')}</p>
                 <ul className="mt-2 space-y-1">
                   {validationErrors.map((error, i) => (
                     <li key={i} className="text-xs text-muted-foreground">
@@ -542,11 +546,11 @@ export default function SettingsPage() {
         {/* General */}
         <SettingsSection
           icon={Settings}
-          title="General"
-          description="Basic system configuration"
+          title={t('settings.secGeneralTitle')}
+          description={t('settings.secGeneralDesc')}
           onReset={() => resetSection(['systemName', 'logLevel', 'enableMetrics'])}
         >
-          <SettingRow label="System Name" description="Display name for this instance">
+          <SettingRow label={t('settings.systemName')} description={t('settings.systemNameDesc')}>
             <Input
               value={settings.systemName}
               onChange={(e) => updateSetting('systemName', e.target.value)}
@@ -554,8 +558,8 @@ export default function SettingsPage() {
             />
           </SettingRow>
           <SettingRow
-            label="Log Level"
-            description="Verbosity of system logs"
+            label={t('settings.logLevel')}
+            description={t('settings.logLevelDesc')}
             recommended="info"
           >
             <Select value={settings.logLevel} onValueChange={(v) => updateSetting('logLevel', v)}>
@@ -563,17 +567,17 @@ export default function SettingsPage() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="debug">Debug</SelectItem>
-                <SelectItem value="info">Info</SelectItem>
-                <SelectItem value="warn">Warning</SelectItem>
-                <SelectItem value="error">Error</SelectItem>
+                <SelectItem value="debug">{t('settings.logDebug')}</SelectItem>
+                <SelectItem value="info">{t('settings.logInfo')}</SelectItem>
+                <SelectItem value="warn">{t('settings.logWarn')}</SelectItem>
+                <SelectItem value="error">{t('settings.logError')}</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
-          <SettingRow label="Enable Metrics" description="Collect and display statistics">
-            <Switch 
-              checked={settings.enableMetrics} 
-              onCheckedChange={(v) => updateSetting('enableMetrics', v)} 
+          <SettingRow label={t('settings.enableMetrics')} description={t('settings.enableMetricsDesc')}>
+            <Switch
+              checked={settings.enableMetrics}
+              onCheckedChange={(v) => updateSetting('enableMetrics', v)}
             />
           </SettingRow>
         </SettingsSection>
@@ -581,14 +585,14 @@ export default function SettingsPage() {
         {/* Entry / Listener */}
         <SettingsSection
           icon={Server}
-          title="Entry / Listener"
-          description="Configure proxy entry points"
+          title={t('settings.secEntryTitle')}
+          description={t('settings.secEntryDesc')}
           needsReload
           onReset={() => resetSection(['httpPort', 'socksPort', 'bindAddress', 'allowLan'])}
         >
           <SettingRow
-            label="HTTP Proxy Port"
-            description="Port for HTTP/HTTPS proxy"
+            label={t('settings.httpPort')}
+            description={t('settings.httpPortDesc')}
             recommended="8080"
             error={getFieldError('httpPort')}
           >
@@ -604,8 +608,8 @@ export default function SettingsPage() {
             />
           </SettingRow>
           <SettingRow
-            label="SOCKS5 Port"
-            description="Port for SOCKS5 proxy"
+            label={t('settings.socksPort')}
+            description={t('settings.socksPortDesc')}
             recommended="1080"
             error={getFieldError('socksPort')}
           >
@@ -620,17 +624,17 @@ export default function SettingsPage() {
               )}
             />
           </SettingRow>
-          <SettingRow label="Bind Address" description="Network interface to listen on">
+          <SettingRow label={t('settings.bindAddress')} description={t('settings.bindAddressDesc')}>
             <Input
               value={settings.bindAddress}
               onChange={(e) => updateSetting('bindAddress', e.target.value)}
               className={cn("w-[160px] font-mono", changedFields.has('bindAddress') && "border-primary")}
             />
           </SettingRow>
-          <SettingRow label="Allow LAN" description="Allow connections from local network">
-            <Switch 
-              checked={settings.allowLan} 
-              onCheckedChange={(v) => updateSetting('allowLan', v)} 
+          <SettingRow label={t('settings.allowLan')} description={t('settings.allowLanDesc')}>
+            <Switch
+              checked={settings.allowLan}
+              onCheckedChange={(v) => updateSetting('allowLan', v)}
             />
           </SettingRow>
         </SettingsSection>
@@ -638,25 +642,25 @@ export default function SettingsPage() {
         {/* Multi-port Mode */}
         <SettingsSection
           icon={Network}
-          title="Multi-port Mode"
-          description="Assign different ports to different nodes"
+          title={t('settings.secMultiPortTitle')}
+          description={t('settings.secMultiPortDesc')}
           needsReload
           onReset={() => resetSection(['enableMultiPort', 'portRangeStart', 'portRangeEnd'])}
         >
           <SettingRow
-            label="Enable Multi-port"
-            description="Each node gets a dedicated port"
+            label={t('settings.enableMultiPort')}
+            description={t('settings.enableMultiPortDesc')}
           >
-            <Switch 
-              checked={settings.enableMultiPort} 
-              onCheckedChange={(v) => updateSetting('enableMultiPort', v)} 
+            <Switch
+              checked={settings.enableMultiPort}
+              onCheckedChange={(v) => updateSetting('enableMultiPort', v)}
             />
           </SettingRow>
           {settings.enableMultiPort && (
             <>
-              <SettingRow 
-                label="Port Range Start" 
-                description="First port in range"
+              <SettingRow
+                label={t('settings.portRangeStart')}
+                description={t('settings.portRangeStartDesc')}
                 error={getFieldError('portRangeStart')}
               >
                 <Input
@@ -670,9 +674,9 @@ export default function SettingsPage() {
                   )}
                 />
               </SettingRow>
-              <SettingRow 
-                label="Port Range End" 
-                description="Last port in range"
+              <SettingRow
+                label={t('settings.portRangeEnd')}
+                description={t('settings.portRangeEndDesc')}
                 error={getFieldError('portRangeEnd')}
               >
                 <Input
@@ -693,13 +697,13 @@ export default function SettingsPage() {
         {/* Pool Strategy */}
         <SettingsSection
           icon={Layers}
-          title="Pool Strategy"
-          description="How requests are distributed across nodes"
+          title={t('settings.secStrategyTitle')}
+          description={t('settings.secStrategyDesc')}
           onReset={() => resetSection(['strategy', 'maxRetries', 'retryDelay'])}
         >
           <SettingRow
-            label="Load Balancing Strategy"
-            description="Algorithm for node selection"
+            label={t('settings.strategy')}
+            description={t('settings.strategyDesc')}
             recommended="round-robin"
           >
             <Select value={settings.strategy} onValueChange={(v) => updateSetting('strategy', v)}>
@@ -707,15 +711,15 @@ export default function SettingsPage() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="round-robin">Round Robin</SelectItem>
-                <SelectItem value="random">Random</SelectItem>
-                <SelectItem value="least-latency">Least Latency</SelectItem>
-                <SelectItem value="least-connections">Least Connections</SelectItem>
-                <SelectItem value="weighted">Weighted</SelectItem>
+                <SelectItem value="round-robin">{t('settings.strategyRoundRobin')}</SelectItem>
+                <SelectItem value="random">{t('settings.strategyRandom')}</SelectItem>
+                <SelectItem value="least-latency">{t('settings.strategyLeastLatency')}</SelectItem>
+                <SelectItem value="least-connections">{t('settings.strategyLeastConnections')}</SelectItem>
+                <SelectItem value="weighted">{t('settings.strategyWeighted')}</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
-          <SettingRow label="Max Retries" description="Maximum retry attempts on failure">
+          <SettingRow label={t('settings.maxRetries')} description={t('settings.maxRetriesDesc')}>
             <div className="flex items-center gap-4">
               <Slider
                 value={settings.maxRetries}
@@ -728,7 +732,7 @@ export default function SettingsPage() {
               <span className="w-8 text-sm text-foreground">{settings.maxRetries[0]}</span>
             </div>
           </SettingRow>
-          <SettingRow label="Retry Delay" description="Delay between retries (ms)">
+          <SettingRow label={t('settings.retryDelay')} description={t('settings.retryDelayDesc')}>
             <div className="flex items-center gap-4">
               <Slider
                 value={settings.retryDelay}
@@ -746,13 +750,13 @@ export default function SettingsPage() {
         {/* Health Checking */}
         <SettingsSection
           icon={Shield}
-          title="Health Checking"
-          description="Configure node health monitoring"
+          title={t('settings.secHealthTitle')}
+          description={t('settings.secHealthDesc')}
           onReset={() => resetSection(['healthCheckInterval', 'healthCheckTimeout', 'unhealthyThreshold', 'autoBlacklist'])}
         >
           <SettingRow
-            label="Check Interval"
-            description="Seconds between health checks"
+            label={t('settings.checkInterval')}
+            description={t('settings.checkIntervalDesc')}
             recommended="60"
             error={getFieldError('healthCheckInterval')}
           >
@@ -767,12 +771,12 @@ export default function SettingsPage() {
                   getFieldError('healthCheckInterval') && "border-destructive"
                 )}
               />
-              <span className="text-sm text-muted-foreground">seconds</span>
+              <span className="text-sm text-muted-foreground">{t('settings.seconds')}</span>
             </div>
           </SettingRow>
-          <SettingRow 
-            label="Timeout" 
-            description="Timeout for health check requests"
+          <SettingRow
+            label={t('settings.timeout')}
+            description={t('settings.timeoutDesc')}
             error={getFieldError('healthCheckTimeout')}
           >
             <div className="flex items-center gap-2">
@@ -786,12 +790,12 @@ export default function SettingsPage() {
                   getFieldError('healthCheckTimeout') && "border-destructive"
                 )}
               />
-              <span className="text-sm text-muted-foreground">seconds</span>
+              <span className="text-sm text-muted-foreground">{t('settings.seconds')}</span>
             </div>
           </SettingRow>
           <SettingRow
-            label="Unhealthy Threshold"
-            description="Consecutive failures before marking unhealthy"
+            label={t('settings.unhealthyThreshold')}
+            description={t('settings.unhealthyThresholdDesc')}
           >
             <div className="flex items-center gap-4">
               <Slider
@@ -806,12 +810,12 @@ export default function SettingsPage() {
             </div>
           </SettingRow>
           <SettingRow
-            label="Auto Blacklist"
-            description="Automatically blacklist consistently failing nodes"
+            label={t('settings.autoBlacklist')}
+            description={t('settings.autoBlacklistDesc')}
           >
-            <Switch 
-              checked={settings.autoBlacklist} 
-              onCheckedChange={(v) => updateSetting('autoBlacklist', v)} 
+            <Switch
+              checked={settings.autoBlacklist}
+              onCheckedChange={(v) => updateSetting('autoBlacklist', v)}
             />
           </SettingRow>
         </SettingsSection>
@@ -819,20 +823,20 @@ export default function SettingsPage() {
         {/* Source Refresh */}
         <SettingsSection
           icon={RefreshCw}
-          title="Source Refresh"
-          description="Subscription and source update settings"
+          title={t('settings.secRefreshTitle')}
+          description={t('settings.secRefreshDesc')}
           onReset={() => resetSection(['autoRefresh', 'refreshInterval', 'refreshOnStartup'])}
         >
-          <SettingRow label="Auto Refresh" description="Automatically refresh sources">
-            <Switch 
-              checked={settings.autoRefresh} 
-              onCheckedChange={(v) => updateSetting('autoRefresh', v)} 
+          <SettingRow label={t('settings.autoRefresh')} description={t('settings.autoRefreshDesc')}>
+            <Switch
+              checked={settings.autoRefresh}
+              onCheckedChange={(v) => updateSetting('autoRefresh', v)}
             />
           </SettingRow>
           {settings.autoRefresh && (
             <SettingRow
-              label="Refresh Interval"
-              description="Hours between automatic refreshes"
+              label={t('settings.refreshInterval')}
+              description={t('settings.refreshIntervalDesc')}
               recommended="6"
             >
               <Select value={settings.refreshInterval} onValueChange={(v) => updateSetting('refreshInterval', v)}>
@@ -840,22 +844,22 @@ export default function SettingsPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="1">Every 1 hour</SelectItem>
-                  <SelectItem value="3">Every 3 hours</SelectItem>
-                  <SelectItem value="6">Every 6 hours</SelectItem>
-                  <SelectItem value="12">Every 12 hours</SelectItem>
-                  <SelectItem value="24">Every 24 hours</SelectItem>
+                  <SelectItem value="1">{t('settings.everyNHours', { n: 1 })}</SelectItem>
+                  <SelectItem value="3">{t('settings.everyNHours', { n: 3 })}</SelectItem>
+                  <SelectItem value="6">{t('settings.everyNHours', { n: 6 })}</SelectItem>
+                  <SelectItem value="12">{t('settings.everyNHours', { n: 12 })}</SelectItem>
+                  <SelectItem value="24">{t('settings.everyNHours', { n: 24 })}</SelectItem>
                 </SelectContent>
               </Select>
             </SettingRow>
           )}
           <SettingRow
-            label="Refresh on Startup"
-            description="Refresh all sources when system starts"
+            label={t('settings.refreshOnStartup')}
+            description={t('settings.refreshOnStartupDesc')}
           >
-            <Switch 
-              checked={settings.refreshOnStartup} 
-              onCheckedChange={(v) => updateSetting('refreshOnStartup', v)} 
+            <Switch
+              checked={settings.refreshOnStartup}
+              onCheckedChange={(v) => updateSetting('refreshOnStartup', v)}
             />
           </SettingRow>
         </SettingsSection>
@@ -863,22 +867,22 @@ export default function SettingsPage() {
         {/* GeoIP */}
         <SettingsSection
           icon={Globe}
-          title="GeoIP / Region"
-          description="Geographic location and region preferences"
+          title={t('settings.secGeoipTitle')}
+          description={t('settings.secGeoipDesc')}
           onReset={() => resetSection(['enableGeoIP', 'geoIPDatabase', 'preferredRegions'])}
         >
           <SettingRow
-            label="Enable GeoIP"
-            description="Use geographic data for node identification"
+            label={t('settings.enableGeoip')}
+            description={t('settings.enableGeoipDesc')}
           >
-            <Switch 
-              checked={settings.enableGeoIP} 
-              onCheckedChange={(v) => updateSetting('enableGeoIP', v)} 
+            <Switch
+              checked={settings.enableGeoIP}
+              onCheckedChange={(v) => updateSetting('enableGeoIP', v)}
             />
           </SettingRow>
           {settings.enableGeoIP && (
             <>
-              <SettingRow label="GeoIP Database" description="Source for geographic data">
+              <SettingRow label={t('settings.geoipDatabase')} description={t('settings.geoipDatabaseDesc')}>
                 <Select value={settings.geoIPDatabase} onValueChange={(v) => updateSetting('geoIPDatabase', v)}>
                   <SelectTrigger className={cn("w-[160px]", changedFields.has('geoIPDatabase') && "border-primary")}>
                     <SelectValue />
@@ -891,18 +895,18 @@ export default function SettingsPage() {
                 </Select>
               </SettingRow>
               <SettingRow
-                label="Preferred Regions"
-                description="Prioritize nodes from these regions"
+                label={t('settings.preferredRegions')}
+                description={t('settings.preferredRegionsDesc')}
               >
                 <Select value={settings.preferredRegions} onValueChange={(v) => updateSetting('preferredRegions', v)}>
                   <SelectTrigger className={cn("w-[180px]", changedFields.has('preferredRegions') && "border-primary")}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="Asia Pacific">Asia Pacific</SelectItem>
-                    <SelectItem value="Europe">Europe</SelectItem>
-                    <SelectItem value="North America">North America</SelectItem>
-                    <SelectItem value="Any">Any Region</SelectItem>
+                    <SelectItem value="Asia Pacific">{t('settings.regionAsiaPacific')}</SelectItem>
+                    <SelectItem value="Europe">{t('settings.regionEurope')}</SelectItem>
+                    <SelectItem value="North America">{t('settings.regionNorthAmerica')}</SelectItem>
+                    <SelectItem value="Any">{t('settings.regionAny')}</SelectItem>
                   </SelectContent>
                 </Select>
               </SettingRow>
@@ -915,21 +919,21 @@ export default function SettingsPage() {
       <AlertDialog open={showUnsavedDialog} onOpenChange={setShowUnsavedDialog}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Unsaved Changes</AlertDialogTitle>
+            <AlertDialogTitle>{t('settings.unsavedDialogTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
-              You have unsaved changes. Are you sure you want to leave? Your changes will be lost.
+              {t('settings.unsavedDialogDesc')}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel onClick={() => setPendingNavigation(null)}>
-              Stay
+              {t('settings.stay')}
             </AlertDialogCancel>
             <AlertDialogAction onClick={() => {
               if (pendingNavigation) {
                 window.location.href = pendingNavigation
               }
             }}>
-              Leave
+              {t('settings.leave')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

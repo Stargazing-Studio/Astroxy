@@ -3,6 +3,7 @@
 import { useRouter } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import { LucideIcon } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 interface KPICardProps {
   title: string
@@ -50,6 +51,7 @@ export function KPICard({
   href,
 }: KPICardProps) {
   const router = useRouter()
+  const { t } = useI18n()
   const styles = variantStyles[variant]
   const isClickable = !!href
 
@@ -107,7 +109,7 @@ export function KPICard({
             >
               {trend.isPositive ? '+' : ''}{trend.value}%
             </span>
-            <span className="text-muted-foreground ml-1">vs last</span>
+            <span className="text-muted-foreground ml-1">{t('kpi.vsLast')}</span>
           </p>
         )}
       </div>

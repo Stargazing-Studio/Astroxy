@@ -2,10 +2,11 @@
 
 import { useRouter } from 'next/navigation'
 import { cn } from '@/lib/utils'
-import { formatRelativeTime } from '@/lib/format'
+import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { HealthEvent } from '@/lib/types'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AlertCircle, CheckCircle, XCircle, Ban } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 const eventIcons = {
   healthy: CheckCircle,
@@ -28,20 +29,21 @@ interface RecentEventsProps {
 
 export function RecentEvents({ events, loading }: RecentEventsProps) {
   const router = useRouter()
+  const { t, locale } = useI18n()
   const list = (events && events.length > 0 ? events : []).slice(0, 4)
 
   return (
     <div className="rounded-2xl border border-border bg-card p-5">
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-medium text-foreground">Recent Events</h3>
-          <p className="text-xs text-muted-foreground">Health check activity</p>
+          <h3 className="text-sm font-medium text-foreground">{t('recentEvents.title')}</h3>
+          <p className="text-xs text-muted-foreground">{t('recentEvents.subtitle')}</p>
         </div>
         <button
           className="text-xs text-primary hover:text-primary/80 transition-colors"
           onClick={() => router.push('/diagnostics')}
         >
-          View all
+          {t('recentEvents.viewAll')}
         </button>
       </div>
       {loading ? (
@@ -52,9 +54,9 @@ export function RecentEvents({ events, loading }: RecentEventsProps) {
         </div>
       ) : list.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-lg bg-muted/30 py-8 text-center">
-          <p className="text-sm font-medium text-foreground">No recent events</p>
+          <p className="text-sm font-medium text-foreground">{t('recentEvents.emptyTitle')}</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            Events will appear here when health checks run
+            {t('recentEvents.emptyDesc')}
           </p>
         </div>
       ) : (
@@ -81,7 +83,7 @@ export function RecentEvents({ events, loading }: RecentEventsProps) {
                       {event.nodeName}
                     </span>
                     <span className="text-[10px] text-muted-foreground shrink-0">
-                      {formatRelativeTime(event.timestamp)}
+                      {formatRelativeTimeI18n(event.timestamp, locale)}
                     </span>
                   </div>
                   <p className="text-[10px] text-muted-foreground truncate">

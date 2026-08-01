@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { cn } from '@/lib/utils'
 import { Source } from '@/lib/types'
 import { formatRelativeTime } from '@/lib/format'
+import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { api, ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
@@ -36,6 +37,7 @@ import {
   Clock,
   Loader2,
 } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 interface SourceCardProps {
   source: Source
@@ -54,17 +56,17 @@ const statusStyles = {
   active: {
     icon: 'text-status-healthy',
     bg: 'bg-status-healthy/10',
-    label: 'Active',
+    labelKey: 'sourceCard.statusActive',
   },
   error: {
     icon: 'text-status-unavailable',
     bg: 'bg-status-unavailable/10',
-    label: 'Error',
+    labelKey: 'sourceCard.statusError',
   },
   refreshing: {
     icon: 'text-status-pending animate-spin',
     bg: 'bg-status-pending/10',
-    label: 'Refreshing',
+    labelKey: 'sourceCard.statusRefreshing',
   },
 }
 
@@ -76,9 +78,10 @@ const qualityStyles = {
 }
 
 export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardProps) {
+  const { t, locale } = useI18n()
   const StatusIcon = statusIcons[source.status]
   const statusStyle = statusStyles[source.status]
-  
+
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [refreshProgress, setRefreshProgress] = useState(0)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
@@ -100,7 +103,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
         return
       }
       if (diff <= 0) {
-        setCountdown('Due now')
+        setCountdown(t('sourceCard.dueNow'))
         return
       }
 
@@ -117,7 +120,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
     updateCountdown()
     const interval = setInterval(updateCountdown, 60000)
     return () => clearInterval(interval)
-  }, [source.nextRefresh])
+  }, [source.nextRefresh, t])
 
   const handleRefresh = async () => {
     setIsRefreshing(true)
@@ -137,13 +140,13 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
     try {
       await api.sources.refresh(source.id)
       setRefreshProgress(100)
-      toast.success('Source refresh started', {
-        description: `${source.name} is refreshing`,
+      toast.success(t('sourceCard.refreshStarted'), {
+        description: t('sourceCard.refreshStartedDesc', { name: source.name }),
       })
       onChanged?.()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Refresh failed'
-      toast.error('Refresh failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('sourceCard.refreshFailed')
+      toast.error(t('sourceCard.refreshFailed'), { description: msg })
     } finally {
       clearInterval(interval)
       setTimeout(() => {
@@ -162,13 +165,13 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       await api.sources.remove(source.id)
       onDelete?.(source.id)
       setShowDeleteDialog(false)
-      toast.success('Source deleted', {
-        description: `${source.name} has been removed`,
+      toast.success(t('sourceCard.deletedTitle'), {
+        description: t('sourceCard.deletedDesc', { name: source.name }),
       })
       onChanged?.()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Delete failed'
-      toast.error('Delete failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('sourceCard.deleteFailed')
+      toast.error(t('sourceCard.deleteFailed'), { description: msg })
       setShowDeleteDialog(false)
     }
   }
@@ -220,23 +223,23 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onClick={handleRefresh} disabled={isRefreshing}>
                   <RefreshCw className={cn("mr-2 h-4 w-4", isRefreshing && "animate-spin")} />
-                  Refresh Now
+                  {t('sourceCard.refreshNow')}
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => onEdit?.(source)}>
                   <Pencil className="mr-2 h-4 w-4" />
-                  Edit
+                  {t('common.edit')}
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={handleOpenUrl}>
                   <ExternalLink className="mr-2 h-4 w-4" />
-                  Open URL
+                  {t('sourceCard.openUrl')}
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem 
+                <DropdownMenuItem
                   className="text-destructive"
                   onClick={() => setShowDeleteDialog(true)}
                 >
                   <Trash2 className="mr-2 h-4 w-4" />
-                  Delete
+                  {t('common.delete')}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -248,7 +251,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
           <div className="mt-4 animate-fade-in">
             <Progress value={refreshProgress} className="h-1" />
             <p className="mt-1 text-xs text-muted-foreground text-center">
-              Refreshing... {Math.round(refreshProgress)}%
+              {t('sourceCard.refreshing')} {Math.round(refreshProgress)}%
             </p>
           </div>
         )}
@@ -256,17 +259,17 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
         {/* Stats */}
         <div className="mt-4 grid grid-cols-3 gap-4">
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">Nodes</p>
+            <p className="text-xs text-muted-foreground">{t('sourceCard.nodes')}</p>
             <p className="text-lg font-semibold text-foreground">{source.nodeCount}</p>
           </div>
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">Last Refresh</p>
+            <p className="text-xs text-muted-foreground">{t('sourceCard.lastRefresh')}</p>
             <p className="text-sm font-medium text-foreground">
-              {formatRelativeTime(source.lastRefresh)}
+              {formatRelativeTimeI18n(source.lastRefresh, locale)}
             </p>
           </div>
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">Next Refresh</p>
+            <p className="text-xs text-muted-foreground">{t('sourceCard.nextRefresh')}</p>
             <p className="text-sm font-medium text-primary">
               {countdown}
             </p>
@@ -278,7 +281,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
           <div className="mt-4 flex items-start gap-2 rounded-lg border border-status-unavailable/20 bg-status-unavailable/5 p-3">
             <AlertCircle className="h-4 w-4 shrink-0 text-status-unavailable" />
             <div>
-              <p className="text-xs font-medium text-status-unavailable">Last Error</p>
+              <p className="text-xs font-medium text-status-unavailable">{t('sourceCard.lastError')}</p>
               <p className="mt-0.5 text-xs text-muted-foreground">{source.lastError}</p>
             </div>
           </div>
@@ -300,18 +303,18 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
               )}
             />
             <span className="text-xs text-muted-foreground">
-              {isRefreshing ? 'Refreshing' : statusStyle.label}
+              {isRefreshing ? t('sourceCard.statusRefreshing') : t(statusStyle.labelKey)}
             </span>
           </div>
-          <Button 
-            variant="ghost" 
-            size="sm" 
+          <Button
+            variant="ghost"
+            size="sm"
             className="h-7 gap-1.5 text-xs"
             onClick={handleRefresh}
             disabled={isRefreshing}
           >
             <RefreshCw className={cn("h-3 w-3", isRefreshing && "animate-spin")} />
-            Refresh
+            {t('common.refresh')}
           </Button>
         </div>
       </div>
@@ -320,15 +323,15 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       <AlertDialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete Source</AlertDialogTitle>
+            <AlertDialogTitle>{t('sourceCard.deleteTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{source.name}"? This will also remove all {source.nodeCount} nodes from this source. This action cannot be undone.
+              {t('sourceCard.deleteConfirm', { name: source.name, count: source.nodeCount })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
-              Delete
+              {t('common.delete')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -1,5 +1,8 @@
+'use client'
+
 import { cn } from '@/lib/utils'
 import type { NodeStatus } from '@/lib/types'
+import { useI18n } from '@/lib/i18n'
 
 interface StatusBadgeProps {
   status: NodeStatus
@@ -7,37 +10,38 @@ interface StatusBadgeProps {
   size?: 'sm' | 'md'
 }
 
-const statusConfig: Record<NodeStatus, { label: string; className: string; dotClass: string }> = {
+const statusConfig: Record<NodeStatus, { labelKey: string; className: string; dotClass: string }> = {
   healthy: {
-    label: 'Healthy',
+    labelKey: 'status.healthy',
     className: 'bg-status-healthy/10 text-status-healthy border-status-healthy/20',
     dotClass: 'bg-status-healthy',
   },
   pending: {
-    label: 'Pending',
+    labelKey: 'status.pending',
     className: 'bg-status-pending/10 text-status-pending border-status-pending/20',
     dotClass: 'bg-status-pending',
   },
   unavailable: {
-    label: 'Unavailable',
+    labelKey: 'status.unavailable',
     className: 'bg-status-unavailable/10 text-status-unavailable border-status-unavailable/20',
     dotClass: 'bg-status-unavailable',
   },
   blacklisted: {
-    label: 'Blacklisted',
+    labelKey: 'status.blacklisted',
     className: 'bg-status-blacklisted/10 text-status-blacklisted border-status-blacklisted/20',
     dotClass: 'bg-status-blacklisted',
   },
   disabled: {
-    label: 'Disabled',
+    labelKey: 'status.disabled',
     className: 'bg-status-disabled/10 text-status-disabled border-status-disabled/20',
     dotClass: 'bg-status-disabled',
   },
 }
 
 export function StatusBadge({ status, showLabel = true, size = 'md' }: StatusBadgeProps) {
+  const { t } = useI18n()
   const config = statusConfig[status]
-  
+
   return (
     <span
       className={cn(
@@ -54,7 +58,7 @@ export function StatusBadge({ status, showLabel = true, size = 'md' }: StatusBad
           (status === 'healthy' || status === 'pending') && 'animate-pulse'
         )}
       />
-      {showLabel && config.label}
+      {showLabel && t(config.labelKey)}
     </span>
   )
 }

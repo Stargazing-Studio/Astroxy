@@ -7,10 +7,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
 import { ProxyNode, HealthEvent } from '@/lib/types'
 import { formatBytes, formatRelativeTime } from '@/lib/format'
+import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { api, ApiError } from '@/lib/api'
 import { useFetch } from '@/hooks/use-fetch'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { useI18n } from '@/lib/i18n'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -49,6 +51,7 @@ interface NodeDrawerProps {
 type ActionType = 'probe' | 'blacklist' | 'remove' | 'enable'
 
 export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
+  const { t, locale } = useI18n()
   const [activeTab, setActiveTab] = useState('overview')
   const [confirmAction, setConfirmAction] = useState<ActionType | null>(null)
   const [loadingAction, setLoadingAction] = useState<ActionType | null>(null)
@@ -76,7 +79,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
     const port = node.port || 443
     const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
     await navigator.clipboard.writeText(uri)
-    toast.success('URI copied to clipboard')
+    toast.success(t('nodeDrawer.uriCopied'))
   }
 
   const handleAction = async (action: ActionType) => {
@@ -94,24 +97,24 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
     try {
       if (action === 'probe') {
         const res = await api.nodes.probe(node.id)
-        toast.success('Probe completed', {
+        toast.success(t('nodeDrawer.probeCompleted'), {
           description: res.healthy
-            ? `${node.name} responded in ${res.latency}ms`
-            : res.error || `${node.name} did not respond`,
+            ? t('nodeDrawer.probeHealthy', { name: node.name, latency: res.latency })
+            : res.error || t('nodeDrawer.probeNoResponse', { name: node.name }),
         })
       } else if (action === 'blacklist') {
         await api.nodes.blacklist(node.id)
-        toast.success('Node blacklisted', { description: `${node.name} has been added to blacklist` })
+        toast.success(t('nodeDrawer.blacklistedTitle'), { description: t('nodeDrawer.blacklistedDesc', { name: node.name }) })
       } else if (action === 'remove') {
         await api.nodes.remove(node.id)
-        toast.success('Node removed', { description: `${node.name} has been removed` })
+        toast.success(t('nodeDrawer.removedTitle'), { description: t('nodeDrawer.removedDesc', { name: node.name }) })
       } else if (action === 'enable') {
         await api.nodes.enable(node.id)
-        toast.success('Node enabled', { description: `${node.name} is now active` })
+        toast.success(t('nodeDrawer.enabledTitle'), { description: t('nodeDrawer.enabledDesc', { name: node.name }) })
       }
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Action failed'
-      toast.error('Action failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodeDrawer.actionFailed')
+      toast.error(t('nodeDrawer.actionFailed'), { description: msg })
     } finally {
       setLoadingAction(null)
     }
@@ -153,29 +156,29 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1">
             <div className="sticky top-[73px] z-10 border-b border-border bg-card/95 px-6 backdrop-blur-sm">
               <TabsList className="h-10 w-full justify-start gap-4 rounded-none bg-transparent p-0">
-                <TabsTrigger 
-                  value="overview" 
+                <TabsTrigger
+                  value="overview"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
                 >
-                  Overview
+                  {t('nodeDrawer.tabOverview')}
                 </TabsTrigger>
-                <TabsTrigger 
-                  value="metrics" 
+                <TabsTrigger
+                  value="metrics"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
                 >
-                  Metrics
+                  {t('nodeDrawer.tabMetrics')}
                 </TabsTrigger>
-                <TabsTrigger 
-                  value="timeline" 
+                <TabsTrigger
+                  value="timeline"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
                 >
-                  Timeline
+                  {t('nodeDrawer.tabTimeline')}
                 </TabsTrigger>
-                <TabsTrigger 
-                  value="actions" 
+                <TabsTrigger
+                  value="actions"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
                 >
-                  Actions
+                  {t('nodeDrawer.tabActions')}
                 </TabsTrigger>
               </TabsList>
             </div>
@@ -188,7 +191,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                   <div className="rounded-lg bg-muted/50 p-4">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <Clock className="h-4 w-4" />
-                      <span className="text-xs">Latency</span>
+                      <span className="text-xs">{t('common.latency')}</span>
                     </div>
                     <p className={cn(
                       "mt-2 text-xl font-semibold",
@@ -202,7 +205,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                   <div className="rounded-lg bg-muted/50 p-4">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <Wifi className="h-4 w-4" />
-                      <span className="text-xs">Connections</span>
+                      <span className="text-xs">{t('nodeDrawer.connections')}</span>
                     </div>
                     <p className="mt-2 text-xl font-semibold text-foreground">
                       {node.activeConnections}
@@ -211,7 +214,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                   <div className="rounded-lg bg-muted/50 p-4">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <Activity className="h-4 w-4" />
-                      <span className="text-xs">Success Rate</span>
+                      <span className="text-xs">{t('nodeDrawer.successRate')}</span>
                     </div>
                     <p
                       className={cn(
@@ -234,10 +237,10 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     <div className="flex items-start gap-3">
                       <AlertCircle className="h-5 w-5 shrink-0 text-status-unavailable mt-0.5" />
                       <div>
-                        <p className="text-sm font-medium text-status-unavailable">Latest Error</p>
+                        <p className="text-sm font-medium text-status-unavailable">{t('nodeDrawer.latestError')}</p>
                         <p className="mt-1 text-sm text-muted-foreground">{node.latestError}</p>
                         <p className="mt-2 text-xs text-muted-foreground">
-                          {node.lastFailureAt ? formatRelativeTime(node.lastFailureAt) : 'Unknown'}
+                          {node.lastFailureAt ? formatRelativeTimeI18n(node.lastFailureAt, locale) : t('common.unknown')}
                         </p>
                       </div>
                     </div>
@@ -246,26 +249,26 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
 
                 {/* Node info */}
                 <div className="space-y-3">
-                  <h4 className="text-sm font-medium text-foreground">Details</h4>
+                  <h4 className="text-sm font-medium text-foreground">{t('nodeDrawer.details')}</h4>
                   <div className="space-y-2 text-sm">
                     <div className="flex items-center justify-between py-2 border-b border-border">
-                      <span className="text-muted-foreground">Protocol</span>
+                      <span className="text-muted-foreground">{t('common.protocol')}</span>
                       <span className="font-mono text-foreground">{node.protocol}</span>
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
-                      <span className="text-muted-foreground">Region</span>
+                      <span className="text-muted-foreground">{t('common.region')}</span>
                       <span className="text-foreground">{node.region || '-'}</span>
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
-                      <span className="text-muted-foreground">Source</span>
+                      <span className="text-muted-foreground">{t('common.source')}</span>
                       <span className="text-foreground">{node.source || '-'}</span>
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
-                      <span className="text-muted-foreground">Created</span>
-                      <span className="text-foreground">{formatRelativeTime(node.createdAt)}</span>
+                      <span className="text-muted-foreground">{t('nodeDrawer.created')}</span>
+                      <span className="text-foreground">{formatRelativeTimeI18n(node.createdAt, locale)}</span>
                     </div>
                     <div className="flex items-center justify-between py-2">
-                      <span className="text-muted-foreground">ID</span>
+                      <span className="text-muted-foreground">{t('nodeDrawer.id')}</span>
                       <span className="font-mono text-xs text-muted-foreground">{node.id}</span>
                     </div>
                   </div>
@@ -278,14 +281,14 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
               <div className="space-y-6">
                 {/* Traffic stats */}
                 <div className="space-y-3">
-                  <h4 className="text-sm font-medium text-foreground">Traffic</h4>
+                  <h4 className="text-sm font-medium text-foreground">{t('nodeDrawer.traffic')}</h4>
                   <div className="grid grid-cols-2 gap-4">
                     <div className="flex items-center gap-3 rounded-lg border border-border p-4">
                       <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10">
                         <TrendingUp className="h-4 w-4 text-primary" />
                       </div>
                       <div>
-                        <p className="text-xs text-muted-foreground">Upload</p>
+                        <p className="text-xs text-muted-foreground">{t('dashboard.kpi.upload')}</p>
                         <p className="text-lg font-semibold text-foreground">
                           {formatBytes(node.uploadTotal)}
                         </p>
@@ -296,7 +299,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                         <TrendingDown className="h-4 w-4 text-status-healthy" />
                       </div>
                       <div>
-                        <p className="text-xs text-muted-foreground">Download</p>
+                        <p className="text-xs text-muted-foreground">{t('dashboard.kpi.download')}</p>
                         <p className="text-lg font-semibold text-foreground">
                           {formatBytes(node.downloadTotal)}
                         </p>
@@ -307,11 +310,11 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
 
                 {/* Request stats */}
                 <div className="space-y-3">
-                  <h4 className="text-sm font-medium text-foreground">Requests</h4>
+                  <h4 className="text-sm font-medium text-foreground">{t('nodeDrawer.requests')}</h4>
                   <div className="grid grid-cols-2 gap-4">
                     <div className="rounded-lg border border-border p-4">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs text-muted-foreground">Success</span>
+                        <span className="text-xs text-muted-foreground">{t('nodeDrawer.success')}</span>
                         <CheckCircle className="h-4 w-4 text-status-healthy" />
                       </div>
                       <p className="mt-2 text-2xl font-semibold text-status-healthy">
@@ -320,7 +323,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     </div>
                     <div className="rounded-lg border border-border p-4">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs text-muted-foreground">Failures</span>
+                        <span className="text-xs text-muted-foreground">{t('nodeDrawer.failures')}</span>
                         <XCircle className="h-4 w-4 text-status-unavailable" />
                       </div>
                       <p className="mt-2 text-2xl font-semibold text-status-unavailable">
@@ -332,18 +335,18 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
 
                 {/* Timestamps */}
                 <div className="space-y-3">
-                  <h4 className="text-sm font-medium text-foreground">Activity</h4>
+                  <h4 className="text-sm font-medium text-foreground">{t('nodeDrawer.activity')}</h4>
                   <div className="space-y-2">
                     <div className="flex items-center justify-between rounded-lg bg-muted/30 px-4 py-3">
-                      <span className="text-sm text-muted-foreground">Last Success</span>
+                      <span className="text-sm text-muted-foreground">{t('nodeDrawer.lastSuccess')}</span>
                       <span className="text-sm font-medium text-status-healthy">
-                        {node.lastSuccessAt ? formatRelativeTime(node.lastSuccessAt) : '-'}
+                        {node.lastSuccessAt ? formatRelativeTimeI18n(node.lastSuccessAt, locale) : '-'}
                       </span>
                     </div>
                     <div className="flex items-center justify-between rounded-lg bg-muted/30 px-4 py-3">
-                      <span className="text-sm text-muted-foreground">Last Failure</span>
+                      <span className="text-sm text-muted-foreground">{t('nodeDrawer.lastFailure')}</span>
                       <span className="text-sm font-medium text-status-unavailable">
-                        {node.lastFailureAt ? formatRelativeTime(node.lastFailureAt) : '-'}
+                        {node.lastFailureAt ? formatRelativeTimeI18n(node.lastFailureAt, locale) : '-'}
                       </span>
                     </div>
                   </div>
@@ -382,7 +385,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                                 {event.type}
                               </span>
                               <span className="text-xs text-muted-foreground">
-                                {formatRelativeTime(event.timestamp)}
+                                {formatRelativeTimeI18n(event.timestamp, locale)}
                               </span>
                             </div>
                             <p className="mt-1 text-xs text-muted-foreground">
@@ -398,9 +401,9 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
                       <Clock className="h-6 w-6 text-muted-foreground" />
                     </div>
-                    <p className="mt-4 text-sm font-medium text-foreground">No events yet</p>
+                    <p className="mt-4 text-sm font-medium text-foreground">{t('nodeDrawer.noEventsTitle')}</p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Events will appear here when health checks run
+                      {t('nodeDrawer.noEventsDesc')}
                     </p>
                   </div>
                 )}
@@ -422,26 +425,26 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     <RefreshCw className="h-5 w-5" />
                   )}
                   <div className="text-left">
-                    <p className="font-medium">Probe Node</p>
-                    <p className="text-xs text-muted-foreground">Check availability and latency</p>
+                    <p className="font-medium">{t('nodeDrawer.probeNode')}</p>
+                    <p className="text-xs text-muted-foreground">{t('nodeDrawer.probeNodeDesc')}</p>
                   </div>
                 </Button>
-                
-                <Button 
-                  className="w-full justify-start gap-3 h-12" 
+
+                <Button
+                  className="w-full justify-start gap-3 h-12"
                   variant="secondary"
                   onClick={handleCopyUri}
                 >
                   <Copy className="h-5 w-5" />
                   <div className="text-left">
-                    <p className="font-medium">Copy URI</p>
-                    <p className="text-xs text-muted-foreground">Copy connection string to clipboard</p>
+                    <p className="font-medium">{t('nodeDrawer.copyUri')}</p>
+                    <p className="text-xs text-muted-foreground">{t('nodeDrawer.copyUriDesc')}</p>
                   </div>
                 </Button>
-                
+
                 {node.status === 'blacklisted' ? (
-                  <Button 
-                    className="w-full justify-start gap-3 h-12" 
+                  <Button
+                    className="w-full justify-start gap-3 h-12"
                     variant="secondary"
                     onClick={() => handleAction('enable')}
                     disabled={loadingAction !== null}
@@ -452,13 +455,13 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                       <Power className="h-5 w-5" />
                     )}
                     <div className="text-left">
-                      <p className="font-medium">Enable Node</p>
-                      <p className="text-xs text-muted-foreground">Remove from blacklist and activate</p>
+                      <p className="font-medium">{t('nodeDrawer.enableNode')}</p>
+                      <p className="text-xs text-muted-foreground">{t('nodeDrawer.enableNodeDesc')}</p>
                     </div>
                   </Button>
                 ) : (
-                  <Button 
-                    className="w-full justify-start gap-3 h-12" 
+                  <Button
+                    className="w-full justify-start gap-3 h-12"
                     variant="secondary"
                     onClick={() => handleAction('blacklist')}
                     disabled={loadingAction !== null}
@@ -469,14 +472,14 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                       <Ban className="h-5 w-5" />
                     )}
                     <div className="text-left">
-                      <p className="font-medium">Blacklist Node</p>
-                      <p className="text-xs text-muted-foreground">Disable and add to blacklist</p>
+                      <p className="font-medium">{t('nodeDrawer.blacklistNode')}</p>
+                      <p className="text-xs text-muted-foreground">{t('nodeDrawer.blacklistNodeDesc')}</p>
                     </div>
                   </Button>
                 )}
-                
-                <Button 
-                  className="w-full justify-start gap-3 h-12 text-destructive hover:text-destructive" 
+
+                <Button
+                  className="w-full justify-start gap-3 h-12 text-destructive hover:text-destructive"
                   variant="secondary"
                   onClick={() => handleAction('remove')}
                   disabled={loadingAction !== null}
@@ -487,8 +490,8 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     <Trash2 className="h-5 w-5" />
                   )}
                   <div className="text-left">
-                    <p className="font-medium">Remove Node</p>
-                    <p className="text-xs text-muted-foreground">Permanently delete this node</p>
+                    <p className="font-medium">{t('nodeDrawer.removeNode')}</p>
+                    <p className="text-xs text-muted-foreground">{t('nodeDrawer.removeNodeDesc')}</p>
                   </div>
                 </Button>
               </div>
@@ -502,19 +505,19 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {confirmAction === 'blacklist' ? 'Blacklist Node' : 'Remove Node'}
+              {confirmAction === 'blacklist' ? t('nodeDrawer.blacklistNode') : t('nodeDrawer.removeNode')}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {confirmAction === 'blacklist' 
-                ? `Are you sure you want to blacklist "${node.name}"? This node will no longer be used for connections.`
-                : `Are you sure you want to remove "${node.name}"? This action cannot be undone.`
+              {confirmAction === 'blacklist'
+                ? t('nodeDrawer.blacklistConfirm', { name: node.name })
+                : t('nodeDrawer.removeConfirm', { name: node.name })
               }
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction onClick={() => executeAction(confirmAction!)}>
-              Confirm
+              {t('common.confirm')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

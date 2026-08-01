@@ -3,6 +3,7 @@
 import { Bar, BarChart, ResponsiveContainer, XAxis, YAxis, Tooltip } from 'recharts'
 import { RegionGroup } from '@/lib/types'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useI18n } from '@/lib/i18n'
 
 interface RegionalChartProps {
   data?: RegionGroup[] | null
@@ -10,11 +11,12 @@ interface RegionalChartProps {
 }
 
 export function RegionalChart({ data, loading }: RegionalChartProps) {
+  const { t } = useI18n()
   return (
     <div className="flex h-[280px] flex-col rounded-2xl border border-border bg-card p-5">
       <div className="mb-4">
-        <h3 className="text-sm font-medium text-foreground">Regional Distribution</h3>
-        <p className="text-xs text-muted-foreground">Nodes by region</p>
+        <h3 className="text-sm font-medium text-foreground">{t('regionalChart.title')}</h3>
+        <p className="text-xs text-muted-foreground">{t('regionalChart.subtitle')}</p>
       </div>
       {loading ? (
         <Skeleton className="flex-1 w-full" />
@@ -44,7 +46,7 @@ export function RegionalChart({ data, loading }: RegionalChartProps) {
                       <div className="rounded-lg border border-border bg-popover px-3 py-2 shadow-lg">
                         <p className="text-xs font-medium text-foreground">{d.region}</p>
                         <p className="text-xs text-muted-foreground">
-                          Total: {d.count} | Healthy: {d.healthy}
+                          {t('regionalChart.tooltip', { total: d.count, healthy: d.healthy })}
                         </p>
                       </div>
                     )
@@ -68,11 +70,11 @@ export function RegionalChart({ data, loading }: RegionalChartProps) {
           <div className="mt-3 flex items-center justify-center gap-4">
             <div className="flex items-center gap-2">
               <div className="h-2 w-2 rounded-full bg-primary/30" />
-              <span className="text-xs text-muted-foreground">Total</span>
+              <span className="text-xs text-muted-foreground">{t('regionalChart.total')}</span>
             </div>
             <div className="flex items-center gap-2">
               <div className="h-2 w-2 rounded-full bg-status-healthy" />
-              <span className="text-xs text-muted-foreground">Healthy</span>
+              <span className="text-xs text-muted-foreground">{t('status.healthy')}</span>
             </div>
           </div>
         </>

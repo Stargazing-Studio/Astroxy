@@ -3,9 +3,11 @@
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Clock, LogIn, Home } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 export default function SessionExpiredPage() {
   const router = useRouter()
+  const { t } = useI18n()
 
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background">
@@ -24,21 +26,21 @@ export default function SessionExpiredPage() {
 
           {/* Content */}
           <h1 className="text-2xl font-bold tracking-tight text-foreground">
-            Session Expired
+            {t('sessionExpired.title')}
           </h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            Your session has expired due to inactivity.
+            {t('sessionExpired.desc1')}
           </p>
           <p className="mt-1 text-sm text-muted-foreground">
-            Please sign in again to continue.
+            {t('sessionExpired.desc2')}
           </p>
 
           {/* Info box */}
           <div className="mt-6 rounded-xl bg-muted/50 px-4 py-3">
             <p className="text-xs text-muted-foreground">
-              Sessions expire after 30 minutes of inactivity.
+              {t('sessionExpired.info1')}
               <br />
-              Enable "Remember me" to stay signed in for 7 days.
+              {t('sessionExpired.info2')}
             </p>
           </div>
 
@@ -49,7 +51,7 @@ export default function SessionExpiredPage() {
               className="h-11 w-full font-medium"
             >
               <LogIn className="mr-2 h-4 w-4" />
-              Sign In Again
+              {t('sessionExpired.signInAgain')}
             </Button>
             <Button
               variant="ghost"
@@ -57,7 +59,7 @@ export default function SessionExpiredPage() {
               className="h-10 w-full text-muted-foreground"
             >
               <Home className="mr-2 h-4 w-4" />
-              Back to Home
+              {t('sessionExpired.backHome')}
             </Button>
           </div>
         </div>

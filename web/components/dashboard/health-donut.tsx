@@ -3,6 +3,7 @@
 import { Cell, Pie, PieChart, ResponsiveContainer } from 'recharts'
 import { DashboardStats } from '@/lib/types'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useI18n } from '@/lib/i18n'
 
 interface HealthDonutProps {
   stats?: DashboardStats | null
@@ -10,6 +11,7 @@ interface HealthDonutProps {
 }
 
 export function HealthDonut({ stats, loading }: HealthDonutProps) {
+  const { t } = useI18n()
   const healthyNodes = stats?.healthyNodes ?? 0
   const pendingNodes = stats?.pendingNodes ?? 0
   const unavailableNodes = stats?.unavailableNodes ?? 0
@@ -17,10 +19,10 @@ export function HealthDonut({ stats, loading }: HealthDonutProps) {
   const totalNodes = stats?.totalNodes ?? 0
 
   const data = [
-    { name: 'Healthy', value: healthyNodes, color: 'oklch(0.7 0.18 145)' },
-    { name: 'Pending', value: pendingNodes, color: 'oklch(0.8 0.15 85)' },
-    { name: 'Unavailable', value: unavailableNodes, color: 'oklch(0.6 0.22 25)' },
-    { name: 'Blacklisted', value: blacklistedNodes, color: 'oklch(0.65 0.2 300)' },
+    { nameKey: 'status.healthy', value: healthyNodes, color: 'oklch(0.7 0.18 145)' },
+    { nameKey: 'status.pending', value: pendingNodes, color: 'oklch(0.8 0.15 85)' },
+    { nameKey: 'status.unavailable', value: unavailableNodes, color: 'oklch(0.6 0.22 25)' },
+    { nameKey: 'status.blacklisted', value: blacklistedNodes, color: 'oklch(0.65 0.2 300)' },
   ]
 
   const healthyPercentage = totalNodes > 0 ? Math.round((healthyNodes / totalNodes) * 100) : 0
@@ -28,8 +30,8 @@ export function HealthDonut({ stats, loading }: HealthDonutProps) {
   return (
     <div className="flex h-[280px] flex-col rounded-2xl border border-border bg-card p-5">
       <div className="mb-4">
-        <h3 className="text-sm font-medium text-foreground">Health Ratio</h3>
-        <p className="text-xs text-muted-foreground">Node status distribution</p>
+        <h3 className="text-sm font-medium text-foreground">{t('healthDonut.title')}</h3>
+        <p className="text-xs text-muted-foreground">{t('healthDonut.subtitle')}</p>
       </div>
       {loading ? (
         <Skeleton className="flex-1 w-full" />
@@ -56,17 +58,17 @@ export function HealthDonut({ stats, loading }: HealthDonutProps) {
             </ResponsiveContainer>
             <div className="absolute inset-0 flex flex-col items-center justify-center">
               <span className="text-xl font-bold text-foreground">{healthyPercentage}%</span>
-              <span className="text-[10px] text-muted-foreground">Healthy</span>
+              <span className="text-[10px] text-muted-foreground">{t('status.healthy')}</span>
             </div>
           </div>
           <div className="flex flex-col gap-2">
             {data.map((item) => (
-              <div key={item.name} className="flex items-center gap-2">
+              <div key={item.nameKey} className="flex items-center gap-2">
                 <div
                   className="h-2 w-2 rounded-full"
                   style={{ backgroundColor: item.color }}
                 />
-                <span className="text-xs text-muted-foreground">{item.name}</span>
+                <span className="text-xs text-muted-foreground">{t(item.nameKey)}</span>
                 <span className="text-xs font-medium text-foreground">{item.value}</span>
               </div>
             ))}

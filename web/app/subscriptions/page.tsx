@@ -21,9 +21,11 @@ import {
   Loader2,
   ExternalLink,
 } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 export default function SubscriptionsPage() {
   const [copied, setCopied] = useState<string | null>(null)
+  const { t } = useI18n()
 
   const meta = useFetch<SubMeta>(() => api.sub.meta(), [])
 
@@ -31,10 +33,10 @@ export default function SubscriptionsPage() {
     try {
       await navigator.clipboard.writeText(text)
       setCopied(key)
-      toast.success('Copied to clipboard')
+      toast.success(t('subscriptions.copied'))
       setTimeout(() => setCopied(null), 1500)
     } catch {
-      toast.error('Copy failed')
+      toast.error(t('subscriptions.copyFailed'))
     }
   }
 
@@ -49,7 +51,7 @@ export default function SubscriptionsPage() {
   const plainUrl = meta.data?.plainUrl ?? '/api/sub?format=plain'
 
   return (
-    <AppShell title="Subscriptions" subtitle="Clash & plain proxy subscription links">
+    <AppShell title={t('nav.subscriptions')} subtitle={t('subscriptions.subtitle')}>
       <div className="space-y-6 animate-fade-in">
         {/* Clash subscription */}
         <Card className="rounded-2xl border-border bg-card">
@@ -60,10 +62,10 @@ export default function SubscriptionsPage() {
               </div>
               <div>
                 <CardTitle className="text-sm font-semibold text-foreground">
-                  Clash Subscription
+                  {t('subscriptions.clashTitle')}
                 </CardTitle>
                 <p className="text-xs text-muted-foreground">
-                  Compatible with Clash / Mihomo — grouped by country &amp; speed tier
+                  {t('subscriptions.clashDesc')}
                 </p>
               </div>
             </div>
@@ -79,7 +81,7 @@ export default function SubscriptionsPage() {
               ) : (
                 <RefreshCw className="h-4 w-4" />
               )}
-              Refresh
+              {t('common.refresh')}
             </Button>
           </CardHeader>
           <CardContent className="p-5 space-y-4">
@@ -87,7 +89,7 @@ export default function SubscriptionsPage() {
               <Skeleton className="h-10 w-full" />
             ) : meta.error ? (
               <p className="text-sm text-destructive">
-                Failed to load: {meta.error}
+                {t('subscriptions.loadFailed')}: {meta.error}
               </p>
             ) : (
               <div className="flex items-center gap-2">
@@ -108,7 +110,7 @@ export default function SubscriptionsPage() {
                   ) : (
                     <Copy className="h-4 w-4" />
                   )}
-                  Copy
+                  {t('common.copy')}
                 </Button>
                 <Button
                   variant="outline"
@@ -117,7 +119,7 @@ export default function SubscriptionsPage() {
                   onClick={() => download(clashUrl, 'proxypool-clash.yaml')}
                 >
                   <Download className="h-4 w-4" />
-                  Download
+                  {t('common.download')}
                 </Button>
               </div>
             )}
@@ -132,10 +134,10 @@ export default function SubscriptionsPage() {
             </div>
             <div>
               <CardTitle className="text-sm font-semibold text-foreground">
-                Plain URI List
+                {t('subscriptions.plainTitle')}
               </CardTitle>
               <p className="text-xs text-muted-foreground">
-                One proxy URI per line (raw format)
+                {t('subscriptions.plainDesc')}
               </p>
             </div>
           </CardHeader>
@@ -158,7 +160,7 @@ export default function SubscriptionsPage() {
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
-                Copy
+                {t('common.copy')}
               </Button>
               <Button
                 variant="outline"
@@ -167,7 +169,7 @@ export default function SubscriptionsPage() {
                 onClick={() => download(plainUrl, 'proxypool-plain.txt')}
               >
                 <Download className="h-4 w-4" />
-                Download
+                {t('common.download')}
               </Button>
             </div>
           </CardContent>
@@ -177,10 +179,10 @@ export default function SubscriptionsPage() {
         <Card className="rounded-2xl border-border bg-card">
           <CardHeader className="border-b border-border pb-4">
             <CardTitle className="text-sm font-semibold text-foreground">
-              Generated Proxy Groups
+              {t('subscriptions.groupsTitle')}
             </CardTitle>
             <p className="text-xs text-muted-foreground">
-              Groups included in the Clash subscription
+              {t('subscriptions.groupsDesc')}
             </p>
           </CardHeader>
           <CardContent className="p-5">
@@ -215,10 +217,10 @@ export default function SubscriptionsPage() {
               <div className="flex flex-col items-center justify-center py-10 text-center">
                 <ExternalLink className="h-8 w-8 text-muted-foreground" />
                 <p className="mt-3 text-sm font-medium text-foreground">
-                  No groups generated yet
+                  {t('subscriptions.noGroupsTitle')}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Run a health check to populate the pool
+                  {t('subscriptions.noGroupsDesc')}
                 </p>
               </div>
             )}

@@ -44,6 +44,7 @@ import { api, ApiError } from '@/lib/api'
 import { useFetch } from '@/hooks/use-fetch'
 import { ProxyNode } from '@/lib/types'
 import { Plus, Trash2, Pencil, AlertTriangle, RefreshCw, X, Loader2 } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 interface ManualNode {
   id: string
@@ -62,6 +63,7 @@ interface FormErrors {
 }
 
 export function ManualNodesPanel() {
+  const { t } = useI18n()
   const [selectedNodes, setSelectedNodes] = useState<string[]>([])
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [editingNode, setEditingNode] = useState<ManualNode | null>(null)
@@ -99,28 +101,28 @@ export function ManualNodesPanel() {
 
   const validateForm = (): boolean => {
     const errors: FormErrors = {}
-    
+
     if (!formData.name.trim()) {
-      errors.name = 'Name is required'
+      errors.name = t('manualNodes.nameRequired')
     }
-    
+
     if (!formData.address.trim()) {
-      errors.address = 'Address is required'
+      errors.address = t('manualNodes.addressRequired')
     } else if (!/^[\w.-]+$/.test(formData.address)) {
-      errors.address = 'Invalid address format'
+      errors.address = t('manualNodes.addressInvalid')
     }
-    
+
     const port = parseInt(formData.port)
     if (!formData.port) {
-      errors.port = 'Port is required'
+      errors.port = t('manualNodes.portRequired')
     } else if (isNaN(port) || port < 1 || port > 65535) {
-      errors.port = 'Port must be 1-65535'
+      errors.port = t('manualNodes.portRange')
     }
-    
+
     if (!formData.protocol) {
-      errors.protocol = 'Protocol is required'
+      errors.protocol = t('manualNodes.protocolRequired')
     }
-    
+
     setFormErrors(errors)
     return Object.keys(errors).length === 0
   }
@@ -150,8 +152,8 @@ export function ManualNodesPanel() {
       }
       nodesFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Toggle failed'
-      toast.error('Toggle failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('manualNodes.toggleFailed')
+      toast.error(t('manualNodes.toggleFailed'), { description: msg })
     }
   }
 
@@ -161,13 +163,13 @@ export function ManualNodesPanel() {
       await api.nodes.bulk(ids, 'remove')
       setSelectedNodes([])
       setDeleteConfirm(null)
-      toast.success(`${count} node${count > 1 ? 's' : ''} deleted`, {
-        description: 'Changes will take effect after pool reload',
+      toast.success(count === 1 ? t('manualNodes.deletedOne', { count }) : t('manualNodes.deletedMany', { count }), {
+        description: t('manualNodes.deletedDesc'),
       })
       nodesFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Delete failed'
-      toast.error('Delete failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('manualNodes.deleteFailed')
+      toast.error(t('manualNodes.deleteFailed'), { description: msg })
       setDeleteConfirm(null)
     }
   }
@@ -177,13 +179,13 @@ export function ManualNodesPanel() {
     try {
       await api.config.reload()
       setShowBanner(false)
-      toast.success('Pool reloaded', {
-        description: 'All changes are now active',
+      toast.success(t('manualNodes.reloadedTitle'), {
+        description: t('manualNodes.reloadedDesc'),
       })
       nodesFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Reload failed'
-      toast.error('Reload failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('manualNodes.reloadFailed')
+      toast.error(t('manualNodes.reloadFailed'), { description: msg })
     } finally {
       setIsReloading(false)
     }
@@ -220,8 +222,8 @@ export function ManualNodesPanel() {
           host: formData.address,
           port: parseInt(formData.port),
         })
-        toast.success('Node updated', {
-          description: `${formData.name} has been updated`,
+        toast.success(t('manualNodes.updatedTitle'), {
+          description: t('manualNodes.updatedDesc', { name: formData.name }),
         })
       } else {
         await api.nodes.create({
@@ -230,16 +232,16 @@ export function ManualNodesPanel() {
           host: formData.address,
           port: parseInt(formData.port),
         })
-        toast.success('Node added', {
-          description: `${formData.name} has been added`,
+        toast.success(t('manualNodes.addedTitle'), {
+          description: t('manualNodes.addedDesc', { name: formData.name }),
         })
       }
       setShowBanner(true)
       setIsDialogOpen(false)
       nodesFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Save failed'
-      toast.error('Save failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('manualNodes.saveFailed')
+      toast.error(t('manualNodes.saveFailed'), { description: msg })
     } finally {
       setIsSaving(false)
     }
@@ -252,23 +254,23 @@ export function ManualNodesPanel() {
         <div className="flex items-start gap-3 rounded-2xl border border-status-pending/20 bg-status-pending/5 p-4 animate-fade-in">
           <AlertTriangle className="h-5 w-5 shrink-0 text-status-pending" />
           <div className="flex-1">
-            <p className="text-sm font-medium text-status-pending">Reload Required</p>
+            <p className="text-sm font-medium text-status-pending">{t('manualNodes.reloadRequired')}</p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Manual node changes will take effect after the next pool reload
+              {t('manualNodes.reloadRequiredDesc')}
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <Button 
-              variant="ghost" 
-              size="icon" 
+            <Button
+              variant="ghost"
+              size="icon"
               className="h-8 w-8"
               onClick={() => setShowBanner(false)}
             >
               <X className="h-4 w-4" />
             </Button>
-            <Button 
-              variant="outline" 
-              size="sm" 
+            <Button
+              variant="outline"
+              size="sm"
               className="gap-2"
               onClick={handleReload}
               disabled={isReloading}
@@ -278,7 +280,7 @@ export function ManualNodesPanel() {
               ) : (
                 <RefreshCw className="h-4 w-4" />
               )}
-              Reload Pool
+              {t('manualNodes.reloadPool')}
             </Button>
           </div>
         </div>
@@ -287,9 +289,9 @@ export function ManualNodesPanel() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-medium text-foreground">Manual Nodes</h3>
+          <h3 className="text-sm font-medium text-foreground">{t('manualNodes.title')}</h3>
           <p className="mt-1 text-xs text-muted-foreground">
-            {nodes.length} nodes · {nodes.filter((n) => n.enabled).length} enabled
+            {t('manualNodes.countSummary', { total: nodes.length, enabled: nodes.filter((n) => n.enabled).length })}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -301,7 +303,7 @@ export function ManualNodesPanel() {
               onClick={() => setDeleteConfirm(selectedNodes)}
             >
               <Trash2 className="h-4 w-4" />
-              Delete ({selectedNodes.length})
+              {t('manualNodes.deleteN', { count: selectedNodes.length })}
             </Button>
           )}
           <Button
@@ -310,7 +312,7 @@ export function ManualNodesPanel() {
             onClick={openAddDialog}
           >
             <Plus className="h-4 w-4" />
-            Add Node
+            {t('manualNodes.addNode')}
           </Button>
         </div>
       </div>
@@ -326,11 +328,11 @@ export function ManualNodesPanel() {
                   onCheckedChange={handleSelectAll}
                 />
               </TableHead>
-              <TableHead className="text-xs font-medium">Name</TableHead>
-              <TableHead className="text-xs font-medium">Protocol</TableHead>
-              <TableHead className="text-xs font-medium">Address</TableHead>
-              <TableHead className="text-xs font-medium">Port</TableHead>
-              <TableHead className="text-xs font-medium">Enabled</TableHead>
+              <TableHead className="text-xs font-medium">{t('common.name')}</TableHead>
+              <TableHead className="text-xs font-medium">{t('common.protocol')}</TableHead>
+              <TableHead className="text-xs font-medium">{t('manualNodes.address')}</TableHead>
+              <TableHead className="text-xs font-medium">{t('common.port')}</TableHead>
+              <TableHead className="text-xs font-medium">{t('manualNodes.enabled')}</TableHead>
               <TableHead className="w-[80px]" />
             </TableRow>
           </TableHeader>
@@ -403,14 +405,14 @@ export function ManualNodesPanel() {
 
         {!nodesFetch.loading && nodes.length === 0 && (
           <div className="flex flex-col items-center justify-center py-12">
-            <p className="text-sm text-muted-foreground">No manual nodes configured</p>
+            <p className="text-sm text-muted-foreground">{t('manualNodes.empty')}</p>
             <Button
               variant="outline"
               size="sm"
               className="mt-4"
               onClick={openAddDialog}
             >
-              Add your first node
+              {t('manualNodes.addFirst')}
             </Button>
           </div>
         )}
@@ -420,18 +422,18 @@ export function ManualNodesPanel() {
       <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{editingNode ? 'Edit Node' : 'Add Manual Node'}</DialogTitle>
+            <DialogTitle>{editingNode ? t('manualNodes.editTitle') : t('manualNodes.addTitle')}</DialogTitle>
             <DialogDescription>
-              {editingNode ? 'Update the node configuration below.' : 'Enter the details for your manual proxy node.'}
+              {editingNode ? t('manualNodes.editDesc') : t('manualNodes.addDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">
-                Name <span className="text-destructive">*</span>
+                {t('common.name')} <span className="text-destructive">*</span>
               </label>
-              <Input 
-                placeholder="My Custom Node" 
+              <Input
+                placeholder={t('manualNodes.namePlaceholder')}
                 value={formData.name}
                 onChange={(e) => {
                   setFormData(prev => ({ ...prev, name: e.target.value }))
@@ -445,10 +447,10 @@ export function ManualNodesPanel() {
             </div>
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">
-                Protocol <span className="text-destructive">*</span>
+                {t('common.protocol')} <span className="text-destructive">*</span>
               </label>
-              <Select 
-                value={formData.protocol} 
+              <Select
+                value={formData.protocol}
                 onValueChange={(v) => setFormData(prev => ({ ...prev, protocol: v }))}
               >
                 <SelectTrigger className={cn(formErrors.protocol && 'border-destructive')}>
@@ -469,10 +471,10 @@ export function ManualNodesPanel() {
             <div className="grid grid-cols-3 gap-4">
               <div className="col-span-2 space-y-2">
                 <label className="text-sm font-medium text-foreground">
-                  Address <span className="text-destructive">*</span>
+                  {t('manualNodes.address')} <span className="text-destructive">*</span>
                 </label>
-                <Input 
-                  placeholder="192.168.1.1" 
+                <Input
+                  placeholder="192.168.1.1"
                   value={formData.address}
                   onChange={(e) => {
                     setFormData(prev => ({ ...prev, address: e.target.value }))
@@ -486,7 +488,7 @@ export function ManualNodesPanel() {
               </div>
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">
-                  Port <span className="text-destructive">*</span>
+                  {t('common.port')} <span className="text-destructive">*</span>
                 </label>
                 <Input
                   type="number"
@@ -506,16 +508,16 @@ export function ManualNodesPanel() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setIsDialogOpen(false)} disabled={isSaving}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button onClick={handleSave} disabled={isSaving}>
               {isSaving ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Saving...
+                  {t('manualNodes.saving')}
                 </>
               ) : (
-                editingNode ? 'Save Changes' : 'Add Node'
+                editingNode ? t('manualNodes.saveChanges') : t('manualNodes.addNode')
               )}
             </Button>
           </DialogFooter>
@@ -526,18 +528,18 @@ export function ManualNodesPanel() {
       <AlertDialog open={!!deleteConfirm} onOpenChange={(open) => !open && setDeleteConfirm(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete Node{deleteConfirm && deleteConfirm.length > 1 ? 's' : ''}</AlertDialogTitle>
+            <AlertDialogTitle>{deleteConfirm && deleteConfirm.length > 1 ? t('manualNodes.deleteNodesTitle', { count: deleteConfirm.length }) : t('manualNodes.deleteNodeTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete {deleteConfirm?.length} node{deleteConfirm && deleteConfirm.length > 1 ? 's' : ''}? This action cannot be undone.
+              {t('manualNodes.deleteConfirm', { count: deleteConfirm?.length })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction 
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction
               onClick={() => deleteConfirm && handleDelete(deleteConfirm)}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              Delete
+              {t('common.delete')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

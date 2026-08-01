@@ -15,6 +15,7 @@ import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
+import { useI18n } from '@/lib/i18n'
 import {
   Zap,
   RefreshCw,
@@ -34,33 +35,33 @@ interface ActionResult {
 const actions = [
   {
     id: 'probe',
-    label: 'Batch Probe',
-    description: 'Check all nodes',
+    labelKey: 'quickActions.probeLabel',
+    descriptionKey: 'quickActions.probeDesc',
     icon: Zap,
     variant: 'default' as const,
-    confirmTitle: 'Batch Probe All Nodes',
-    confirmDescription: 'This will probe all healthy nodes to check their availability.',
+    confirmTitleKey: 'quickActions.probeConfirmTitle',
+    confirmDescriptionKey: 'quickActions.probeConfirmDesc',
   },
   {
     id: 'refresh',
-    label: 'Refresh Sources',
-    description: 'Update subscriptions',
+    labelKey: 'quickActions.refreshLabel',
+    descriptionKey: 'quickActions.refreshDesc',
     icon: RefreshCw,
     variant: 'secondary' as const,
-    confirmTitle: 'Refresh All Sources',
-    confirmDescription: 'This will refresh all active subscription sources.',
+    confirmTitleKey: 'quickActions.refreshConfirmTitle',
+    confirmDescriptionKey: 'quickActions.refreshConfirmDesc',
   },
   {
     id: 'import',
-    label: 'Import Nodes',
-    description: 'Add new nodes',
+    labelKey: 'quickActions.importLabel',
+    descriptionKey: 'quickActions.importDesc',
     icon: Download,
     variant: 'secondary' as const,
   },
   {
     id: 'settings',
-    label: 'Settings',
-    description: 'Configure system',
+    labelKey: 'quickActions.settingsLabel',
+    descriptionKey: 'quickActions.settingsDesc',
     icon: Settings,
     variant: 'secondary' as const,
   },
@@ -68,6 +69,7 @@ const actions = [
 
 export function QuickActions() {
   const router = useRouter()
+  const { t } = useI18n()
   const [loadingId, setLoadingId] = useState<string | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<{
     open: boolean
@@ -91,12 +93,12 @@ export function QuickActions() {
       return
     }
 
-    if (action?.confirmTitle) {
+    if (action?.confirmTitleKey) {
       setConfirmDialog({
         open: true,
         actionId: id,
-        title: action.confirmTitle,
-        description: action.confirmDescription || '',
+        title: t(action.confirmTitleKey),
+        description: action.confirmDescriptionKey ? t(action.confirmDescriptionKey) : '',
       })
       return
     }
@@ -127,22 +129,22 @@ export function QuickActions() {
         await api.check.start()
         actionResult = {
           success: true,
-          message: 'Health check started',
-          details: 'Running health checks on all nodes',
+          message: t('quickActions.probeStartedTitle'),
+          details: t('quickActions.probeStartedDesc'),
         }
       } else if (id === 'refresh') {
         await api.sources.refreshAll()
         actionResult = {
           success: true,
-          message: 'Sources refresh started',
-          details: 'Refreshing all subscription sources',
+          message: t('quickActions.refreshStartedTitle'),
+          details: t('quickActions.refreshStartedDesc'),
         }
       } else {
-        actionResult = { success: true, message: 'Done', details: '' }
+        actionResult = { success: true, message: t('common.confirm'), details: '' }
       }
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Operation failed'
-      actionResult = { success: false, message: msg, details: 'Check logs for details.' }
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('quickActions.actionFailed')
+      actionResult = { success: false, message: msg, details: t('quickActions.actionFailedDesc') }
     }
 
     clearInterval(progressInterval)
@@ -165,8 +167,8 @@ export function QuickActions() {
     <>
       <div className="h-full rounded-2xl border border-border bg-card p-5">
         <div className="mb-3">
-          <h3 className="text-sm font-medium text-foreground">Quick Actions</h3>
-          <p className="text-xs text-muted-foreground">Common operations</p>
+          <h3 className="text-sm font-medium text-foreground">{t('quickActions.title')}</h3>
+          <p className="text-xs text-muted-foreground">{t('quickActions.subtitle')}</p>
         </div>
         <div className="grid grid-cols-2 gap-2">
           {actions.map((action) => {
@@ -196,7 +198,7 @@ export function QuickActions() {
                 ) : (
                   <action.icon className="h-4 w-4" />
                 )}
-                <span className="text-xs font-medium">{action.label}</span>
+                <span className="text-xs font-medium">{t(action.labelKey)}</span>
                 <span
                   className={cn(
                     'text-[10px] leading-tight',
@@ -207,7 +209,7 @@ export function QuickActions() {
                 >
                   {isLoading && !result
                     ? `${Math.round(progress)}%`
-                    : action.description}
+                    : t(action.descriptionKey)}
                 </span>
               </Button>
             )
@@ -218,7 +220,7 @@ export function QuickActions() {
           <div className="mt-3 animate-fade-in">
             <Progress value={progress} className="h-1" />
             <p className="mt-1 text-xs text-muted-foreground text-center">
-              Processing... {Math.round(progress)}%
+              {t('quickActions.processing')} {Math.round(progress)}%
             </p>
           </div>
         )}
@@ -232,10 +234,10 @@ export function QuickActions() {
           </DialogHeader>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setConfirmDialog((prev) => ({ ...prev, open: false }))}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button onClick={executeAction}>
-              Confirm
+              {t('common.confirm')}
             </Button>
           </DialogFooter>
         </DialogContent>

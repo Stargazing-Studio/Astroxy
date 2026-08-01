@@ -24,6 +24,7 @@ import {
   LogEntry,
 } from '@/lib/types'
 import { formatBytes, formatSpeed, formatRelativeTime } from '@/lib/format'
+import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -67,6 +68,7 @@ import {
   Clock,
   AlertTriangle,
 } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 // Real-time traffic values, driven by /api/ws "traffic" events (falls back to
 // 0 while the entry listener is disabled).
@@ -113,6 +115,7 @@ const levelBadgeStyles = {
 }
 
 export default function DiagnosticsPage() {
+  const { t, locale } = useI18n()
   const traffic = useRealtimeTraffic()
   const [isConnected, setIsConnected] = useState(true)
   const [isReconnecting, setIsReconnecting] = useState(false)
@@ -189,7 +192,7 @@ export default function DiagnosticsPage() {
           [
             {
               id: nextLogId,
-              time: e.timestamp ? new Date(e.timestamp).toLocaleTimeString('en-US', { hour12: false }) : '',
+              time: e.timestamp ? new Date(e.timestamp).toLocaleTimeString(locale, { hour12: false }) : '',
               timestamp: e.timestamp ? new Date(e.timestamp) : new Date(),
               level: e.level,
               message: e.message,
@@ -248,12 +251,12 @@ export default function DiagnosticsPage() {
     try {
       await api.system.health()
       setIsConnected(true)
-      toast.success('Connection restored', {
-        description: 'Successfully reconnected to the proxy pool',
+      toast.success(t('diagnostics.connRestored'), {
+        description: t('diagnostics.connRestoredDesc'),
       })
     } catch {
-      toast.error('Connection failed', {
-        description: 'Unable to connect. Please check your network.',
+      toast.error(t('diagnostics.connFailed'), {
+        description: t('diagnostics.connFailedDesc'),
       })
     } finally {
       setIsReconnecting(false)
@@ -292,8 +295,8 @@ export default function DiagnosticsPage() {
           checked: e.done || total,
         })
         setIsRunningHealthCheck(false)
-        toast.success('Health check complete', {
-          description: `${e.healthy || 0}/${total} nodes healthy`,
+        toast.success(t('diagnostics.checkComplete'), {
+          description: t('diagnostics.checkCompleteDesc', { healthy: e.healthy || 0, total }),
         })
         loadAll()
       })
@@ -305,8 +308,8 @@ export default function DiagnosticsPage() {
       await api.check.start()
     } catch (err) {
       setIsRunningHealthCheck(false)
-      toast.error('Health check failed', {
-        description: err instanceof Error ? err.message : 'Unknown error',
+      toast.error(t('diagnostics.checkFailed'), {
+        description: err instanceof Error ? err.message : t('common.unknown'),
       })
       if (unsubProg) unsubProg()
       if (unsubDone) unsubDone()
@@ -363,27 +366,27 @@ export default function DiagnosticsPage() {
     a.click()
     URL.revokeObjectURL(url)
     
-    toast.success('Logs exported', {
-      description: `${filteredEventLog.length} entries exported`,
+    toast.success(t('diagnostics.logsExported'), {
+      description: t('diagnostics.logsExportedDesc', { count: filteredEventLog.length }),
     })
-  }, [filteredEventLog])
+  }, [filteredEventLog, t])
 
   // Clear logs
   const handleClearLogs = () => {
     setEventLog([])
-    toast.success('Logs cleared')
+    toast.success(t('diagnostics.logsCleared'))
   }
 
   // Simulate disconnect for testing
   const simulateDisconnect = () => {
     setIsConnected(false)
-    toast.error('Connection lost', {
-      description: 'Proxy pool connection interrupted',
+    toast.error(t('diagnostics.connLost'), {
+      description: t('diagnostics.connLostDesc'),
     })
   }
 
   return (
-    <AppShell title="Diagnostics" subtitle="System health and debugging">
+    <AppShell title={t('nav.diagnostics')} subtitle={t('diagnostics.subtitle')}>
       <div className="space-y-6 animate-fade-in">
         {/* Connection warning banner */}
         {!isConnected && (
@@ -393,9 +396,9 @@ export default function DiagnosticsPage() {
                 <WifiOff className="h-5 w-5 text-status-unavailable" />
               </div>
               <div>
-                <p className="text-sm font-medium text-foreground">Connection Lost</p>
+                <p className="text-sm font-medium text-foreground">{t('diagnostics.connLostBanner')}</p>
                 <p className="text-xs text-muted-foreground">
-                  Unable to connect to proxy pool. Check your network settings.
+                  {t('diagnostics.connLostBannerDesc')}
                 </p>
               </div>
             </div>
@@ -409,7 +412,7 @@ export default function DiagnosticsPage() {
               ) : (
                 <RefreshCw className="h-4 w-4" />
               )}
-              {isReconnecting ? 'Reconnecting...' : 'Reconnect'}
+              {isReconnecting ? t('diagnostics.reconnecting') : t('diagnostics.reconnect')}
             </Button>
           </div>
         )}
@@ -421,7 +424,7 @@ export default function DiagnosticsPage() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-muted-foreground">
                 <ArrowUpRight className="h-4 w-4" />
-                <span className="text-sm">Upload</span>
+                <span className="text-sm">{t('dashboard.kpi.upload')}</span>
               </div>
               <span className="h-2 w-2 rounded-full bg-primary animate-pulse" />
             </div>
@@ -435,7 +438,7 @@ export default function DiagnosticsPage() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-muted-foreground">
                 <ArrowDownRight className="h-4 w-4" />
-                <span className="text-sm">Download</span>
+                <span className="text-sm">{t('dashboard.kpi.download')}</span>
               </div>
               <span className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
             </div>
@@ -448,7 +451,7 @@ export default function DiagnosticsPage() {
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="flex items-center gap-2 text-muted-foreground">
               <Activity className="h-4 w-4" />
-              <span className="text-sm">Success Rate</span>
+              <span className="text-sm">{t('diagnostics.successRate')}</span>
             </div>
             <p
               className={cn(
@@ -465,7 +468,7 @@ export default function DiagnosticsPage() {
           </div>
 
           {/* Connection Status */}
-          <div 
+          <div
             className="rounded-2xl border border-border bg-card p-5 cursor-pointer transition-colors hover:bg-muted/30"
             onClick={isConnected ? simulateDisconnect : handleReconnect}
           >
@@ -475,7 +478,7 @@ export default function DiagnosticsPage() {
               ) : (
                 <WifiOff className="h-4 w-4" />
               )}
-              <span className="text-sm">Connection</span>
+              <span className="text-sm">{t('diagnostics.connection')}</span>
             </div>
             <div className="mt-3 flex items-center gap-2">
               <span
@@ -491,7 +494,7 @@ export default function DiagnosticsPage() {
                   isConnected ? 'text-status-healthy' : 'text-status-unavailable'
                 )}
               >
-                {isReconnecting ? 'Reconnecting...' : isConnected ? 'Connected' : 'Disconnected'}
+                {isReconnecting ? t('diagnostics.reconnecting') : isConnected ? t('diagnostics.connected') : t('diagnostics.disconnected')}
               </span>
             </div>
           </div>
@@ -499,8 +502,8 @@ export default function DiagnosticsPage() {
 
         {/* Quick actions */}
         <div className="flex items-center gap-3">
-          <Button 
-            onClick={handleHealthCheck} 
+          <Button
+            onClick={handleHealthCheck}
             disabled={isRunningHealthCheck}
             className="gap-2"
           >
@@ -509,11 +512,11 @@ export default function DiagnosticsPage() {
             ) : (
               <Zap className="h-4 w-4" />
             )}
-            Run Health Check
+            {t('diagnostics.runHealthCheck')}
           </Button>
           <Button variant="outline" onClick={handleExportLogs} className="gap-2">
             <Download className="h-4 w-4" />
-            Export Logs
+            {t('diagnostics.exportLogs')}
           </Button>
         </div>
 
@@ -522,15 +525,15 @@ export default function DiagnosticsPage() {
           {/* Traffic trend */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4">
-              <h3 className="text-sm font-medium text-foreground">Traffic Trend</h3>
-              <p className="text-xs text-muted-foreground">Last 24 hours</p>
+              <h3 className="text-sm font-medium text-foreground">{t('trafficChart.title')}</h3>
+              <p className="text-xs text-muted-foreground">{t('trafficChart.subtitle')}</p>
             </div>
             <div className="h-[200px]">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart
                   data={trafficData.map((d) => ({
                     ...d,
-                    time: new Date(d.timestamp).toLocaleTimeString('en-US', {
+                    time: new Date(d.timestamp).toLocaleTimeString(locale, {
                       hour: '2-digit',
                       minute: '2-digit',
                       hour12: false,
@@ -579,7 +582,7 @@ export default function DiagnosticsPage() {
                   <Area
                     type="monotone"
                     dataKey="upload"
-                    name="Upload"
+                    name={t('trafficChart.upload')}
                     stroke="oklch(0.7 0.15 260)"
                     strokeWidth={2}
                     fill="url(#diagUpload)"
@@ -587,7 +590,7 @@ export default function DiagnosticsPage() {
                   <Area
                     type="monotone"
                     dataKey="download"
-                    name="Download"
+                    name={t('trafficChart.download')}
                     stroke="oklch(0.7 0.18 145)"
                     strokeWidth={2}
                     fill="url(#diagDownload)"
@@ -600,8 +603,8 @@ export default function DiagnosticsPage() {
           {/* Error distribution */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4">
-              <h3 className="text-sm font-medium text-foreground">Error Distribution</h3>
-              <p className="text-xs text-muted-foreground">By error type</p>
+              <h3 className="text-sm font-medium text-foreground">{t('diagnostics.errorDistTitle')}</h3>
+              <p className="text-xs text-muted-foreground">{t('diagnostics.errorDistDesc')}</p>
             </div>
             <div className="h-[200px]">
               <ResponsiveContainer width="100%" height="100%">
@@ -652,8 +655,8 @@ export default function DiagnosticsPage() {
           {/* Problematic nodes */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4">
-              <h3 className="text-sm font-medium text-foreground">Problematic Nodes</h3>
-              <p className="text-xs text-muted-foreground">Highest failure rate</p>
+              <h3 className="text-sm font-medium text-foreground">{t('diagnostics.problematicTitle')}</h3>
+              <p className="text-xs text-muted-foreground">{t('diagnostics.problematicDesc')}</p>
             </div>
             <div className="space-y-2">
               {problematicNodes.map((node, i) => (
@@ -662,7 +665,7 @@ export default function DiagnosticsPage() {
                   className="flex items-center justify-between rounded-lg bg-muted/30 p-3 cursor-pointer transition-colors hover:bg-muted/50"
                   onClick={() => {
                     toast.info(node.name, {
-                      description: `${node.failureCount} failures, ${node.successCount} successes`,
+                      description: t('diagnostics.problematicToast', { failures: node.failureCount, successes: node.successCount }),
                     })
                   }}
                 >
@@ -673,7 +676,7 @@ export default function DiagnosticsPage() {
                     <div>
                       <p className="text-sm font-medium text-foreground">{node.name}</p>
                       <p className="text-xs text-muted-foreground">
-                        {node.failureCount} failures
+                        {t('diagnostics.failuresCount', { count: node.failureCount })}
                       </p>
                     </div>
                   </div>
@@ -688,8 +691,8 @@ export default function DiagnosticsPage() {
           {/* Top traffic */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4">
-              <h3 className="text-sm font-medium text-foreground">Top Traffic</h3>
-              <p className="text-xs text-muted-foreground">By download volume</p>
+              <h3 className="text-sm font-medium text-foreground">{t('diagnostics.topTrafficTitle')}</h3>
+              <p className="text-xs text-muted-foreground">{t('diagnostics.topTrafficDesc')}</p>
             </div>
             <div className="space-y-2">
               {topTrafficNodes.map((node, i) => (
@@ -698,7 +701,7 @@ export default function DiagnosticsPage() {
                   className="flex items-center justify-between rounded-lg bg-muted/30 p-3 cursor-pointer transition-colors hover:bg-muted/50"
                   onClick={() => {
                     toast.info(node.name, {
-                      description: `Upload: ${formatBytes(node.uploadTotal)}, Download: ${formatBytes(node.downloadTotal)}`,
+                      description: t('diagnostics.topTrafficToast', { upload: formatBytes(node.uploadTotal), download: formatBytes(node.downloadTotal) }),
                     })
                   }}
                 >
@@ -723,9 +726,9 @@ export default function DiagnosticsPage() {
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-medium text-foreground">Event Log</h3>
+                <h3 className="text-sm font-medium text-foreground">{t('diagnostics.eventLogTitle')}</h3>
                 <p className="text-xs text-muted-foreground">
-                  {filteredEventLog.length} entries {isLogPaused && '(paused)'}
+                  {t('diagnostics.entriesCount', { count: filteredEventLog.length })}{isLogPaused ? ` ${t('diagnostics.paused')}` : ''}
                 </p>
               </div>
               <div className="flex items-center gap-1">
@@ -757,7 +760,7 @@ export default function DiagnosticsPage() {
               <div className="relative flex-1">
                 <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
-                  placeholder="Search..."
+                  placeholder={t('common.search')}
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
                   className="h-8 pl-8 text-xs"
@@ -768,10 +771,10 @@ export default function DiagnosticsPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All</SelectItem>
-                  <SelectItem value="info">Info</SelectItem>
-                  <SelectItem value="warn">Warn</SelectItem>
-                  <SelectItem value="error">Error</SelectItem>
+                  <SelectItem value="all">{t('common.all')}</SelectItem>
+                  <SelectItem value="info">{t('diagnostics.levelInfo')}</SelectItem>
+                  <SelectItem value="warn">{t('diagnostics.levelWarn')}</SelectItem>
+                  <SelectItem value="error">{t('diagnostics.levelError')}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -779,11 +782,11 @@ export default function DiagnosticsPage() {
             <ScrollArea className="h-[240px]">
               <div className="space-y-1.5 font-mono text-xs">
                 {filteredEventLog.length === 0 ? (
-                  <p className="text-center text-muted-foreground py-4">No log entries</p>
+                  <p className="text-center text-muted-foreground py-4">{t('diagnostics.noLogEntries')}</p>
                 ) : (
                   filteredEventLog.map((event) => (
-                    <div 
-                      key={event.id} 
+                    <div
+                      key={event.id}
                       className="flex gap-2 rounded px-1.5 py-1 hover:bg-muted/30 transition-colors"
                     >
                       <span className="text-muted-foreground shrink-0">{event.time}</span>
@@ -807,8 +810,8 @@ export default function DiagnosticsPage() {
         {/* Recent health timeline */}
         <div className="rounded-2xl border border-border bg-card p-5">
           <div className="mb-4">
-            <h3 className="text-sm font-medium text-foreground">Health Timeline</h3>
-            <p className="text-xs text-muted-foreground">Recent health check events</p>
+            <h3 className="text-sm font-medium text-foreground">{t('diagnostics.healthTimeline')}</h3>
+            <p className="text-xs text-muted-foreground">{t('diagnostics.healthTimelineDesc')}</p>
           </div>
           <div className="flex gap-4 overflow-x-auto pb-2">
             {events.map((event) => (
@@ -845,7 +848,7 @@ export default function DiagnosticsPage() {
                       {event.nodeName}
                     </span>
                     <span className="text-[10px] text-muted-foreground">
-                      {formatRelativeTime(event.timestamp)}
+                      {formatRelativeTimeI18n(event.timestamp, locale)}
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground line-clamp-2">
@@ -862,18 +865,18 @@ export default function DiagnosticsPage() {
       <Dialog open={showHealthCheckDialog} onOpenChange={setShowHealthCheckDialog}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Health Check</DialogTitle>
+            <DialogTitle>{t('diagnostics.healthCheckTitle')}</DialogTitle>
             <DialogDescription>
-              Running health check on all nodes in the pool
+              {t('diagnostics.healthCheckDesc')}
             </DialogDescription>
           </DialogHeader>
-          
+
           <div className="py-4">
             <Progress value={healthCheckProgress} className="h-2" />
             <p className="mt-2 text-sm text-muted-foreground text-center">
-              {healthCheckResults?.checked || 0} / {healthCheckResults?.total || 0} nodes checked
+              {t('diagnostics.nodesChecked', { checked: healthCheckResults?.checked || 0, total: healthCheckResults?.total || 0 })}
             </p>
-            
+
             {healthCheckResults && !isRunningHealthCheck && (
               <div className="mt-4 grid grid-cols-2 gap-4">
                 <div className="rounded-lg bg-status-healthy/10 p-4 text-center">
@@ -881,14 +884,14 @@ export default function DiagnosticsPage() {
                   <p className="mt-2 text-2xl font-bold text-status-healthy">
                     {healthCheckResults.healthy}
                   </p>
-                  <p className="text-xs text-muted-foreground">Healthy</p>
+                  <p className="text-xs text-muted-foreground">{t('status.healthy')}</p>
                 </div>
                 <div className="rounded-lg bg-status-unavailable/10 p-4 text-center">
                   <AlertTriangle className="h-6 w-6 text-status-unavailable mx-auto" />
                   <p className="mt-2 text-2xl font-bold text-status-unavailable">
                     {healthCheckResults.unhealthy}
                   </p>
-                  <p className="text-xs text-muted-foreground">Unhealthy</p>
+                  <p className="text-xs text-muted-foreground">{t('diagnostics.unhealthy')}</p>
                 </div>
               </div>
             )}
@@ -899,7 +902,7 @@ export default function DiagnosticsPage() {
               onClick={() => setShowHealthCheckDialog(false)}
               disabled={isRunningHealthCheck}
             >
-              {isRunningHealthCheck ? 'Running...' : 'Close'}
+              {isRunningHealthCheck ? t('diagnostics.running') : t('common.close')}
             </Button>
           </DialogFooter>
         </DialogContent>

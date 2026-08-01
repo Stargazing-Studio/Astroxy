@@ -31,6 +31,7 @@ import { Source } from '@/lib/types'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { Plus, RefreshCw, Rss, Upload, Database, Loader2 } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 export default function SourcesPage() {
   return (
@@ -49,6 +50,7 @@ export default function SourcesPage() {
 function SourcesPageInner() {
   const searchParams = useSearchParams()
   const defaultTab = searchParams.get('tab') || 'subscriptions'
+  const { t } = useI18n()
 
   const [activeTab, setActiveTab] = useState(defaultTab)
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
@@ -77,16 +79,16 @@ function SourcesPageInner() {
     const errors: Record<string, string> = {}
 
     if (!formData.name.trim()) {
-      errors.name = 'Name is required'
+      errors.name = t('sources.nameRequired')
     }
 
     if (!formData.url.trim()) {
-      errors.url = 'URL is required'
+      errors.url = t('sources.urlRequired')
     } else {
       try {
         new URL(formData.url)
       } catch {
-        errors.url = 'Invalid URL format'
+        errors.url = t('sources.urlInvalid')
       }
     }
 
@@ -98,13 +100,13 @@ function SourcesPageInner() {
     setIsRefreshingAll(true)
     try {
       await api.sources.refreshAll()
-      toast.success('All sources refresh started', {
-        description: `${activeSources} active sources updating`,
+      toast.success(t('sources.refreshAllStarted'), {
+        description: t('sources.refreshAllDesc', { count: activeSources }),
       })
       sourcesFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Refresh failed'
-      toast.error('Refresh failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('sources.refreshFailed')
+      toast.error(t('sources.refreshFailed'), { description: msg })
     } finally {
       setIsRefreshingAll(false)
     }
@@ -149,8 +151,8 @@ function SourcesPageInner() {
           refreshInterval: formData.refreshInterval,
           enabled: formData.enabled,
         })
-        toast.success('Source updated', {
-          description: `${formData.name} has been updated`,
+        toast.success(t('sources.updatedTitle'), {
+          description: t('sources.updatedDesc', { name: formData.name }),
         })
       } else {
         await api.sources.create({
@@ -160,15 +162,15 @@ function SourcesPageInner() {
           refreshInterval: formData.refreshInterval,
           enabled: formData.enabled,
         })
-        toast.success('Source added', {
-          description: `${formData.name} has been added and will refresh shortly`,
+        toast.success(t('sources.addedTitle'), {
+          description: t('sources.addedDesc', { name: formData.name }),
         })
       }
       setIsAddDialogOpen(false)
       sourcesFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Save failed'
-      toast.error('Save failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('sources.saveFailed')
+      toast.error(t('sources.saveFailed'), { description: msg })
     } finally {
       setIsSaving(false)
     }
@@ -179,35 +181,35 @@ function SourcesPageInner() {
   }
 
   return (
-    <AppShell title="Sources" subtitle="Manage your node sources">
+    <AppShell title={t('nav.sources')} subtitle={t('sources.subtitle')}>
       <div className="space-y-6 animate-fade-in">
         {/* Summary Card */}
         <div className="rounded-2xl border border-border bg-card p-6">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-8">
               <div>
-                <p className="text-sm text-muted-foreground">Total Sources</p>
+                <p className="text-sm text-muted-foreground">{t('sources.totalSources')}</p>
                 <p className="mt-1 text-2xl font-semibold text-foreground">
                   {sourcesFetch.loading ? '…' : sources.length}
                 </p>
               </div>
               <div className="h-10 w-px bg-border" />
               <div>
-                <p className="text-sm text-muted-foreground">Active</p>
+                <p className="text-sm text-muted-foreground">{t('sources.active')}</p>
                 <p className="mt-1 text-2xl font-semibold text-status-healthy">
                   {activeSources}
                 </p>
               </div>
               <div className="h-10 w-px bg-border" />
               <div>
-                <p className="text-sm text-muted-foreground">Total Nodes</p>
+                <p className="text-sm text-muted-foreground">{t('sources.totalNodes')}</p>
                 <p className="mt-1 text-2xl font-semibold text-foreground">
                   {totalNodes}
                 </p>
               </div>
               <div className="h-10 w-px bg-border" />
               <div>
-                <p className="text-sm text-muted-foreground">Errors</p>
+                <p className="text-sm text-muted-foreground">{t('sources.errors')}</p>
                 <p className="mt-1 text-2xl font-semibold text-status-unavailable">
                   {errorSources}
                 </p>
@@ -221,11 +223,11 @@ function SourcesPageInner() {
                 disabled={isRefreshingAll}
               >
                 <RefreshCw className={cn('h-4 w-4', isRefreshingAll && 'animate-spin')} />
-                {isRefreshingAll ? 'Refreshing...' : 'Refresh All'}
+                {isRefreshingAll ? t('sources.refreshing') : t('sources.refreshAll')}
               </Button>
               <Button className="gap-2" onClick={openAddDialog}>
                 <Plus className="h-4 w-4" />
-                Add Source
+                {t('sources.addSource')}
               </Button>
             </div>
           </div>
@@ -236,15 +238,15 @@ function SourcesPageInner() {
           <TabsList className="grid w-[400px] grid-cols-3">
             <TabsTrigger value="subscriptions" className="gap-2">
               <Rss className="h-4 w-4" />
-              Subscriptions
+              {t('sources.tabSubscriptions')}
             </TabsTrigger>
             <TabsTrigger value="import" className="gap-2">
               <Upload className="h-4 w-4" />
-              Import
+              {t('sources.tabImport')}
             </TabsTrigger>
             <TabsTrigger value="manual" className="gap-2">
               <Database className="h-4 w-4" />
-              Manual
+              {t('sources.tabManual')}
             </TabsTrigger>
           </TabsList>
 
@@ -256,10 +258,10 @@ function SourcesPageInner() {
               </div>
             ) : sources.length === 0 ? (
               <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border py-16 text-center">
-                <p className="text-sm font-medium text-foreground">No sources yet</p>
-                <p className="mt-1 text-sm text-muted-foreground">Add a subscription to get started</p>
+                <p className="text-sm font-medium text-foreground">{t('sources.emptyTitle')}</p>
+                <p className="mt-1 text-sm text-muted-foreground">{t('sources.emptyDesc')}</p>
                 <Button variant="outline" size="sm" className="mt-4" onClick={openAddDialog}>
-                  Add Source
+                  {t('sources.addSource')}
                 </Button>
               </div>
             ) : (
@@ -293,21 +295,21 @@ function SourcesPageInner() {
       <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
         <DialogContent className="sm:max-w-[500px]">
           <DialogHeader>
-            <DialogTitle>{editingSource ? 'Edit Source' : 'Add New Source'}</DialogTitle>
+            <DialogTitle>{editingSource ? t('sources.editTitle') : t('sources.addNewTitle')}</DialogTitle>
             <DialogDescription>
               {editingSource
-                ? 'Update your subscription source settings.'
-                : 'Add a subscription URL to automatically fetch and update proxy nodes.'
+                ? t('sources.editDesc')
+                : t('sources.addNewDesc')
               }
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">
-                Name <span className="text-destructive">*</span>
+                {t('common.name')} <span className="text-destructive">*</span>
               </label>
               <Input
-                placeholder="My Premium Subscription"
+                placeholder={t('sources.namePlaceholder')}
                 value={formData.name}
                 onChange={(e) => {
                   setFormData((prev) => ({ ...prev, name: e.target.value }))
@@ -321,7 +323,7 @@ function SourcesPageInner() {
             </div>
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">
-                Subscription URL <span className="text-destructive">*</span>
+                {t('sources.urlLabel')} <span className="text-destructive">*</span>
               </label>
               <Input
                 placeholder="https://example.com/subscribe?token=xxx"
@@ -339,7 +341,7 @@ function SourcesPageInner() {
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">
-                  Refresh Interval
+                  {t('sources.refreshInterval')}
                 </label>
                 <Select
                   value={formData.refreshInterval}
@@ -349,16 +351,16 @@ function SourcesPageInner() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="1h">Every 1 hour</SelectItem>
-                    <SelectItem value="3h">Every 3 hours</SelectItem>
-                    <SelectItem value="6h">Every 6 hours</SelectItem>
-                    <SelectItem value="12h">Every 12 hours</SelectItem>
-                    <SelectItem value="24h">Every 24 hours</SelectItem>
+                    <SelectItem value="1h">{t('sources.everyNHours', { n: 1 })}</SelectItem>
+                    <SelectItem value="3h">{t('sources.everyNHours', { n: 3 })}</SelectItem>
+                    <SelectItem value="6h">{t('sources.everyNHours', { n: 6 })}</SelectItem>
+                    <SelectItem value="12h">{t('sources.everyNHours', { n: 12 })}</SelectItem>
+                    <SelectItem value="24h">{t('sources.everyNHours', { n: 24 })}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">Format</label>
+                <label className="text-sm font-medium text-foreground">{t('sources.format')}</label>
                 <Select
                   value={formData.format}
                   onValueChange={(v) => setFormData((prev) => ({ ...prev, format: v }))}
@@ -367,9 +369,9 @@ function SourcesPageInner() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="auto">Auto Detect</SelectItem>
+                    <SelectItem value="auto">{t('sources.formatAuto')}</SelectItem>
                     <SelectItem value="base64">Base64</SelectItem>
-                    <SelectItem value="clash">Clash YAML</SelectItem>
+                    <SelectItem value="clash">{t('sources.formatClash')}</SelectItem>
                     <SelectItem value="json">JSON</SelectItem>
                   </SelectContent>
                 </Select>
@@ -377,9 +379,9 @@ function SourcesPageInner() {
             </div>
             <div className="flex items-center justify-between rounded-lg border border-border p-4">
               <div>
-                <p className="text-sm font-medium text-foreground">Enabled</p>
+                <p className="text-sm font-medium text-foreground">{t('common.enable')}</p>
                 <p className="text-xs text-muted-foreground">
-                  Automatically refresh this source
+                  {t('sources.enabledHint')}
                 </p>
               </div>
               <Switch
@@ -390,16 +392,16 @@ function SourcesPageInner() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setIsAddDialogOpen(false)} disabled={isSaving}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button onClick={handleSave} disabled={isSaving}>
               {isSaving ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  {editingSource ? 'Saving...' : 'Adding...'}
+                  {editingSource ? t('sources.saving') : t('sources.adding')}
                 </>
               ) : (
-                editingSource ? 'Save Changes' : 'Add Source'
+                editingSource ? t('sources.saveChanges') : t('sources.addSource')
               )}
             </Button>
           </DialogFooter>

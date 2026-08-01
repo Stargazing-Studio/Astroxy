@@ -11,10 +11,12 @@ import { api } from '@/lib/api'
 import { CountryTierGroup, RegionGroup } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { LayoutGrid, Globe, ArrowRight } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 const TIERS = ['ultrafast', 'fast', 'medium', 'slow', 'auto'] as const
 
 export default function GroupsPage() {
+  const { t } = useI18n()
   const country = useFetch<CountryTierGroup[]>(() => api.groups.byCountry(), [])
   const region = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [])
 
@@ -34,7 +36,7 @@ export default function GroupsPage() {
   const loading = country.loading || region.loading
 
   return (
-    <AppShell title="Groups" subtitle="Proxy distribution by country, speed tier & region">
+    <AppShell title={t('nav.groups')} subtitle={t('groups.subtitle')}>
       <div className="space-y-6 animate-fade-in">
         {/* Country × Speed tier matrix */}
         <div className="rounded-2xl border border-border bg-card p-5">
@@ -43,9 +45,9 @@ export default function GroupsPage() {
               <LayoutGrid className="h-4 w-4 text-muted-foreground" />
             </div>
             <div>
-              <h3 className="text-sm font-medium text-foreground">Country × Speed Tier</h3>
+              <h3 className="text-sm font-medium text-foreground">{t('groups.countryTierTitle')}</h3>
               <p className="text-xs text-muted-foreground">
-                Node counts per country and latency tier — click a cell to filter
+                {t('groups.countryTierDesc')}
               </p>
             </div>
           </div>
@@ -55,9 +57,9 @@ export default function GroupsPage() {
           ) : matrix.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <LayoutGrid className="h-8 w-8 text-muted-foreground" />
-              <p className="mt-3 text-sm font-medium text-foreground">No grouped nodes</p>
+              <p className="mt-3 text-sm font-medium text-foreground">{t('groups.emptyTitle')}</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Fetch and check proxies to populate groups
+                {t('groups.emptyDesc')}
               </p>
             </div>
           ) : (
@@ -65,13 +67,13 @@ export default function GroupsPage() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-border text-xs text-muted-foreground">
-                    <th className="px-3 py-2 text-left font-medium">Country</th>
-                    {TIERS.map((t) => (
-                      <th key={t} className="px-3 py-2 text-right font-medium capitalize">
-                        {t}
+                    <th className="px-3 py-2 text-left font-medium">{t('common.country')}</th>
+                    {TIERS.map((tier) => (
+                      <th key={tier} className="px-3 py-2 text-right font-medium">
+                        {t(`tier.${tier}`)}
                       </th>
                     ))}
-                    <th className="px-3 py-2 text-right font-medium">Total</th>
+                    <th className="px-3 py-2 text-right font-medium">{t('groups.total')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -128,9 +130,9 @@ export default function GroupsPage() {
               <Globe className="h-4 w-4 text-muted-foreground" />
             </div>
             <div>
-              <h3 className="text-sm font-medium text-foreground">Regional Distribution</h3>
+              <h3 className="text-sm font-medium text-foreground">{t('regionalChart.title')}</h3>
               <p className="text-xs text-muted-foreground">
-                Nodes &amp; healthy counts by region
+                {t('groups.regionalDesc')}
               </p>
             </div>
           </div>
@@ -142,7 +144,7 @@ export default function GroupsPage() {
               ))}
             </div>
           ) : (region.data || []).length === 0 ? (
-            <p className="py-6 text-center text-sm text-muted-foreground">No regions</p>
+            <p className="py-6 text-center text-sm text-muted-foreground">{t('groups.noRegions')}</p>
           ) : (
             <div className="space-y-2">
               {(region.data || []).map((r) => {
@@ -151,16 +153,16 @@ export default function GroupsPage() {
                 const pct = count > 0 ? Math.round((healthy / count) * 100) : 0
                 return (
                   <div
-                    key={r.region || 'Other'}
+                    key={r.region || t('groups.other')}
                     className="flex items-center gap-3 rounded-xl border border-border bg-muted/30 p-3"
                   >
                     <div className="flex-1">
                       <div className="flex items-center justify-between">
                         <span className="text-sm font-medium text-foreground">
-                          {r.region || 'Other'}
+                          {r.region || t('groups.other')}
                         </span>
                         <span className="text-xs text-muted-foreground">
-                          {healthy}/{count} healthy · {pct}%
+                          {t('groups.healthyRatio', { healthy, count, pct })}
                         </span>
                       </div>
                       <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted">
@@ -177,7 +179,7 @@ export default function GroupsPage() {
                         />
                       </div>
                     </div>
-                    <Link href={`/nodes/?region=${encodeURIComponent(r.region || 'Other')}`}>
+                    <Link href={`/nodes/?region=${encodeURIComponent(r.region || t('groups.other'))}`}>
                       <Button variant="ghost" size="sm" className="h-8 gap-1 text-xs">
                         {count}
                         <ArrowRight className="h-3 w-3" />

@@ -4,10 +4,12 @@ import { Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { ShieldX, ArrowLeft, LogIn } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 function UnauthorizedContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
+  const { t } = useI18n()
   const from = searchParams.get('from') || '/dashboard'
 
   return (
@@ -27,15 +29,15 @@ function UnauthorizedContent() {
 
           {/* Content */}
           <h1 className="text-2xl font-bold tracking-tight text-foreground">
-            Access Denied
+            {t('unauthorized.title')}
           </h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            You need to sign in to access this page.
+            {t('unauthorized.desc')}
           </p>
 
           {/* Attempted path */}
           <div className="mt-6 rounded-xl bg-muted/50 px-4 py-3">
-            <p className="text-xs text-muted-foreground">Attempted to access:</p>
+            <p className="text-xs text-muted-foreground">{t('unauthorized.attempted')}</p>
             <p className="mt-1 font-mono text-sm text-foreground">{from}</p>
           </div>
 
@@ -46,7 +48,7 @@ function UnauthorizedContent() {
               className="h-11 w-full font-medium"
             >
               <LogIn className="mr-2 h-4 w-4" />
-              Sign In
+              {t('unauthorized.signIn')}
             </Button>
             <Button
               variant="ghost"
@@ -54,7 +56,7 @@ function UnauthorizedContent() {
               className="h-10 w-full text-muted-foreground"
             >
               <ArrowLeft className="mr-2 h-4 w-4" />
-              Go Back
+              {t('unauthorized.goBack')}
             </Button>
           </div>
         </div>

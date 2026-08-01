@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
 import { ImportParseResult, ImportResult } from '@/lib/types'
+import { useI18n } from '@/lib/i18n'
 import {
   Upload,
   FileText,
@@ -25,11 +26,11 @@ import {
 } from 'lucide-react'
 
 const supportedFormats = [
-  { icon: FileText, label: 'Raw URI List', hint: 'One URI per line', id: 'raw' },
-  { icon: FileCode, label: 'Base64', hint: 'Encoded subscription', id: 'base64' },
-  { icon: FileText, label: 'Clash YAML', hint: 'Clash proxy config', id: 'clash' },
-  { icon: FileJson, label: 'JSON', hint: 'Array of proxies', id: 'json' },
-  { icon: FileSpreadsheet, label: 'CSV', hint: 'Comma-separated', id: 'csv' },
+  { icon: FileText, labelKey: 'importPanel.formatRaw', hintKey: 'importPanel.formatRawHint', id: 'raw' },
+  { icon: FileCode, labelKey: 'importPanel.formatBase64', hintKey: 'importPanel.formatBase64Hint', id: 'base64' },
+  { icon: FileText, labelKey: 'importPanel.formatClash', hintKey: 'importPanel.formatClashHint', id: 'clash' },
+  { icon: FileJson, labelKey: 'importPanel.formatJson', hintKey: 'importPanel.formatJsonHint', id: 'json' },
+  { icon: FileSpreadsheet, labelKey: 'importPanel.formatCsv', hintKey: 'importPanel.formatCsvHint', id: 'csv' },
 ]
 
 interface ParsedResult {
@@ -49,6 +50,7 @@ interface ImportResultDisplay {
 
 export function ImportPanel() {
   const router = useRouter()
+  const { t } = useI18n()
   const [content, setContent] = useState('')
   const [isImporting, setIsImporting] = useState(false)
   const [isParsing, setIsParsing] = useState(false)
@@ -123,8 +125,8 @@ export function ImportPanel() {
       // Update detected format from the server's detection.
       if (res.detectedFormat) setDetectedFormat(res.detectedFormat)
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Parse failed'
-      toast.error('Parse failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('importPanel.parseFailed')
+      toast.error(t('importPanel.parseFailed'), { description: msg })
     } finally {
       clearInterval(interval)
       setParseProgress(100)
@@ -141,22 +143,22 @@ export function ImportPanel() {
       const res: ImportResult = await api.importer.import(content, detectedFormat || undefined)
       setImportResult({
         success: true,
-        message: 'Import completed successfully',
+        message: t('importPanel.importCompleted'),
         parsed: parsedResult,
         imported: res.imported,
       })
 
-      toast.success('Import completed', {
-        description: `${res.imported} nodes have been imported`,
+      toast.success(t('importPanel.importCompletedToast'), {
+        description: t('importPanel.importedDesc', { count: res.imported }),
       })
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Import failed'
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('importPanel.importFailed')
       setImportResult({
         success: false,
         message: msg,
         imported: 0,
       })
-      toast.error('Import failed', { description: msg })
+      toast.error(t('importPanel.importFailed'), { description: msg })
     } finally {
       setIsImporting(false)
     }
@@ -173,9 +175,9 @@ export function ImportPanel() {
     <div className="space-y-6">
       {/* Import area */}
       <div className="rounded-2xl border border-border bg-card p-6">
-        <h3 className="text-sm font-medium text-foreground">Import Nodes</h3>
+        <h3 className="text-sm font-medium text-foreground">{t('importPanel.importTitle')}</h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          Paste your proxy configuration in any supported format
+          {t('importPanel.importDesc')}
         </p>
 
         <Textarea
@@ -186,7 +188,7 @@ export function ImportPanel() {
             setParsedResult(null)
             setImportResult(null)
           }}
-          placeholder="Paste your proxy URIs, subscription content, or configuration here..."
+          placeholder={t('importPanel.placeholder')}
           className="mt-4 h-[200px] resize-none font-mono text-xs"
           disabled={isImporting}
         />
@@ -194,12 +196,12 @@ export function ImportPanel() {
         <div className="mt-4 flex items-center justify-between">
           <div className="flex items-center gap-4">
             <span className="text-xs text-muted-foreground">
-              {content.trim().split('\n').filter(l => l.trim()).length} lines
+              {t('importPanel.linesCount', { count: content.trim().split('\n').filter(l => l.trim()).length })}
             </span>
             {detectedFormat && (
               <span className="flex items-center gap-1.5 text-xs text-primary">
                 <Check className="h-3 w-3" />
-                Detected: {supportedFormats.find(f => f.id === detectedFormat)?.label || 'Unknown'}
+                {t('importPanel.detected', { format: supportedFormats.find(f => f.id === detectedFormat)?.labelKey ? t(supportedFormats.find(f => f.id === detectedFormat)!.labelKey) : t('common.unknown') })}
               </span>
             )}
           </div>
@@ -210,7 +212,7 @@ export function ImportPanel() {
               onClick={handleReset}
               disabled={!content || isImporting || isParsing}
             >
-              Clear
+              {t('importPanel.clear')}
             </Button>
             {!parsedResult ? (
               <Button
@@ -222,10 +224,10 @@ export function ImportPanel() {
                 {isParsing ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Parsing...
+                    {t('importPanel.parsing')}
                   </>
                 ) : (
-                  'Parse'
+                  t('importPanel.parse')
                 )}
               </Button>
             ) : (
@@ -238,12 +240,12 @@ export function ImportPanel() {
                 {isImporting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Importing...
+                    {t('importPanel.importing')}
                   </>
                 ) : (
                   <>
                     <Upload className="h-4 w-4" />
-                    Import {parsedResult.valid} Nodes
+                    {t('importPanel.importN', { count: parsedResult.valid })}
                   </>
                 )}
               </Button>
@@ -256,7 +258,7 @@ export function ImportPanel() {
           <div className="mt-4 animate-fade-in">
             <Progress value={parseProgress} className="h-1" />
             <p className="mt-1 text-xs text-muted-foreground text-center">
-              Parsing content... {parseProgress}%
+              {t('importPanel.parsingContent')} {parseProgress}%
             </p>
           </div>
         )}
@@ -268,7 +270,7 @@ export function ImportPanel() {
               <div className="rounded-lg border border-status-healthy/20 bg-status-healthy/5 p-3">
                 <div className="flex items-center gap-2">
                   <CheckCircle className="h-4 w-4 text-status-healthy" />
-                  <span className="text-xs text-muted-foreground">Valid</span>
+                  <span className="text-xs text-muted-foreground">{t('importPanel.valid')}</span>
                 </div>
                 <p className="mt-1 text-lg font-semibold text-status-healthy">
                   {parsedResult.valid}
@@ -277,7 +279,7 @@ export function ImportPanel() {
               <div className="rounded-lg border border-status-unavailable/20 bg-status-unavailable/5 p-3">
                 <div className="flex items-center gap-2">
                   <XCircle className="h-4 w-4 text-status-unavailable" />
-                  <span className="text-xs text-muted-foreground">Invalid</span>
+                  <span className="text-xs text-muted-foreground">{t('importPanel.invalid')}</span>
                 </div>
                 <p className="mt-1 text-lg font-semibold text-status-unavailable">
                   {parsedResult.invalid}
@@ -286,7 +288,7 @@ export function ImportPanel() {
               <div className="rounded-lg border border-status-pending/20 bg-status-pending/5 p-3">
                 <div className="flex items-center gap-2">
                   <AlertCircle className="h-4 w-4 text-status-pending" />
-                  <span className="text-xs text-muted-foreground">Duplicate</span>
+                  <span className="text-xs text-muted-foreground">{t('importPanel.duplicate')}</span>
                 </div>
                 <p className="mt-1 text-lg font-semibold text-status-pending">
                   {parsedResult.duplicate}
@@ -298,12 +300,12 @@ export function ImportPanel() {
             {parsedResult.errors.length > 0 && (
               <div className="rounded-lg border border-status-unavailable/20 bg-status-unavailable/5 p-4">
                 <p className="text-sm font-medium text-status-unavailable mb-2">
-                  Invalid entries ({parsedResult.errors.length})
+                  {t('importPanel.invalidEntries', { count: parsedResult.errors.length })}
                 </p>
                 <div className="space-y-2 max-h-[120px] overflow-y-auto">
                   {parsedResult.errors.map((error, i) => (
                     <div key={i} className="text-xs">
-                      <span className="text-muted-foreground">Line {error.line}:</span>{' '}
+                      <span className="text-muted-foreground">{t('importPanel.line', { n: error.line })}:</span>{' '}
                       <span className="text-status-unavailable">{error.reason}</span>
                     </div>
                   ))}
@@ -339,14 +341,14 @@ export function ImportPanel() {
                   {importResult.message}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {importResult.imported} nodes have been added to your pool
+                  {t('importPanel.addedToPool', { count: importResult.imported })}
                 </p>
                 <div className="mt-3 flex items-center gap-2">
                   <Button size="sm" variant="outline" onClick={handleReset}>
-                    Import More
+                    {t('importPanel.importMore')}
                   </Button>
                   <Button size="sm" onClick={() => router.push('/nodes')} className="gap-2">
-                    Go to Nodes
+                    {t('importPanel.goToNodes')}
                     <ArrowRight className="h-3 w-3" />
                   </Button>
                 </div>
@@ -358,15 +360,15 @@ export function ImportPanel() {
 
       {/* Supported formats */}
       <div className="rounded-2xl border border-border bg-card p-6">
-        <h3 className="text-sm font-medium text-foreground">Supported Formats</h3>
+        <h3 className="text-sm font-medium text-foreground">{t('importPanel.supportedFormats')}</h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          The importer will auto-detect the format
+          {t('importPanel.supportedFormatsDesc')}
         </p>
 
         <div className="mt-4 grid grid-cols-5 gap-3">
           {supportedFormats.map((format) => (
             <div
-              key={format.label}
+              key={format.labelKey}
               className={cn(
                 'flex flex-col items-center gap-2 rounded-lg border p-4 text-center transition-colors',
                 detectedFormat === format.id
@@ -378,8 +380,8 @@ export function ImportPanel() {
                 'h-5 w-5',
                 detectedFormat === format.id ? 'text-primary' : 'text-muted-foreground'
               )} />
-              <span className="text-xs font-medium text-foreground">{format.label}</span>
-              <span className="text-[10px] text-muted-foreground">{format.hint}</span>
+              <span className="text-xs font-medium text-foreground">{t(format.labelKey)}</span>
+              <span className="text-[10px] text-muted-foreground">{t(format.hintKey)}</span>
             </div>
           ))}
         </div>
@@ -389,9 +391,9 @@ export function ImportPanel() {
       <div className="rounded-2xl border border-border bg-card p-6">
         <div className="flex items-center justify-between">
           <div>
-            <h3 className="text-sm font-medium text-foreground">Export Nodes</h3>
+            <h3 className="text-sm font-medium text-foreground">{t('importPanel.exportTitle')}</h3>
             <p className="mt-1 text-xs text-muted-foreground">
-              Download your current node configuration
+              {t('importPanel.exportDesc')}
             </p>
           </div>
           <Button
@@ -408,15 +410,15 @@ export function ImportPanel() {
                 a.download = `proxies-${new Date().toISOString().split('T')[0]}.txt`
                 a.click()
                 URL.revokeObjectURL(url)
-                toast.success('Nodes exported', { description: 'Plain URI list downloaded' })
+                toast.success(t('importPanel.exportedTitle'), { description: t('importPanel.exportedDesc') })
               } catch (err) {
-                const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Export failed'
-                toast.error('Export failed', { description: msg })
+                const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('importPanel.exportFailed')
+                toast.error(t('importPanel.exportFailed'), { description: msg })
               }
             }}
           >
             <Download className="h-4 w-4" />
-            Export All Nodes
+            {t('importPanel.exportAll')}
           </Button>
         </div>
       </div>

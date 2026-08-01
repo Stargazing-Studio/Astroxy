@@ -37,6 +37,7 @@ import { useSearchParams } from 'next/navigation'
 import { NodeStatus, Paginated, ProxyNode, DashboardStats } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { useI18n } from '@/lib/i18n'
 import {
   Search,
   Filter,
@@ -61,9 +62,9 @@ const statuses: ('all' | NodeStatus)[] = ['all', 'healthy', 'pending', 'unavaila
 
 // Saved filter presets
 const savedFilters = [
-  { id: '1', name: 'Healthy Asia', protocol: 'All', region: 'Asia Pacific', status: 'healthy' as NodeStatus },
-  { id: '2', name: 'All Blacklisted', protocol: 'All', region: 'All', status: 'blacklisted' as NodeStatus },
-  { id: '3', name: 'VMess EU', protocol: 'VMess', region: 'Europe', status: 'all' as const },
+  { id: '1', nameKey: 'nodes.presetHealthyAsia', protocol: 'All', region: 'Asia Pacific', status: 'healthy' as NodeStatus },
+  { id: '2', nameKey: 'nodes.presetAllBlacklisted', protocol: 'All', region: 'All', status: 'blacklisted' as NodeStatus },
+  { id: '3', nameKey: 'nodes.presetVMessEU', protocol: 'VMess', region: 'Europe', status: 'all' as const },
 ]
 
 export default function NodesPage() {
@@ -82,6 +83,7 @@ export default function NodesPage() {
 
 function NodesPageInner() {
   const searchParams = useSearchParams()
+  const { t } = useI18n()
 
   const [searchQuery, setSearchQuery] = useState(searchParams.get('search') || '')
   const [debouncedSearch, setDebouncedSearch] = useState(searchQuery)
@@ -227,16 +229,16 @@ function NodesPageInner() {
     setBulkLoading(true)
     try {
       const res = await api.nodes.bulk(selectedNodes, bulkAction)
-      toast.success('Bulk action completed', {
-        description: `${res.affected} node(s) affected`,
+      toast.success(t('nodes.bulkCompleted'), {
+        description: t('nodes.bulkAffected', { count: res.affected }),
       })
       setSelectedNodes([])
       setBulkAction(null)
       listFetch.refresh()
       statsFetch.refresh()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Action failed'
-      toast.error('Bulk action failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodes.actionFailed')
+      toast.error(t('nodes.bulkFailed'), { description: msg })
     } finally {
       setBulkLoading(false)
     }
@@ -248,10 +250,10 @@ function NodesPageInner() {
     selectedRegion !== 'All' ||
     selectedStatus !== 'all'
 
-  const subtitle = `${total} nodes${selectedNodes.length > 0 ? ` · ${selectedNodes.length} selected` : ''}`
+  const subtitle = `${total} ${t('nodes.nodesCount')}${selectedNodes.length > 0 ? ` · ${selectedNodes.length} ${t('nodes.selected')}` : ''}`
 
   return (
-    <AppShell title="Nodes" subtitle={subtitle}>
+    <AppShell title={t('nav.nodes')} subtitle={subtitle}>
       <div className="space-y-4 animate-fade-in">
         {/* Toolbar */}
         <div className="flex items-center justify-between gap-4">
@@ -261,7 +263,7 @@ function NodesPageInner() {
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 type="search"
-                placeholder="Search nodes..."
+                placeholder={t('nodes.searchPlaceholder')}
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value)
@@ -273,12 +275,12 @@ function NodesPageInner() {
             {/* Protocol filter */}
             <Select value={selectedProtocol} onValueChange={(v) => { setSelectedProtocol(v); setCurrentPage(1) }}>
               <SelectTrigger className="h-9 w-[120px]">
-                <SelectValue placeholder="Protocol" />
+                <SelectValue placeholder={t('common.protocol')} />
               </SelectTrigger>
               <SelectContent>
                 {protocols.map((protocol) => (
                   <SelectItem key={protocol} value={protocol}>
-                    {protocol}
+                    {protocol === 'All' ? t('common.all') : protocol}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -287,12 +289,12 @@ function NodesPageInner() {
             {/* Region filter */}
             <Select value={selectedRegion} onValueChange={(v) => { setSelectedRegion(v); setCurrentPage(1) }}>
               <SelectTrigger className="h-9 w-[140px]">
-                <SelectValue placeholder="Region" />
+                <SelectValue placeholder={t('common.region')} />
               </SelectTrigger>
               <SelectContent>
                 {regionOptions.map((region) => (
                   <SelectItem key={region} value={region}>
-                    {region}
+                    {region === 'All' ? t('common.all') : region}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -304,12 +306,12 @@ function NodesPageInner() {
               onValueChange={(value) => { setSelectedStatus(value as 'all' | NodeStatus); setCurrentPage(1) }}
             >
               <SelectTrigger className="h-9 w-[130px]">
-                <SelectValue placeholder="Status" />
+                <SelectValue placeholder={t('common.status')} />
               </SelectTrigger>
               <SelectContent>
                 {statuses.map((status) => (
                   <SelectItem key={status} value={status}>
-                    {status === 'all' ? 'All Status' : status.charAt(0).toUpperCase() + status.slice(1)}
+                    {status === 'all' ? t('nodes.allStatus') : t(`status.${status}`)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -324,7 +326,7 @@ function NodesPageInner() {
                 onClick={clearFilters}
               >
                 <X className="h-3 w-3" />
-                Clear
+                {t('nodes.clear')}
               </Button>
             )}
           </div>
@@ -335,13 +337,13 @@ function NodesPageInner() {
               <DropdownMenuTrigger asChild>
                 <Button variant="outline" size="sm" className="h-9 gap-2">
                   <Bookmark className="h-4 w-4" />
-                  Presets
+                  {t('nodes.presets')}
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 {savedFilters.map((preset) => (
                   <DropdownMenuItem key={preset.id} onClick={() => applyPreset(preset)}>
-                    {preset.name}
+                    {t(preset.nameKey)}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuContent>
@@ -352,7 +354,7 @@ function NodesPageInner() {
               <DropdownMenuTrigger asChild>
                 <Button variant="outline" size="sm" className="h-9 gap-2">
                   <Columns className="h-4 w-4" />
-                  Columns
+                  {t('nodes.columns')}
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -362,7 +364,7 @@ function NodesPageInner() {
                     checked={value}
                     onCheckedChange={(checked) => setVisibleColumns((prev) => ({ ...prev, [key]: checked }))}
                   >
-                    {key.charAt(0).toUpperCase() + key.slice(1)}
+                    {t(`nodes.col_${key}`)}
                   </DropdownMenuCheckboxItem>
                 ))}
               </DropdownMenuContent>
@@ -378,27 +380,27 @@ function NodesPageInner() {
         {selectedNodes.length > 0 && (
           <div className="flex items-center justify-between rounded-xl bg-primary/5 border border-primary/20 px-4 py-3 animate-fade-in">
             <span className="text-sm font-medium text-foreground">
-              {selectedNodes.length} node{selectedNodes.length > 1 ? 's' : ''} selected
+              {selectedNodes.length === 1 ? t('nodes.selectedOne', { count: selectedNodes.length }) : t('nodes.selectedMany', { count: selectedNodes.length })}
             </span>
             <div className="flex items-center gap-2">
               <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('probe')}>
                 <RefreshCw className="h-3.5 w-3.5" />
-                Probe
+                {t('nodes.probe')}
               </Button>
               <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('blacklist')}>
                 <Ban className="h-3.5 w-3.5" />
-                Blacklist
+                {t('common.blackList')}
               </Button>
               <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('enable')}>
                 <Power className="h-3.5 w-3.5" />
-                Enable
+                {t('common.enable')}
               </Button>
               <Button variant="destructive" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('remove')}>
                 <Trash2 className="h-3.5 w-3.5" />
-                Remove
+                {t('common.delete')}
               </Button>
               <Button variant="ghost" size="sm" className="h-8 ml-2" onClick={() => setSelectedNodes([])}>
-                Clear selection
+                {t('nodes.clearSelection')}
               </Button>
             </div>
           </div>
@@ -422,7 +424,7 @@ function NodesPageInner() {
               >
                 <StatusBadge status={status} showLabel={false} size="sm" />
                 <span className="text-sm font-medium text-foreground">{count}</span>
-                <span className="text-xs text-muted-foreground capitalize">{status}</span>
+                <span className="text-xs text-muted-foreground">{t(`status.${status}`)}</span>
               </button>
             )
           })}
@@ -435,10 +437,10 @@ function NodesPageInner() {
           </div>
         ) : listFetch.error ? (
           <div className="rounded-2xl border border-destructive/30 bg-destructive/5 p-6 text-center">
-            <p className="text-sm font-medium text-destructive">Failed to load nodes</p>
+            <p className="text-sm font-medium text-destructive">{t('nodes.loadFailed')}</p>
             <p className="mt-1 text-xs text-muted-foreground">{listFetch.error}</p>
             <Button variant="outline" size="sm" className="mt-3" onClick={() => listFetch.refresh()}>
-              Retry
+              {t('common.retry')}
             </Button>
           </div>
         ) : nodes_.length === 0 ? (
@@ -446,10 +448,10 @@ function NodesPageInner() {
             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
               <Filter className="h-6 w-6 text-muted-foreground" />
             </div>
-            <p className="mt-4 text-sm font-medium text-foreground">No nodes found</p>
-            <p className="mt-1 text-sm text-muted-foreground">Try adjusting your filters</p>
+            <p className="mt-4 text-sm font-medium text-foreground">{t('nodes.emptyTitle')}</p>
+            <p className="mt-1 text-sm text-muted-foreground">{t('nodes.emptyDesc')}</p>
             <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-              Clear filters
+              {t('nodes.clearFilters')}
             </Button>
           </div>
         ) : (
@@ -470,7 +472,7 @@ function NodesPageInner() {
         {total > 0 && (
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <span>Rows per page:</span>
+              <span>{t('nodes.rowsPerPage')}:</span>
               <Select value={pageSize.toString()} onValueChange={(v) => { setPageSize(Number(v)); setCurrentPage(1) }}>
                 <SelectTrigger className="h-8 w-[70px]">
                   <SelectValue />
@@ -484,7 +486,7 @@ function NodesPageInner() {
                 </SelectContent>
               </Select>
               <span className="ml-4">
-                {(currentPage - 1) * pageSize + 1}-{Math.min(currentPage * pageSize, total)} of {total}
+                {t('nodes.rangeOf', { from: (currentPage - 1) * pageSize + 1, to: Math.min(currentPage * pageSize, total), total })}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -498,7 +500,7 @@ function NodesPageInner() {
                 <ChevronLeft className="h-4 w-4" />
               </Button>
               <span className="text-sm text-muted-foreground">
-                Page {currentPage} of {totalPages}
+                {t('nodes.pageOf', { current: currentPage, total: totalPages })}
               </span>
               <Button
                 variant="outline"
@@ -522,28 +524,28 @@ function NodesPageInner() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {bulkAction === 'probe' && 'Batch Probe Nodes'}
-              {bulkAction === 'blacklist' && 'Blacklist Nodes'}
-              {bulkAction === 'remove' && 'Remove Nodes'}
-              {bulkAction === 'enable' && 'Enable Nodes'}
+              {bulkAction === 'probe' && t('nodes.bulkProbeTitle')}
+              {bulkAction === 'blacklist' && t('nodes.bulkBlacklistTitle')}
+              {bulkAction === 'remove' && t('nodes.bulkRemoveTitle')}
+              {bulkAction === 'enable' && t('nodes.bulkEnableTitle')}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {bulkAction === 'probe' && `This will probe ${selectedNodes.length} selected nodes to check their availability.`}
-              {bulkAction === 'blacklist' && `Are you sure you want to blacklist ${selectedNodes.length} nodes? They will no longer be used for connections.`}
-              {bulkAction === 'remove' && `Are you sure you want to remove ${selectedNodes.length} nodes? This action cannot be undone.`}
-              {bulkAction === 'enable' && `This will enable ${selectedNodes.length} selected nodes and make them available for connections.`}
+              {bulkAction === 'probe' && t('nodes.bulkProbeDesc', { count: selectedNodes.length })}
+              {bulkAction === 'blacklist' && t('nodes.bulkBlacklistDesc', { count: selectedNodes.length })}
+              {bulkAction === 'remove' && t('nodes.bulkRemoveDesc', { count: selectedNodes.length })}
+              {bulkAction === 'enable' && t('nodes.bulkEnableDesc', { count: selectedNodes.length })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={bulkLoading}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={bulkLoading}>{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction onClick={executeBulkAction} disabled={bulkLoading}>
               {bulkLoading ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Processing...
+                  {t('nodes.processing')}
                 </>
               ) : (
-                'Confirm'
+                t('common.confirm')
               )}
             </AlertDialogAction>
           </AlertDialogFooter>

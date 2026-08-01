@@ -33,19 +33,20 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { toast } from 'sonner'
-import { 
-  MoreHorizontal, 
-  RefreshCw, 
-  Ban, 
-  Trash2, 
-  Copy, 
-  ArrowUp, 
+import {
+  MoreHorizontal,
+  RefreshCw,
+  Ban,
+  Trash2,
+  Copy,
+  ArrowUp,
   ArrowDown,
   Power,
   PowerOff,
   Loader2,
   CheckCircle2,
 } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 
 interface NodesTableProps {
   nodes: ProxyNode[]
@@ -76,6 +77,7 @@ export function NodesTable({
   onSort,
   onChanged,
 }: NodesTableProps) {
+  const { t } = useI18n()
   const allSelected = nodes.length > 0 && selectedNodes.length === nodes.length
   const someSelected = selectedNodes.length > 0 && selectedNodes.length < nodes.length
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null)
@@ -99,8 +101,8 @@ export function NodesTable({
     const port = node.port || 443
     const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
     await navigator.clipboard.writeText(uri)
-    toast.success('URI copied to clipboard', {
-      description: `${node.name} connection string copied`,
+    toast.success(t('nodesTable.uriCopied'), {
+      description: t('nodesTable.uriCopiedDesc', { name: node.name }),
     })
   }
 
@@ -109,17 +111,17 @@ export function NodesTable({
     try {
       const res = await api.nodes.probe(nodeId)
       if (res.healthy) {
-        toast.success('Probe completed', {
-          description: `${nodeName} is responding normally (${res.latency}ms)`,
+        toast.success(t('nodesTable.probeCompleted'), {
+          description: t('nodesTable.probeHealthy', { name: nodeName, latency: res.latency }),
         })
       } else {
-        toast.error('Probe failed', {
-          description: res.error || `${nodeName} is not responding`,
+        toast.error(t('nodesTable.probeFailed'), {
+          description: res.error || t('nodesTable.probeNoResponse', { name: nodeName }),
         })
       }
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Probe failed'
-      toast.error('Probe failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodesTable.probeFailed')
+      toast.error(t('nodesTable.probeFailed'), { description: msg })
     } finally {
       setLoadingNodeId(null)
       onChanged?.()
@@ -134,23 +136,23 @@ export function NodesTable({
       const { type, nodeId, nodeName } = confirmAction
       if (type === 'blacklist') {
         await api.nodes.blacklist(nodeId)
-        toast.success('Node blacklisted', { description: `${nodeName} has been added to blacklist` })
+        toast.success(t('nodesTable.blacklistedTitle'), { description: t('nodesTable.blacklistedDesc', { name: nodeName }) })
       } else if (type === 'remove') {
         await api.nodes.remove(nodeId)
-        toast.success('Node removed', { description: `${nodeName} has been removed` })
+        toast.success(t('nodesTable.removedTitle'), { description: t('nodesTable.removedDesc', { name: nodeName }) })
       } else if (type === 'enable') {
         await api.nodes.enable(nodeId)
-        toast.success('Node enabled', { description: `${nodeName} is now active` })
+        toast.success(t('nodesTable.enabledTitle'), { description: t('nodesTable.enabledDesc', { name: nodeName }) })
       } else if (type === 'disable') {
         await api.nodes.disable(nodeId)
-        toast.success('Node disabled', { description: `${nodeName} is now disabled` })
+        toast.success(t('nodesTable.disabledTitle'), { description: t('nodesTable.disabledDesc', { name: nodeName }) })
       } else if (type === 'probe') {
         await api.nodes.probe(nodeId)
-        toast.success('Probe completed', { description: `${nodeName} check finished` })
+        toast.success(t('nodesTable.probeCompleted'), { description: t('nodesTable.probeFinished', { name: nodeName }) })
       }
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Action failed'
-      toast.error('Action failed', { description: msg })
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodesTable.actionFailed')
+      toast.error(t('nodesTable.actionFailed'), { description: msg })
     } finally {
       setLoadingNodeId(null)
       setConfirmAction(null)
@@ -168,51 +170,51 @@ export function NodesTable({
                 <Checkbox
                   checked={allSelected}
                   onCheckedChange={onSelectAll}
-                  aria-label="Select all"
+                  aria-label={t('nodesTable.selectAll')}
                   className={cn(someSelected && 'opacity-50')}
                 />
               </TableHead>
-              <TableHead 
+              <TableHead
                 className="text-xs font-medium cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('name')}
               >
                 <div className="flex items-center gap-1">
-                  Name
+                  {t('common.name')}
                   <SortIndicator column="name" />
                 </div>
               </TableHead>
-              <TableHead className="text-xs font-medium">Protocol</TableHead>
-              <TableHead className="text-xs font-medium">Region</TableHead>
-              <TableHead 
+              <TableHead className="text-xs font-medium">{t('common.protocol')}</TableHead>
+              <TableHead className="text-xs font-medium">{t('common.region')}</TableHead>
+              <TableHead
                 className="text-xs font-medium cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('status')}
               >
                 <div className="flex items-center gap-1">
-                  Status
+                  {t('common.status')}
                   <SortIndicator column="status" />
                 </div>
               </TableHead>
-              <TableHead 
+              <TableHead
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('latency')}
               >
                 <div className="flex items-center justify-end gap-1">
-                  Latency
+                  {t('common.latency')}
                   <SortIndicator column="latency" />
                 </div>
               </TableHead>
-              <TableHead className="text-xs font-medium text-right">Conn.</TableHead>
-              <TableHead 
+              <TableHead className="text-xs font-medium text-right">{t('nodesTable.conn')}</TableHead>
+              <TableHead
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('successRate')}
               >
                 <div className="flex items-center justify-end gap-1">
-                  Success
+                  {t('nodesTable.success')}
                   <SortIndicator column="successRate" />
                 </div>
               </TableHead>
-              <TableHead className="text-xs font-medium text-right">Failures</TableHead>
-              <TableHead className="text-xs font-medium">Source</TableHead>
+              <TableHead className="text-xs font-medium text-right">{t('nodesTable.failures')}</TableHead>
+              <TableHead className="text-xs font-medium">{t('common.source')}</TableHead>
               <TableHead className="w-[40px]" />
             </TableRow>
           </TableHeader>
@@ -234,7 +236,7 @@ export function NodesTable({
                     <Checkbox
                       checked={isSelected}
                       onCheckedChange={() => onSelectNode(node.id)}
-                      aria-label={`Select ${node.name}`}
+                      aria-label={t('nodesTable.selectNode', { name: node.name })}
                     />
                   </TableCell>
                   <TableCell>
@@ -301,30 +303,30 @@ export function NodesTable({
                       <DropdownMenuContent align="end">
                         <DropdownMenuItem onClick={() => handleProbe(node.id, node.name)}>
                           <RefreshCw className="mr-2 h-4 w-4" />
-                          Probe
+                          {t('nodesTable.probe')}
                         </DropdownMenuItem>
                         <DropdownMenuItem onClick={() => handleCopyUri(node)}>
                           <Copy className="mr-2 h-4 w-4" />
-                          Copy URI
+                          {t('nodesTable.copyUri')}
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
                         {node.status === 'blacklisted' ? (
                           <DropdownMenuItem onClick={() => setConfirmAction({ type: 'enable', nodeId: node.id, nodeName: node.name })}>
                             <Power className="mr-2 h-4 w-4" />
-                            Enable
+                            {t('common.enable')}
                           </DropdownMenuItem>
                         ) : (
                           <DropdownMenuItem onClick={() => setConfirmAction({ type: 'blacklist', nodeId: node.id, nodeName: node.name })}>
                             <Ban className="mr-2 h-4 w-4" />
-                            Blacklist
+                            {t('common.blackList')}
                           </DropdownMenuItem>
                         )}
-                        <DropdownMenuItem 
+                        <DropdownMenuItem
                           className="text-destructive"
                           onClick={() => setConfirmAction({ type: 'remove', nodeId: node.id, nodeName: node.name })}
                         >
                           <Trash2 className="mr-2 h-4 w-4" />
-                          Remove
+                          {t('common.delete')}
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
@@ -341,22 +343,22 @@ export function NodesTable({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {confirmAction?.type === 'blacklist' && 'Blacklist Node'}
-              {confirmAction?.type === 'remove' && 'Remove Node'}
-              {confirmAction?.type === 'enable' && 'Enable Node'}
-              {confirmAction?.type === 'disable' && 'Disable Node'}
+              {confirmAction?.type === 'blacklist' && t('nodesTable.blacklistNodeTitle')}
+              {confirmAction?.type === 'remove' && t('nodesTable.removeNodeTitle')}
+              {confirmAction?.type === 'enable' && t('nodesTable.enableNodeTitle')}
+              {confirmAction?.type === 'disable' && t('nodesTable.disableNodeTitle')}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {confirmAction?.type === 'blacklist' && `Are you sure you want to blacklist "${confirmAction.nodeName}"? This node will no longer be used for connections.`}
-              {confirmAction?.type === 'remove' && `Are you sure you want to remove "${confirmAction?.nodeName}"? This action cannot be undone.`}
-              {confirmAction?.type === 'enable' && `Are you sure you want to enable "${confirmAction?.nodeName}"? This node will be available for connections.`}
-              {confirmAction?.type === 'disable' && `Are you sure you want to disable "${confirmAction?.nodeName}"? This node will not be used for connections.`}
+              {confirmAction?.type === 'blacklist' && t('nodesTable.blacklistConfirm', { name: confirmAction.nodeName })}
+              {confirmAction?.type === 'remove' && t('nodesTable.removeConfirm', { name: confirmAction?.nodeName })}
+              {confirmAction?.type === 'enable' && t('nodesTable.enableConfirm', { name: confirmAction?.nodeName })}
+              {confirmAction?.type === 'disable' && t('nodesTable.disableConfirm', { name: confirmAction?.nodeName })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction onClick={executeConfirmAction}>
-              Confirm
+              {t('common.confirm')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -12,6 +12,7 @@ import {
 import { formatBytes } from '@/lib/format'
 import { TrafficData } from '@/lib/types'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useI18n } from '@/lib/i18n'
 
 interface TrafficChartProps {
   data?: TrafficData[] | null
@@ -21,46 +22,47 @@ interface TrafficChartProps {
 }
 
 export function TrafficChart({ data, loading, liveUpload, liveDownload }: TrafficChartProps) {
+  const { t, locale } = useI18n()
   const chartData = useMemo(() => {
     const src = data && data.length > 0 ? data : []
     return src.map((item) => ({
       ...item,
-      time: new Date(item.timestamp).toLocaleTimeString('en-US', {
+      time: new Date(item.timestamp).toLocaleTimeString(locale, {
         hour: '2-digit',
         minute: '2-digit',
         hour12: false,
       }),
     }))
-  }, [data])
+  }, [data, locale])
 
   // When we have live WS values, append/replace the latest bucket so the
   // chart reflects real-time traffic without waiting for the next poll.
   const displayData = useMemo(() => {
     if (liveUpload === undefined && liveDownload === undefined) return chartData
     if (chartData.length === 0) return chartData
-    const now = new Date().toLocaleTimeString('en-US', {
+    const now = new Date().toLocaleTimeString(locale, {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
     })
     return [...chartData.slice(0, -1), { ...chartData[chartData.length - 1], time: now, upload: liveUpload ?? chartData[chartData.length - 1].upload, download: liveDownload ?? chartData[chartData.length - 1].download }]
-  }, [chartData, liveUpload, liveDownload])
+  }, [chartData, liveUpload, liveDownload, locale])
 
   return (
     <div className="rounded-2xl border border-border bg-card p-5">
       <div className="mb-4 flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-medium text-foreground">Traffic Trend</h3>
-          <p className="text-xs text-muted-foreground">Last 24 hours</p>
+          <h3 className="text-sm font-medium text-foreground">{t('trafficChart.title')}</h3>
+          <p className="text-xs text-muted-foreground">{t('trafficChart.subtitle')}</p>
         </div>
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
             <div className="h-2 w-2 rounded-full bg-chart-1" />
-            <span className="text-xs text-muted-foreground">Upload</span>
+            <span className="text-xs text-muted-foreground">{t('trafficChart.upload')}</span>
           </div>
           <div className="flex items-center gap-2">
             <div className="h-2 w-2 rounded-full bg-chart-2" />
-            <span className="text-xs text-muted-foreground">Download</span>
+            <span className="text-xs text-muted-foreground">{t('trafficChart.download')}</span>
           </div>
         </div>
       </div>
@@ -112,7 +114,7 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
               <Area
                 type="monotone"
                 dataKey="upload"
-                name="Upload"
+                name={t('trafficChart.upload')}
                 stroke="oklch(0.7 0.15 260)"
                 strokeWidth={2}
                 fill="url(#uploadGradient)"
@@ -120,7 +122,7 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
               <Area
                 type="monotone"
                 dataKey="download"
-                name="Download"
+                name={t('trafficChart.download')}
                 stroke="oklch(0.7 0.18 145)"
                 strokeWidth={2}
                 fill="url(#downloadGradient)"
