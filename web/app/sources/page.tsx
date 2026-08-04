@@ -58,7 +58,7 @@ function SourcesPageInner() {
   const [isRefreshingAll, setIsRefreshingAll] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
 
-  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [])
+  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [], { pollMs: 15000 })
   const sources = sourcesFetch.data || []
 
   // Form state

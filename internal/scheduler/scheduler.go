@@ -199,6 +199,7 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 		Raw:       rp.Raw,
 		Transport: rp.Transport,
 		Alive:     false,
+		Enabled:   true, // newly fetched nodes are enabled; operator can disable later
 		CreatedAt: now,
 	}
 }

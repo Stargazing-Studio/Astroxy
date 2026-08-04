@@ -126,11 +126,11 @@ function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
 
 export default function DashboardPage() {
   const { t } = useI18n()
-  const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [])
-  const eventsFetch = useFetch<HealthEvent[]>(() => api.events.list(50), [])
-  const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [])
-  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [])
-  const regionsFetch = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [])
+  const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [], { pollMs: 10000 })
+  const eventsFetch = useFetch<HealthEvent[]>(() => api.events.list(50), [], { pollMs: 10000 })
+  const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [], { pollMs: 15000 })
+  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [], { pollMs: 30000 })
+  const regionsFetch = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [], { pollMs: 30000 })
 
   // Live traffic via WebSocket.
   const [liveTraffic, setLiveTraffic] = useState<{ upload?: number; download?: number }>({})

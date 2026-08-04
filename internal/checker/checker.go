@@ -169,15 +169,9 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		pd := &proxyDialDoer{}
 		res, err := pd.Do(ctx, p, c.speedtest, c.dlBytes, c.timeout)
 		if err != nil {
-			// vmess grpc/h2 etc. are not implemented: best-effort TCP-dial only
-			// with a clear LatestError so it's never reported as fully verified.
-			if unsupported(err) {
-				p.Alive = true
-				p.LastSeen = now
-				p.LatestError = err.Error()
-				c.attributeCountry(ctx, &p, "")
-				return p
-			}
+			// Any handshake failure — including ErrUnsupported (vmess, incomplete
+			// clients) — marks the node NOT alive. Bare TCP reachability is not a
+			// protocol verification; LatestError carries the reason for the UI.
 			p.Alive = false
 			p.LatestError = err.Error()
 			return p

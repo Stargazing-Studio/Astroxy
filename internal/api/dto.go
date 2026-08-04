@@ -74,6 +74,8 @@ func protocolLabel(scheme string) string {
 		return "HTTPS"
 	case model.SchemeSocks5:
 		return "SOCKS5"
+	case model.SchemeSocks4:
+		return "SOCKS4"
 	case model.SchemeSS:
 		return "SS"
 	case model.SchemeVMess:

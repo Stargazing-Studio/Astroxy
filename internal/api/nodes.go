@@ -373,6 +373,8 @@ func schemeFromProtocol(p string) string {
 		return model.SchemeHTTPS
 	case "socks5":
 		return model.SchemeSocks5
+	case "socks4":
+		return model.SchemeSocks4
 	case "ss":
 		return model.SchemeSS
 	case "vmess":

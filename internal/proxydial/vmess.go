@@ -29,22 +29,22 @@ import (
 type vmessDialer struct{}
 
 // Dial dials target through the vmess node p.
+//
+// The in-package legacy AES-128-CFB client is not reliable against modern
+// (AEAD) VMess servers, and the WS layering does not match real deployments.
+// Rather than falsely mark nodes healthy or hang entry clients, we return
+// ErrUnsupported for all VMess variants. Nodes remain importable and are
+// re-emitted correctly into Clash subscriptions (Clash/Mihomo speaks VMess);
+// they are simply not used for in-process probe or entry forwarding.
 func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (net.Conn, error) {
-	t := p.Transport
-	network := ""
-	if t != nil {
-		network = t.Network
+	_ = ctx
+	_ = p
+	_ = target
+	netw := "tcp"
+	if t := p.Transport; t != nil && t.Network != "" {
+		netw = t.Network
 	}
-	switch network {
-	case "", "tcp":
-		return d.dialTCP(ctx, p, target, "")
-	case "ws":
-		return d.dialTCP(ctx, p, target, "ws")
-	case "h2", "grpc":
-		return nil, fmt.Errorf("%w: vmess %s", ErrUnsupported, network)
-	default:
-		return nil, fmt.Errorf("%w: vmess %s", ErrUnsupported, network)
-	}
+	return nil, fmt.Errorf("%w: vmess %s (in-process client not implemented; use Clash subscription)", ErrUnsupported, netw)
 }
 
 // dialTCP dials the node, speaks the vmess header, and (when transport=="ws")

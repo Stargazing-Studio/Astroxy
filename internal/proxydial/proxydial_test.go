@@ -184,23 +184,26 @@ func TestNewDialerSelection(t *testing.T) {
 	}
 }
 
-// TestVMessGRPCTUnsupported verifies vmess grpc returns ErrUnsupported so the
-// caller can mark the node best-effort rather than falsely dead.
-func TestVMessGRPCTUnsupported(t *testing.T) {
-	p := model.Proxy{
-		Scheme:   model.SchemeVMess,
-		Host:     "x",
-		Port:     1,
-		Password: "00000000-0000-0000-0000-000000000000",
-		Transport: &model.Transport{Network: "grpc"},
-	}
-	d, err := New(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = d.Dial(context.Background(), p, "example.com:80")
-	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("grpc: expected ErrUnsupported, got %v", err)
+// TestVMessDialUnsupported verifies ALL vmess Dial calls return ErrUnsupported.
+// The in-package legacy client is not reliable against modern AEAD servers, so
+// we refuse in-process probe/forward; Clash subscriptions still re-emit vmess.
+func TestVMessDialUnsupported(t *testing.T) {
+	for _, netw := range []string{"", "tcp", "ws", "grpc", "h2"} {
+		p := model.Proxy{
+			Scheme:    model.SchemeVMess,
+			Host:      "x",
+			Port:      1,
+			Password:  "00000000-0000-0000-0000-000000000000",
+			Transport: &model.Transport{Network: netw},
+		}
+		d, err := New(p)
+		if err != nil {
+			t.Fatalf("network %q: New: %v", netw, err)
+		}
+		_, err = d.Dial(context.Background(), p, "example.com:80")
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("network %q: expected ErrUnsupported, got %v", netw, err)
+		}
 	}
 }
 

@@ -122,8 +122,8 @@ function NodesPageInner() {
   const [bulkLoading, setBulkLoading] = useState(false)
 
   // Stats for the status summary counts and region list.
-  const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [])
-  const regionsFetch = useFetch<string[]>(() => api.nodes.regions(), [])
+  const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [], { pollMs: 10000 })
+  const regionsFetch = useFetch<string[]>(() => api.nodes.regions(), [], { pollMs: 30000 })
   const regionOptions = useMemo(() => {
     const r = regionsFetch.data || []
     return DEFAULT_REGIONS.includes('All') ? ['All', ...r] : r
@@ -156,6 +156,7 @@ function NodesPageInner() {
       listParams.page,
       listParams.size,
     ],
+    { pollMs: 15000 },
   )
 
   // Debounce the search box so we don't fire on every keystroke.
