@@ -9,11 +9,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/oschwald/geoip2-golang"
 )
+
+// fileSha256 returns the hex sha256 of the file at path, or an error.
+func fileSha256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
 
 // MMDBSource is a single federated MMDB URL. Order matters: earlier sources
 // have higher priority (their hits shadow later ones).
@@ -134,6 +149,7 @@ func (u *MMDBUpdater) refresh(ctx context.Context) {
 	var (
 		mu      sync.Mutex
 		results []Resolver
+		seen    = make(map[string]bool)
 	)
 	var wg sync.WaitGroup
 	for _, src := range u.sources {
@@ -144,13 +160,24 @@ func (u *MMDBUpdater) refresh(ctx context.Context) {
 			if !ok {
 				return
 			}
+			sum, err := fileSha256(path)
+			if err != nil {
+				return
+			}
 			r, err := NewMMDBResolver(path)
 			if err != nil {
 				u.logf("geo mmdb: open %s: %v", path, err)
 				return
 			}
 			mu.Lock()
-			results = append(results, r)
+			if !seen[sum] {
+				seen[sum] = true
+				results = append(results, r)
+			} else {
+				if c, ok := r.(interface{ Close() error }); ok {
+					_ = c.Close()
+				}
+			}
 			mu.Unlock()
 		}(src)
 	}
@@ -163,18 +190,39 @@ func (u *MMDBUpdater) refresh(ctx context.Context) {
 	u.logf("geo mmdb: federated %d/%d databases", len(results), len(u.sources))
 }
 
-// loadAllFromDisk opens every MMDB already present in dir, in filename order.
+// loadAllFromDisk opens every MMDB already present in dir, de-duplicating by
+// content sha256 so a manually staged copy and the updater's hash-named copy of
+// the same database (identical bytes, different filenames) are opened only
+// once. Stray ".mmdb.tmp" files from a prior interrupted download are removed.
 func (u *MMDBUpdater) loadAllFromDisk() []Resolver {
 	entries, err := os.ReadDir(u.dir)
 	if err != nil {
 		return nil
 	}
+	seen := make(map[string]bool)
 	var out []Resolver
 	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".mmdb" {
+		if e.IsDir() {
+			continue
+		}
+		// Clean up leftover partial downloads from a crashed/interrupted run.
+		if strings.HasSuffix(e.Name(), ".mmdb.tmp") {
+			_ = os.Remove(filepath.Join(u.dir, e.Name()))
+			continue
+		}
+		if filepath.Ext(e.Name()) != ".mmdb" {
 			continue
 		}
 		p := filepath.Join(u.dir, e.Name())
+		sum, err := fileSha256(p)
+		if err != nil {
+			continue
+		}
+		if seen[sum] {
+			// Identical content already loaded under another name; skip.
+			continue
+		}
+		seen[sum] = true
 		r, err := NewMMDBResolver(p)
 		if err != nil {
 			continue

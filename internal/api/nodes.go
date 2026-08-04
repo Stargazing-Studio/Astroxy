@@ -199,10 +199,12 @@ func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"latency":  p.LatencyMs,
-		"healthy":  p.Alive,
-		"error":    p.LatestError,
-		"country":  p.Country,
+		"latency":     p.LatencyMs,
+		"healthy":     p.Alive,
+		"error":       p.LatestError,
+		"country":     p.CountryName,
+		"countryCode": p.Country,
+		"region":      regionOr(p),
 	})
 }
 

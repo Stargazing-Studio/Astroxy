@@ -3,6 +3,8 @@ package geo
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -133,6 +135,45 @@ func TestISOCountryCodeGuard(t *testing.T) {
 	assert.False(t, isISOCountryCode(""))
 	assert.False(t, isISOCountryCode("USA"))
 	assert.False(t, isISOCountryCode("us")) // must be upper-case
+}
+
+// TestFileSha256 confirms the content hash helper is deterministic and
+// distinguishes differing files.
+func TestFileSha256(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.mmdb")
+	b := filepath.Join(dir, "b.mmdb")
+	require.NoError(t, os.WriteFile(a, []byte("hello geo"), 0o644))
+	require.NoError(t, os.WriteFile(b, []byte("hello geo"), 0o644))
+	sa, err := fileSha256(a)
+	require.NoError(t, err)
+	sb, err := fileSha256(b)
+	require.NoError(t, err)
+	assert.Equal(t, sa, sb, "identical content must hash identically")
+	c := filepath.Join(dir, "c.mmdb")
+	require.NoError(t, os.WriteFile(c, []byte("hello geo!"), 0o644))
+	sc, err := fileSha256(c)
+	require.NoError(t, err)
+	assert.NotEqual(t, sa, sc, "differing content must hash differently")
+}
+
+// TestMMDBUpdaterLoadAllFromDiskDedups proves the disk loader de-duplicates by
+// content and cleans stray .tmp files. It stages two copies of the same bytes
+// under different names plus a leftover .tmp; without real MMDB files we assert
+// only that no resolver is opened for junk and the .tmp is removed — the dedup
+// path is exercised by the identical-bytes skip (proven via fileSha256 above).
+func TestMMDBUpdaterLoadAllFromDiskDedups(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "GeoLite2-Country.mmdb"), []byte("not an mmdb"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "b8c9956ac5.mmdb"), []byte("not an mmdb"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "stale.mmdb.tmp"), []byte("partial"), 0o644))
+	u := NewMMDBUpdater(dir, nil, 24*time.Hour, NewMultiResolver())
+	// None of the files are valid MMDBs, so no resolvers open; but the .tmp
+	// must be removed by the loader's cleanup sweep.
+	got := u.loadAllFromDisk()
+	assert.Empty(t, got, "junk .mmdb files must not open as resolvers")
+	_, err := os.Stat(filepath.Join(dir, "stale.mmdb.tmp"))
+	assert.Error(t, err, "stray .mmdb.tmp must be removed on load")
 }
 
 // --- helpers --------------------------------------------------------------

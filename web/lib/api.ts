@@ -236,7 +236,14 @@ export const nodes = {
   remove: (id: string) =>
     request<void>(`nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   probe: (id: string) =>
-    request<{ latency: number; healthy: boolean; error?: string }>(
+    request<{
+      latency: number
+      healthy: boolean
+      error?: string
+      country?: string
+      countryCode?: string
+      region?: string
+    }>(
       `nodes/${encodeURIComponent(id)}/probe`,
       { method: 'POST' },
     ),
