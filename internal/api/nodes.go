@@ -185,7 +185,9 @@ func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 	p.LastCheck = s.nowT()
 	p.Status = deriveProbeStatus(p)
 	if p.Alive {
-		p.LatestError = ""
+		// Preserve LatestError set by the checker on an "alive" node (e.g.
+		// vmess grpc/h2 best-effort TCP-dial with an unsupported-transport
+		// note). Only a clean full-pass probe has an empty LatestError.
 		p.LastSuccessAt = p.LastCheck
 		p.SuccessCount++
 	} else {
@@ -304,7 +306,8 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 				p.LastCheck = s.nowT()
 				p.Status = deriveProbeStatus(p)
 				if p.Alive {
-					p.LatestError = ""
+					// Preserve LatestError set by the checker on an "alive"
+					// node (e.g. unsupported-transport note).
 					p.LastSuccessAt = p.LastCheck
 					p.SuccessCount++
 				} else {

@@ -398,7 +398,8 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 			alive++
 			p.LastSuccessAt = now
 			p.SuccessCount++
-			p.LatestError = ""
+			// Preserve LatestError set by the checker on an "alive" node
+			// (e.g. unsupported-transport note for vmess grpc/h2).
 			if s.metrics != nil {
 				s.metrics.ResetFailStreak(p.ID)
 				s.metrics.RecordSuccess(p.ID)

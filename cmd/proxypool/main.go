@@ -31,6 +31,7 @@ import (
 	"github.com/proxypool/proxypool/internal/logbuf"
 	"github.com/proxypool/proxypool/internal/metrics"
 	"github.com/proxypool/proxypool/internal/model"
+	"github.com/proxypool/proxypool/internal/proxydial"
 	"github.com/proxypool/proxypool/internal/scheduler"
 	"github.com/proxypool/proxypool/internal/source"
 	"github.com/proxypool/proxypool/internal/store"
@@ -232,7 +233,10 @@ func run(args []string) int {
 }
 
 // storeNodeSource adapts the store to the entry service's NodeSource interface,
-// returning nodes that are both healthy (derived status) and enabled.
+// returning nodes that are both healthy (derived status) and enabled, and whose
+// scheme/transport the entry forwarder can actually speak. Nodes whose
+// transport is unsupported (e.g. vmess over grpc/h2) are filtered out so the
+// selector never hands the client a node that would immediately fail.
 type storeNodeSource struct{ st store.Store }
 
 func (s storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, error) {
@@ -242,11 +246,30 @@ func (s storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, error
 	}
 	out := ps[:0]
 	for _, p := range ps {
-		if p.Enabled {
-			out = append(out, p)
+		if !p.Enabled {
+			continue
 		}
+		if !forwardable(p) {
+			continue
+		}
+		out = append(out, p)
 	}
 	return out, nil
+}
+
+// forwardable reports whether the entry forwarder can speak p's scheme /
+// transport. HTTP/HTTPS/SOCKS are always forwardable; ss/vmess/trojan are
+// forwardable when proxydial.New succeeds (tcp/ws for vmess; all for ss/trojan).
+func forwardable(p model.Proxy) bool {
+	switch p.Scheme {
+	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
+		return true
+	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
+		_, err := proxydial.New(p)
+		return err == nil
+	default:
+		return false
+	}
 }
 
 // storeBlacklister persists auto-blacklist decisions from the entry listener.

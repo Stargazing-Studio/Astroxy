@@ -179,13 +179,10 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
 		d, err := proxydial.New(node)
 		if err != nil {
-			// Unsupported transport (e.g. vmess grpc/h2): fall back to raw TCP
-			// so the caller gets a clear dial error rather than a silent hang.
-			if errors.Is(err, proxydial.ErrUnsupported) {
-				addr := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
-				return f.dialer.DialContext(ctx, "tcp", addr)
-			}
-			return nil, err
+			// Unsupported transport (e.g. vmess grpc/h2): refuse rather than
+			// raw-TCP fallback — piping client bytes to a protocol-speaking
+			// node without a handshake just hangs the client.
+			return nil, fmt.Errorf("entry: cannot forward via %s: %w", node.Scheme, err)
 		}
 		return d.Dial(ctx, node, target)
 	}

@@ -45,7 +45,8 @@ func (d *trojanDialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("trojan: tls handshake: %w", err)
 	}
-	// hex(SHA224(password)) CRLF.
+	// Trojan request: hex(SHA224(password))\r\n + CMD + ATYP + ADDR + PORT + \r\n
+	// CMD 0x01 = TCP CONNECT (the only command we use for entry/probe).
 	sum := sha256.Sum224([]byte(p.Password))
 	hash := hex.EncodeToString(sum[:])
 	atyp, addrBuf, err := socksAddr(host, portStr)
@@ -53,11 +54,12 @@ func (d *trojanDialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("trojan: encode addr: %w", err)
 	}
-	// Line: hash CRLF atyp addr port
 	line := []byte(hash)
 	line = append(line, '\r', '\n')
+	line = append(line, 0x01) // CMD: CONNECT
 	line = append(line, atyp)
 	line = append(line, addrBuf...)
+	line = append(line, '\r', '\n')
 	if _, err := tlsConn.Write(line); err != nil {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("trojan: write header: %w", err)
