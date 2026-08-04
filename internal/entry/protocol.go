@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/proxypool/proxypool/internal/model"
+	"github.com/proxypool/proxypool/internal/proxydial"
 )
 
 // --- HTTP CONNECT ----------------------------------------------------------
@@ -154,8 +155,8 @@ func (d *drainConn) Read(p []byte) (int, error) {
 // tcpForwarder dials the upstream node and bridges the client to the node,
 // forwarding the original target. For HTTP/HTTPS/SOCKS5 nodes it performs the
 // appropriate upstream handshake so the target is reached through the node; for
-// other schemes (ss/vmess/trojan) it dials raw and tunnels (best-effort). The
-// returned counters are bytes flowing from / to the client.
+// ss/vmess/trojan it uses proxydial for a real protocol handshake. The returned
+// counters are bytes flowing from / to the client.
 type tcpForwarder struct {
 	dialer Dialer
 }
@@ -171,9 +172,24 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 
 // dialNode dials the upstream proxy and prepares it to reach target. For
 // HTTP/HTTPS it issues a CONNECT through the node; for SOCKS5 it performs a
-// client-side SOCKS5 handshake; otherwise it dials the node directly and
-// tunnels (the caller is expected to already have spoken the node's protocol).
+// client-side SOCKS5 handshake; for ss/vmess/trojan it uses the shared
+// proxydial package for a real protocol handshake addressed to target.
 func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target string) (net.Conn, error) {
+	switch node.Scheme {
+	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
+		d, err := proxydial.New(node)
+		if err != nil {
+			// Unsupported transport (e.g. vmess grpc/h2): fall back to raw TCP
+			// so the caller gets a clear dial error rather than a silent hang.
+			if errors.Is(err, proxydial.ErrUnsupported) {
+				addr := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
+				return f.dialer.DialContext(ctx, "tcp", addr)
+			}
+			return nil, err
+		}
+		return d.Dial(ctx, node, target)
+	}
+
 	addr := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
 	upstream, err := f.dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {

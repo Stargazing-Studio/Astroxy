@@ -325,6 +325,7 @@ func rawToProxy(rp model.RawProxy, sourceName string) model.Proxy {
 		Password:  rp.Password,
 		Source:    sourceName,
 		Raw:       rp.Raw,
+		Transport: rp.Transport,
 		Enabled:   true,
 		Status:    model.StatusPending,
 		CreatedAt: time.Now(),

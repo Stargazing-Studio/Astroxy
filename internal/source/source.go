@@ -15,6 +15,7 @@ import (
 
 	"github.com/proxypool/proxypool/internal/config"
 	"github.com/proxypool/proxypool/internal/model"
+	"github.com/proxypool/proxypool/internal/store"
 )
 
 // Fetcher abstracts the HTTP client used by sources. The default implementation
@@ -58,12 +59,13 @@ type Source interface {
 // Manager builds and holds the registered sources from a config.
 type Manager struct {
 	sources []Source
+	byID    map[string]Source
 }
 
 // NewManager constructs enabled sources from cfg using fetch as the HTTP
 // backend. Disabled sources are skipped.
 func NewManager(cfg *config.Config, fetch Fetcher) (*Manager, error) {
-	m := &Manager{}
+	m := &Manager{byID: map[string]Source{}}
 	for _, sc := range cfg.Sources {
 		if !sc.Enabled {
 			continue
@@ -73,6 +75,7 @@ func NewManager(cfg *config.Config, fetch Fetcher) (*Manager, error) {
 			return nil, fmt.Errorf("source %q: %w", sc.Name, err)
 		}
 		m.sources = append(m.sources, s)
+		m.byID[store.SourceID(sc.Name, sc.URL)] = s
 	}
 	return m, nil
 }
@@ -99,3 +102,23 @@ func build(sc config.SourceConfig, fetch Fetcher, userAgent string) (Source, err
 
 // Sources returns the registered enabled sources.
 func (m *Manager) Sources() []Source { return m.sources }
+
+// FetchSource fetches a single source by its stable id (store.SourceID). It
+// returns an error matching store.ErrSourceNotFound semantics when no enabled
+// source matches, so the scheduler's RefreshSource can attribute failures.
+func (m *Manager) FetchSource(ctx context.Context, id string) ([]model.RawProxy, error) {
+	s, ok := m.byID[id]
+	if !ok {
+		return nil, fmt.Errorf("source %s: %w", id, store.ErrSourceNotFound)
+	}
+	return s.Fetch(ctx)
+}
+
+// SourceName returns the name of the source with the given id, or "" when not
+// found. Used by the scheduler to attribute fetched nodes to their source.
+func (m *Manager) SourceName(id string) string {
+	if s, ok := m.byID[id]; ok {
+		return s.Name()
+	}
+	return ""
+}

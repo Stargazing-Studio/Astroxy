@@ -37,6 +37,13 @@ scheduler:
 store:
   path: data/proxypool.db
 
+entry:
+  http_port: 8081
+  socks_port: 1080
+  bind_address: "127.0.0.1"
+  allow_lan: false
+  enable_multi_port: false
+
 api:
   addr: 127.0.0.1:8080
 

@@ -93,14 +93,20 @@ func parseV2URI(uri string) (model.RawProxy, bool) {
 // parseSS handles the two common SS encodings:
 //   ss://base64(method:password)@host:port#name
 //   ss://method:password@host:port#name
+//
+// An optional ?plugin=... query carries the SIP003 plugin (obfs-local, v2ray-plugin, ...)
+// and its options; we capture them so the Clash builder can re-emit plugin-opts.
 func parseSS(uri string) (model.RawProxy, bool) {
 	body := strings.TrimPrefix(uri, "ss://")
 	// Strip fragment (#name).
 	if idx := strings.Index(body, "#"); idx >= 0 {
 		body = body[:idx]
 	}
-	// Strip query string if any.
+	// Pull the query string off before splitting userinfo/host so we can read
+	// plugin=... without the base64 userinfo decoder tripping over the "?".
+	var query string
 	if idx := strings.Index(body, "?"); idx >= 0 {
+		query = body[idx+1:]
 		body = body[:idx]
 	}
 	if at := strings.LastIndex(body, "@"); at >= 0 {
@@ -115,6 +121,10 @@ func parseSS(uri string) (model.RawProxy, bool) {
 			return model.RawProxy{}, false
 		}
 		method, password := decodeSSUserinfo(userinfo)
+		t := &model.Transport{Cipher: method}
+		if query != "" {
+			applySSPluginQuery(t, query)
+		}
 		return model.RawProxy{
 			Host:     host,
 			Port:     p,
@@ -122,9 +132,33 @@ func parseSS(uri string) (model.RawProxy, bool) {
 			Password: password,
 			Username: method, // SS uses method as the first userinfo field
 			Raw:      uri,
+			Transport: t,
 		}, true
 	}
 	return model.RawProxy{}, false
+}
+
+// applySSPluginQuery parses a SIP003 ?plugin=... query into the Transport's
+// Plugin + PluginOpts. The plugin value is URL-encoded "name;opt=val;opt=val".
+func applySSPluginQuery(t *model.Transport, query string) {
+	vals, err := url.ParseQuery(query)
+	if err != nil {
+		return
+	}
+	plug := vals.Get("plugin")
+	if plug == "" {
+		return
+	}
+	parts := strings.SplitN(plug, ";", 2)
+	t.Plugin = parts[0]
+	if len(parts) == 2 {
+		t.PluginOpts = make(map[string]any)
+		for _, kv := range strings.Split(parts[1], ";") {
+			if eq := strings.Index(kv, "="); eq > 0 {
+				t.PluginOpts[kv[:eq]] = kv[eq+1:]
+			}
+		}
+	}
 }
 
 // decodeSSUserinfo decodes the userinfo of an ss:// URL. The userinfo is either
@@ -164,7 +198,9 @@ func parseTrojan(uri string) (model.RawProxy, bool) {
 	}, true
 }
 
-// parseVmess parses vmess://base64(json) URIs.
+// parseVmess parses vmess://base64(json) URIs. It captures the full transport
+// (network, ws path/host headers, grpc service, tls, sni, cipher) into
+// rp.Transport so the Clash builder can re-emit the node faithfully.
 func parseVmess(uri string) (model.RawProxy, bool) {
 	body := strings.TrimPrefix(uri, "vmess://")
 	if idx := strings.Index(body, "#"); idx >= 0 {
@@ -186,11 +222,39 @@ func parseVmess(uri string) (model.RawProxy, bool) {
 	if host == "" || port <= 0 {
 		return model.RawProxy{}, false
 	}
+	t := &model.Transport{}
+	if n, ok := v["net"].(string); ok {
+		t.Network = n
+	}
+	// vmess JSON uses "tls": "" or "tls": "tls"; treat truthy non-empty as on.
+	if tls, ok := v["tls"].(string); ok {
+		t.TLS = strings.EqualFold(tls, "tls")
+	} else if tls, ok := v["tls"].(bool); ok {
+		t.TLS = tls
+	}
+	if sni, ok := v["sni"].(string); ok && sni != "" {
+		t.SNI = sni
+	} else if h, ok := v["host"].(string); ok && h != "" {
+		t.SNI = h
+	}
+	if path, ok := v["path"].(string); ok {
+		t.WSPath = path
+	}
+	if host2, ok := v["host"].(string); ok && host2 != "" {
+		if t.WSHeaders == nil {
+			t.WSHeaders = map[string]string{}
+		}
+		t.WSHeaders["Host"] = host2
+	}
+	if scy, ok := v["scy"].(string); ok && scy != "" {
+		t.Cipher = scy
+	}
 	return model.RawProxy{
-		Host:     host,
-		Port:     port,
-		Scheme:   model.SchemeVMess,
-		Password: asString(v["id"]),
-		Raw:      uri,
+		Host:      host,
+		Port:      port,
+		Scheme:    model.SchemeVMess,
+		Password:  asString(v["id"]),
+		Raw:       uri,
+		Transport: t,
 	}, true
 }

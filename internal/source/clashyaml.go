@@ -81,11 +81,85 @@ func clashProxyToRaw(p map[string]any) (model.RawProxy, bool) {
 	if pw, ok := p["password"].(string); ok {
 		rp.Password = pw
 	}
-	if cipher, ok := p["cipher"].(string); ok && scheme == model.SchemeSS {
-		// For SS we fold the cipher into Raw for later use by Clash output.
-		rp.Raw = name + "|" + cipher
+	// vmess stores the uuid under the "uuid" key; fold it into Password so it
+	// flows through the same credential channel as the v2base64 parser.
+	if u, ok := p["uuid"].(string); ok && rp.Password == "" && scheme == model.SchemeVMess {
+		rp.Password = u
+	}
+	// Capture the full transport so the Clash builder can re-emit it faithfully.
+	// Only ss/vmess carry transport metadata the builder can't reconstruct from
+	// the base fields; for other schemes the builder emits the standard fields.
+	switch scheme {
+	case model.SchemeSS:
+		rp.Transport = ssTransport(p)
+	case model.SchemeVMess:
+		rp.Transport = vmessTransport(p)
 	}
 	return rp, true
+}
+
+// vmessTransport reads the vmess transport fields from a Clash proxy map into
+// a Transport. It captures network, ws-opts, grpc-opts, tls, sni/servername,
+// skip-cert-verify, and http-opts/h2-opts (raw) so the builder re-emits them.
+func vmessTransport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	if v, ok := p["network"].(string); ok {
+		t.Network = v
+	}
+	if v, ok := p["tls"].(bool); ok {
+		t.TLS = v
+	}
+	if v, ok := p["skip-cert-verify"].(bool); ok {
+		t.SkipCert = v
+	}
+	// servername is the canonical Clash key; older configs use sni.
+	if v, ok := p["servername"].(string); ok && v != "" {
+		t.SNI = v
+	} else if v, ok := p["sni"].(string); ok && v != "" {
+		t.SNI = v
+	}
+	if ws, ok := p["ws-opts"].(map[string]any); ok {
+		if v, ok := ws["path"].(string); ok {
+			t.WSPath = v
+		}
+		if h, ok := ws["headers"].(map[string]any); ok {
+			t.WSHeaders = make(map[string]string, len(h))
+			for k, v := range h {
+				if s, ok := v.(string); ok {
+					t.WSHeaders[k] = s
+				}
+			}
+		}
+	}
+	if grpc, ok := p["grpc-opts"].(map[string]any); ok {
+		if v, ok := grpc["grpc-service-name"].(string); ok {
+			t.GRPCService = v
+		}
+	}
+	if v, ok := p["http-opts"].(map[string]any); ok {
+		t.HTTPOpts = v
+	}
+	if v, ok := p["h2-opts"].(map[string]any); ok {
+		t.H2Opts = v
+	}
+	return t
+}
+
+// ssTransport reads the ss cipher, password and plugin fields from a Clash
+// proxy map. Clash stores cipher/password at the top level; plugins under
+// plugin / plugin-opts.
+func ssTransport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	if v, ok := p["cipher"].(string); ok {
+		t.Cipher = v
+	}
+	if v, ok := p["plugin"].(string); ok {
+		t.Plugin = v
+	}
+	if v, ok := p["plugin-opts"].(map[string]any); ok {
+		t.PluginOpts = v
+	}
+	return t
 }
 
 // clashTypeToScheme maps a Clash node type to our scheme constants.

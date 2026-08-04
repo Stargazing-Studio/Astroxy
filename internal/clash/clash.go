@@ -42,21 +42,25 @@ type Options struct {
 // zero value of `omitempty`-tagged fields so each scheme only emits the keys it
 // needs.
 type node struct {
-	Name           string    `yaml:"name"`
-	Type           string    `yaml:"type"`
-	Server         string    `yaml:"server"`
-	Port           int       `yaml:"port"`
-	Username       string    `yaml:"username,omitempty"`
-	Password       string    `yaml:"password,omitempty"`
-	Cipher         string    `yaml:"cipher,omitempty"`
-	UUID           string    `yaml:"uuid,omitempty"`
-	AlterID        int       `yaml:"alterId,omitempty"`
-	Network        string    `yaml:"network,omitempty"`
-	WSOpts         *wsOpts   `yaml:"ws-opts,omitempty"`
-	GRPCOpts       *grpcOpts `yaml:"grpc-opts,omitempty"`
-	TLS            bool      `yaml:"tls,omitempty"`
-	SkipCertVerify bool      `yaml:"skip-cert-verify,omitempty"`
-	SNI            string    `yaml:"servername,omitempty"`
+	Name           string         `yaml:"name"`
+	Type           string         `yaml:"type"`
+	Server         string         `yaml:"server"`
+	Port           int            `yaml:"port"`
+	Username       string         `yaml:"username,omitempty"`
+	Password       string         `yaml:"password,omitempty"`
+	Cipher         string         `yaml:"cipher,omitempty"`
+	UUID           string         `yaml:"uuid,omitempty"`
+	AlterID        int            `yaml:"alterId,omitempty"`
+	Network        string         `yaml:"network,omitempty"`
+	WSOpts         *wsOpts        `yaml:"ws-opts,omitempty"`
+	GRPCOpts       *grpcOpts      `yaml:"grpc-opts,omitempty"`
+	Plugin         string         `yaml:"plugin,omitempty"`
+	PluginOpts     map[string]any `yaml:"plugin-opts,omitempty"`
+	HTTPOpts       map[string]any `yaml:"http-opts,omitempty"`
+	H2Opts         map[string]any `yaml:"h2-opts,omitempty"`
+	TLS            bool           `yaml:"tls,omitempty"`
+	SkipCertVerify bool           `yaml:"skip-cert-verify,omitempty"`
+	SNI            string         `yaml:"servername,omitempty"`
 }
 
 // wsOpts carries the ws transport options used by vmess.
@@ -185,6 +189,14 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 		n.Type = "ss"
 		n.Cipher = ssCipher(p)
 		n.Password = p.Password
+		if t := p.Transport; t != nil {
+			if t.Plugin != "" {
+				n.Plugin = t.Plugin
+			}
+			if t.PluginOpts != nil {
+				n.PluginOpts = t.PluginOpts
+			}
+		}
 	case model.SchemeVMess:
 		n.Type = "vmess"
 		applyVMess(&n, p)
@@ -218,32 +230,64 @@ func nodeName(p model.Proxy) string {
 	return b.String()
 }
 
-// ssCipher extracts the cipher from a ss proxy's Raw field (encoded as
-// "name|cipher" by the clashyaml parser). Defaults to aes-256-gcm.
+// ssCipher returns the ss cipher. When the proxy carries a Transport (parsed
+// from a Clash/v2base64 source), that cipher wins. Otherwise we fall back to
+// the legacy "name|cipher" Raw convention, defaulting to aes-256-gcm.
 func ssCipher(p model.Proxy) string {
+	if t := p.Transport; t != nil && t.Cipher != "" {
+		return t.Cipher
+	}
 	if i := strings.LastIndex(p.Raw, "|"); i >= 0 {
 		return p.Raw[i+1:]
 	}
 	return "aes-256-gcm"
 }
 
-// applyVMess populates vmess-specific transport fields. The model carries the
-// uuid in Password (the only credential field) and the original node name in
-// Raw. We emit a minimal ws transport by default and switch to grpc when the
-// raw tag signals it. The exact transport is best-effort; the important
-// invariant is that the output is valid vmess YAML.
+// applyVMess populates vmess-specific transport fields. When the proxy carries
+// a Transport (parsed from a Clash/v2base64 source), we re-emit it faithfully:
+// network, ws-opts (path + headers), grpc-opts, tls, sni, skip-cert-verify,
+// http-opts and h2-opts. Without a Transport we fall back to a minimal ws
+// transport (switching to grpc when the Raw tag signals it) so the output is
+// always valid vmess YAML.
 func applyVMess(n *node, p model.Proxy) {
 	n.UUID = p.Password
 	if n.UUID == "" {
 		n.UUID = "00000000-0000-0000-0000-000000000000"
 	}
 	n.AlterID = 0
-	n.Network = "ws"
-	n.WSOpts = &wsOpts{Path: "/"}
-	if strings.Contains(p.Raw, "grpc") {
-		n.Network = "grpc"
-		n.WSOpts = nil
-		n.GRPCOpts = &grpcOpts{ServiceName: ""}
+	t := p.Transport
+	if t == nil {
+		n.Network = "ws"
+		n.WSOpts = &wsOpts{Path: "/"}
+		if strings.Contains(p.Raw, "grpc") {
+			n.Network = "grpc"
+			n.WSOpts = nil
+			n.GRPCOpts = &grpcOpts{ServiceName: ""}
+		}
+		return
+	}
+	if t.Network != "" {
+		n.Network = t.Network
+	} else {
+		n.Network = "ws"
+	}
+	n.TLS = t.TLS
+	n.SkipCertVerify = t.SkipCert
+	n.SNI = t.SNI
+	switch t.Network {
+	case "ws", "":
+		n.WSOpts = &wsOpts{Path: t.WSPath, Headers: t.WSHeaders}
+		if t.WSPath == "" && len(t.WSHeaders) == 0 {
+			n.WSOpts.Path = "/"
+		}
+	case "grpc":
+		n.GRPCOpts = &grpcOpts{ServiceName: t.GRPCService}
+	}
+	if t.HTTPOpts != nil {
+		n.HTTPOpts = t.HTTPOpts
+	}
+	if t.H2Opts != nil {
+		n.H2Opts = t.H2Opts
 	}
 }
 

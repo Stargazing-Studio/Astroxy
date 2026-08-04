@@ -1,0 +1,55 @@
+// Package proxydial implements per-scheme proxy-client handshakes for ss,
+// vmess and trojan so the checker (probe) and the entry listener (forward)
+// share one implementation. Each scheme exposes a Dial that returns a net.Conn
+// already handshaken with the node and addressed to the requested target, so
+// the caller can read/write it as a plain tunnel.
+//
+// HTTP/HTTPS/SOCKS5/SOCKS4 are NOT handled here; those already work in-process
+// via the standard http.Transport / SOCKS5 client handshake in the checker and
+// entry packages respectively.
+//
+// License notes:
+//   - ss uses github.com/shadowsocks/go-shadowsocks2 (Apache-2.0) for AEAD
+//     cipher + framing. This is the only external dependency added.
+//   - vmess (legacy AES-128-CFB header) and trojan (TLS + SHA224) are
+//     implemented in-package to keep the dependency surface minimal and to
+//     avoid GPL-licensed clash-family libraries.
+package proxydial
+
+import (
+	"context"
+	"fmt"
+	"net"
+
+	"github.com/proxypool/proxypool/internal/model"
+)
+
+// Dialer dials a target through a proxy node, returning a net.Conn that is
+// already handshaken with the node and addressed to target (host:port). Bytes
+// written to / read from the conn flow through the node to / from the target.
+type Dialer interface {
+	// Dial returns a tunnel to target established through p. The caller owns
+	// the conn and must close it.
+	Dial(ctx context.Context, p model.Proxy, target string) (net.Conn, error)
+}
+
+// ErrUnsupported is returned for schemes/protransports this package does not
+// implement (e.g. vmess over grpc/h2). Callers should treat this as a soft
+// failure (best-effort TCP-dial only) rather than a hard dead verdict.
+var ErrUnsupported = fmt.Errorf("proxydial: scheme/transport not supported")
+
+// New returns the per-scheme dialer for p. It returns (nil, ErrUnsupported) for
+// schemes handled elsewhere (http/socks) or for transports this package does
+// not implement, so callers can fall back to a best-effort path.
+func New(p model.Proxy) (Dialer, error) {
+	switch p.Scheme {
+	case model.SchemeSS:
+		return &ssDialer{}, nil
+	case model.SchemeVMess:
+		return &vmessDialer{}, nil
+	case model.SchemeTrojan:
+		return &trojanDialer{}, nil
+	default:
+		return nil, ErrUnsupported
+	}
+}

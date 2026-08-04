@@ -197,6 +197,7 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 		Password:  rp.Password,
 		Source:    source,
 		Raw:       rp.Raw,
+		Transport: rp.Transport,
 		Alive:     false,
 		CreatedAt: now,
 	}
@@ -314,7 +315,8 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 	}
 	ps := make([]model.Proxy, 0, len(raws))
 	for _, rp := range raws {
-		ps = append(ps, s.rawToProxy(rp, ""))
+		src := rp.Source
+		ps = append(ps, s.rawToProxy(rp, src))
 	}
 	if len(ps) > 0 {
 		if err := s.store.BulkSave(ctx, ps); err != nil {

@@ -212,9 +212,34 @@ func TestCountryAttach(t *testing.T) {
 	assert.Equal(t, int32(1), g.callCount())
 }
 
-// TestCountrySkippedWhenNoEgress ensures the resolver is not called when the
-// Doer returns no egress IP.
-func TestCountrySkippedWhenNoEgress(t *testing.T) {
+// TestCountryFallbackOnHostIP verifies that when the Doer returns no egress
+// IP, the checker falls back to resolving the node's host and attributing the
+// country from that IP. This is the B2 host-IP fallback for ss/vmess/trojan
+// nodes (and for transparent proxies that hide the client IP).
+func TestCountryFallbackOnHostIP(t *testing.T) {
+	p := mkProxy("noeg.example", 8080, model.SchemeHTTP)
+	g := &stubGeo{}
+	hr := &stubHostResolver{ip: "203.0.113.1"}
+	c := New(1, 5, "http://x", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"noeg.example": {LatencyMs: 50, Headers: http.Header{}},
+		}}),
+		WithGeoResolver(g),
+		WithHostResolver(hr),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})[0]
+	assert.Equal(t, "US", out.Country)
+	assert.Equal(t, "United States", out.CountryName)
+	assert.Equal(t, int32(1), g.callCount())
+	assert.Equal(t, int32(1), hr.calls())
+}
+
+// TestCountrySkippedWhenNoEgressAndNoResolver verifies the geo resolver is not
+// called when there is no egress IP and no host resolver to derive one. This
+// preserves the graceful-degradation behavior for HTTP proxies when DNS is
+// unavailable.
+func TestCountrySkippedWhenNoEgressAndNoResolver(t *testing.T) {
 	p := mkProxy("noeg.example", 8080, model.SchemeHTTP)
 	g := &stubGeo{}
 	c := New(1, 5, "http://x", 1024,
@@ -223,11 +248,30 @@ func TestCountrySkippedWhenNoEgress(t *testing.T) {
 			"noeg.example": {LatencyMs: 50, Headers: http.Header{}},
 		}}),
 		WithGeoResolver(g),
+		WithHostResolver(&stubHostResolver{err: errors.New("no dns")}),
 	)
 	out := c.Check(context.Background(), []model.Proxy{p})[0]
 	assert.Equal(t, "", out.Country)
 	assert.Equal(t, int32(0), g.callCount())
 }
+
+// stubHostResolver returns a fixed IP (or error) for every host, letting the
+// host-IP fallback path be exercised deterministically without DNS.
+type stubHostResolver struct {
+	ip    string
+	err   error
+	count int32
+}
+
+func (s *stubHostResolver) LookupIP(_ context.Context, _ string) (string, error) {
+	atomic.AddInt32(&s.count, 1)
+	if s.err != nil {
+		return "", s.err
+	}
+	return s.ip, nil
+}
+
+func (s *stubHostResolver) calls() int32 { return atomic.LoadInt32(&s.count) }
 
 // TestConcurrency checks that many proxies are processed with bounded
 // concurrency and all complete.
@@ -263,18 +307,27 @@ func itoaT(n int) string {
 	return string(buf[i:])
 }
 
-// TestNonHTTPSchemeAliveOnDial verifies ss/vmess/trojan are marked alive on a
-// successful TCP dial without invoking the HTTP Doer.
-func TestNonHTTPSchemeAliveOnDial(t *testing.T) {
+// TestNonHTTPSchemeUsesProxyDial verifies ss/vmess/trojan go through the
+// proxydial handshake path (not the HTTP Doer). Without a real ss server the
+// handshake fails and the node is correctly marked NOT alive — the old
+// TCP-dial-only false-alive path is gone.
+func TestNonHTTPSchemeUsesProxyDial(t *testing.T) {
 	calls := int32(0)
-	c := New(1, 5, "http://x", 1024,
+	c := New(1, 2, "http://x", 1024,
+		// Step-1 TCP reachability uses the stub (succeeds). Step-2 proxydial
+		// dials for real; 127.0.0.1:1 is closed so the handshake fails fast.
 		WithDialer(&stubDialer{}),
 		WithDoer(&countingDoer{n: &calls}),
 	)
-	p := mkProxy("ss.example", 8388, model.SchemeSS)
+	p := mkProxy("127.0.0.1", 1, model.SchemeSS)
+	p.Password = "test-password"
 	out := c.Check(context.Background(), []model.Proxy{p})[0]
-	assert.True(t, out.Alive)
+	// Handshake fails (no ss server on 127.0.0.1:1) → not alive.
+	assert.False(t, out.Alive)
+	// The HTTP Doer must never be invoked for non-HTTP schemes.
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
+	// LatestError should carry the handshake failure reason.
+	assert.NotEmpty(t, out.LatestError)
 }
 
 // TestEmptyInput ensures Check handles an empty slice without blocking.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -62,9 +63,28 @@ func TestHTTPResolverEmptyIP(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestMMDBResolverMissingFile verifies the placeholder constructor returns an
-// error for any path (mmdb support is opt-in).
+// TestMMDBResolverMissingFile verifies the constructor returns a clear error
+// when the MMDB file is absent, so callers can fall back to the online
+// resolver. No real MMDB is bundled (licensing).
 func TestMMDBResolverMissingFile(t *testing.T) {
 	_, err := NewMMDBResolver("missing.mmdb")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "missing")
+}
+
+// TestMMDBResolverEmptyPath verifies the constructor rejects an empty path
+// without touching the filesystem.
+func TestMMDBResolverEmptyPath(t *testing.T) {
+	_, err := NewMMDBResolver("")
+	assert.Error(t, err)
+}
+
+// TestMMDBResolverInvalidFile verifies that a non-MMDB file produces a clear
+// open error rather than a silent stub.
+func TestMMDBResolverInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+	f := dir + "/not-mmdb.bin"
+	require.NoError(t, os.WriteFile(f, []byte("not a real mmdb"), 0o644))
+	_, err := NewMMDBResolver(f)
 	assert.Error(t, err)
 }

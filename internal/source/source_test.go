@@ -105,7 +105,8 @@ proxies:
 	assert.Equal(t, "p", out[1].Password)
 	assert.Equal(t, model.SchemeSS, out[2].Scheme)
 	assert.Equal(t, "secret", out[2].Password)
-	assert.Contains(t, out[2].Raw, "aes-256-gcm")
+	require.NotNil(t, out[2].Transport)
+	assert.Equal(t, "aes-256-gcm", out[2].Transport.Cipher)
 }
 
 func TestParseClashYAMLBad(t *testing.T) {

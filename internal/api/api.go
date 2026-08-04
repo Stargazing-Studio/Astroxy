@@ -26,6 +26,7 @@ import (
 	"github.com/go-chi/cors"
 
 	"github.com/proxypool/proxypool/internal/auth"
+	"github.com/proxypool/proxypool/internal/checker"
 	"github.com/proxypool/proxypool/internal/clash"
 	"github.com/proxypool/proxypool/internal/config"
 	"github.com/proxypool/proxypool/internal/eventbus"
@@ -66,6 +67,8 @@ type Server struct {
 	logs    *logbuf.Buffer
 	metrics *metrics.Metrics
 	entry   Entry
+	checker *checker.Checker
+	events  *eventRing
 	clock   func() time.Time
 }
 
@@ -89,6 +92,10 @@ func WithMetrics(m *metrics.Metrics) Option { return func(s *Server) { s.metrics
 
 // WithEntry sets the entry listener service for /api/health status.
 func WithEntry(e Entry) Option { return func(s *Server) { s.entry = e } }
+
+// WithChecker sets the proxy checker used by /api/nodes/:id/probe and the bulk
+// probe action to run live single-node / multi-node probes on demand.
+func WithChecker(c *checker.Checker) Option { return func(s *Server) { s.checker = c } }
 
 // WithConfigSaveHook registers a callback invoked after a successful config
 // PUT. It lets main apply the new config to the running app.
@@ -121,6 +128,12 @@ func New(st store.Store, sched Scheduler, cfg *config.Config, cfgPath string, op
 	}
 	if s.logs == nil {
 		s.logs = logbuf.New(logbuf.DefaultCapacity)
+	}
+	if s.events == nil {
+		s.events = newEventRing(200)
+	}
+	if s.bus != nil {
+		s.events.subscribe(s.bus)
 	}
 	return s
 }

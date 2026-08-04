@@ -12,6 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/proxypool/proxypool/internal/model"
+	"github.com/proxypool/proxypool/internal/source"
 )
 
 // update is set with `go test -update` to refresh the golden file.
@@ -248,4 +249,100 @@ func groupNames(c clashConfig) []string {
 		out = append(out, g.Name)
 	}
 	return out
+}
+
+// TestTransportRoundtrip verifies that vmess/ss transport metadata captured by
+// the source parser survives a Generate -> re-parse cycle. This is the core B1
+// invariant: a subscription fetched from Clash/v2base64 must be re-emittable
+// with its transport intact so the generated subscription is usable.
+func TestTransportRoundtrip(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: "ws-node"
+    type: vmess
+    server: 1.1.1.1
+    port: 443
+    uuid: abc-uuid
+    network: ws
+    tls: true
+    servername: sni.example
+    skip-cert-verify: true
+    ws-opts:
+      path: /ray
+      headers:
+        Host: ws.example
+  - name: "grpc-node"
+    type: vmess
+    server: 2.2.2.2
+    port: 443
+    uuid: grpc-uuid
+    network: grpc
+    grpc-opts:
+      grpc-service-name: GunService
+  - name: "ss-plugin"
+    type: ss
+    server: 3.3.3.3
+    port: 8388
+    cipher: chacha20-ietf-poly1305
+    password: secret
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: obfs.example
+`)
+	raws, err := source.ParseClashYAML(body, "clash")
+	require.NoError(t, err)
+	require.Len(t, raws, 3)
+
+	// Convert to model.Proxy via the default scheduler converter so Transport
+	// is carried exactly as it is in production.
+	ps := make([]model.Proxy, len(raws))
+	for i, rp := range raws {
+		ps[i] = model.Proxy{
+			ID:        model.ProxyID(rp.Host, rp.Port, rp.Scheme),
+			Host:      rp.Host,
+			Port:      rp.Port,
+			Scheme:    rp.Scheme,
+			Password:  rp.Password,
+			Raw:       rp.Raw,
+			Alive:     true,
+			Transport: rp.Transport,
+		}
+	}
+	out, err := Generate(ps, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 3)
+
+	// Index by name for stable assertions.
+	byName := map[string]node{}
+	for _, n := range c.Proxies {
+		byName[n.Name] = n
+	}
+
+	ws := byName["ws-node"]
+	assert.Equal(t, "vmess", ws.Type)
+	assert.Equal(t, "abc-uuid", ws.UUID)
+	assert.Equal(t, "ws", ws.Network)
+	assert.True(t, ws.TLS)
+	assert.True(t, ws.SkipCertVerify)
+	assert.Equal(t, "sni.example", ws.SNI)
+	require.NotNil(t, ws.WSOpts)
+	assert.Equal(t, "/ray", ws.WSOpts.Path)
+	assert.Equal(t, "ws.example", ws.WSOpts.Headers["Host"])
+
+	grpc := byName["grpc-node"]
+	assert.Equal(t, "grpc", grpc.Network)
+	require.NotNil(t, grpc.GRPCOpts)
+	assert.Equal(t, "GunService", grpc.GRPCOpts.ServiceName)
+	assert.Nil(t, grpc.WSOpts)
+
+	ss := byName["ss-plugin"]
+	assert.Equal(t, "ss", ss.Type)
+	assert.Equal(t, "chacha20-ietf-poly1305", ss.Cipher)
+	assert.Equal(t, "secret", ss.Password)
+	assert.Equal(t, "obfs", ss.Plugin)
+	require.NotNil(t, ss.PluginOpts)
+	assert.Equal(t, "tls", ss.PluginOpts["mode"])
+	assert.Equal(t, "obfs.example", ss.PluginOpts["host"])
 }

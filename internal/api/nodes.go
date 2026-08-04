@@ -160,20 +160,47 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleNodeProbe probes a single node and returns latency/healthy/error.
+// handleNodeProbe probes a single node live by running the checker on it,
+// persisting the updated state, and returning the measured result. When no
+// checker is wired (tests / dev without one) it falls back to the last-known
+// state so the endpoint still responds.
 func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 	p, err := s.getNode(r)
 	if err != nil {
 		writeError(w, statusForErr(err), err)
 		return
 	}
-	// Without a live checker the probe is best-effort: report the last-known
-	// result. A real probe is driven by the scheduler; here we reflect state.
-	healthy := p.Alive
+	if s.checker == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"latency": p.LatencyMs,
+			"healthy": p.Alive,
+			"error":   p.LatestError,
+		})
+		return
+	}
+	checked := s.checker.Check(r.Context(), []model.Proxy{p})
+	if len(checked) == 1 {
+		p = checked[0]
+	}
+	p.LastCheck = s.nowT()
+	p.Status = deriveProbeStatus(p)
+	if p.Alive {
+		p.LatestError = ""
+		p.LastSuccessAt = p.LastCheck
+		p.SuccessCount++
+	} else {
+		p.LastFailureAt = p.LastCheck
+		p.FailureCount++
+	}
+	if err := s.store.Save(r.Context(), p); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"latency":  p.LatencyMs,
-		"healthy":  healthy,
+		"healthy":  p.Alive,
 		"error":    p.LatestError,
+		"country":  p.Country,
 	})
 }
 
@@ -243,7 +270,7 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 			if err := s.store.Delete(r.Context(), id); err == nil {
 				affected++
 			}
-		case "blacklist", "enable", "disable", "probe":
+		case "blacklist", "enable", "disable":
 			p, err := s.store.Get(r.Context(), id)
 			if err != nil {
 				continue
@@ -259,10 +286,31 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 			case "disable":
 				p.Enabled = false
 				p.Status = model.StatusDisabled
-			case "probe":
-				// no-op marker; probe is reflected from existing state
 			}
-			if body.Action != "probe" {
+			if err := s.store.Save(r.Context(), p); err != nil {
+				continue
+			}
+			affected++
+		case "probe":
+			p, err := s.store.Get(r.Context(), id)
+			if err != nil {
+				continue
+			}
+			if s.checker != nil {
+				checked := s.checker.Check(r.Context(), []model.Proxy{p})
+				if len(checked) == 1 {
+					p = checked[0]
+				}
+				p.LastCheck = s.nowT()
+				p.Status = deriveProbeStatus(p)
+				if p.Alive {
+					p.LatestError = ""
+					p.LastSuccessAt = p.LastCheck
+					p.SuccessCount++
+				} else {
+					p.LastFailureAt = p.LastCheck
+					p.FailureCount++
+				}
 				if err := s.store.Save(r.Context(), p); err != nil {
 					continue
 				}
@@ -274,6 +322,20 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"affected": affected})
+}
+
+// deriveProbeStatus returns the lifecycle status for a freshly-probed node,
+// preserving explicit blacklist/disable markers. Mirrors scheduler.deriveStatus
+// without the "pending" carve-out (a probe is an explicit check).
+func deriveProbeStatus(p model.Proxy) model.NodeStatus {
+	switch p.Status {
+	case model.StatusBlacklisted, model.StatusDisabled:
+		return p.Status
+	}
+	if !p.Alive {
+		return model.StatusUnavailable
+	}
+	return model.StatusHealthy
 }
 
 // handleNodesRegions returns the contract region list.

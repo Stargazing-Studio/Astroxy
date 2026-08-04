@@ -54,6 +54,9 @@ func (m *multiFetcher) FetchAll(ctx context.Context) ([]model.RawProxy, error) {
 			log.Printf("source %s: %v", s.Name(), err)
 			continue
 		}
+		for i := range raws {
+			raws[i].Source = s.Name()
+		}
 		all = append(all, raws...)
 	}
 	return all, nil
@@ -87,9 +90,21 @@ func run(args []string) int {
 	}
 	defer st.Close()
 
-	// Geo resolver (online fallback; an mmdb path returns an error in this
-	// build, so we always fall back to the online resolver).
-	resolver := geo.NewHTTPResolver(cfg.Geo.OnlineURL, time.Duration(cfg.Geo.TimeoutS)*time.Second, nil)
+	// Geo resolver: prefer an offline MMDB when a path is configured and the
+	// file exists; otherwise fall back to the online http resolver. No MMDB is
+	// bundled (licensing) — the resolver is optional.
+	var resolver geo.Resolver
+	if cfg.Geo.MMDBPath != "" {
+		if r, err := geo.NewMMDBResolver(cfg.Geo.MMDBPath); err == nil {
+			resolver = r
+			log.Printf("geo: using MMDB resolver (%s)", cfg.Geo.MMDBPath)
+		} else {
+			log.Printf("geo: MMDB %s unavailable (%v), falling back to online resolver", cfg.Geo.MMDBPath, err)
+		}
+	}
+	if resolver == nil {
+		resolver = geo.NewHTTPResolver(cfg.Geo.OnlineURL, time.Duration(cfg.Geo.TimeoutS)*time.Second, nil)
+	}
 	_ = resolver // used by the checker below
 
 	// Sources.
@@ -100,6 +115,14 @@ func run(args []string) int {
 		return 1
 	}
 	mf := &multiFetcher{sources: mgr.Sources()}
+
+	// Seed configured sources into the store so the Sources admin page and
+	// per-source refresh (RefreshSource) can resolve them by id. Idempotent:
+	// existing records (matched by SourceID) keep their runtime state.
+	if err := seedSources(st, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "seed sources: %v\n", err)
+		return 1
+	}
 
 	// Checker.
 	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
@@ -147,7 +170,10 @@ func run(args []string) int {
 	sched := scheduler.New(mf, chk, st, scheduler.Config{
 		FetchInterval: cfg.FetchInterval(),
 		CheckInterval: cfg.CheckInterval(),
-	}, scheduler.WithEventBus(bus))
+	}, scheduler.WithEventBus(bus),
+		scheduler.WithSourceStore(st),
+		scheduler.WithSourceManager(mgr),
+		scheduler.WithMetrics(mtr))
 
 	// API server.
 	srv := api.New(st, sched, cfg, *cfgPath,
@@ -157,6 +183,7 @@ func run(args []string) int {
 		api.WithLogBuffer(logs),
 		api.WithMetrics(mtr),
 		api.WithEntry(entrySvc),
+		api.WithChecker(chk),
 	)
 	router := chi.NewRouter()
 	router.Mount("/", srv.APIRouter())
@@ -233,6 +260,40 @@ func (b storeBlacklister) Blacklist(nodeID, reason string) error {
 	p.Status = model.StatusBlacklisted
 	p.LatestError = reason
 	return b.st.Save(context.Background(), p)
+}
+
+// seedSources persists the configured sources into the store so the Sources
+// admin page and per-source refresh (RefreshSource) can resolve them by id. It
+// is idempotent: a source whose id already exists keeps its runtime state
+// (lastRefresh / nodeCount / lastError); only missing sources are inserted.
+func seedSources(st store.Store, cfg *config.Config) error {
+	ctx := context.Background()
+	existing, err := st.ListSources(ctx)
+	if err != nil {
+		return fmt.Errorf("list sources: %w", err)
+	}
+	seen := make(map[string]struct{}, len(existing))
+	for _, s := range existing {
+		seen[s.ID] = struct{}{}
+	}
+	for _, sc := range cfg.Sources {
+		id := store.SourceID(sc.Name, sc.URL)
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		src := store.Source{
+			ID:             id,
+			Name:           sc.Name,
+			URL:            sc.URL,
+			Type:           sc.Type,
+			Enabled:        sc.Enabled,
+			RefreshInterval: "6h",
+		}
+		if err := st.SaveSource(ctx, src); err != nil {
+			return fmt.Errorf("seed source %q: %w", sc.Name, err)
+		}
+	}
+	return nil
 }
 
 // bridgeLogs appends bus log events to the log buffer so /api/logs surfaces

@@ -91,6 +91,32 @@ type RawProxy struct {
 	Username string
 	Password string
 	Raw      string // original line / URI, kept for debugging and Clash output
+	Source   string // name of the source that produced this raw proxy
+
+	// Transport carries parsed vmess/ss transport options (ws/grpc/tls/sni,
+	// cipher, plugin-opts) so a node fetched from a Clash or v2base64 source
+	// round-trips into the generated Clash YAML with its transport intact. It
+	// is nil for schemes/fields that carry no transport metadata.
+	Transport *Transport
+}
+
+// Transport captures the vmess/ss transport fields needed to faithfully
+// re-emit a node into a Clash subscription. It is JSON-serializable so it
+// survives store persistence. Fields are optional; zero values are omitted on
+// output by the Clash builder.
+type Transport struct {
+	Network      string            `json:"network,omitempty"`       // ws|grpc|tcp|h2|...
+	Cipher       string            `json:"cipher,omitempty"`         // ss cipher
+	Plugin       string            `json:"plugin,omitempty"`         // ss plugin name
+	PluginOpts   map[string]any    `json:"plugin_opts,omitempty"`    // ss plugin-opts
+	WSPath       string            `json:"ws_path,omitempty"`        // ws-opts.path
+	WSHeaders    map[string]string `json:"ws_headers,omitempty"`     // ws-opts.headers
+	GRPCService  string            `json:"grpc_service,omitempty"`   // grpc-opts.grpc-service-name
+	TLS          bool              `json:"tls,omitempty"`            // tls
+	SNI          string            `json:"sni,omitempty"`            // servername / sni
+	SkipCert     bool              `json:"skip_cert,omitempty"`      // skip-cert-verify
+	HTTPOpts     map[string]any    `json:"http_opts,omitempty"`      // http-opts (raw)
+	H2Opts       map[string]any    `json:"h2_opts,omitempty"`        // h2-opts (raw)
 }
 
 // Proxy is the fully-verified, stored representation of a proxy.
@@ -157,6 +183,11 @@ type Proxy struct {
 	// LastSuccessAt / LastFailureAt timestamp the last good / bad outcome.
 	LastSuccessAt time.Time
 	LastFailureAt time.Time
+
+	// Transport carries parsed vmess/ss transport options so a node fetched
+	// from a Clash or v2base64 source round-trips into the generated Clash
+	// YAML with its transport intact. Nil when not applicable.
+	Transport *Transport
 }
 
 // Health is a compact summary of a proxy's last check result, suitable for

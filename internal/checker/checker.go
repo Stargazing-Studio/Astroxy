@@ -49,10 +49,19 @@ type Checker struct {
 	dialer      Dialer
 	doer        Doer
 	geo         geo.Resolver
+	hostRes     HostResolver
 	concurrency int
 	timeout     time.Duration
 	speedtest   string
 	dlBytes     int
+}
+
+// HostResolver maps a hostname to an IP address, used as a GeoIP fallback when
+// a proxied request yields no egress IP (ss/vmess/trojan only get a TCP dial,
+// and an HTTP/SOCKS proxy may not expose the client IP). The default
+// implementation uses net.LookupIP.
+type HostResolver interface {
+	LookupIP(ctx context.Context, host string) (string, error)
 }
 
 // Option configures a Checker.
@@ -66,6 +75,10 @@ func WithDoer(d Doer) Option { return func(c *Checker) { c.doer = d } }
 
 // WithGeoResolver overrides the geo resolver.
 func WithGeoResolver(r geo.Resolver) Option { return func(c *Checker) { c.geo = r } }
+
+// WithHostResolver overrides the host -> IP resolver used for the GeoIP
+// fallback when a check yields no egress IP.
+func WithHostResolver(r HostResolver) Option { return func(c *Checker) { c.hostRes = r } }
 
 // New creates a Checker with the supplied worker pool / request settings.
 func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts ...Option) *Checker {
@@ -84,6 +97,9 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	}
 	if c.doer == nil {
 		c.doer = &realDoer{}
+	}
+	if c.hostRes == nil {
+		c.hostRes = realHostResolver{}
 	}
 	if c.concurrency <= 0 {
 		c.concurrency = 10
@@ -144,12 +160,39 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		_ = conn.Close()
 	}
 
-	// Step 2: proxied request. For schemes we can't drive through an HTTP
-	// proxy in-process (ss, vmess, trojan), we treat a successful TCP dial as
-	// enough to mark the proxy alive.
+	// Step 2: proxied request. HTTP/HTTPS/SOCKS5/SOCKS4 go through the standard
+	// doer (an http.Transport routed through the proxy). ss/vmess/trojan go
+	// through proxydial, which performs a REAL protocol handshake to the node
+	// and tunnels an HTTP GET to the speedtest target; a port that accepts TCP
+	// but speaks the wrong protocol now fails the handshake and is marked dead.
 	if !supportsHTTPRequest(p.Scheme) {
+		pd := &proxyDialDoer{}
+		res, err := pd.Do(ctx, p, c.speedtest, c.dlBytes, c.timeout)
+		if err != nil {
+			// vmess grpc/h2 etc. are not implemented: best-effort TCP-dial only
+			// with a clear LatestError so it's never reported as fully verified.
+			if unsupported(err) {
+				p.Alive = true
+				p.LastSeen = now
+				p.LatestError = err.Error()
+				c.attributeCountry(ctx, &p, "")
+				return p
+			}
+			p.Alive = false
+			p.LatestError = err.Error()
+			return p
+		}
 		p.Alive = true
 		p.LastSeen = now
+		p.LatencyMs = res.LatencyMs
+		if res.DownloadBytes > 0 {
+			secs := float64(res.LatencyMs) / 1000.0
+			if secs > 0 {
+				p.SpeedKBps = float64(res.DownloadBytes) / 1024.0 / secs
+			}
+		}
+		p.LatestError = ""
+		c.attributeCountry(ctx, &p, res.EgressIP)
 		return p
 	}
 
@@ -170,14 +213,45 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	}
 	p.Anonymity = classifyAnonymity(res.Headers)
 
-	// Step 3: country attribution from the egress IP.
-	if c.geo != nil && res.EgressIP != "" {
-		if code, name, err := c.geo.Country(ctx, res.EgressIP); err == nil && code != "" {
-			p.Country = code
-			p.CountryName = name
+	// Step 3: country attribution. Prefer the egress IP observed by the
+	// speedtest endpoint; fall back to the node's host IP when no egress IP is
+	// available (transparent proxies, or schemes that only got a TCP dial).
+	c.attributeCountry(ctx, &p, res.EgressIP)
+	return p
+}
+
+// attributeCountry sets p.Country / p.CountryName. When egressIP is non-empty
+// it is used directly; otherwise the host is resolved via the HostResolver and
+// the resulting IP is geo-looked up. Failures are silent (country stays as it
+// was) so a missing geo resolver never fails a check.
+func (c *Checker) attributeCountry(ctx context.Context, p *model.Proxy, egressIP string) {
+	if c.geo == nil {
+		return
+	}
+	ip := egressIP
+	if ip == "" {
+		// Only resolve when the host itself looks like an IP or we have a
+		// resolver available; a missing resolver just skips attribution.
+		if c.hostRes == nil {
+			return
+		}
+		if net.ParseIP(p.Host) != nil {
+			ip = p.Host
+		} else {
+			resolved, err := c.hostRes.LookupIP(ctx, p.Host)
+			if err != nil || resolved == "" {
+				return
+			}
+			ip = resolved
 		}
 	}
-	return p
+	if ip == "" {
+		return
+	}
+	if code, name, err := c.geo.Country(ctx, ip); err == nil && code != "" {
+		p.Country = code
+		p.CountryName = name
+	}
 }
 
 // addr formats host:port for the dialer.
@@ -220,6 +294,23 @@ type realDialer struct{}
 func (realDialer) DialContext(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
 	d := net.Dialer{Timeout: timeout}
 	return d.DialContext(ctx, network, address)
+}
+
+// realHostResolver uses the net package's DNS lookup, returning the first
+// A/AAAA record. It is the default for the GeoIP host-IP fallback.
+type realHostResolver struct{}
+
+// LookupIP resolves host to its first IPv4/IPv6 address.
+func (realHostResolver) LookupIP(ctx context.Context, host string) (string, error) {
+	// If host is already an IP literal, return it as-is.
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return "", fmt.Errorf("lookup %s: %w", host, err)
+	}
+	return addrs[0].IP.String(), nil
 }
 
 // realDoer performs an HTTP request through the proxy. It is used in

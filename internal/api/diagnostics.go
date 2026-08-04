@@ -48,17 +48,21 @@ type healthEventDTO struct {
 	Message   string  `json:"message"`
 }
 
-// handleEvents returns recent node health events. With no event store wired,
-// it derives a recent-events view from the log buffer (filtered to node.event)
-// or returns an empty array.
+// handleEvents returns recent node/pool events. The events are collected from
+// the eventbus by an in-memory ring (see events.go) so the dashboard's recent-
+// events feed reflects real fetch/check/node activity. Returns newest-first.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r, 50, 500)
-	if s.bus == nil {
+	if s.events == nil {
 		writeJSON(w, http.StatusOK, []healthEventDTO{})
 		return
 	}
-	writeJSON(w, http.StatusOK, []healthEventDTO{})
-	_ = limit
+	recs := s.events.list(limit)
+	out := make([]healthEventDTO, 0, len(recs))
+	for i := len(recs) - 1; i >= 0; i-- {
+		out = append(out, toHealthEventDTO(recs[i]))
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleLogs returns the ring-buffered log entries.

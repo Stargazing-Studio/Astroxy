@@ -1,7 +1,11 @@
 // Package geo provides IP → country resolution. A Resolver interface is
-// implemented by an optional mmdb-backed resolver (not wired here; the
-// constructor returns an error when the file is absent) and an always-available
-// online resolver hitting ip-api.com with an in-memory cache.
+// implemented by an optional mmdb-backed resolver (opened from a local
+// MaxMind GeoLite2 / GeoIP2 database file) and an always-available online
+// resolver hitting ip-api.com with an in-memory cache.
+//
+// No MMDB file is bundled (licensing). The MMDB resolver is opt-in: when the
+// configured path is missing the constructor returns a clear error so the
+// caller can fall back to the online resolver.
 //
 // The HTTP transport is injected so tests can stub it.
 package geo
@@ -11,10 +15,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oschwald/geoip2-golang"
 )
 
 // Resolver maps an IP to its ISO country code and human-readable name.
@@ -110,17 +118,57 @@ func (r *httpResolver) fetch(ctx context.Context, ip string) (string, string, er
 	return strings.ToUpper(api.CountryCode), api.Country, nil
 }
 
-// mmdbResolver is a placeholder for the optional offline resolver. The
-// constructor returns an error when the file is missing; this keeps the build
-// free of a third-party mmdb dependency while preserving the interface.
-type mmdbResolver struct{}
-
-// NewMMDBResolver would build an offline resolver from a mmdb file. Until a
-// verified mmdb module is selected, this returns an error indicating the file
-// is not configured.
-func NewMMDBResolver(path string) (Resolver, error) {
-	return nil, fmt.Errorf("mmdb not configured: %s", path)
+// mmdbResolver is an offline resolver backed by a MaxMind GeoLite2 / GeoIP2
+// database file. The reader is goroutine-safe and is closed on Close.
+type mmdbResolver struct {
+	reader *geoip2.Reader
 }
 
-// compile-time interface check.
-var _ Resolver = (*httpResolver)(nil)
+// NewMMDBResolver opens the MaxMind database at path and returns an offline
+// resolver. It returns an error when the file is missing or not a valid MMDB;
+// callers should fall back to the online resolver when this fails.
+func NewMMDBResolver(path string) (Resolver, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("mmdb not configured: empty path")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("mmdb not found: %s: %w", path, err)
+	}
+	db, err := geoip2.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("mmdb open %s: %w", path, err)
+	}
+	return &mmdbResolver{reader: db}, nil
+}
+
+// Country resolves the IP using the MaxMind database. It accepts IPv4 / IPv6
+// literals; hostnames must be resolved upstream.
+func (r *mmdbResolver) Country(_ context.Context, ip string) (string, string, error) {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return "", "", fmt.Errorf("not an ip: %s", ip)
+	}
+	c, err := r.reader.Country(parsed)
+	if err != nil {
+		return "", "", err
+	}
+	code := strings.ToUpper(c.Country.IsoCode)
+	if code == "" {
+		return "", "", fmt.Errorf("no country for %s", ip)
+	}
+	return code, c.Country.Names["en"], nil
+}
+
+// Close releases the MMDB file handle.
+func (r *mmdbResolver) Close() error {
+	if r.reader == nil {
+		return nil
+	}
+	return r.reader.Close()
+}
+
+// compile-time interface checks.
+var (
+	_ Resolver = (*httpResolver)(nil)
+	_ Resolver = (*mmdbResolver)(nil)
+)
