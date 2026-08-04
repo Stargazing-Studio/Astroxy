@@ -87,8 +87,21 @@ api:
   addr: 127.0.0.1:8080
 
 geo:
-  mmdb_path: ""             # leave empty to use the online resolver
-  online_url: http://ip-api.com/json/%s
+  # Multi-source offline MMDB federation: several GeoIP databases are
+  # downloaded into data/geo and queried in priority order. The first source
+  # returning a valid 2-letter ISO country code wins, so one source's blind
+  # spots (e.g. MaxMind missing some cloud ranges, or a CN-optimized community
+  # DB carrying ASN labels) are covered by another. Refreshed on the interval
+  # below; content-identical downloads are no-ops. This avoids ip-api.com rate
+  # limits entirely and works at any node count.
+  mmdb_dir: data/geo
+  mmdb_refresh_interval: 24h
+  mmdb_sources:
+    # MaxMind GeoLite2-Country (via a GitHub mirror) — global baseline.
+    - https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-Country.mmdb
+    # Loyalsoldier community country DB — CN-optimized, complements MaxMind.
+    - https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb
+  online_url: http://ip-api.com/json/%s   # fallback if mmdb_sources is empty
   timeout_s: 5
 
 user_agent: ProxyPool/1.0

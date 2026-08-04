@@ -94,10 +94,20 @@ type APIConfig struct {
 
 // GeoConfig configures GeoIP resolution. MMDBPath is optional; when absent the
 // online fallback resolver is used.
+//
+// MMDBSources enables offline multi-source GeoIP: a list of MMDB download URLs
+// fetched and refreshed on MMDBRefreshInterval (default 24h). All downloaded
+// databases are queried as a federation — the first source returning a valid
+// 2-letter ISO country code wins — so a single source's blind spots are
+// covered by the others. When set, this takes priority over MMDBPath and the
+// online resolver.
 type GeoConfig struct {
-	MMDBPath  string `yaml:"mmdb_path"`
-	OnlineURL string `yaml:"online_url"` // template, %s replaced by IP
-	TimeoutS  int    `yaml:"timeout_s"`
+	MMDBPath  string   `yaml:"mmdb_path"`
+	MMDBDir   string   `yaml:"mmdb_dir"`   // directory for downloaded MMDBs (default "data/geo")
+	MMDBSources []string `yaml:"mmdb_sources"` // URLs of MMDB files to download + federate
+	MMDBRefreshInterval string `yaml:"mmdb_refresh_interval"` // e.g. "24h"; default 24h
+	OnlineURL string   `yaml:"online_url"` // template, %s replaced by IP
+	TimeoutS  int      `yaml:"timeout_s"`
 }
 
 // Load reads and parses the YAML file at path, then applies defaults and
@@ -161,6 +171,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Geo.TimeoutS <= 0 {
 		c.Geo.TimeoutS = 5
+	}
+	if c.Geo.MMDBDir == "" {
+		c.Geo.MMDBDir = "data/geo"
+	}
+	if c.Geo.MMDBRefreshInterval == "" {
+		c.Geo.MMDBRefreshInterval = "24h"
 	}
 	for i := range c.Sources {
 		if c.Sources[i].TimeoutS <= 0 {

@@ -44,3 +44,9 @@ configs/config.local.yaml
 /artifacts/
 /bin/
 /internal/web/dist/
+
+# Local smoke-test scratch files
+/smoke.out
+/smoke.err
+/smoke.pid
+/web/.dbg.js

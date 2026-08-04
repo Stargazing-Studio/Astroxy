@@ -63,6 +63,19 @@ func (m *multiFetcher) FetchAll(ctx context.Context) ([]model.RawProxy, error) {
 	return all, nil
 }
 
+// parseGeoInterval parses an MMDB refresh-interval string (e.g. "24h"); a parse
+// error or non-positive duration falls back to 24h.
+func parseGeoInterval(s string) time.Duration {
+	if s == "" {
+		return 24 * time.Hour
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 24 * time.Hour
+	}
+	return d
+}
+
 // run is the entrypoint; split out for testability.
 func run(args []string) int {
 	fs := flag.NewFlagSet("proxypool", flag.ContinueOnError)
@@ -91,11 +104,35 @@ func run(args []string) int {
 	}
 	defer st.Close()
 
-	// Geo resolver: prefer an offline MMDB when a path is configured and the
-	// file exists; otherwise fall back to the online http resolver. No MMDB is
-	// bundled (licensing) — the resolver is optional.
+	// Geo resolver. Three strategies, in priority order:
+	//  1. Multi-source offline MMDB federation (cfg.Geo.MMDBSources): the
+	//     updater downloads several MMDBs, hot-reloads them on a schedule, and
+	//     the multiResolver queries them in priority order — no online rate
+	//     limits, and one source's blind spots are covered by another. This is
+	//     the default for "actually usable" pools at scale.
+	//  2. Single offline MMDB (cfg.Geo.MMDBPath).
+	//  3. Online http resolver (ip-api.com) — the no-MMDB fallback.
 	var resolver geo.Resolver
-	if cfg.Geo.MMDBPath != "" {
+	if len(cfg.Geo.MMDBSources) > 0 {
+		multi := geo.NewMultiResolver()
+		updater := geo.NewMMDBUpdater(cfg.Geo.MMDBDir, cfg.Geo.MMDBSources,
+			parseGeoInterval(cfg.Geo.MMDBRefreshInterval), multi,
+			geo.WithMMDBUserAgent(cfg.UserAgent),
+			geo.WithMMDBLogger(func(format string, args ...any) {
+				log.Printf("geo: "+format, args...)
+			}),
+		)
+		updater.InitialBuild() // populate from any already-downloaded MMDBs
+		if multi.SourceCount() == 0 {
+			log.Printf("geo: no local MMDB yet; downloading %d sources in background", len(cfg.Geo.MMDBSources))
+		} else {
+			log.Printf("geo: federated %d MMDB source(s) from disk; refreshing in background", multi.SourceCount())
+		}
+		geoCtx, geoCancel := context.WithCancel(context.Background())
+		go updater.Start(geoCtx)
+		defer func() { geoCancel(); updater.Stop() }()
+		resolver = multi
+	} else if cfg.Geo.MMDBPath != "" {
 		if r, err := geo.NewMMDBResolver(cfg.Geo.MMDBPath); err == nil {
 			resolver = r
 			log.Printf("geo: using MMDB resolver (%s)", cfg.Geo.MMDBPath)
@@ -105,6 +142,7 @@ func run(args []string) int {
 	}
 	if resolver == nil {
 		resolver = geo.NewHTTPResolver(cfg.Geo.OnlineURL, time.Duration(cfg.Geo.TimeoutS)*time.Second, nil)
+		log.Printf("geo: using online resolver (%s)", cfg.Geo.OnlineURL)
 	}
 	_ = resolver // used by the checker below
 

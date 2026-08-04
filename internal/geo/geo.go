@@ -30,13 +30,30 @@ type Resolver interface {
 	Country(ctx context.Context, ip string) (code, name string, err error)
 }
 
-// httpResolver calls a JSON IP-info endpoint and caches the results in memory.
-// It is the default resolver when no mmdb file is configured.
+// httpResolver calls a JSON IP-info endpoint and caches successful results in
+// memory for a short TTL. Failures are NOT cached: rate-limited (429) or
+// transient HTTP errors must be retried on the next lookup, otherwise a single
+// bad response would permanently blank a node's country for the process
+// lifetime (ip-api.com free tier throttles hard under concurrent checks).
 type httpResolver struct {
-	url    string // format string with %s for the IP
-	client *http.Client
-	cache  map[string]result
-	mu     sync.Mutex
+	url     string // format string with %s for the IP
+	client  *http.Client
+	cache   map[string]entry
+	mu      sync.Mutex
+	ttl     time.Duration
+
+	// inflift serializes concurrent lookups for the same IP so 50 checker
+	// goroutines probing one egress IP do not fan out into 50 ip-api calls
+	// (which would blow the free-tier rate limit). Each IP gets its own lock.
+	inflight map[string]*sync.Mutex
+	ifMu     sync.Mutex
+}
+
+// entry is a cached resolution outcome with the wall-clock time it was stored.
+// result.err == nil marks a success; failures are never cached.
+type entry struct {
+	result
+	stamp time.Time
 }
 
 // result is a cached resolution outcome.
@@ -55,37 +72,81 @@ type ipAPIResponse struct {
 
 // NewHTTPResolver returns an online resolver. The urlTemplate must contain a
 // single %s which is replaced by the IP. A nil client uses http.DefaultClient.
+// Successful lookups are cached for cacheTTL (0 defaults to 10 minutes).
 func NewHTTPResolver(urlTemplate string, timeout time.Duration, client *http.Client) Resolver {
+	return NewHTTPResolverWithTTL(urlTemplate, timeout, client, 10*time.Minute)
+}
+
+// NewHTTPResolverWithTTL is like NewHTTPResolver but lets the caller choose the
+// success-cache TTL (mainly for tests).
+func NewHTTPResolverWithTTL(urlTemplate string, timeout time.Duration, client *http.Client, cacheTTL time.Duration) Resolver {
 	if client == nil {
 		client = http.DefaultClient
 	}
 	if timeout > 0 {
 		client = &http.Client{Timeout: timeout, Transport: client.Transport}
 	}
+	if cacheTTL <= 0 {
+		cacheTTL = 10 * time.Minute
+	}
 	return &httpResolver{
-		url:    urlTemplate,
-		client: client,
-		cache:  make(map[string]result),
+		url:      urlTemplate,
+		client:   client,
+		cache:    make(map[string]entry),
+		ttl:      cacheTTL,
+		inflight: make(map[string]*sync.Mutex),
 	}
 }
 
-// Country resolves the IP via the configured endpoint, caching the result.
+// ipLock returns the per-IP mutex used to single-flight concurrent lookups.
+func (r *httpResolver) ipLock(ip string) *sync.Mutex {
+	r.ifMu.Lock()
+	defer r.ifMu.Unlock()
+	m, ok := r.inflight[ip]
+	if !ok {
+		m = &sync.Mutex{}
+		r.inflight[ip] = m
+	}
+	return m
+}
+
+// Country resolves the IP via the configured endpoint, caching successful
+// results for the configured TTL. Errors are never cached so a transient
+// rate-limit or network blip is retried on the next call. Concurrent lookups
+// for the same IP are single-flighted to protect the upstream rate limit.
 func (r *httpResolver) Country(ctx context.Context, ip string) (string, string, error) {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
 		return "", "", fmt.Errorf("empty ip")
 	}
+	// Fast path: a fresh cached success serves without locking the per-IP gate.
 	r.mu.Lock()
-	if cached, ok := r.cache[ip]; ok {
+	if e, ok := r.cache[ip]; ok && time.Since(e.stamp) < r.ttl {
 		r.mu.Unlock()
-		return cached.code, cached.name, cached.err
+		return e.code, e.name, e.err
+	}
+	r.mu.Unlock()
+
+	// Single-flight: only the first goroutine for this IP does the fetch; the
+	// rest wait, then read whatever it cached.
+	r.ipLock(ip).Lock()
+	defer r.ipLock(ip).Unlock()
+
+	// Re-check under the gate: the leader may have populated the cache while
+	// we were queued.
+	r.mu.Lock()
+	if e, ok := r.cache[ip]; ok && time.Since(e.stamp) < r.ttl {
+		r.mu.Unlock()
+		return e.code, e.name, e.err
 	}
 	r.mu.Unlock()
 
 	code, name, err := r.fetch(ctx, ip)
-	r.mu.Lock()
-	r.cache[ip] = result{code, name, err}
-	r.mu.Unlock()
+	if err == nil {
+		r.mu.Lock()
+		r.cache[ip] = entry{result: result{code, name, nil}, stamp: time.Now()}
+		r.mu.Unlock()
+	}
 	return code, name, err
 }
 
@@ -143,6 +204,11 @@ func NewMMDBResolver(path string) (Resolver, error) {
 
 // Country resolves the IP using the MaxMind database. It accepts IPv4 / IPv6
 // literals; hostnames must be resolved upstream.
+//
+// Some community MMDBs (e.g. Loyalsoldier) store ASN-style labels like "GOOGLE"
+// or "CLOUDFLARE" in the country IsoCode field rather than ISO-3166 codes.
+// Such non-country results are rejected so a federating caller can fall through
+// to the next source.
 func (r *mmdbResolver) Country(_ context.Context, ip string) (string, string, error) {
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
@@ -153,10 +219,24 @@ func (r *mmdbResolver) Country(_ context.Context, ip string) (string, string, er
 		return "", "", err
 	}
 	code := strings.ToUpper(c.Country.IsoCode)
-	if code == "" {
+	if !isISOCountryCode(code) {
 		return "", "", fmt.Errorf("no country for %s", ip)
 	}
 	return code, c.Country.Names["en"], nil
+}
+
+// isISOCountryCode reports whether s is a 2-letter A-Z country code. It rejects
+// the ASN-style labels (GOOGLE, CLOUDFLARE, …) some community MMDBs emit.
+func isISOCountryCode(s string) bool {
+	if len(s) != 2 {
+		return false
+	}
+	for _, b := range s {
+		if b < 'A' || b > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // Close releases the MMDB file handle.
@@ -167,8 +247,93 @@ func (r *mmdbResolver) Close() error {
 	return r.reader.Close()
 }
 
+// --- Multi-source federation ----------------------------------------------
+
+// multiResolver queries several Resolvers in priority order and returns the
+// first successful, valid result. It is the offline GeoIP strategy: each source
+// has different coverage and blind spots (MaxMind misses some cloud ranges,
+// community CN-optimized DBs carry ASN labels that isISOCountryCode rejects),
+// so federating covers gaps no single source handles.
+//
+// The set of underlying resolvers can be swapped at runtime via Replace to
+// support hot-reloading refreshed MMDB files without restarting the process.
+type multiResolver struct {
+	mu   sync.RWMutex
+	list []Resolver
+}
+
+// NewMultiResolver builds a federating resolver over the given resolvers (first
+// = highest priority). Resolvers with a Close method are closed on Replace /
+// Close.
+func NewMultiResolver(resolvers ...Resolver) *multiResolver {
+	return &multiResolver{list: resolvers}
+}
+
+// Replace atomically swaps the underlying resolvers, closing the old ones that
+// implement io.Closer. It is safe to call while Country lookups are in flight.
+func (m *multiResolver) Replace(resolvers []Resolver) {
+	m.mu.Lock()
+	old := m.list
+	m.list = resolvers
+	m.mu.Unlock()
+	closeAll(old)
+}
+
+// SourceCount returns the number of federated sources currently active.
+func (m *multiResolver) SourceCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.list)
+}
+
+// Country returns the first source's valid result; later sources see the IP
+// only when earlier ones returned an error or a non-country code.
+func (m *multiResolver) Country(ctx context.Context, ip string) (string, string, error) {
+	m.mu.RLock()
+	list := m.list
+	m.mu.RUnlock()
+	var firstErr error
+	for _, r := range list {
+		code, name, err := r.Country(ctx, ip)
+		if err == nil && code != "" {
+			return code, name, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("no geo source resolved %s", ip)
+	}
+	return "", "", firstErr
+}
+
+// Close releases all underlying resolvers that implement io.Closer.
+func (m *multiResolver) Close() error {
+	m.mu.Lock()
+	list := m.list
+	m.list = nil
+	m.mu.Unlock()
+	return closeAll(list)
+}
+
+// closeAll closes every resolver in the slice that implements io.Closer,
+// ignoring nil entries.
+func closeAll(list []Resolver) error {
+	var firstErr error
+	for _, r := range list {
+		if c, ok := r.(interface{ Close() error }); ok {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // compile-time interface checks.
 var (
 	_ Resolver = (*httpResolver)(nil)
 	_ Resolver = (*mmdbResolver)(nil)
+	_ Resolver = (*multiResolver)(nil)
 )
