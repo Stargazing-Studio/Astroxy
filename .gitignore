@@ -50,3 +50,5 @@ configs/config.local.yaml
 /smoke.err
 /smoke.pid
 /web/.dbg.js
+/bin/run.log
+/bin/run.err
