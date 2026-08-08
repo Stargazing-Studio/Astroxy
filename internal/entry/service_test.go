@@ -106,6 +106,36 @@ func (r *stubRecorder) DecActive(id string) {
 	r.mu.Unlock()
 }
 
+// Snapshot accessors read the recorder's maps under the mutex. The service
+// updates these maps from connection-handling goroutines, so a test that polls
+// them (e.g. inside require.Eventually) must go through these rather than read
+// the map directly — otherwise it races the writer and trips -race.
+func (r *stubRecorder) Successes(id string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.successes[id]
+}
+func (r *stubRecorder) Failures(id string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failures[id]
+}
+func (r *stubRecorder) Actives(id string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.actives[id]
+}
+func (r *stubRecorder) Traffic(id string) [2]uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.traffic[id]
+}
+func (r *stubRecorder) TrafficLen() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.traffic)
+}
+
 // stubBlacklister records blacklists.
 type stubBlacklister struct {
 	mu   sync.Mutex
@@ -125,14 +155,14 @@ func (b *stubBlacklister) Blacklist(id, reason string) error {
 // fakeConn is a minimal net.Conn for handleConnection tests.
 type fakeConn struct{}
 
-func (*fakeConn) Read([]byte) (int, error)             { return 0, nil }
-func (*fakeConn) Write([]byte) (int, error)            { return 0, nil }
-func (*fakeConn) Close() error                         { return nil }
-func (*fakeConn) LocalAddr() net.Addr                  { return nil }
-func (*fakeConn) RemoteAddr() net.Addr                 { return nil }
-func (*fakeConn) SetDeadline(time.Time) error         { return nil }
-func (*fakeConn) SetReadDeadline(time.Time) error      { return nil }
-func (*fakeConn) SetWriteDeadline(time.Time) error     { return nil }
+func (*fakeConn) Read([]byte) (int, error)         { return 0, nil }
+func (*fakeConn) Write([]byte) (int, error)        { return 0, nil }
+func (*fakeConn) Close() error                     { return nil }
+func (*fakeConn) LocalAddr() net.Addr              { return nil }
+func (*fakeConn) RemoteAddr() net.Addr             { return nil }
+func (*fakeConn) SetDeadline(time.Time) error      { return nil }
+func (*fakeConn) SetReadDeadline(time.Time) error  { return nil }
+func (*fakeConn) SetWriteDeadline(time.Time) error { return nil }
 
 // --- Selector tests --------------------------------------------------------
 
@@ -221,10 +251,10 @@ func TestHandleConnectionSuccess(t *testing.T) {
 	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
 
 	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
-	assert.Equal(t, [2]uint64{100, 200}, rec.traffic["n1"])
-	assert.Equal(t, 1, rec.successes["n1"])
-	assert.Equal(t, 0, rec.failures["n1"])
-	assert.Equal(t, 0, rec.actives["n1"], "active returned to zero after handler")
+	assert.Equal(t, [2]uint64{100, 200}, rec.Traffic("n1"))
+	assert.Equal(t, 1, rec.Successes("n1"))
+	assert.Equal(t, 0, rec.Failures("n1"))
+	assert.Equal(t, 0, rec.Actives("n1"), "active returned to zero after handler")
 	assert.Empty(t, bl.hits)
 }
 
@@ -240,7 +270,7 @@ func TestHandleConnectionFailure(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
 	}
-	assert.Equal(t, 3, rec.failures["n1"])
+	assert.Equal(t, 3, rec.Failures("n1"))
 	require.Contains(t, bl.hits, "n1")
 	assert.Contains(t, bl.hits["n1"], "refused")
 }
@@ -280,7 +310,7 @@ func TestHandleConnectionNoNodes(t *testing.T) {
 	bl := &stubBlacklister{}
 	svc := newTestService(t, Config{}, src, fw, rec, bl)
 	svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
-	assert.Empty(t, rec.traffic)
+	assert.Equal(t, 0, rec.TrafficLen())
 	assert.Equal(t, 0, fw.calls)
 }
 

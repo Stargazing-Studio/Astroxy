@@ -178,8 +178,8 @@ func TestServeHTTPReal(t *testing.T) {
 
 	// Closing the client lets the handler drain and record success.
 	_ = conn.Close()
-	require.Eventually(t, func() bool { return rec.successes["n1"] == 1 }, 2*time.Second, 5*time.Millisecond)
-	require.Eventually(t, func() bool { return rec.actives["n1"] == 0 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return rec.Successes("n1") == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return rec.Actives("n1") == 0 }, 2*time.Second, 5*time.Millisecond)
 }
 
 // TestServeSOCKSReal drives the full SOCKS5 server end-to-end through the
@@ -209,7 +209,7 @@ func TestServeSOCKSReal(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "hello", string(buf))
 	_ = conn.Close()
-	require.Eventually(t, func() bool { return rec.successes["n1"] == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return rec.Successes("n1") == 1 }, 2*time.Second, 5*time.Millisecond)
 }
 
 // TestJoinHostPort verifies the allowLan behavior.
