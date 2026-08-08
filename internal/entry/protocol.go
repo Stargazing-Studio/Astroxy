@@ -142,7 +142,7 @@ func writeSocksReply(client net.Conn, code byte) error {
 // original Conn. Embedding net.Conn preserves Write/Close/Deadline for the
 // forwarder.
 type drainConn struct {
-	r   *bufio.Reader
+	r *bufio.Reader
 	net.Conn
 }
 
@@ -176,12 +176,14 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 // proxydial package for a real protocol handshake addressed to target.
 func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target string) (net.Conn, error) {
 	switch node.Scheme {
-	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
+	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan, model.SchemeSocks4:
 		d, err := proxydial.New(node)
 		if err != nil {
 			// Unsupported transport (e.g. vmess grpc/h2): refuse rather than
 			// raw-TCP fallback — piping client bytes to a protocol-speaking
-			// node without a handshake just hangs the client.
+			// node without a handshake just hangs the client. SOCKS4 is routed
+			// here because net/http can't speak socks4://, so the entry layer
+			// must perform the real SOCKS4/4a handshake via proxydial.
 			return nil, fmt.Errorf("entry: cannot forward via %s: %w", node.Scheme, err)
 		}
 		return d.Dial(ctx, node, target)
@@ -204,7 +206,7 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 			_ = upstream.Close()
 			return nil, err
 		}
-	case model.SchemeSocks5, model.SchemeSocks4:
+	case model.SchemeSocks5:
 		if err := socks5ClientHandshake(upstream, target); err != nil {
 			_ = upstream.Close()
 			return nil, err

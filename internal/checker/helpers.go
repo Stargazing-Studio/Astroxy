@@ -10,13 +10,11 @@ import (
 type urlURL = url.URL
 
 // buildProxyURL constructs a *url.URL for the given proxy, embedding the
-// credentials when present.
+// credentials when present. Only HTTP/HTTPS/SOCKS5 reach here — SOCKS4 is
+// handled by proxydial via a real handshake (net/http can't speak socks4://).
 func buildProxyURL(p model.Proxy) *urlURL {
 	scheme := p.Scheme
-	switch p.Scheme {
-	case model.SchemeSocks4:
-		scheme = "socks4"
-	case model.SchemeSocks5:
+	if p.Scheme == model.SchemeSocks5 {
 		scheme = "socks5"
 	}
 	u := &urlURL{

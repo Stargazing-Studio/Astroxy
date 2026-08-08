@@ -434,7 +434,8 @@ func TestRefreshSourceError(t *testing.T) {
 	assert.Contains(t, src.LastError, "boom")
 }
 
-// TestRefreshAll skips disabled sources and refreshes the rest.
+// TestRefreshAll skips disabled sources and refreshes the rest. The run is
+// asynchronous, so we wait for the enabled source's nodes to appear.
 func TestRefreshAll(t *testing.T) {
 	st := store.NewMemStore()
 	srcStore := st.(store.Store)
@@ -447,8 +448,10 @@ func TestRefreshAll(t *testing.T) {
 		WithClock(newFakeClock()), WithSourceStore(srcStore), WithSourceManager(mgr))
 	_, err := s.RefreshAll(context.Background())
 	require.NoError(t, err)
-	ps, _ := st.List(context.Background(), store.Filter{})
-	assert.Len(t, ps, 1) // only enabled source contributed
+	require.Eventually(t, func() bool {
+		ps, _ := st.List(context.Background(), store.Filter{})
+		return len(ps) == 1 // only enabled source contributed
+	}, time.Second, 5*time.Millisecond)
 }
 
 // TestRefreshSourceNoManager verifies an error when no manager is configured.

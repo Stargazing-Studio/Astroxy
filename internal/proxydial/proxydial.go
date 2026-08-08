@@ -4,9 +4,9 @@
 // already handshaken with the node and addressed to the requested target, so
 // the caller can read/write it as a plain tunnel.
 //
-// HTTP/HTTPS/SOCKS5/SOCKS4 are NOT handled here; those already work in-process
-// via the standard http.Transport / SOCKS5 client handshake in the checker and
-// entry packages respectively.
+// HTTP/HTTPS/SOCKS5 are handled in-process via the standard http.Transport
+// (net/http supports http/https/socks5/socks5h proxy URLs). SOCKS4 is NOT
+// supported by net/http, so it lives here alongside ss/vmess/trojan.
 //
 // License notes:
 //   - ss uses github.com/shadowsocks/go-shadowsocks2 (Apache-2.0) for AEAD
@@ -49,6 +49,8 @@ func New(p model.Proxy) (Dialer, error) {
 		return &vmessDialer{}, nil
 	case model.SchemeTrojan:
 		return &trojanDialer{}, nil
+	case model.SchemeSocks4:
+		return &socks4Dialer{}, nil
 	default:
 		return nil, ErrUnsupported
 	}

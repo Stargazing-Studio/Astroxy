@@ -302,10 +302,12 @@ func addr(p model.Proxy) string {
 }
 
 // supportsHTTPRequest reports whether the scheme can be exercised through a
-// standard HTTP CONNECT / proxy request.
+// standard HTTP CONNECT / proxy request. SOCKS4 is intentionally excluded:
+// net/http does not support socks4:// proxy URLs, so SOCKS4 nodes go through
+// proxydial's real SOCKS4 handshake (see proxyDialDoer).
 func supportsHTTPRequest(scheme string) bool {
 	switch scheme {
-	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
+	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5:
 		return true
 	default:
 		return false
@@ -381,12 +383,12 @@ func (*realDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, dow
 }
 
 // proxyTransport returns an http.Transport routed through the given proxy.
+// Only HTTP/HTTPS/SOCKS5 reach here (SOCKS4 is handled by proxyDialDoer via a
+// real handshake, since net/http can't speak socks4://).
 func proxyTransport(p model.Proxy) http.RoundTripper {
 	tr := &http.Transport{}
 	switch p.Scheme {
-	case model.SchemeHTTP, model.SchemeHTTPS:
-		tr.Proxy = http.ProxyURL(proxyURL(p))
-	case model.SchemeSocks5, model.SchemeSocks4:
+	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5:
 		tr.Proxy = http.ProxyURL(proxyURL(p))
 	}
 	return tr

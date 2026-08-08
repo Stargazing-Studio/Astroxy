@@ -633,7 +633,11 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 }
 
 // RefreshAll refreshes every source in the source store, returning a single
-// job id that aggregates the run. The provided ctx is ignored in favor of the
+// job id that aggregates the run. The run is asynchronous: the call returns
+// immediately with the job id so the HTTP handler can respond and the UI's
+// "refresh all" button gives instant feedback. Sources are refreshed in a
+// bounded-concurrency worker pool rather than sequentially, so a slow source
+// can't stall the whole run. The provided ctx is ignored in favor of the
 // scheduler's long-lived context (see TriggerFetch).
 func (s *Scheduler) RefreshAll(_ context.Context) (string, error) {
 	if s.sourceStore == nil {
@@ -644,13 +648,36 @@ func (s *Scheduler) RefreshAll(_ context.Context) (string, error) {
 	if err != nil {
 		return jobID, err
 	}
-	for _, src := range srcs {
-		if !src.Enabled {
-			continue
-		}
-		_, _ = s.RefreshSource(s.backgroundCtx(), src.ID)
-	}
+	go s.runRefreshAll(jobID, srcs)
 	return jobID, nil
+}
+
+// runRefreshAll refreshes the enabled sources concurrently under the scheduler's
+// background context. Each per-source refresh publishes its own fetch.done /
+// fetch.error event; this goroutine emits a final aggregate fetch.done when all
+// complete.
+func (s *Scheduler) runRefreshAll(jobID string, srcs []store.Source) {
+	ctx := s.backgroundCtx()
+	var enabled []store.Source
+	for _, src := range srcs {
+		if src.Enabled {
+			enabled = append(enabled, src)
+		}
+	}
+	const concurrency = 6
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, src := range enabled {
+		wg.Add(1)
+		go func(src store.Source) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			_, _ = s.RefreshSource(ctx, src.ID)
+		}(src)
+	}
+	wg.Wait()
+	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: len(enabled)})
 }
 
 // refreshInterval parses a "6h"-style duration; defaults to 6h.
