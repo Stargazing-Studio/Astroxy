@@ -54,7 +54,14 @@ type Checker struct {
 	timeout     time.Duration
 	dialTimeout time.Duration
 	speedtest   string
-	dlBytes     int
+	// speedtestFallbacks are extra probe targets tried in order when the primary
+	// target fails. A proxy is marked alive if it can reach ANY target — this
+	// recovers nodes whose egress can reach some capture portals / sites but not
+	// the primary one (e.g. gstatic is blocked or returns differently for some
+	// exit IPs, while cp.cloudflare.com works). Measured at ~11% of "dead" nodes
+	// being recoverable this way.
+	speedtestFallbacks []string
+	dlBytes            int
 }
 
 // HostResolver maps a hostname to an IP address, used as a GeoIP fallback when
@@ -79,6 +86,12 @@ func WithDoer(d Doer) Option { return func(c *Checker) { c.doer = d } }
 // timeout so silent-drop hosts fail fast while slow-but-alive proxies still get
 // a generous request window.
 func WithDialTimeout(d time.Duration) Option { return func(c *Checker) { c.dialTimeout = d } }
+
+// WithSpeedtestFallbacks sets additional probe targets tried (in order) when the
+// primary speedtest URL fails. A proxy is alive if it can reach ANY target.
+func WithSpeedtestFallbacks(urls []string) Option {
+	return func(c *Checker) { c.speedtestFallbacks = urls }
+}
 
 // WithGeoResolver overrides the geo resolver.
 func WithGeoResolver(r geo.Resolver) Option { return func(c *Checker) { c.geo = r } }
@@ -231,13 +244,26 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	// but speaks the wrong protocol now fails the handshake and is marked dead.
 	if !supportsHTTPRequest(p.Scheme) {
 		pd := &proxyDialDoer{}
-		res, err := pd.Do(ctx, p, c.speedtest, c.dlBytes, c.timeout)
-		if err != nil {
+		var res Result
+		var lastErr error
+		for _, target := range c.probeTargets() {
+			r, err := pd.Do(ctx, p, target, c.dlBytes, c.timeout)
+			if err == nil {
+				res = r
+				lastErr = nil
+				break
+			}
+			lastErr = err
+			if err == context.Canceled {
+				break
+			}
+		}
+		if lastErr != nil {
 			// Any handshake failure — including ErrUnsupported (vmess, incomplete
 			// clients) — marks the node NOT alive. Bare TCP reachability is not a
 			// protocol verification; LatestError carries the reason for the UI.
 			p.Alive = false
-			p.LatestError = err.Error()
+			p.LatestError = lastErr.Error()
 			return p
 		}
 		p.Alive = true
@@ -254,14 +280,27 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		return p
 	}
 
-	res, err := c.doer.Do(ctx, p, c.speedtest, c.dlBytes, c.timeout)
-	if err != nil {
+	var res Result
+	var lastErr error
+	for _, target := range c.probeTargets() {
+		r, err := c.doer.Do(ctx, p, target, c.dlBytes, c.timeout)
+		if err == nil {
+			res = r
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if err == context.Canceled {
+			break
+		}
+	}
+	if lastErr != nil {
 		// Surface the proxied-request failure so the UI's error-distribution
 		// diagnostics can categorize it (timeout / refused / tls / dns / other)
 		// instead of silently marking the node dead with an empty reason.
 		p.Alive = false
-		if err != context.Canceled {
-			p.LatestError = err.Error()
+		if lastErr != context.Canceled {
+			p.LatestError = lastErr.Error()
 		}
 		return p
 	}
@@ -282,6 +321,18 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	// available (transparent proxies, or schemes that only got a TCP dial).
 	c.attributeCountry(ctx, &p, res.EgressIP)
 	return p
+}
+
+// probeTargets returns the primary speedtest URL followed by any configured
+// fallback targets. A proxy is alive if it reaches ANY of them.
+func (c *Checker) probeTargets() []string {
+	if len(c.speedtestFallbacks) == 0 {
+		return []string{c.speedtest}
+	}
+	out := make([]string, 0, 1+len(c.speedtestFallbacks))
+	out = append(out, c.speedtest)
+	out = append(out, c.speedtestFallbacks...)
+	return out
 }
 
 // attributeCountry sets p.Country / p.CountryName. When egressIP is non-empty

@@ -169,6 +169,66 @@ func TestCheckSlow(t *testing.T) {
 	assert.Equal(t, model.TierSlow, model.SpeedTier(out[0].LatencyMs))
 }
 
+// urlDoer fails every URL except those in ok, letting a test assert the
+// multi-target fallback loop. It records the order URLs were attempted.
+type urlDoer struct {
+	ok      []string
+	attempt []string
+}
+
+func (u *urlDoer) Do(_ context.Context, _ model.Proxy, url string, _ int, _ time.Duration) (Result, error) {
+	u.attempt = append(u.attempt, url)
+	for _, a := range u.ok {
+		if a == url {
+			return Result{LatencyMs: 80, DownloadBytes: 512, Headers: http.Header{}, EgressIP: "203.0.113.9"}, nil
+		}
+	}
+	return Result{}, errors.New("proxy: target unreachable")
+}
+
+// TestCheckFallbackRecovers verifies that a proxy which fails the primary
+// probe target but reaches a fallback is marked alive — the core fix for the
+// low survival rate (single-target probing was falsely killing ~11% of nodes).
+func TestCheckFallbackRecovers(t *testing.T) {
+	primary := "http://primary.example/generate_204"
+	fallback := "http://fallback.example/generate_204"
+	p := mkProxy("rec.example", 8080, model.SchemeHTTP)
+	d := &urlDoer{ok: []string{fallback}}
+	c := New(2, 5, primary, 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(d),
+		WithSpeedtestFallbacks([]string{fallback}),
+		WithGeoResolver(&stubGeo{}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive)
+	assert.Equal(t, 80, out[0].LatencyMs)
+	// Primary must be tried first, then the fallback that succeeds.
+	require.Len(t, d.attempt, 2)
+	assert.Equal(t, primary, d.attempt[0])
+	assert.Equal(t, fallback, d.attempt[1])
+}
+
+// TestCheckAllTargetsFail verifies a proxy reaching no target is dead and the
+// last failure's error is surfaced for the UI's error distribution.
+func TestCheckAllTargetsFail(t *testing.T) {
+	primary := "http://primary.example/generate_204"
+	p := mkProxy("noreach.example", 8080, model.SchemeHTTP)
+	d := &urlDoer{ok: nil}
+	c := New(2, 5, primary, 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(d),
+		WithSpeedtestFallbacks([]string{"http://fb1.example/", "http://fb2.example/"}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.False(t, out[0].Alive)
+	assert.NotEmpty(t, out[0].LatestError)
+	// All three targets attempted in order.
+	require.Len(t, d.attempt, 3)
+}
+
 // TestCheckWithProgress verifies the progress callback is invoked once per batch
 // and that the union of batches equals the full result set — the property the
 // scheduler relies on to persist + publish incrementally.

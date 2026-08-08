@@ -166,7 +166,8 @@ func run(args []string) int {
 	// Checker.
 	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
 		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
-		checker.WithGeoResolver(resolver))
+		checker.WithGeoResolver(resolver),
+		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks))
 
 	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.
 	bus := eventbus.New()
@@ -343,11 +344,11 @@ func seedSources(st store.Store, cfg *config.Config) error {
 			continue
 		}
 		src := store.Source{
-			ID:             id,
-			Name:           sc.Name,
-			URL:            sc.URL,
-			Type:           sc.Type,
-			Enabled:        sc.Enabled,
+			ID:              id,
+			Name:            sc.Name,
+			URL:             sc.URL,
+			Type:            sc.Type,
+			Enabled:         sc.Enabled,
 			RefreshInterval: "6h",
 		}
 		if err := st.SaveSource(ctx, src); err != nil {

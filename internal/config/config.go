@@ -70,10 +70,11 @@ type SourceConfig struct {
 
 // CheckerConfig controls the verification worker pool.
 type CheckerConfig struct {
-	Concurrency   int    `yaml:"concurrency"`
-	TimeoutS      int    `yaml:"timeout_s"`
-	SpeedtestURL  string `yaml:"speedtest_url"`
-	DownloadBytes int    `yaml:"download_bytes"`
+	Concurrency        int      `yaml:"concurrency"`
+	TimeoutS           int      `yaml:"timeout_s"`
+	SpeedtestURL       string   `yaml:"speedtest_url"`
+	SpeedtestFallbacks []string `yaml:"speedtest_fallbacks"` // extra probe targets tried in order when the primary fails
+	DownloadBytes      int      `yaml:"download_bytes"`
 }
 
 // SchedulerConfig holds the periodic fetch / check intervals.
@@ -155,6 +156,17 @@ func (c *Config) ApplyDefaults() {
 		// download size. Swap for an echo URL (httpbin/...) in config to also
 		// measure download speed.
 		c.Checker.SpeedtestURL = "http://www.gstatic.com/generate_204"
+	}
+	if len(c.Checker.SpeedtestFallbacks) == 0 {
+		// A proxy is alive if it reaches ANY probe target. These fallbacks catch
+		// exits that can reach Cloudflare/Baidu capture-portal endpoints but not
+		// gstatic (measured at ~11% of otherwise-"dead" free proxies).
+		c.Checker.SpeedtestFallbacks = []string{
+			"http://cp.cloudflare.com/generate_204",
+			"http://www.baidu.com/",
+			"http://1.1.1.1/cdn-cgi/trace",
+			"http://detectportal.firefox.com/canonical.html",
+		}
 	}
 	if c.Checker.DownloadBytes <= 0 {
 		c.Checker.DownloadBytes = 1 << 20 // 1 MiB

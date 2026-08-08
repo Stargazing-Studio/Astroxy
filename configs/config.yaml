@@ -62,7 +62,15 @@ sources:
 checker:
     concurrency: 200
     timeout_s: 5
-    speedtest_url: http://www.gstatic.com/generate_204
+    # A proxy is alive if it can reach ANY probe target. cloudflare's
+    # generate_204 is the primary (most universally reachable); the fallbacks
+    # recover exits that can reach gstatic/baidu/etc but not cloudflare.
+    speedtest_url: http://cp.cloudflare.com/generate_204
+    speedtest_fallbacks:
+        - http://www.gstatic.com/generate_204
+        - http://www.baidu.com/
+        - http://1.1.1.1/cdn-cgi/trace
+        - http://detectportal.firefox.com/canonical.html
     download_bytes: 1048576
 scheduler:
     fetch_interval_s: 600
