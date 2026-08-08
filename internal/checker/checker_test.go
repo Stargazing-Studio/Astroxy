@@ -3,6 +3,7 @@ package checker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -166,6 +167,67 @@ func TestCheckSlow(t *testing.T) {
 	assert.True(t, out[0].Alive)
 	assert.Equal(t, 2000, out[0].LatencyMs)
 	assert.Equal(t, model.TierSlow, model.SpeedTier(out[0].LatencyMs))
+}
+
+// TestCheckWithProgress verifies the progress callback is invoked once per batch
+// and that the union of batches equals the full result set — the property the
+// scheduler relies on to persist + publish incrementally.
+func TestCheckWithProgress(t *testing.T) {
+	const n = 25
+	ps := make([]model.Proxy, n)
+	for i := 0; i < n; i++ {
+		ps[i] = mkProxy(fmt.Sprintf("h%d.example", i), 8080, model.SchemeHTTP)
+	}
+	c := New(8, 5, "http://speedtest", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"ok.example": {LatencyMs: 10, Headers: http.Header{}},
+		}}),
+	)
+	var batches [][]model.Proxy
+	out := c.CheckWithProgress(context.Background(), ps, func(batch []model.Proxy) error {
+		dup := make([]model.Proxy, len(batch))
+		copy(dup, batch)
+		batches = append(batches, dup)
+		return nil
+	}, 10)
+
+	require.Len(t, out, n)
+	// Batches are at most batchSize; a final remainder batch carries the tail.
+	totalSeen := 0
+	seen := make(map[string]bool)
+	for _, b := range batches {
+		assert.LessOrEqual(t, len(b), 10)
+		for _, p := range b {
+			assert.False(t, seen[p.ID], "node reported twice")
+			seen[p.ID] = true
+			totalSeen++
+		}
+	}
+	assert.Equal(t, n, totalSeen, "every node surfaced through progress")
+}
+
+// TestCheckWithProgressAbort verifies a progress error aborts the run early.
+func TestCheckWithProgressAbort(t *testing.T) {
+	const n = 50
+	ps := make([]model.Proxy, n)
+	for i := 0; i < n; i++ {
+		ps[i] = mkProxy(fmt.Sprintf("a%d.example", i), 8080, model.SchemeHTTP)
+	}
+	c := New(4, 5, "http://speedtest", 1024,
+		WithDialer(&stubDialer{delay: 5 * time.Millisecond}),
+		WithDoer(&stubDoer{results: map[string]Result{
+			"ok.example": {LatencyMs: 10, Headers: http.Header{}},
+		}}),
+	)
+	calls := 0
+	out := c.CheckWithProgress(context.Background(), ps, func(batch []model.Proxy) error {
+		calls++
+		return errors.New("stop")
+	}, 10)
+	// Aborted after the first batch; fewer than n results observed.
+	assert.Less(t, len(out), n)
+	assert.Equal(t, 1, calls, "aborted on first batch error")
 }
 
 // TestAnonymity runs the three anonymity classification cases.

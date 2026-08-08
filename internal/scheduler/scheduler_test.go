@@ -236,6 +236,73 @@ func (c *blockingChecker) Check(_ context.Context, ps []model.Proxy) []model.Pro
 	return out
 }
 
+// slowCtxChecker marks every proxy alive but records the ctx it received. It
+// simulates a real checker whose probe outlives the caller's request. The test
+// asserts the run still completes (and persists healthy nodes) when the manual
+// trigger is given an already-cancelled request context — the regression that
+// caused every node to be marked dead because probes ran under r.Context().
+type slowCtxChecker struct {
+	gotCtx context.Context
+	calls  int32
+}
+
+func (c *slowCtxChecker) Check(ctx context.Context, ps []model.Proxy) []model.Proxy {
+	atomic.AddInt32(&c.calls, 1)
+	c.gotCtx = ctx
+	out := make([]model.Proxy, len(ps))
+	for i, p := range ps {
+		p.Alive = true
+		p.LatencyMs = 10
+		out[i] = p
+	}
+	return out
+}
+
+// TestTriggerCheckIgnoresRequestContext is the core regression test: a manual
+// trigger must NOT run under the cancelled HTTP request context. Before the fix
+// TriggerCheck(ctx) passed ctx through to runCheckWithJob, and since the API
+// handler's r.Context() is cancelled when the response is flushed, every probe
+// (http.NewRequestWithContext(ctx, …)) failed instantly — producing 0 healthy
+// out of thousands. Here we hand TriggerCheck an already-cancelled context and
+// assert the run completes with all nodes healthy, proving it ran under the
+// scheduler's own (uncancelled) background context.
+func TestTriggerCheckIgnoresRequestContext(t *testing.T) {
+	st := store.NewMemStore()
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
+		{ID: "a", Host: "a", Port: 80, Scheme: "http", Enabled: true},
+		{ID: "b", Host: "b", Port: 80, Scheme: "http", Enabled: true},
+	}))
+	chk := &slowCtxChecker{}
+	s := New(&fakeFetcher{}, chk, st, Config{
+		FetchInterval: time.Hour,
+		CheckInterval: time.Hour,
+	}, WithClock(newFakeClock()))
+
+	// Simulate the API path: an already-cancelled request context.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := s.TriggerCheck(cancelled)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return !s.IsRunning() }, time.Second, 5*time.Millisecond)
+
+	// The checker must have received the scheduler's background context, which
+	// is NOT the cancelled request context.
+	require.NotNil(t, chk.gotCtx)
+	assert.NoError(t, chk.gotCtx.Err(), "probe ran under a cancelled context")
+
+	// Both nodes persisted healthy.
+	alive := 0
+	for _, p := range []string{"a", "b"} {
+		got, gerr := st.Get(context.Background(), p)
+		require.NoError(t, gerr)
+		if got.Alive && got.Status == model.StatusHealthy {
+			alive++
+		}
+	}
+	assert.Equal(t, 2, alive, "nodes survived a request-scope cancellation")
+}
+
 // TestFetchErrorPublished verifies a fetcher error is published as fetch.error.
 func TestFetchErrorPublished(t *testing.T) {
 	f := &fakeFetcher{err: errors.New("boom")}
@@ -287,15 +354,19 @@ func (m *fakeSourceManager) FetchSource(_ context.Context, id string) ([]model.R
 // fakeMetrics is a SchedulerMetrics recorder for the status-derivation tests.
 type fakeMetrics struct {
 	succ, fail map[string]int
-	streaks   map[string]int64
+	streaks    map[string]int64
 }
 
 func newFakeMetrics() *fakeMetrics {
 	return &fakeMetrics{succ: map[string]int{}, fail: map[string]int{}, streaks: map[string]int64{}}
 }
 
-func (m *fakeMetrics) RecordSuccess(id string) { m.succ[id]++ ; m.streaks[id] = 0 }
-func (m *fakeMetrics) RecordFailure(id string) int64 { m.fail[id]++; m.streaks[id]++; return m.streaks[id] }
+func (m *fakeMetrics) RecordSuccess(id string) { m.succ[id]++; m.streaks[id] = 0 }
+func (m *fakeMetrics) RecordFailure(id string) int64 {
+	m.fail[id]++
+	m.streaks[id]++
+	return m.streaks[id]
+}
 func (m *fakeMetrics) ResetFailStreak(id string) { m.streaks[id] = 0 }
 
 // TestRefreshSource verifies a single-source refresh saves nodes + updates the

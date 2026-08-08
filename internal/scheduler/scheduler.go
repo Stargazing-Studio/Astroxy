@@ -59,6 +59,13 @@ type Checker interface {
 	Check(ctx context.Context, ps []model.Proxy) []model.Proxy
 }
 
+// progressChecker is an optional checker that streams incremental results so
+// the scheduler can persist healthy nodes and publish progress *during* a long
+// run instead of only at the very end. checker.Checker implements it.
+type progressChecker interface {
+	CheckWithProgress(ctx context.Context, ps []model.Proxy, progress checker.Progress, batchSize ...int) []model.Proxy
+}
+
 // Store is the subset of the store the scheduler needs. It is exactly
 // store.Store, aliased here so the scheduler's API reads cleanly and stays
 // decoupled from store's concrete types in its exported surface.
@@ -96,8 +103,25 @@ type Scheduler struct {
 	activeJob string // job id of an in-flight check, "" when idle
 	stopped   bool
 
+	// progress of the in-flight check job; read by check-active. Guarded by
+	// progMu. Reset at the start of each run.
+	progMu        sync.Mutex
+	progDone      int
+	progTotal     int
+	progAlive     int
+	progUnhealthy int
+
 	subs   map[chan Event]struct{}
 	subsMu sync.RWMutex
+
+	// rootCtx is the long-lived background context manual triggers
+	// (TriggerCheck / RefreshSource / RefreshAll) run under. It must NOT be the
+	// per-request context the API passes in, because that is cancelled the moment
+	// the HTTP handler returns — which would abort every in-flight probe mid-run
+	// and mark every node dead. It is set in Start, or lazily to
+	// context.Background() on first trigger when Start was never called (tests).
+	rootCtx   context.Context
+	rootCtxMu sync.Mutex
 
 	// rawToProxy converts a RawProxy to an unchecked model.Proxy with a stable
 	// ID and source attribution. Defaults to DefaultRawToProxy.
@@ -109,7 +133,7 @@ type Scheduler struct {
 	// Optional v2 dependencies. When nil the scheduler skips the corresponding
 	// side effects (event publishing, source-state persistence), keeping it
 	// backward compatible with the original tests.
-	bus        *eventbus.Bus
+	bus         *eventbus.Bus
 	sourceStore SourceStore
 	sourceMgr   SourceManager
 	metrics     SchedulerMetrics
@@ -258,6 +282,9 @@ func (s *Scheduler) publish(ev Event) {
 // Start launches the fetch and check loops until ctx is cancelled. It blocks
 // until both loops have exited.
 func (s *Scheduler) Start(ctx context.Context) error {
+	s.rootCtxMu.Lock()
+	s.rootCtx = ctx
+	s.rootCtxMu.Unlock()
 	fetchTick := s.clock.NewTicker(s.cfg.FetchInterval)
 	defer fetchTick.Stop()
 	checkTick := s.clock.NewTicker(s.cfg.CheckInterval)
@@ -299,9 +326,13 @@ func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
 	}
 }
 
-// TriggerFetch runs a fetch immediately. It is safe to call concurrently.
-func (s *Scheduler) TriggerFetch(ctx context.Context) error {
-	return s.runFetch(ctx)
+// TriggerFetch runs a fetch immediately. It is safe to call concurrently. The
+// provided ctx is ignored in favor of the scheduler's own long-lived context,
+// because a manual trigger comes from an HTTP handler whose request context is
+// cancelled the moment the response is flushed — running the fetch under it
+// would abort every source fetch mid-run.
+func (s *Scheduler) TriggerFetch(_ context.Context) error {
+	return s.runFetch(s.backgroundCtx())
 }
 
 // runFetch invokes the fetcher and bulk-saves the raw proxies as unchecked.
@@ -331,8 +362,9 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 
 // TriggerCheck starts a check run. If a run is already active it returns the
 // in-flight job id and ErrAlreadyRunning. The returned job id uniquely labels
-// the run for progress events.
-func (s *Scheduler) TriggerCheck(ctx context.Context) (string, error) {
+// the run for progress events. The provided ctx is ignored in favor of the
+// scheduler's own long-lived context (see TriggerFetch for why).
+func (s *Scheduler) TriggerCheck(_ context.Context) (string, error) {
 	jobID := newJobID()
 	s.mu.Lock()
 	if s.activeJob != "" {
@@ -343,9 +375,10 @@ func (s *Scheduler) TriggerCheck(ctx context.Context) (string, error) {
 	s.activeJob = jobID
 	s.mu.Unlock()
 
-	// Run synchronously so callers (and tests) observe completion. Progress is
-	// published as the run proceeds.
-	go s.runCheckWithJob(ctx, jobID)
+	// Run in the background under the long-lived context. Progress is published
+	// as batches complete (see runCheckWithJob), so the caller never blocks —
+	// and the probes outlive the originating HTTP request.
+	go s.runCheckWithJob(s.backgroundCtx(), jobID)
 	return jobID, nil
 }
 
@@ -366,7 +399,11 @@ func (s *Scheduler) runCheck(ctx context.Context) error {
 }
 
 // runCheckWithJob lists all proxies, runs the checker, persists results, and
-// publishes progress + done events.
+// publishes progress + done events. When the checker supports streaming
+// (CheckWithProgress), results are persisted and progress is published in
+// batches as they complete, so healthy nodes surface during the run and the
+// dashboard's progress bar advances in real time instead of jumping from 0%
+// to 100% at the end.
 func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	defer func() {
 		s.mu.Lock()
@@ -382,25 +419,16 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		return err
 	}
 	total := len(ps)
+	s.resetProgress(total)
 	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: 0, Alive: 0})
 
-	checked := s.checker.Check(ctx, ps)
-	alive := 0
 	now := s.clock.Now()
-	for i := range checked {
-		p := &checked[i]
-		// Derive the contract status from the check result. Blacklisted /
-		// disabled nodes keep their explicit status; others move to healthy /
-		// unavailable. Pending nodes with no prior check stay pending only when
-		// the checker did not actually probe them.
+	finish := func(p *model.Proxy) {
 		p.Status = deriveStatus(*p)
 		p.LastCheck = now
 		if p.Alive {
-			alive++
 			p.LastSuccessAt = now
 			p.SuccessCount++
-			// Preserve LatestError set by the checker on an "alive" node
-			// (e.g. unsupported-transport note for vmess grpc/h2).
 			if s.metrics != nil {
 				s.metrics.ResetFailStreak(p.ID)
 				s.metrics.RecordSuccess(p.ID)
@@ -413,16 +441,103 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 			}
 		}
 	}
+
+	var alive int
+
+	// Streaming path: persist + publish per batch.
+	if pc, ok := s.checker.(progressChecker); ok {
+		batchSize := 50
+		progress := func(batch []model.Proxy) error {
+			for i := range batch {
+				finish(&batch[i])
+				if batch[i].Alive {
+					alive++
+				}
+			}
+			if err := s.store.BulkSave(ctx, batch); err != nil {
+				return err
+			}
+			s.addProgress(len(batch), alive)
+			s.publish(Event{
+				JobID: jobID,
+				Type:  "check.progress",
+				Total: total,
+				Done:  s.progDone,
+				Alive: alive,
+			})
+			return nil
+		}
+		_ = pc.CheckWithProgress(ctx, ps, progress, batchSize)
+		s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone})
+		if s.afterCheck != nil {
+			s.afterCheck(jobID, alive)
+		}
+		return nil
+	}
+
+	// Fallback: non-streaming checker (tests). Check all, then persist once.
+	checked := s.checker.Check(ctx, ps)
+	for i := range checked {
+		finish(&checked[i])
+		if checked[i].Alive {
+			alive++
+		}
+	}
 	if err := s.store.BulkSave(ctx, checked); err != nil {
 		s.publish(Event{JobID: jobID, Type: "check.done", Err: err.Error()})
 		return err
 	}
+	s.setProgress(total, alive)
 	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: total, Alive: alive})
 	s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive})
 	if s.afterCheck != nil {
 		s.afterCheck(jobID, alive)
 	}
 	return nil
+}
+
+// resetProgress zeroes the in-flight counters and records the total.
+func (s *Scheduler) resetProgress(total int) {
+	s.progMu.Lock()
+	s.progDone = 0
+	s.progTotal = total
+	s.progAlive = 0
+	s.progUnhealthy = 0
+	s.progMu.Unlock()
+}
+
+// addProgress records the completion of n more nodes with the running alive
+// total, publishing the unhealthy count as the complement.
+func (s *Scheduler) addProgress(n, alive int) {
+	s.progMu.Lock()
+	s.progDone += n
+	s.progAlive = alive
+	s.progUnhealthy = s.progDone - alive
+	s.progMu.Unlock()
+}
+
+// setProgress sets the final totals.
+func (s *Scheduler) setProgress(done, alive int) {
+	s.progMu.Lock()
+	s.progDone = done
+	s.progAlive = alive
+	s.progUnhealthy = done - alive
+	s.progMu.Unlock()
+}
+
+// Progress returns the in-flight check job's progress, computed from the live
+// counters. jobID is the active job id ("" when idle).
+func (s *Scheduler) Progress() (jobID string, done, total, healthy, unhealthy int) {
+	s.mu.Lock()
+	jobID = s.activeJob
+	s.mu.Unlock()
+	s.progMu.Lock()
+	done = s.progDone
+	total = s.progTotal
+	healthy = s.progAlive
+	unhealthy = s.progUnhealthy
+	s.progMu.Unlock()
+	return
 }
 
 // deriveStatus returns the lifecycle status for a freshly-checked node,
@@ -445,11 +560,32 @@ func (s *Scheduler) IsRunning() bool {
 	return s.activeJob != ""
 }
 
+// backgroundCtx returns the scheduler's long-lived context for manual triggers.
+// It is the context Start received (the app's root, cancelled on shutdown) when
+// the scheduler was started; otherwise it falls back to context.Background() so
+// tests that never call Start still work. Manual triggers MUST run under this,
+// not a per-HTTP-request context, because the request context is cancelled when
+// the handler returns — and a check/fetch running under a cancelled context
+// aborts every probe mid-run, marking every node dead.
+func (s *Scheduler) backgroundCtx() context.Context {
+	s.rootCtxMu.Lock()
+	defer s.rootCtxMu.Unlock()
+	if s.rootCtx != nil {
+		return s.rootCtx
+	}
+	// First manual trigger before Start: use a plain Background context. A
+	// later Start overwrites rootCtx with the app's cancellable root.
+	s.rootCtx = context.Background()
+	return s.rootCtx
+}
+
 // RefreshSource runs a single source's fetcher by id, bulk-saves the parsed
 // nodes, and updates the source's runtime state (lastRefresh / nodeCount /
 // lastError / quality). Returns the job id and an error. When no source
-// manager is configured it returns an error.
-func (s *Scheduler) RefreshSource(ctx context.Context, id string) (string, error) {
+// manager is configured it returns an error. The provided ctx is ignored in
+// favor of the scheduler's long-lived context (see TriggerFetch).
+func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) {
+	ctx := s.backgroundCtx()
 	if s.sourceMgr == nil {
 		return "", errors.New("no source manager")
 	}
@@ -497,13 +633,14 @@ func (s *Scheduler) RefreshSource(ctx context.Context, id string) (string, error
 }
 
 // RefreshAll refreshes every source in the source store, returning a single
-// job id that aggregates the run.
-func (s *Scheduler) RefreshAll(ctx context.Context) (string, error) {
+// job id that aggregates the run. The provided ctx is ignored in favor of the
+// scheduler's long-lived context (see TriggerFetch).
+func (s *Scheduler) RefreshAll(_ context.Context) (string, error) {
 	if s.sourceStore == nil {
 		return "", errors.New("no source store")
 	}
 	jobID := newJobID()
-	srcs, err := s.sourceStore.ListSources(ctx)
+	srcs, err := s.sourceStore.ListSources(s.backgroundCtx())
 	if err != nil {
 		return jobID, err
 	}
@@ -511,7 +648,7 @@ func (s *Scheduler) RefreshAll(ctx context.Context) (string, error) {
 		if !src.Enabled {
 			continue
 		}
-		_, _ = s.RefreshSource(ctx, src.ID)
+		_, _ = s.RefreshSource(s.backgroundCtx(), src.ID)
 	}
 	return jobID, nil
 }
@@ -551,5 +688,6 @@ func newJobID() string {
 
 // compile-time interface checks.
 var (
-	_ Checker = (*checker.Checker)(nil)
+	_ Checker         = (*checker.Checker)(nil)
+	_ progressChecker = (*checker.Checker)(nil)
 )

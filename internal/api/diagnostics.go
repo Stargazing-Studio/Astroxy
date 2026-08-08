@@ -23,15 +23,27 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"job_id": id})
 }
 
-// handleCheckActive reports the in-flight job, or {} when idle. The fields
-// mirror the contract (job_id, done, total, healthy, unhealthy).
+// handleCheckActive reports the in-flight job and its live progress, or {} when
+// idle. The fields mirror the contract (job_id, done, total, healthy,
+// unhealthy). The scheduler tracks per-node completion and updates counters as
+// batches persist, so this is real progress (also delivered over /api/ws as
+// check.progress events).
 func (s *Server) handleCheckActive(w http.ResponseWriter, r *http.Request) {
-	// The scheduler exposes IsRunning but not per-job progress to the API; we
-	// report an empty object when idle and a minimal active marker when busy.
-	// The live progress is delivered over /api/ws.
-	if sc, ok := s.sched.(interface{ IsRunning() bool }); ok && sc.IsRunning() {
-		writeJSON(w, http.StatusOK, map[string]any{"job_id": "active", "done": 0, "total": 0, "healthy": 0, "unhealthy": 0})
-		return
+	type progressReporter interface {
+		Progress() (jobID string, done, total, healthy, unhealthy int)
+	}
+	if pr, ok := s.sched.(progressReporter); ok {
+		jobID, done, total, healthy, unhealthy := pr.Progress()
+		if jobID != "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"job_id":    jobID,
+				"done":      done,
+				"total":     total,
+				"healthy":   healthy,
+				"unhealthy": unhealthy,
+			})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
@@ -40,12 +52,12 @@ func (s *Server) handleCheckActive(w http.ResponseWriter, r *http.Request) {
 
 // healthEventDTO matches the HealthEvent shape.
 type healthEventDTO struct {
-	ID        string  `json:"id"`
-	NodeID    string  `json:"nodeId"`
-	NodeName  string  `json:"nodeName"`
-	Type      string  `json:"type"`
-	Timestamp string  `json:"timestamp"`
-	Message   string  `json:"message"`
+	ID        string `json:"id"`
+	NodeID    string `json:"nodeId"`
+	NodeName  string `json:"nodeName"`
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Message   string `json:"message"`
 }
 
 // handleEvents returns recent node/pool events. The events are collected from
@@ -155,11 +167,11 @@ func (s *Server) handleDiagErrorDist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	counts := map[string]int{
-		"Connection Timeout":  0,
-		"Connection Refused":   0,
-		"SSL Error":           0,
-		"DNS Resolution":       0,
-		"Other":               0,
+		"Connection Timeout": 0,
+		"Connection Refused": 0,
+		"SSL Error":          0,
+		"DNS Resolution":     0,
+		"Other":              0,
 	}
 	for _, p := range ps {
 		if p.LatestError == "" {

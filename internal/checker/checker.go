@@ -107,22 +107,49 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	return c
 }
 
+// Progress reports incremental check progress to the caller after each node is
+// checked. The implementation (in the scheduler) persists the batch and publishes
+// a progress event. Returning a non-nil error aborts the run.
+type Progress func(checked []model.Proxy) error
+
 // Check runs the worker pool over the given proxies and returns the enriched
 // proxies (one per input, with Alive set accordingly). Cancellation via ctx
 // aborts remaining work.
 func (c *Checker) Check(ctx context.Context, ps []model.Proxy) []model.Proxy {
+	return c.CheckWithProgress(ctx, ps, nil)
+}
+
+// CheckWithProgress is like Check but invokes progress after every batch of
+// batchSize nodes completes (and once at the end for any remainder). The
+// progress callback receives the freshly checked proxies since the last call,
+// giving the caller the chance to persist them immediately so healthy nodes
+// surface during a long run instead of only at the very end. When progress is
+// nil this behaves exactly like Check. batchSize <= 0 disables batching (one
+// final call).
+func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progress Progress, batchSize ...int) []model.Proxy {
 	if len(ps) == 0 {
 		return ps
 	}
-	if c.concurrency > len(ps) {
-		c.concurrency = len(ps)
+	conc := c.concurrency
+	if conc > len(ps) {
+		conc = len(ps)
+	}
+	if conc <= 0 {
+		conc = 1
+	}
+	batch := 50
+	if len(batchSize) > 0 && batchSize[0] > 0 {
+		batch = batchSize[0]
+	}
+	if batch < 1 {
+		batch = 1
 	}
 
 	jobs := make(chan model.Proxy, len(ps))
 	results := make(chan model.Proxy, len(ps))
 
 	var wg sync.WaitGroup
-	for i := 0; i < c.concurrency; i++ {
+	for i := 0; i < conc; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -139,8 +166,20 @@ func (c *Checker) Check(ctx context.Context, ps []model.Proxy) []model.Proxy {
 	go func() { wg.Wait(); close(results) }()
 
 	out := make([]model.Proxy, 0, len(ps))
+	batchBuf := make([]model.Proxy, 0, batch)
 	for r := range results {
 		out = append(out, r)
+		batchBuf = append(batchBuf, r)
+		if progress != nil && len(batchBuf) >= batch {
+			if err := progress(batchBuf); err != nil {
+				batchBuf = batchBuf[:0]
+				return out
+			}
+			batchBuf = batchBuf[:0]
+		}
+	}
+	if progress != nil && len(batchBuf) > 0 {
+		_ = progress(batchBuf)
 	}
 	return out
 }
@@ -154,6 +193,9 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), c.timeout)
 	if err != nil {
 		p.Alive = false
+		if err != context.Canceled {
+			p.LatestError = err.Error()
+		}
 		return p
 	}
 	if conn != nil {
@@ -192,7 +234,13 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 
 	res, err := c.doer.Do(ctx, p, c.speedtest, c.dlBytes, c.timeout)
 	if err != nil {
+		// Surface the proxied-request failure so the UI's error-distribution
+		// diagnostics can categorize it (timeout / refused / tls / dns / other)
+		// instead of silently marking the node dead with an empty reason.
 		p.Alive = false
+		if err != context.Canceled {
+			p.LatestError = err.Error()
+		}
 		return p
 	}
 	p.Alive = true
@@ -265,9 +313,10 @@ func supportsHTTPRequest(scheme string) bool {
 }
 
 // classifyAnonymity inspects the response headers to classify the proxy.
-//   transparent: X-Forwarded-For present (the origin IP is leaked)
-//   anonymous:   Via / X-Proxies present but no X-Forwarded-For
-//   elite:       none of the proxy headers present
+//
+//	transparent: X-Forwarded-For present (the origin IP is leaked)
+//	anonymous:   Via / X-Proxies present but no X-Forwarded-For
+//	elite:       none of the proxy headers present
 func classifyAnonymity(h http.Header) string {
 	xff := h.Get("X-Forwarded-For")
 	if xff != "" {

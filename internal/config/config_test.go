@@ -80,8 +80,8 @@ func TestLoadDefaults(t *testing.T) {
 
 	assert.Equal(t, "ProxyPool/1.0", cfg.UserAgent)
 	assert.Equal(t, 50, cfg.Checker.Concurrency)
-	assert.Equal(t, 10, cfg.Checker.TimeoutS)
-	assert.Equal(t, "http://httpbin.org/get", cfg.Checker.SpeedtestURL)
+	assert.Equal(t, 8, cfg.Checker.TimeoutS)
+	assert.Equal(t, "http://www.gstatic.com/generate_204", cfg.Checker.SpeedtestURL)
 	assert.Equal(t, 1024*1024, cfg.Checker.DownloadBytes)
 	assert.Equal(t, 600, cfg.Scheduler.FetchIntervalS)
 	assert.Equal(t, 300, cfg.Scheduler.CheckIntervalS)
@@ -195,11 +195,11 @@ func TestValidateV2(t *testing.T) {
 func TestToSettings(t *testing.T) {
 	cfg := &Config{
 		SystemName: "X", LogLevel: "warn", EnableMetrics: true,
-		Entry: EntryConfig{HTTPPort: 8080, SOCKSPort: 1080, BindAddress: "0.0.0.0", AllowLan: true, EnableMultiPort: true, PortRangeStart: 30000, PortRangeEnd: 30100},
+		Entry:    EntryConfig{HTTPPort: 8080, SOCKSPort: 1080, BindAddress: "0.0.0.0", AllowLan: true, EnableMultiPort: true, PortRangeStart: 30000, PortRangeEnd: 30100},
 		Strategy: "least-latency", MaxRetries: 2, RetryDelayMs: 100, UnhealthyThreshold: 5, AutoBlacklist: true, AutoRefresh: true, RefreshIntervalH: 12, RefreshOnStartup: true, EnableGeoIP: true, GeoIPDatabase: "ipinfo", PreferredRegions: "Europe",
-		Checker: CheckerConfig{TimeoutS: 7},
+		Checker:   CheckerConfig{TimeoutS: 7},
 		Scheduler: SchedulerConfig{CheckIntervalS: 120},
-		Auth: AuthConfig{Password: "pw"},
+		Auth:      AuthConfig{Password: "pw"},
 	}
 	s := ToSettings(cfg)
 	assert.Equal(t, "X", s.SystemName)

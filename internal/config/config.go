@@ -23,22 +23,22 @@ type Config struct {
 
 	// --- v2 API contract fields (API_CONTRACT.md §8) ---------------------
 
-	Auth     AuthConfig     `yaml:"auth"`
-	Entry    EntryConfig    `yaml:"entry"`
-	Strategy string         `yaml:"strategy"`
-	MaxRetries int          `yaml:"max_retries"`
-	RetryDelayMs int        `yaml:"retry_delay_ms"`
-	UnhealthyThreshold int  `yaml:"unhealthy_threshold"`
-	AutoBlacklist bool      `yaml:"auto_blacklist"`
-	AutoRefresh   bool      `yaml:"auto_refresh"`
-	RefreshIntervalH int    `yaml:"refresh_interval_h"`
-	RefreshOnStartup bool   `yaml:"refresh_on_startup"`
-	EnableGeoIP    bool     `yaml:"enable_geoip"`
-	GeoIPDatabase  string   `yaml:"geoip_database"`
-	PreferredRegions string `yaml:"preferred_regions"`
-	SystemName string       `yaml:"system_name"`
-	LogLevel   string        `yaml:"log_level"`
-	EnableMetrics bool       `yaml:"enable_metrics"`
+	Auth               AuthConfig  `yaml:"auth"`
+	Entry              EntryConfig `yaml:"entry"`
+	Strategy           string      `yaml:"strategy"`
+	MaxRetries         int         `yaml:"max_retries"`
+	RetryDelayMs       int         `yaml:"retry_delay_ms"`
+	UnhealthyThreshold int         `yaml:"unhealthy_threshold"`
+	AutoBlacklist      bool        `yaml:"auto_blacklist"`
+	AutoRefresh        bool        `yaml:"auto_refresh"`
+	RefreshIntervalH   int         `yaml:"refresh_interval_h"`
+	RefreshOnStartup   bool        `yaml:"refresh_on_startup"`
+	EnableGeoIP        bool        `yaml:"enable_geoip"`
+	GeoIPDatabase      string      `yaml:"geoip_database"`
+	PreferredRegions   string      `yaml:"preferred_regions"`
+	SystemName         string      `yaml:"system_name"`
+	LogLevel           string      `yaml:"log_level"`
+	EnableMetrics      bool        `yaml:"enable_metrics"`
 }
 
 // AuthConfig holds the session password.
@@ -49,7 +49,7 @@ type AuthConfig struct {
 // EntryConfig configures the entry listeners (HTTP CONNECT + SOCKS5).
 type EntryConfig struct {
 	HTTPPort        int    `yaml:"http_port"`
-	SOCKSPort        int    `yaml:"socks_port"`
+	SOCKSPort       int    `yaml:"socks_port"`
 	BindAddress     string `yaml:"bind_address"`
 	AllowLan        bool   `yaml:"allow_lan"`
 	EnableMultiPort bool   `yaml:"enable_multi_port"`
@@ -102,12 +102,12 @@ type APIConfig struct {
 // covered by the others. When set, this takes priority over MMDBPath and the
 // online resolver.
 type GeoConfig struct {
-	MMDBPath  string   `yaml:"mmdb_path"`
-	MMDBDir   string   `yaml:"mmdb_dir"`   // directory for downloaded MMDBs (default "data/geo")
-	MMDBSources []string `yaml:"mmdb_sources"` // URLs of MMDB files to download + federate
-	MMDBRefreshInterval string `yaml:"mmdb_refresh_interval"` // e.g. "24h"; default 24h
-	OnlineURL string   `yaml:"online_url"` // template, %s replaced by IP
-	TimeoutS  int      `yaml:"timeout_s"`
+	MMDBPath            string   `yaml:"mmdb_path"`
+	MMDBDir             string   `yaml:"mmdb_dir"`              // directory for downloaded MMDBs (default "data/geo")
+	MMDBSources         []string `yaml:"mmdb_sources"`          // URLs of MMDB files to download + federate
+	MMDBRefreshInterval string   `yaml:"mmdb_refresh_interval"` // e.g. "24h"; default 24h
+	OnlineURL           string   `yaml:"online_url"`            // template, %s replaced by IP
+	TimeoutS            int      `yaml:"timeout_s"`
 }
 
 // Load reads and parses the YAML file at path, then applies defaults and
@@ -146,13 +146,18 @@ func (c *Config) ApplyDefaults() {
 		c.Checker.Concurrency = 50
 	}
 	if c.Checker.TimeoutS <= 0 {
-		c.Checker.TimeoutS = 10
+		c.Checker.TimeoutS = 8
 	}
 	if c.Checker.SpeedtestURL == "" {
-		c.Checker.SpeedtestURL = "http://httpbin.org/get"
+		// A lightweight 204 reachability endpoint (Google's), used to confirm a
+		// proxy can tunnel an HTTP request. Reliable globally and returns no
+		// body, so every passing proxy is recorded alive regardless of speedtest
+		// download size. Swap for an echo URL (httpbin/...) in config to also
+		// measure download speed.
+		c.Checker.SpeedtestURL = "http://www.gstatic.com/generate_204"
 	}
 	if c.Checker.DownloadBytes <= 0 {
-		c.Checker.DownloadBytes = 1024 * 1024 // 1 MiB
+		c.Checker.DownloadBytes = 1 << 20 // 1 MiB
 	}
 	if c.Scheduler.FetchIntervalS <= 0 {
 		c.Scheduler.FetchIntervalS = 600
