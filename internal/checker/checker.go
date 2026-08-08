@@ -52,6 +52,7 @@ type Checker struct {
 	hostRes     HostResolver
 	concurrency int
 	timeout     time.Duration
+	dialTimeout time.Duration
 	speedtest   string
 	dlBytes     int
 }
@@ -72,6 +73,12 @@ func WithDialer(d Dialer) Option { return func(c *Checker) { c.dialer = d } }
 
 // WithDoer overrides the default proxied-request doer.
 func WithDoer(d Doer) Option { return func(c *Checker) { c.doer = d } }
+
+// WithDialTimeout overrides the TCP-reachability dial timeout (the ceiling for
+// the initial connect to the proxy host). Distinct from the proxied-request
+// timeout so silent-drop hosts fail fast while slow-but-alive proxies still get
+// a generous request window.
+func WithDialTimeout(d time.Duration) Option { return func(c *Checker) { c.dialTimeout = d } }
 
 // WithGeoResolver overrides the geo resolver.
 func WithGeoResolver(r geo.Resolver) Option { return func(c *Checker) { c.geo = r } }
@@ -103,6 +110,20 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	}
 	if c.concurrency <= 0 {
 		c.concurrency = 10
+	}
+	// The TCP-reachability dial gets its own (shorter) timeout. Most dead free
+	// proxies silently drop SYN packets and only fail on the full request
+	// timeout, which at 8s caps throughput at concurrency/8 nodes/sec — far too
+	// slow to check ~15k nodes in a reasonable window, so the user sees a tiny
+	// usable count because the run never finished. A 3s dial ceiling lets silent
+	// hosts fail fast while the proxied-request timeout stays generous for slow
+	// but alive proxies. WithDialTimeout overrides this.
+	if c.dialTimeout <= 0 {
+		const dialCeiling = 3 * time.Second
+		c.dialTimeout = c.timeout
+		if c.dialTimeout > dialCeiling {
+			c.dialTimeout = dialCeiling
+		}
 	}
 	return c
 }
@@ -189,8 +210,9 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	now := time.Now()
 	p.LastCheck = now
 
-	// Step 1: TCP reachability.
-	conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), c.timeout)
+	// Step 1: TCP reachability. Use the (shorter) dial timeout so silent-drop
+	// hosts fail fast instead of burning the full request timeout per node.
+	conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), c.dialTimeout)
 	if err != nil {
 		p.Alive = false
 		if err != context.Canceled {

@@ -60,8 +60,8 @@ sources:
       scheme: ""
       timeout_s: 30
 checker:
-    concurrency: 50
-    timeout_s: 8
+    concurrency: 200
+    timeout_s: 5
     speedtest_url: http://www.gstatic.com/generate_204
     download_bytes: 1048576
 scheduler:

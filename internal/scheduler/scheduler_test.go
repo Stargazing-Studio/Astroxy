@@ -416,6 +416,66 @@ func TestRefreshSource(t *testing.T) {
 	}, time.Second, 5*time.Millisecond)
 }
 
+// TestFetchPreservesCheckState is the core success-rate regression test. A
+// re-fetch (periodic fetch loop, refresh-on-startup, manual refresh-all) builds
+// a fresh Proxy per ID with Alive=false and SuccessCount=0. Before the merge
+// fix the fetch path called BulkSave directly, overwriting the existing record
+// and throwing away a node's accumulated health/latency/country/success history
+// — so a check run that marked N nodes healthy got erased the moment the fetch
+// loop ticked again, leaving the pool's usable count looking tiny. Here we seed
+// a checked-healthy node, re-fetch the same node, and assert the checked state
+// survives the re-fetch.
+func TestFetchPreservesCheckState(t *testing.T) {
+	st := store.NewMemStore()
+	// Seed a node that has already been checked healthy with real metrics.
+	id := model.ProxyID("h", 80, "http")
+	seed := model.Proxy{
+		ID: id, Host: "h", Port: 80, Scheme: "http", Source: "srcA",
+		Alive: true, LatencyMs: 42, SpeedKBps: 123.4, Anonymity: model.AnonymityElite,
+		LastCheck: time.Unix(1_700_000_010, 0), CreatedAt: time.Unix(1_700_000_000, 0),
+		SuccessCount: 7, FailureCount: 1, LatestError: "", Country: "US", CountryName: "United States",
+		UploadTotal: 999, DownloadTotal: 1111, Enabled: true, Status: model.StatusHealthy,
+	}
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{seed}))
+
+	// Re-fetch the SAME node (same host:port:scheme → same ID) via runFetch.
+	f := &fakeFetcher{raws: []model.RawProxy{{Host: "h", Port: 80, Scheme: "http", Raw: "h:80", Source: "srcB"}}}
+	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+	require.NoError(t, s.TriggerFetch(context.Background()))
+
+	got, err := st.Get(context.Background(), id)
+	require.NoError(t, err)
+	// Check/lifecycle state MUST be preserved (this is the regression).
+	assert.True(t, got.Alive, "Alive preserved across re-fetch")
+	assert.Equal(t, 42, got.LatencyMs, "LatencyMs preserved")
+	assert.Equal(t, 123.4, got.SpeedKBps, "SpeedKBps preserved")
+	assert.Equal(t, model.AnonymityElite, got.Anonymity, "Anonymity preserved")
+	assert.Equal(t, int64(1_700_000_010), got.LastCheck.Unix(), "LastCheck preserved")
+	assert.Equal(t, int64(1_700_000_000), got.CreatedAt.Unix(), "CreatedAt preserved (not reset to now)")
+	assert.Equal(t, 7, got.SuccessCount, "SuccessCount preserved")
+	assert.Equal(t, 1, got.FailureCount, "FailureCount preserved")
+	assert.Equal(t, "US", got.Country, "Country preserved")
+	assert.Equal(t, uint64(999), got.UploadTotal, "UploadTotal preserved")
+	assert.Equal(t, uint64(1111), got.DownloadTotal, "DownloadTotal preserved")
+	assert.Equal(t, model.StatusHealthy, got.Status, "Status preserved")
+	// Source-material fields refreshed from the new raw.
+	assert.Equal(t, "h:80", got.Raw, "Raw refreshed from fetch")
+}
+
+// TestFetchAddsNewNode verifies a genuinely new node is still ingested with the
+// DefaultRawToProxy defaults (the merge must not skip unknown IDs).
+func TestFetchAddsNewNode(t *testing.T) {
+	st := store.NewMemStore()
+	f := &fakeFetcher{raws: []model.RawProxy{{Host: "new", Port: 9090, Scheme: "http", Raw: "new:9090"}}}
+	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+	require.NoError(t, s.TriggerFetch(context.Background()))
+	got, err := st.Get(context.Background(), model.ProxyID("new", 9090, "http"))
+	require.NoError(t, err)
+	assert.False(t, got.Alive, "new node starts unchecked")
+	assert.True(t, got.Enabled, "new node is enabled")
+	assert.False(t, got.CreatedAt.IsZero(), "new node gets a CreatedAt")
+}
+
 // TestRefreshSourceError verifies a failing fetch updates the source error.
 func TestRefreshSourceError(t *testing.T) {
 	bus := eventbus.New()

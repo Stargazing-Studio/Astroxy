@@ -228,6 +228,73 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 	}
 }
 
+// saveFetched persists a freshly-fetched batch of proxies WITHOUT clobbering
+// the check/lifecycle state of nodes already in the store. Re-fetching a source
+// (periodic fetch, refresh-on-startup, manual refresh-all) produces a fresh
+// Proxy per ID with Alive=false, SuccessCount=0, LastCheck=zero; a naive
+// BulkSave overwrites the existing record and silently throws away a node's
+// accumulated health, latency, country, success/failure history and traffic
+// counters — so a check run that marked ~200 nodes healthy gets erased the
+// moment the fetch loop ticks again, which is why the pool's usable count
+// always looks tiny relative to the total.
+//
+// For each fetched node we look up the existing record by ID; when present we
+// keep every field the checker/entry layer owns (Alive, Status, LatencyMs,
+// SpeedKBps, Anonymity, LastCheck, LastSeen, CreatedAt, SuccessCount,
+// FailureCount, LastSuccessAt, LastFailureAt, LatestError, Country,
+// CountryName, Region, UploadTotal, DownloadTotal, ActiveConnections, Enabled)
+// and only refresh the source-material fields (Source, Raw, Username, Password,
+// Name, Transport). A node the fetcher no longer returns is left untouched
+// (stale pruning is a separate concern).
+func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error {
+	if len(fresh) == 0 {
+		return nil
+	}
+	existing, err := s.store.List(ctx, store.Filter{})
+	if err != nil {
+		// Fall back to a plain save so a store that can't List still ingests.
+		return s.store.BulkSave(ctx, fresh)
+	}
+	idx := make(map[string]model.Proxy, len(existing))
+	for _, p := range existing {
+		idx[p.ID] = p
+	}
+	for i := range fresh {
+		f := &fresh[i]
+		old, ok := idx[f.ID]
+		if !ok {
+			continue // genuinely new node: keep DefaultRawToProxy's defaults
+		}
+		// Preserve check/lifecycle/traffic state; refresh source-material only.
+		f.Alive = old.Alive
+		f.Status = old.Status
+		f.LatencyMs = old.LatencyMs
+		f.SpeedKBps = old.SpeedKBps
+		f.Anonymity = old.Anonymity
+		f.LastCheck = old.LastCheck
+		f.LastSeen = old.LastSeen
+		f.CreatedAt = old.CreatedAt
+		f.SuccessCount = old.SuccessCount
+		f.FailureCount = old.FailureCount
+		f.LastSuccessAt = old.LastSuccessAt
+		f.LastFailureAt = old.LastFailureAt
+		f.LatestError = old.LatestError
+		f.Country = old.Country
+		f.CountryName = old.CountryName
+		f.Region = old.Region
+		f.UploadTotal = old.UploadTotal
+		f.DownloadTotal = old.DownloadTotal
+		f.ActiveConnections = old.ActiveConnections
+		f.Enabled = old.Enabled
+		// If the fetcher brought no transport metadata, keep the previous one so
+		// a Clash/v2 node doesn't lose its ws/grpc/tls options on re-fetch.
+		if f.Transport == nil {
+			f.Transport = old.Transport
+		}
+	}
+	return s.store.BulkSave(ctx, fresh)
+}
+
 // Subscribe returns a channel that receives Event messages. The caller must
 // call Unsubscribe to release it. The channel is buffered so a slow consumer
 // does not block the scheduler.
@@ -351,7 +418,7 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 		ps = append(ps, s.rawToProxy(rp, src))
 	}
 	if len(ps) > 0 {
-		if err := s.store.BulkSave(ctx, ps); err != nil {
+		if err := s.saveFetched(ctx, ps); err != nil {
 			s.publish(Event{Type: "fetch.error", Err: err.Error()})
 			return err
 		}
@@ -623,7 +690,7 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 		ps = append(ps, s.rawToProxy(rp, src.Name))
 	}
 	if len(ps) > 0 {
-		if err := s.store.BulkSave(ctx, ps); err != nil {
+		if err := s.saveFetched(ctx, ps); err != nil {
 			s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
 			return jobID, err
 		}
