@@ -46,6 +46,16 @@ func (d *proxyDialDoer) Do(ctx context.Context, p model.Proxy, speedtestURL stri
 	if err != nil {
 		return Result{}, fmt.Errorf("probe: %w", err)
 	}
+	// Bound the whole handshake. The caller's ctx is the long-lived check-run
+	// context with no deadline, so without this a node that accepts TCP but
+	// never completes its protocol handshake (common for misbehaving SOCKS4/ss/
+	// trojan nodes) blocks io.ReadFull / tls.HandshakeContext forever — hanging
+	// a worker and stalling the check (observed: 24 nodes stuck for 10+ min).
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	start := time.Now()
 	conn, err := dialer.Dial(ctx, p, target)
 	if err != nil {

@@ -67,6 +67,11 @@ func (d *socks4Dialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		_ = raw.Close()
 		return nil, fmt.Errorf("socks4: write request: %w", err)
 	}
+	// Bound the reply read. io.ReadFull does not honor ctx, so a node that
+	// accepts the request but never replies would hang a worker forever.
+	if dl, ok := ctx.Deadline(); ok {
+		_ = raw.SetReadDeadline(dl)
+	}
 	// Reply: VN CD DSTPORT(2) DSTIP(4).
 	rep := make([]byte, 8)
 	if _, err := io.ReadFull(raw, rep); err != nil {
