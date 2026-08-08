@@ -59,6 +59,85 @@ sources:
       enabled: true
       scheme: ""
       timeout_s: 30
+    # --- additional verified sources (fetched + confirmed returning proxy data) ---
+    - name: jetkai-http
+      type: listparser
+      url: https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: roosterkid-http
+      type: listparser
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: shiftytr-http
+      type: listparser
+      url: https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: a2u-http
+      type: listparser
+      url: https://raw.githubusercontent.com/a2u/free-proxy-list/master/free-proxy-list.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: jetkai-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: shiftytr-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: roosterkid-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS4_RAW.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: monosans-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: jetkai-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: shiftytr-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: hookzof-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: roosterkid-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: roosterkid-v2
+      type: v2base64
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_BASE64.txt
+      enabled: true
+      scheme: ""
+      timeout_s: 30
 checker:
     concurrency: 200
     timeout_s: 5
