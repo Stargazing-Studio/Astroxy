@@ -574,8 +574,43 @@ func TestFetchKeepsHigherPriorityOrphan(t *testing.T) {
 	require.NoError(t, s.TriggerFetch(context.Background()))
 	all, err := st.List(context.Background(), store.Filter{})
 	require.NoError(t, err)
-	// Both kept: the existing socks5 is higher priority and not superseded by http.
-	require.Len(t, all, 2, "higher-priority socks5 not deleted by a lower-priority http fetch")
+	// Only the higher-priority socks5 remains: the lower-priority http fetch is
+	// skipped (not persisted) rather than adding a redundant record next to it.
+	require.Len(t, all, 1, "lower-priority http not added alongside higher-priority socks5")
+	assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+}
+
+// TestFetchCrossProtocolConvergesToSingleNode verifies that fetching the same
+// endpoint under two schemes in sequence — in EITHER priority order — leaves
+// exactly one stored node, the higher-priority scheme. This is the real
+// "same IP:port tested once" guarantee across what would be separate sources.
+func TestFetchCrossProtocolConvergesToSingleNode(t *testing.T) {
+	t.Run("low_then_high", func(t *testing.T) {
+		st := store.NewMemStore()
+		s := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.3", Port: 8080, Scheme: "http", Raw: "10.0.0.3:8080"}}},
+			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+		require.NoError(t, s.TriggerFetch(context.Background()))
+		s2 := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.3", Port: 8080, Scheme: "socks5", Raw: "10.0.0.3:8080"}}},
+			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+		require.NoError(t, s2.TriggerFetch(context.Background()))
+		all, err := st.List(context.Background(), store.Filter{})
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+	})
+	t.Run("high_then_low", func(t *testing.T) {
+		st := store.NewMemStore()
+		s := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.4", Port: 8080, Scheme: "socks5", Raw: "10.0.0.4:8080"}}},
+			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+		require.NoError(t, s.TriggerFetch(context.Background()))
+		s2 := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.4", Port: 8080, Scheme: "http", Raw: "10.0.0.4:8080"}}},
+			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+		require.NoError(t, s2.TriggerFetch(context.Background()))
+		all, err := st.List(context.Background(), store.Filter{})
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+	})
 }
 
 // TestRefreshSourceError verifies a failing fetch updates the source error.

@@ -320,12 +320,21 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	for _, p := range existing {
 		idx[p.ID] = p
 	}
-	// Cross-protocol orphan cleanup: index existing nodes by host:port so we
-	// can delete lower-priority siblings of a kept node. dedupByHostPort
-	// already picked the highest-priority scheme for each endpoint in fresh;
-	// any stored node sharing that host:port but with a different ID is a
-	// redundant cross-protocol record that would otherwise be re-checked every
-	// cycle. Deleting it here finally makes "same IP:port tested once" true.
+	// Cross-protocol dedup against the store. dedupByHostPort collapsed fresh
+	// to one scheme per host:port, but a source fetched earlier this cycle (or
+	// a previous cycle) may already hold the same endpoint under a different
+	// scheme. We resolve the cross-source collision here so each host:port has
+	// exactly one stored record:
+	//   - If a fresh node's endpoint already has a HIGHER-priority stored node
+	//     (a sibling not in this fresh batch), the fresh node is superseded →
+	//     skip it (don't persist). This is the case the orphan-deletion step
+	//     can't handle: a low-priority fetch must not evict a known-good
+	//     high-priority node, and it must not add a redundant low-priority
+	//     record next to it either, so the only correct action is to drop the
+	//     fresh low-priority node.
+	//   - If the fresh node's scheme is higher-or-equal priority than a stored
+	//     sibling not in this batch, the stored sibling is an orphan → delete
+	//     it, and keep the fresh node.
 	byHostPort := make(map[string][]model.Proxy, len(existing))
 	for _, p := range existing {
 		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
@@ -336,19 +345,25 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	for i := range fresh {
 		kept[fresh[i].ID] = struct{}{}
 	}
+	skip := make(map[string]struct{}, len(fresh))
 	for i := range fresh {
 		f := &fresh[i]
 		key := strings.ToLower(f.Host) + ":" + strconv.Itoa(f.Port)
+		fprio := schemePriority(f.Scheme)
 		for _, sib := range byHostPort[key] {
 			if sib.ID == f.ID {
 				continue
 			}
 			if _, stillKept := kept[sib.ID]; stillKept {
-				continue
+				continue // same batch, already resolved by dedupByHostPort
 			}
-			// Only drop siblings the dedup gate actually superseded — a
-			// lower-or-equal priority scheme for the same endpoint.
-			if schemePriority(sib.Scheme) <= schemePriority(f.Scheme) {
+			sprio := schemePriority(sib.Scheme)
+			if sprio > fprio {
+				// A higher-priority stored node already owns this endpoint;
+				// don't add the lower-priority fresh node alongside it.
+				skip[f.ID] = struct{}{}
+			} else {
+				// The fresh node supersedes this lower-or-equal stored sibling.
 				orphans = append(orphans, sib.ID)
 			}
 		}
@@ -386,7 +401,24 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 			f.Transport = old.Transport
 		}
 	}
-	if err := s.store.BulkSave(ctx, fresh); err != nil {
+	// Drop fresh nodes superseded by a higher-priority stored sibling (see the
+	// skip-set computation above) so we never persist a low-priority record
+	// alongside the high-priority owner of the same endpoint.
+	toSave := fresh[:0:0]
+	if len(skip) == 0 {
+		toSave = fresh
+	} else {
+		toSave = make([]model.Proxy, 0, len(fresh)-len(skip))
+		for i := range fresh {
+			if _, dropped := skip[fresh[i].ID]; dropped {
+				continue
+			}
+			toSave = append(toSave, fresh[i])
+		}
+	}
+	if len(toSave) == 0 {
+		// Everything was superseded; still delete any orphans below.
+	} else if err := s.store.BulkSave(ctx, toSave); err != nil {
 		return err
 	}
 	// Drop the cross-protocol orphans identified above. Failures are
