@@ -61,6 +61,21 @@ type node struct {
 	TLS            bool           `yaml:"tls,omitempty"`
 	SkipCertVerify bool           `yaml:"skip-cert-verify,omitempty"`
 	SNI            string         `yaml:"servername,omitempty"`
+	SNIClash       string         `yaml:"sni,omitempty"`
+	ALPN           []string       `yaml:"alpn,omitempty"`
+
+	// Hysteria 2 (hy2) keys. up/down are bandwidth hints, obfs/obfs-password
+	// the salamander obfuscation, ports the optional port-hopping range.
+	Up           string `yaml:"up,omitempty"`
+	Down         string `yaml:"down,omitempty"`
+	Obfs         string `yaml:"obfs,omitempty"`
+	ObfsPassword string `yaml:"obfs-password,omitempty"`
+	Ports        string `yaml:"ports,omitempty"`
+	FastOpen     bool   `yaml:"fast-open,omitempty"`
+
+	// anyTLS keys. client-id / idle-sessions.
+	ClientID     string `yaml:"client-id,omitempty"`
+	IdleSessions int    `yaml:"idle-sessions,omitempty"`
 }
 
 // wsOpts carries the ws transport options used by vmess.
@@ -204,10 +219,94 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 		n.Type = "trojan"
 		n.Password = p.Password
 		n.SNI = p.Host
+		applyTLSBaseNode(&n, p)
+	case model.SchemeHysteria2:
+		n.Type = "hysteria2"
+		n.Password = p.Password
+		applyHy2(&n, p)
+	case model.SchemeAnyTLS:
+		n.Type = "anytls"
+		n.Password = p.Password
+		applyAnyTLS(&n, p)
 	default:
 		return node{}, false
 	}
 	return n, true
+}
+
+// applyTLSBaseNode copies the shared TLS transport fields (sni, skip-cert-verify,
+// alpn) from a proxy's Transport onto a Clash node. hy2/anytls use the `sni`
+// key; trojan historically uses `servername`, so for trojan we set SNI
+// (servername) and let an explicit Transport.SNI override the Host default.
+func applyTLSBaseNode(n *node, p model.Proxy) {
+	t := p.Transport
+	if t == nil {
+		return
+	}
+	if t.SNI != "" {
+		n.SNI = t.SNI
+	}
+	n.SkipCertVerify = t.SkipCert
+	if len(t.ALPN) > 0 {
+		n.ALPN = t.ALPN
+	}
+}
+
+// applyHy2 re-emits the Hysteria 2 transport: sni, skip-cert-verify, alpn, the
+// up/down bandwidth hints, salamander obfs/obfs-password, the optional port
+// range, and fast-open. All are optional and omitted when unset.
+func applyHy2(n *node, p model.Proxy) {
+	t := p.Transport
+	if t == nil {
+		return
+	}
+	if t.SNI != "" {
+		n.SNIClash = t.SNI
+	}
+	n.SkipCertVerify = t.SkipCert
+	if len(t.ALPN) > 0 {
+		n.ALPN = t.ALPN
+	}
+	if t.Up != "" {
+		n.Up = t.Up
+	}
+	if t.Down != "" {
+		n.Down = t.Down
+	}
+	if t.Obfs != "" {
+		n.Obfs = t.Obfs
+	}
+	if t.ObfsPassword != "" {
+		n.ObfsPassword = t.ObfsPassword
+	}
+	if t.Ports != "" {
+		n.Ports = t.Ports
+	}
+	if t.FastOpen {
+		n.FastOpen = true
+	}
+}
+
+// applyAnyTLS re-emits the anyTLS transport: sni, skip-cert-verify, alpn, the
+// optional client-id and idle-sessions pool size.
+func applyAnyTLS(n *node, p model.Proxy) {
+	t := p.Transport
+	if t == nil {
+		return
+	}
+	if t.SNI != "" {
+		n.SNIClash = t.SNI
+	}
+	n.SkipCertVerify = t.SkipCert
+	if len(t.ALPN) > 0 {
+		n.ALPN = t.ALPN
+	}
+	if t.ClientID != "" {
+		n.ClientID = t.ClientID
+	}
+	if t.IdleSessions > 0 {
+		n.IdleSessions = t.IdleSessions
+	}
 }
 
 // nodeName produces a stable, human-readable node name combining the scheme,

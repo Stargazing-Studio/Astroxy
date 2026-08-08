@@ -15,13 +15,15 @@ import (
 // Supported proxy schemes. These constants are used throughout the codebase
 // to identify the kind of proxy being parsed, checked or stored.
 const (
-	SchemeHTTP   = "http"
-	SchemeHTTPS  = "https"
-	SchemeSocks5 = "socks5"
-	SchemeSocks4 = "socks4"
-	SchemeSS     = "ss"
-	SchemeVMess  = "vmess"
-	SchemeTrojan = "trojan"
+	SchemeHTTP      = "http"
+	SchemeHTTPS     = "https"
+	SchemeSocks5    = "socks5"
+	SchemeSocks4    = "socks4"
+	SchemeSS        = "ss"
+	SchemeVMess     = "vmess"
+	SchemeTrojan    = "trojan"
+	SchemeHysteria2 = "hysteria2" // hy2: QUIC-based, see proxydial/hysteria2.go
+	SchemeAnyTLS    = "anytls"    // TLS 1.3 + padding framing, see proxydial/anytls.go
 )
 
 // --- Anonymity -------------------------------------------------------------
@@ -44,11 +46,11 @@ type NodeStatus string
 
 // Node status constants matching API_CONTRACT.md §3.
 const (
-	StatusHealthy     NodeStatus = "healthy"      // alive and reachable
+	StatusHealthy     NodeStatus = "healthy"     // alive and reachable
 	StatusPending     NodeStatus = "pending"     // not yet checked
-	StatusUnavailable NodeStatus = "unavailable"  // checked and failed
-	StatusBlacklisted NodeStatus = "blacklisted"   // manual / auto blacklist
-	StatusDisabled    NodeStatus = "disabled"      // operator disabled
+	StatusUnavailable NodeStatus = "unavailable" // checked and failed
+	StatusBlacklisted NodeStatus = "blacklisted" // manual / auto blacklist
+	StatusDisabled    NodeStatus = "disabled"    // operator disabled
 )
 
 // --- Speed tiers -----------------------------------------------------------
@@ -105,18 +107,34 @@ type RawProxy struct {
 // survives store persistence. Fields are optional; zero values are omitted on
 // output by the Clash builder.
 type Transport struct {
-	Network      string            `json:"network,omitempty"`       // ws|grpc|tcp|h2|...
-	Cipher       string            `json:"cipher,omitempty"`         // ss cipher
-	Plugin       string            `json:"plugin,omitempty"`         // ss plugin name
-	PluginOpts   map[string]any    `json:"plugin_opts,omitempty"`    // ss plugin-opts
-	WSPath       string            `json:"ws_path,omitempty"`        // ws-opts.path
-	WSHeaders    map[string]string `json:"ws_headers,omitempty"`     // ws-opts.headers
-	GRPCService  string            `json:"grpc_service,omitempty"`   // grpc-opts.grpc-service-name
-	TLS          bool              `json:"tls,omitempty"`            // tls
-	SNI          string            `json:"sni,omitempty"`            // servername / sni
-	SkipCert     bool              `json:"skip_cert,omitempty"`      // skip-cert-verify
-	HTTPOpts     map[string]any    `json:"http_opts,omitempty"`      // http-opts (raw)
-	H2Opts       map[string]any    `json:"h2_opts,omitempty"`        // h2-opts (raw)
+	Network     string            `json:"network,omitempty"`      // ws|grpc|tcp|h2|...
+	Cipher      string            `json:"cipher,omitempty"`       // ss cipher
+	Plugin      string            `json:"plugin,omitempty"`       // ss plugin name
+	PluginOpts  map[string]any    `json:"plugin_opts,omitempty"`  // ss plugin-opts
+	WSPath      string            `json:"ws_path,omitempty"`      // ws-opts.path
+	WSHeaders   map[string]string `json:"ws_headers,omitempty"`   // ws-opts.headers
+	GRPCService string            `json:"grpc_service,omitempty"` // grpc-opts.grpc-service-name
+	TLS         bool              `json:"tls,omitempty"`          // tls
+	SNI         string            `json:"sni,omitempty"`          // servername / sni
+	SkipCert    bool              `json:"skip_cert,omitempty"`    // skip-cert-verify
+	HTTPOpts    map[string]any    `json:"http_opts,omitempty"`    // http-opts (raw)
+	H2Opts      map[string]any    `json:"h2_opts,omitempty"`      // h2-opts (raw)
+	ALPN        []string          `json:"alpn,omitempty"`         // hy2/anytls/trojan alpn
+
+	// Hysteria 2 (hy2) transport. up/down are bandwidth hints (e.g. "100 Mbps");
+	// obfs is the obfuscation type (salamander); obfsPassword its password; ports
+	// is the optional port-hopping range; fastOpen toggles TCP/QUIC fast-open.
+	Up           string `json:"hy2_up,omitempty"`
+	Down         string `json:"hy2_down,omitempty"`
+	Obfs         string `json:"hy2_obfs,omitempty"`
+	ObfsPassword string `json:"hy2_obfs_password,omitempty"`
+	Ports        string `json:"hy2_ports,omitempty"`
+	FastOpen     bool   `json:"hy2_fast_open,omitempty"`
+
+	// anyTLS transport. clientID is the optional client id; idleSessions is the
+	// idle-session pool size hint (Clash key: idle-sessions).
+	ClientID     string `json:"anytls_client_id,omitempty"`
+	IdleSessions int    `json:"anytls_idle_sessions,omitempty"`
 }
 
 // Proxy is the fully-verified, stored representation of a proxy.

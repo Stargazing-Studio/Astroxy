@@ -166,6 +166,8 @@ func TestNewDialerSelection(t *testing.T) {
 		{model.SchemeVMess, true},
 		{model.SchemeTrojan, true},
 		{model.SchemeSocks4, true},
+		{model.SchemeHysteria2, true},
+		{model.SchemeAnyTLS, true},
 		{model.SchemeHTTP, false},
 		{model.SchemeSocks5, false},
 	}

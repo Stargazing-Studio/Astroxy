@@ -76,7 +76,8 @@ func decodeBase64(body []byte) ([]byte, error) {
 	return nil, fmt.Errorf("not base64")
 }
 
-// parseV2URI parses a single ss://, vmess:// or trojan:// URI.
+// parseV2URI parses a single ss://, vmess://, trojan://, hysteria2:// / hy2://
+// or anytls:// URI.
 func parseV2URI(uri string) (model.RawProxy, bool) {
 	switch {
 	case strings.HasPrefix(uri, "ss://"):
@@ -85,14 +86,19 @@ func parseV2URI(uri string) (model.RawProxy, bool) {
 		return parseVmess(uri)
 	case strings.HasPrefix(uri, "trojan://"):
 		return parseTrojan(uri)
+	case strings.HasPrefix(uri, "hysteria2://"), strings.HasPrefix(uri, "hy2://"):
+		return parseHy2(uri)
+	case strings.HasPrefix(uri, "anytls://"):
+		return parseAnyTLS(uri)
 	default:
 		return model.RawProxy{}, false
 	}
 }
 
 // parseSS handles the two common SS encodings:
-//   ss://base64(method:password)@host:port#name
-//   ss://method:password@host:port#name
+//
+//	ss://base64(method:password)@host:port#name
+//	ss://method:password@host:port#name
 //
 // An optional ?plugin=... query carries the SIP003 plugin (obfs-local, v2ray-plugin, ...)
 // and its options; we capture them so the Clash builder can re-emit plugin-opts.
@@ -126,12 +132,12 @@ func parseSS(uri string) (model.RawProxy, bool) {
 			applySSPluginQuery(t, query)
 		}
 		return model.RawProxy{
-			Host:     host,
-			Port:     p,
-			Scheme:   model.SchemeSS,
-			Password: password,
-			Username: method, // SS uses method as the first userinfo field
-			Raw:      uri,
+			Host:      host,
+			Port:      p,
+			Scheme:    model.SchemeSS,
+			Password:  password,
+			Username:  method, // SS uses method as the first userinfo field
+			Raw:       uri,
 			Transport: t,
 		}, true
 	}
@@ -196,6 +202,112 @@ func parseTrojan(uri string) (model.RawProxy, bool) {
 		Password: u.User.Username(),
 		Raw:      uri,
 	}, true
+}
+
+// parseHy2 parses hysteria2:// / hy2://password@host:port/?params#name URIs.
+// The password travels in the userinfo; query carries sni/insecure/obfs/
+// obfs-password/alpn/up/down/ports/fast-open. See the Hysteria 2 URI scheme.
+func parseHy2(uri string) (model.RawProxy, bool) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Host == "" {
+		return model.RawProxy{}, false
+	}
+	host, port := hostPortOrDefault(u.Host, 443)
+	if host == "" {
+		return model.RawProxy{}, false
+	}
+	t := &model.Transport{}
+	q := u.Query()
+	if v := q.Get("sni"); v != "" {
+		t.SNI = v
+	}
+	if v := q.Get("insecure"); v == "1" || v == "true" {
+		t.SkipCert = true
+	}
+	if v := q.Get("obfs"); v != "" {
+		t.Obfs = v
+	}
+	if v := q.Get("obfs-password"); v != "" {
+		t.ObfsPassword = v
+	}
+	if v := q.Get("up"); v != "" {
+		t.Up = v
+	}
+	if v := q.Get("down"); v != "" {
+		t.Down = v
+	}
+	if v := q.Get("ports"); v != "" {
+		t.Ports = v
+	}
+	if v := q.Get("fast-open"); v == "1" || v == "true" {
+		t.FastOpen = true
+	}
+	if alpn := q.Get("alpn"); alpn != "" {
+		t.ALPN = strings.Split(alpn, ",")
+	}
+	return model.RawProxy{
+		Host:      host,
+		Port:      port,
+		Scheme:    model.SchemeHysteria2,
+		Password:  u.User.Username(),
+		Raw:       uri,
+		Transport: t,
+	}, true
+}
+
+// parseAnyTLS parses anytls://password@host:port/?params#name URIs. The password
+// (auth) is in the userinfo; query carries sni/insecure/alpn/clientid.
+func parseAnyTLS(uri string) (model.RawProxy, bool) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Host == "" {
+		return model.RawProxy{}, false
+	}
+	host, port := hostPortOrDefault(u.Host, 443)
+	if host == "" {
+		return model.RawProxy{}, false
+	}
+	t := &model.Transport{}
+	q := u.Query()
+	if v := q.Get("sni"); v != "" {
+		t.SNI = v
+	}
+	if v := q.Get("insecure"); v == "1" || v == "true" {
+		t.SkipCert = true
+	}
+	if v := q.Get("clientid"); v != "" {
+		t.ClientID = v
+	}
+	if alpn := q.Get("alpn"); alpn != "" {
+		t.ALPN = strings.Split(alpn, ",")
+	}
+	return model.RawProxy{
+		Host:      host,
+		Port:      port,
+		Scheme:    model.SchemeAnyTLS,
+		Password:  u.User.Username(),
+		Raw:       uri,
+		Transport: t,
+	}, true
+}
+
+// hostPortOrDefault splits a "host:port" authority, falling back to defPort when
+// no port is present (hy2/anytls URIs commonly omit the port). It returns an
+// empty host on a malformed authority.
+func hostPortOrDefault(authority string, defPort int) (string, int) {
+	host, portStr, err := splitHostPort(authority)
+	if err != nil {
+		// No colon -> the whole authority is the host; use the default port.
+		h := strings.TrimSpace(authority)
+		if h == "" {
+			return "", 0
+		}
+		return h, defPort
+	}
+	port, _ := strconv.Atoi(portStr)
+	if port <= 0 {
+		port = defPort
+	}
+	return host, port
 }
 
 // parseVmess parses vmess://base64(json) URIs. It captures the full transport

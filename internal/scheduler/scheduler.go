@@ -106,6 +106,16 @@ type Scheduler struct {
 	activeJob string // job id of an in-flight check, "" when idle
 	stopped   bool
 
+	// saveMu serializes saveFetched's read-modify-write of the store.
+	// RefreshAll refreshes sources concurrently, and each calls saveFetched
+	// with only its own source's nodes. Without a lock, two concurrent
+	// refreshes for the same host:port under different schemes both read the
+	// store before either writes, so neither sees the other's fresh node and
+	// both persist — leaving a cross-protocol duplicate that never converges.
+	// Holding this mutex for the duration makes the List→dedup→BulkSave→Delete
+	// sequence atomic, so the cross-protocol collision is resolved exactly once.
+	saveMu sync.Mutex
+
 	// progress of the in-flight check job; read by check-active. Guarded by
 	// progMu. Reset at the start of each run.
 	progMu        sync.Mutex
@@ -258,7 +268,7 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 // can't do DNS or UDP.
 func schemePriority(scheme string) int {
 	switch scheme {
-	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess:
+	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess, model.SchemeHysteria2, model.SchemeAnyTLS:
 		return 4
 	case model.SchemeSocks5:
 		return 3
@@ -311,6 +321,11 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	if len(fresh) == 0 {
 		return nil
 	}
+	// Serialize against concurrent refreshes so the cross-protocol collision
+	// on a shared host:port is resolved against a consistent store snapshot,
+	// not one each concurrent caller raced to read.
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	existing, err := s.store.List(ctx, store.Filter{})
 	if err != nil {
 		// Fall back to a plain save so a store that can't List still ingests.

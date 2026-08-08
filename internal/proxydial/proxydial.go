@@ -51,6 +51,10 @@ func New(p model.Proxy) (Dialer, error) {
 		return &trojanDialer{}, nil
 	case model.SchemeSocks4:
 		return &socks4Dialer{}, nil
+	case model.SchemeHysteria2:
+		return &hysteria2Dialer{}, nil
+	case model.SchemeAnyTLS:
+		return &anyTLSDialer{}, nil
 	default:
 		return nil, ErrUnsupported
 	}

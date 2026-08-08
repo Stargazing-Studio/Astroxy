@@ -176,7 +176,7 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 // proxydial package for a real protocol handshake addressed to target.
 func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target string) (net.Conn, error) {
 	switch node.Scheme {
-	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan, model.SchemeSocks4:
+	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan, model.SchemeSocks4, model.SchemeHysteria2, model.SchemeAnyTLS:
 		d, err := proxydial.New(node)
 		if err != nil {
 			// Unsupported transport (e.g. vmess grpc/h2): refuse rather than

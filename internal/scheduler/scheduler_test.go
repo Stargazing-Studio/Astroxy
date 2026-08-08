@@ -613,6 +613,33 @@ func TestFetchCrossProtocolConvergesToSingleNode(t *testing.T) {
 	})
 }
 
+// TestSaveFetchedConcurrentResolvesCrossProtocol verifies saveFetched is safe
+// under the concurrent refresh pattern of RefreshAll: several sources refreshed
+// in parallel each bring the SAME host:port under a different scheme. Without
+// the saveMu serialization, every caller reads the store before any writes, so
+// none sees the others' fresh nodes and all persist — leaving cross-protocol
+// duplicates that never converge. With the lock, the read→dedup→save→delete
+// sequence is atomic per caller and the endpoint collapses to one node.
+func TestSaveFetchedConcurrentResolvesCrossProtocol(t *testing.T) {
+	st := store.NewMemStore()
+	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+	schemes := []string{model.SchemeHTTP, model.SchemeSocks4, model.SchemeSocks5, model.SchemeHTTPS}
+	var wg sync.WaitGroup
+	for _, sc := range schemes {
+		wg.Add(1)
+		go func(sc string) {
+			defer wg.Done()
+			ps := []model.Proxy{DefaultRawToProxy(model.RawProxy{Host: "10.0.0.9", Port: 8080, Scheme: sc, Raw: "10.0.0.9:8080"}, sc+"-src")}
+			_ = s.saveFetched(context.Background(), ps)
+		}(sc)
+	}
+	wg.Wait()
+	all, err := st.List(context.Background(), store.Filter{})
+	require.NoError(t, err)
+	require.Len(t, all, 1, "concurrent fetches of same host:port under different schemes must collapse to one node")
+	assert.Equal(t, model.SchemeSocks5, all[0].Scheme, "highest-priority scheme wins")
+}
+
 // TestRefreshSourceError verifies a failing fetch updates the source error.
 func TestRefreshSourceError(t *testing.T) {
 	bus := eventbus.New()

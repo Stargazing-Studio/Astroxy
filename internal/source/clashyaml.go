@@ -94,6 +94,10 @@ func clashProxyToRaw(p map[string]any) (model.RawProxy, bool) {
 		rp.Transport = ssTransport(p)
 	case model.SchemeVMess:
 		rp.Transport = vmessTransport(p)
+	case model.SchemeHysteria2:
+		rp.Transport = hy2Transport(p)
+	case model.SchemeAnyTLS:
+		rp.Transport = anytlsTransport(p)
 	}
 	return rp, true
 }
@@ -162,6 +166,71 @@ func ssTransport(p map[string]any) *model.Transport {
 	return t
 }
 
+// applyTLSBase copies the TLS/SNI/skip-cert-verify/alpn fields shared by
+// tls-bearing schemes (trojan, hy2, anytls) off a Clash proxy map.
+func applyTLSBase(t *model.Transport, p map[string]any) {
+	if v, ok := p["sni"].(string); ok {
+		t.SNI = v
+	} else if v, ok := p["servername"].(string); ok {
+		t.SNI = v
+	}
+	if v, ok := p["skip-cert-verify"].(bool); ok {
+		t.SkipCert = v
+	}
+	if alpn, ok := p["alpn"].([]any); ok {
+		t.ALPN = make([]string, 0, len(alpn))
+		for _, a := range alpn {
+			if s, ok := a.(string); ok {
+				t.ALPN = append(t.ALPN, s)
+			}
+		}
+	}
+}
+
+// hy2Transport reads the Hysteria 2 fields from a Clash proxy map. The password
+// is captured at the top level by clashProxyToRaw; here we keep the transport
+// knobs (sni, skip-cert-verify, up/down, obfs, obfs-password, alpn, ports,
+// fast-open) so the builder re-emits them.
+func hy2Transport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	applyTLSBase(t, p)
+	if v, ok := p["up"].(string); ok {
+		t.Up = v
+	}
+	if v, ok := p["down"].(string); ok {
+		t.Down = v
+	}
+	if v, ok := p["obfs"].(string); ok {
+		t.Obfs = v
+	}
+	if v, ok := p["obfs-password"].(string); ok {
+		t.ObfsPassword = v
+	}
+	if v, ok := p["ports"].(string); ok {
+		t.Ports = v
+	}
+	if v, ok := p["fast-open"].(bool); ok {
+		t.FastOpen = v
+	}
+	return t
+}
+
+// anytlsTransport reads the anyTLS fields from a Clash proxy map: the shared
+// TLS base plus the anytls-specific clientid / idle-sessions.
+func anytlsTransport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	applyTLSBase(t, p)
+	if v, ok := p["client-id"].(string); ok {
+		t.ClientID = v
+	} else if v, ok := p["clientid"].(string); ok {
+		t.ClientID = v
+	}
+	if v := toInt(p["idle-sessions"]); v > 0 {
+		t.IdleSessions = v
+	}
+	return t
+}
+
 // clashTypeToScheme maps a Clash node type to our scheme constants.
 func clashTypeToScheme(t string) string {
 	switch strings.ToLower(t) {
@@ -175,6 +244,10 @@ func clashTypeToScheme(t string) string {
 		return model.SchemeVMess
 	case "trojan":
 		return model.SchemeTrojan
+	case "hysteria2", "hy2":
+		return model.SchemeHysteria2
+	case "anytls":
+		return model.SchemeAnyTLS
 	default:
 		return ""
 	}

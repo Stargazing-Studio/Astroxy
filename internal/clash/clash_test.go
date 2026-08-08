@@ -128,10 +128,57 @@ func TestSSFields(t *testing.T) {
 	assert.Equal(t, 8388, c.Proxies[0].Port)
 }
 
+// TestHy2Fields checks the Hysteria 2 transport is re-emitted: type, password,
+// sni, skip-cert-verify, obfs, obfs-password, up/down, alpn.
+func TestHy2Fields(t *testing.T) {
+	p := model.Proxy{
+		Host: "h2.example", Port: 443, Scheme: model.SchemeHysteria2, Alive: true, Password: "h2pw", Raw: "h2node",
+		Transport: &model.Transport{
+			SNI: "real.example", SkipCert: true, Obfs: "salamander", ObfsPassword: "obpw",
+			Up: "100 Mbps", Down: "200 Mbps", ALPN: []string{"h3"},
+		},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "hysteria2", n.Type)
+	assert.Equal(t, "h2pw", n.Password)
+	assert.Equal(t, "real.example", n.SNIClash)
+	assert.True(t, n.SkipCertVerify)
+	assert.Equal(t, "salamander", n.Obfs)
+	assert.Equal(t, "obpw", n.ObfsPassword)
+	assert.Equal(t, "100 Mbps", n.Up)
+	assert.Equal(t, "200 Mbps", n.Down)
+	assert.Equal(t, []string{"h3"}, n.ALPN)
+}
+
+// TestAnyTLSFields checks the anyTLS transport is re-emitted: type, password,
+// sni, skip-cert-verify, client-id, idle-sessions.
+func TestAnyTLSFields(t *testing.T) {
+	p := model.Proxy{
+		Host: "atls.example", Port: 8443, Scheme: model.SchemeAnyTLS, Alive: true, Password: "atpw", Raw: "atnode",
+		Transport: &model.Transport{SNI: "real.example", SkipCert: true, ClientID: "cid1", IdleSessions: 3},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "anytls", n.Type)
+	assert.Equal(t, "atpw", n.Password)
+	assert.Equal(t, "real.example", n.SNIClash)
+	assert.True(t, n.SkipCertVerify)
+	assert.Equal(t, "cid1", n.ClientID)
+	assert.Equal(t, 3, n.IdleSessions)
+}
+
 // TestVMessFields checks uuid/alterId/network/ws for vmess nodes.
 func TestVMessFields(t *testing.T) {
 	p := model.Proxy{Host: "v.example", Port: 443, Scheme: model.SchemeVMess, Alive: true, Password: "abc-uuid", Raw: "vnode"}
 	out, err := Generate([]model.Proxy{p}, Options{})
+
 	require.NoError(t, err)
 	c := decodeConfig(t, out)
 	require.Len(t, c.Proxies, 1)
