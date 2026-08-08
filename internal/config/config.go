@@ -141,7 +141,7 @@ func (c *Config) applyDefaults() {
 // normalize a config received over the wire before validating it.
 func (c *Config) ApplyDefaults() {
 	if c.UserAgent == "" {
-		c.UserAgent = "ProxyPool/1.0"
+		c.UserAgent = "Astroxy/1.0"
 	}
 	if c.Checker.Concurrency == 0 {
 		c.Checker.Concurrency = 50
@@ -178,7 +178,7 @@ func (c *Config) ApplyDefaults() {
 		c.Scheduler.CheckIntervalS = 300
 	}
 	if c.Store.Path == "" {
-		c.Store.Path = "data/proxypool.db"
+		c.Store.Path = "data/astroxy.db"
 	}
 	if c.API.Addr == "" {
 		c.API.Addr = "127.0.0.1:8080"
@@ -225,7 +225,7 @@ func (c *Config) ApplyDefaults() {
 		c.RefreshIntervalH = 6
 	}
 	if c.SystemName == "" {
-		c.SystemName = "ProxyPool"
+		c.SystemName = "Astroxy"
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"

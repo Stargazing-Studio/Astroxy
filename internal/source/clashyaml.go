@@ -8,7 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // ClashYAML fetches a Clash/Mihomo subscription YAML and extracts proxy nodes.

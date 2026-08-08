@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // ListParser parses plain "host:port" and "host:port type" text pages. Lines

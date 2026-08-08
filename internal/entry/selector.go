@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // Selector picks a node from a slice of candidates. Implementations need not be

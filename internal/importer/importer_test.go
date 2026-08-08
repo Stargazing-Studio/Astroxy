@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // TestParseRaw verifies a raw host:port list parses with the right format.

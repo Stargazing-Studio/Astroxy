@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // selfSignedCert generates a throwaway self-signed TLS certificate for the

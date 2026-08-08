@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // sampleProxies returns a small mixed set used by both store test suites.
@@ -101,7 +101,7 @@ func TestBoltStore(t *testing.T) {
 func TestBoltStoreCreatesParentDir(t *testing.T) {
 	root := t.TempDir()
 	nested := filepath.Join(root, "nested", "deeper")
-	path := filepath.Join(nested, "proxypool.db")
+	path := filepath.Join(nested, "astroxy.db")
 
 	// Sanity: the nested dir must not exist beforehand.
 	_, err := os.Stat(nested)

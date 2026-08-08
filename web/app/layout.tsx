@@ -17,7 +17,7 @@ const jetbrainsMono = JetBrains_Mono({
 })
 
 export const metadata: Metadata = {
-  title: 'Easy Proxies - Proxy Pool Control Panel',
+  title: 'Astroxy - Proxy Pool Control Panel',
   description: 'Premium proxy pool operations dashboard for power users',
   generator: 'v0.app',
 }

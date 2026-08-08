@@ -10,7 +10,7 @@ import (
 
 	shadowsocks "github.com/shadowsocks/go-shadowsocks2/core"
 	"github.com/shadowsocks/go-shadowsocks2/socks"
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // TestMain disables go-shadowsocks2's shared salt-replay bloom filter by

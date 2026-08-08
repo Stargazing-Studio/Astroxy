@@ -7,7 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/proxypool/proxypool/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
 )
 
 // defaultWriteFile writes data to path, creating parent dirs.

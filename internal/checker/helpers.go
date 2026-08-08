@@ -3,7 +3,7 @@ package checker
 import (
 	"net/url"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // urlURL is an alias to net/url.URL used to keep checker.go readable.

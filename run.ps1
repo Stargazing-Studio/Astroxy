@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click build + run for ProxyPool (Windows / PowerShell).
+  One-click build + run for Astroxy (Windows / PowerShell).
 
 .DESCRIPTION
   Checks tools, builds the embedded-SPA binary if stale, pre-seeds the offline
@@ -13,7 +13,7 @@
   Path to the config file. Defaults to configs\config.yaml.
 
 .PARAMETER NoBuild
-  Skip the build and run the existing bin\proxypool.exe as-is.
+  Skip the build and run the existing bin\astroxy.exe as-is.
 
 .PARAMETER NoSeed
   Skip the MMDB pre-seed (use when data\geo already has up-to-date databases).
@@ -82,7 +82,7 @@ Write-Ok "go $(go version | ForEach-Object { $_ -replace '^go version ', '' })"
 Write-Ok "node $(node --version)"
 Write-Ok "npm  $(npm --version)"
 
-$exe = "$root\bin\proxypool.exe"
+$exe = "$root\bin\astroxy.exe"
 $cfgPath = (Resolve-Path -LiteralPath $Config -ErrorAction SilentlyContinue)
 if (-not $cfgPath) { throw "Config not found: $Config" }
 
@@ -176,7 +176,7 @@ if ($Port -le 0) {
 
 New-Item -ItemType Directory -Force "$root\data" | Out-Null
 
-Write-Step "Starting ProxyPool (config: $cfgPath, api: 127.0.0.1:$Port)"
+Write-Step "Starting Astroxy (config: $cfgPath, api: 127.0.0.1:$Port)"
 $logFile = "$root\bin\run.log"
 $errFile = "$root\bin\run.err"
 $p = Start-Process -FilePath $exe -ArgumentList "-config", $cfgPath `
@@ -209,7 +209,7 @@ if (-not $ready) {
 }
 
 Write-Host ""
-Write-Host "  ProxyPool is up." -ForegroundColor Green
+Write-Host "  Astroxy is up." -ForegroundColor Green
 Write-Host "  Web UI:  http://127.0.0.1:$Port" -ForegroundColor White
 Write-Host "  API:     http://127.0.0.1:$Port/api" -ForegroundColor White
 Write-Host "  Login:   password 'admin' (default; change in config)" -ForegroundColor White
@@ -221,6 +221,6 @@ Write-Host ""
 try {
     Get-Content $errFile -Wait -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
 } finally {
-    Write-Host "`nStopping ProxyPool (pid $($p.Id))..." -ForegroundColor Yellow
+    Write-Host "`nStopping Astroxy (pid $($p.Id))..." -ForegroundColor Yellow
     try { Stop-Process -Id $p.Id -Force } catch {}
 }

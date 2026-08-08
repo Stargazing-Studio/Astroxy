@@ -138,7 +138,7 @@ function SettingRow({ label, description, recommended, error, children }: Settin
 
 // Initial settings values
 const initialSettings = {
-  systemName: 'Easy Proxies',
+  systemName: 'Astroxy',
   logLevel: 'info',
   enableMetrics: true,
   httpPort: '8080',

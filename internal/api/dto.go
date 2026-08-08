@@ -1,9 +1,9 @@
 package api
 
 import (
-	"github.com/proxypool/proxypool/internal/geo"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // nodeDTO is the JSON shape for a proxy node (API_CONTRACT.md §3). Field names

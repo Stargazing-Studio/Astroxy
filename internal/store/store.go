@@ -20,7 +20,7 @@ import (
 
 	"go.etcd.io/bbolt"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // ErrNotFound is returned by Get when no proxy has the given ID.
@@ -89,7 +89,7 @@ type bboltStore struct {
 // proxies and sources buckets exist.
 func NewBoltStore(path string) (Store, error) {
 	// bbolt does not create the parent directory; create it so the configured
-	// store path (e.g. data/proxypool.db) works on a fresh checkout.
+	// store path (e.g. data/astroxy.db) works on a fresh checkout.
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create store dir %s: %w", dir, err)

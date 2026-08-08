@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // vmessDialer implements the vmess client protocol. It supports the legacy

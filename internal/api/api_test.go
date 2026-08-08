@@ -14,14 +14,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/proxypool/proxypool/internal/auth"
-	"github.com/proxypool/proxypool/internal/config"
-	"github.com/proxypool/proxypool/internal/eventbus"
-	"github.com/proxypool/proxypool/internal/logbuf"
-	"github.com/proxypool/proxypool/internal/metrics"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/scheduler"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
+	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // fakeScheduler implements the api.Scheduler interface for tests.
@@ -388,7 +388,7 @@ func TestConfigGetPut(t *testing.T) {
 	assert.NotEmpty(t, cfg["systemName"])
 
 	// PUT an updated config.
-	body := `{"systemName":"Easy Proxies","logLevel":"info","enableMetrics":true,"httpPort":8080,"socksPort":1080,"bindAddress":"127.0.0.1","allowLan":false,"enableMultiPort":false,"portRangeStart":10000,"portRangeEnd":10100,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
+	body := `{"systemName":"Astroxy","logLevel":"info","enableMetrics":true,"httpPort":8080,"socksPort":1080,"bindAddress":"127.0.0.1","allowLan":false,"enableMultiPort":false,"portRangeStart":10000,"portRangeEnd":10100,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
 	w = do(s, "PUT", "/api/config", tok, []byte(body))
 	require.Equal(t, http.StatusOK, w.Code)
 	var resp struct {

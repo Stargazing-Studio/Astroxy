@@ -4,7 +4,7 @@
 
 export const zhCN: Record<string, unknown> = {
   common: {
-    appName: 'Easy Proxies',
+    appName: 'Astroxy',
     refresh: '刷新',
     search: '搜索...',
     loading: '加载中...',
@@ -118,7 +118,7 @@ export const zhCN: Record<string, unknown> = {
     },
   },
   login: {
-    brand: 'Easy Proxies',
+    brand: 'Astroxy',
     tagline: '代理池控制面板',
     successTitle: '登录成功',
     successDesc: '正在跳转到仪表盘…',

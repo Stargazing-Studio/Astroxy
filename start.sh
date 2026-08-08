@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ProxyPool launcher: builds if needed, then runs the server.
+# Astroxy launcher: builds if needed, then runs the server.
 # Usage:
 #   ./start.sh                 # build (if stale) + run with configs/config.yaml
 #   ./start.sh --no-build       # skip the build, run the existing binary
@@ -25,7 +25,7 @@ done
 
 [ -f "$CONFIG" ] || { echo "Config not found: $CONFIG" >&2; exit 1; }
 
-EXE="bin/proxypool"
+EXE="bin/astroxy"
 NEED_BUILD=0
 [ "$NO_BUILD" -eq 1 ] || [ -f "$EXE" ] || NEED_BUILD=1
 [ "$BUILD_ONLY" -eq 1 ] && NEED_BUILD=1
@@ -39,5 +39,5 @@ if [ "$BUILD_ONLY" -eq 1 ]; then
 fi
 
 mkdir -p data
-echo "Starting ProxyPool with $CONFIG"
+echo "Starting Astroxy with $CONFIG"
 exec "$EXE" -config "$CONFIG"

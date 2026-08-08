@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/proxypool/proxypool/internal/geo"
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // --- stubs ----------------------------------------------------------------

@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 )
 
 // eventRecord is a structured recent-event record surfaced via /api/events.

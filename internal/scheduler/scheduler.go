@@ -20,10 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/checker"
-	"github.com/proxypool/proxypool/internal/eventbus"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/checker"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // Clock abstracts time so tests can advance it deterministically.

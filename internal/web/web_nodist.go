@@ -12,7 +12,7 @@ import (
 
 const rebuildMessage = `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>ProxyPool</title></head>
+<head><meta charset="utf-8"><title>Astroxy</title></head>
 <body style="font-family:sans-serif;padding:2rem">
 <h1>Frontend not built</h1>
 <p>Run <code>make web</code> (or <code>cd web &amp;&amp; npm ci &amp;&amp; npm run build</code>) then rebuild the server.</p>

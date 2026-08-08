@@ -13,9 +13,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/proxypool/proxypool/internal/config"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // Fetcher abstracts the HTTP client used by sources. The default implementation

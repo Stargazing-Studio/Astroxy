@@ -5,9 +5,9 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/proxypool/proxypool/internal/geo"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // --- Auth (§1) -------------------------------------------------------------

@@ -1,4 +1,4 @@
-// Shared localStorage session helpers for the Easy Proxies UI.
+// Shared localStorage session helpers for the Astroxy UI.
 // The session token is stored under `ep_session` as JSON
 // `{ token, expiry, remembered }` (per docs/API_CONTRACT.md).
 

@@ -1,4 +1,4 @@
-module github.com/proxypool/proxypool
+module github.com/Stargazing-Studio/Astroxy
 
 go 1.26.5
 

@@ -3,7 +3,7 @@
 
 export const en: Record<string, unknown> = {
   common: {
-    appName: 'Easy Proxies',
+    appName: 'Astroxy',
     refresh: 'Refresh',
     search: 'Search...',
     loading: 'Loading...',
@@ -117,7 +117,7 @@ export const en: Record<string, unknown> = {
     },
   },
   login: {
-    brand: 'Easy Proxies',
+    brand: 'Astroxy',
     tagline: 'Proxy Pool Control Panel',
     successTitle: 'Login successful',
     successDesc: 'Redirecting to dashboard...',

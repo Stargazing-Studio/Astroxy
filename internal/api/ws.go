@@ -7,7 +7,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/proxypool/proxypool/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 )
 
 // handleWS upgrades the connection and streams bus events to the client as

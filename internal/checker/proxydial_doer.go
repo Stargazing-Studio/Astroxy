@@ -11,8 +11,8 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/proxydial"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
 // proxyDialDoer is a Doer for ss/vmess/trojan. It uses proxydial to establish a
@@ -120,7 +120,7 @@ func writeHTTPRequest(w io.Writer, req *http.Request) error {
 	if host == "" {
 		host = req.Host
 	}
-	if _, err := fmt.Fprintf(w, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: proxypool-probe\r\n\r\n", path, host); err != nil {
+	if _, err := fmt.Fprintf(w, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: astroxy-probe\r\n\r\n", path, host); err != nil {
 		return err
 	}
 	return nil

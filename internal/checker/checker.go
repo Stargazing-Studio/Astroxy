@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/geo"
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // Dialer abstracts the TCP dial step. Implementations may simulate timeouts.

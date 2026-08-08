@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/source"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/source"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // Format constants matching the contract.

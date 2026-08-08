@@ -1,4 +1,4 @@
-# ProxyPool launcher: builds if needed, then runs the server.
+# Astroxy launcher: builds if needed, then runs the server.
 # Usage:
 #   .\start.ps1                 # build (if stale) + run with configs\config.yaml
 #   .\start.ps1 -NoBuild        # skip the build, run the existing binary
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$exe = "$root\bin\proxypool.exe"
+$exe = "$root\bin\astroxy.exe"
 $cfgPath = (Resolve-Path -LiteralPath $Config -ErrorAction SilentlyContinue)
 if (-not $cfgPath) { throw "Config not found: $Config" }
 
@@ -38,5 +38,5 @@ if ($BuildOnly) {
 $dataDir = "$root\data"
 if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory $dataDir | Out-Null }
 
-Write-Host "Starting ProxyPool with $cfgPath" -ForegroundColor Cyan
+Write-Host "Starting Astroxy with $cfgPath" -ForegroundColor Cyan
 & $exe -config $cfgPath

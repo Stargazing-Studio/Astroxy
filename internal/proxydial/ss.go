@@ -7,7 +7,7 @@ import (
 	"strconv"
 
 	shadowsocks "github.com/shadowsocks/go-shadowsocks2/core"
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // ssDialer implements ss (AEAD ciphers: aes-128-gcm, aes-256-gcm,

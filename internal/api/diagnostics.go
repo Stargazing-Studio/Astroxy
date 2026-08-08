@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/proxypool/proxypool/internal/scheduler"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // --- Check (§6) ------------------------------------------------------------

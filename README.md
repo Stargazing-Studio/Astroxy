@@ -1,4 +1,4 @@
-# ProxyPool
+# Astroxy
 
 A Go proxy-pool: periodically fetches free proxies, tests them by country and
 speed, groups them, and generates Clash subscriptions. Ships a Next.js + shadcn
@@ -17,7 +17,7 @@ Other options:
 
 ```powershell
 .\start.ps1 -BuildOnly              # just build, don't run
-.\start.ps1 -NoBuild                # run the existing bin\proxypool.exe
+.\start.ps1 -NoBuild                # run the existing bin\astroxy.exe
 .\start.ps1 -Config my.local.yaml   # use a different config
 ```
 
@@ -26,7 +26,7 @@ Other options:
 ```bash
 ./start.sh                 # build + run with configs/config.yaml
 ./start.sh --build-only     # just build
-./start.sh --no-build       # run the existing bin/proxypool
+./start.sh --no-build       # run the existing bin/astroxy
 ```
 
 ## What the build does
@@ -38,7 +38,7 @@ Other options:
 2. **Embed** — mirror `web/out/` into `internal/web/dist/` so Go's
    `//go:embed all:dist` (selected by the `dist` build tag) bakes the SPA into
    the binary.
-3. **Binary** — `go build -tags dist -o bin/proxypool ./cmd/proxypool`.
+3. **Binary** — `go build -tags dist -o bin/astroxy ./cmd/astroxy`.
 
 Pass `-SkipWeb` / `--skip-web` to reuse an existing `web/out` and only re-run
 the Go build (fast iteration on backend changes).
@@ -56,7 +56,7 @@ the Go build (fast iteration on backend changes).
 | `sources`        | upstream free-proxy / subscription feeds        |
 | `checker`        | concurrency, timeout, speedtest URL             |
 | `scheduler`      | fetch / check intervals                          |
-| `store.path`     | bbolt db path (`data/proxypool.db`)              |
+| `store.path`     | bbolt db path (`data/astroxy.db`)              |
 | `api.addr`       | HTTP listen address (`127.0.0.1:8080`)          |
 | `auth.password`  | login password (defaults to `admin`)            |
 | `entry`          | HTTP CONNECT + SOCKS5 listener ports (0 = off)  |

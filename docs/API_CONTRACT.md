@@ -1,6 +1,6 @@
-# ProxyPool — Frontend↔Backend API Contract (v2)
+# Astroxy — Frontend↔Backend API Contract (v2)
 
-This is the binding contract between the Next.js frontend (`web/`, Easy Proxies UI) and the Go backend. Both backend and frontend agents MUST follow it exactly. JSON field names are camelCase and must match.
+This is the binding contract between the Next.js frontend (`web/`, Astroxy UI) and the Go backend. Both backend and frontend agents MUST follow it exactly. JSON field names are camelCase and must match.
 
 Base URL: same origin (frontend served by backend at `/`). API under `/api`. WebSocket at `/api/ws`.
 

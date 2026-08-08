@@ -1,4 +1,4 @@
-// Typed fetch client for the Easy Proxies backend (docs/API_CONTRACT.md v2).
+// Typed fetch client for the Astroxy backend (docs/API_CONTRACT.md v2).
 //
 // Base URL: same origin `/api`, overridable via `NEXT_PUBLIC_API_BASE`.
 // Auth: bearer token read from localStorage `ep_session.token`.

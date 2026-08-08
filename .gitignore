@@ -6,6 +6,7 @@
 *.dll
 *.so
 *.dylib
+*.zip
 
 # Go
 /vendor/

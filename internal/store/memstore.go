@@ -6,7 +6,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // memStore is an in-memory Store used by tests and benchmarks. It is fully

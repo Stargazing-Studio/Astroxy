@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/source"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/source"
 )
 
 // update is set with `go test -update` to refresh the golden file.

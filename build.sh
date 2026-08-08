@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ProxyPool one-shot build: Next.js frontend -> embed dir -> Go dist binary.
-# Produces bin/proxypool with the SPA embedded. Re-runnable.
+# Astroxy one-shot build: Next.js frontend -> embed dir -> Go dist binary.
+# Produces bin/astroxy with the SPA embedded. Re-runnable.
 #
 # Usage: ./build.sh            # full build
 #        ./build.sh --skip-web # reuse existing web/out, rebuild Go only
@@ -33,8 +33,8 @@ cp -r web/out/. internal/web/dist/
 # --- 3. Go build with the dist tag ---------------------------------------
 echo "==> Building Go binary (tags: dist)"
 mkdir -p bin
-go build -tags dist -o bin/proxypool ./cmd/proxypool
+go build -tags dist -o bin/astroxy ./cmd/astroxy
 
 echo ""
-echo "Done. Binary: bin/proxypool"
+echo "Done. Binary: bin/astroxy"
 echo "Run with:    ./start.sh"

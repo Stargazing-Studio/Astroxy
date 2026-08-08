@@ -155,7 +155,7 @@ scheduler:
     fetch_interval_s: 600
     check_interval_s: 300
 store:
-    path: data/proxypool.db
+    path: data/astroxy.db
 api:
     addr: 127.0.0.1:8080
 geo:
@@ -167,7 +167,7 @@ geo:
     mmdb_refresh_interval: 24h
     online_url: http://ip-api.com/json/%s
     timeout_s: 5
-user_agent: ProxyPool/1.0
+user_agent: Astroxy/1.0
 auth:
     password: admin
 entry:
@@ -189,6 +189,6 @@ refresh_on_startup: true
 enable_geoip: true
 geoip_database: maxmind
 preferred_regions: Any
-system_name: ProxyPool
+system_name: Astroxy
 log_level: info
 enable_metrics: true

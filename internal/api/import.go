@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/proxypool/proxypool/internal/importer"
+	"github.com/Stargazing-Studio/Astroxy/internal/importer"
 )
 
 // importBody is the POST /api/import[/parse] body.

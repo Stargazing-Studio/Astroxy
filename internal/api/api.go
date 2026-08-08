@@ -25,15 +25,15 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 
-	"github.com/proxypool/proxypool/internal/auth"
-	"github.com/proxypool/proxypool/internal/checker"
-	"github.com/proxypool/proxypool/internal/clash"
-	"github.com/proxypool/proxypool/internal/config"
-	"github.com/proxypool/proxypool/internal/eventbus"
-	"github.com/proxypool/proxypool/internal/logbuf"
-	"github.com/proxypool/proxypool/internal/metrics"
-	"github.com/proxypool/proxypool/internal/scheduler"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/checker"
+	"github.com/Stargazing-Studio/Astroxy/internal/clash"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
+	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
+	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // Scheduler is the subset of the scheduler the API needs. The real scheduler

@@ -6,10 +6,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/proxypool/proxypool/internal/clash"
-	"github.com/proxypool/proxypool/internal/geo"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/clash"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // handleGroups returns the country×tier matrix, or by=region|tier aggregates.
@@ -113,14 +113,14 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	switch format {
 	case "clash":
 		opts := s.clashOpts
-		opts.Name = "ProxyPool"
+		opts.Name = "Astroxy"
 		out, err := clash.Generate(ps, opts)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		w.Header().Set("content-type", "text/yaml; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="proxypool.yaml"`)
+		w.Header().Set("content-disposition", `attachment; filename="astroxy.yaml"`)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "plain":

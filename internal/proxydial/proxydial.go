@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // Dialer dials a target through a proxy node, returning a net.Conn that is

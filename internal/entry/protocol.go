@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/proxydial"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
 // --- HTTP CONNECT ----------------------------------------------------------

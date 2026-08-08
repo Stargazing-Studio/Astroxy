@@ -9,7 +9,7 @@ import (
 	"net"
 	"strconv"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // trojanDialer implements the trojan protocol: a TLS connection to the node,

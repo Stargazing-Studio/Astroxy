@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // TestSocksAddrIPv4 verifies IPv4 address encoding produces atyp 0x01 and the

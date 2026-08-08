@@ -1,4 +1,4 @@
-// Package main is the ProxyPool entrypoint. It loads configuration, opens the
+// Package main is the Astroxy entrypoint. It loads configuration, opens the
 // store, builds the geo resolver, source manager, checker and scheduler, wires
 // the REST+WS API, embeds the SPA, and serves on the configured address with
 // graceful shutdown on SIGINT/SIGTERM.
@@ -20,22 +20,22 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/proxypool/proxypool/internal/api"
-	"github.com/proxypool/proxypool/internal/auth"
-	"github.com/proxypool/proxypool/internal/checker"
-	"github.com/proxypool/proxypool/internal/clash"
-	"github.com/proxypool/proxypool/internal/config"
-	"github.com/proxypool/proxypool/internal/entry"
-	"github.com/proxypool/proxypool/internal/eventbus"
-	"github.com/proxypool/proxypool/internal/geo"
-	"github.com/proxypool/proxypool/internal/logbuf"
-	"github.com/proxypool/proxypool/internal/metrics"
-	"github.com/proxypool/proxypool/internal/model"
-	"github.com/proxypool/proxypool/internal/proxydial"
-	"github.com/proxypool/proxypool/internal/scheduler"
-	"github.com/proxypool/proxypool/internal/source"
-	"github.com/proxypool/proxypool/internal/store"
-	"github.com/proxypool/proxypool/internal/web"
+	"github.com/Stargazing-Studio/Astroxy/internal/api"
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/checker"
+	"github.com/Stargazing-Studio/Astroxy/internal/clash"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
+	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
+	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/source"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/web"
 )
 
 // version is the build identifier printed by --version / startup banner.
@@ -78,14 +78,14 @@ func parseGeoInterval(s string) time.Duration {
 
 // run is the entrypoint; split out for testability.
 func run(args []string) int {
-	fs := flag.NewFlagSet("proxypool", flag.ContinueOnError)
+	fs := flag.NewFlagSet("astroxy", flag.ContinueOnError)
 	cfgPath := fs.String("config", "configs/config.yaml", "path to config file")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *showVersion {
-		fmt.Printf("ProxyPool %s\n", version)
+		fmt.Printf("Astroxy %s\n", version)
 		return 0
 	}
 
@@ -94,7 +94,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	fmt.Printf("ProxyPool %s — %d sources, api=%s\n", version, len(cfg.Sources), cfg.API.Addr)
+	fmt.Printf("Astroxy %s — %d sources, api=%s\n", version, len(cfg.Sources), cfg.API.Addr)
 
 	// Store.
 	st, err := store.NewBoltStore(cfg.Store.Path)

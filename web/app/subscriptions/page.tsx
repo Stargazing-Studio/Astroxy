@@ -116,7 +116,7 @@ export default function SubscriptionsPage() {
                   variant="outline"
                   size="sm"
                   className="gap-2"
-                  onClick={() => download(clashUrl, 'proxypool-clash.yaml')}
+                  onClick={() => download(clashUrl, 'astroxy-clash.yaml')}
                 >
                   <Download className="h-4 w-4" />
                   {t('common.download')}
@@ -166,7 +166,7 @@ export default function SubscriptionsPage() {
                 variant="outline"
                 size="sm"
                 className="gap-2"
-                onClick={() => download(plainUrl, 'proxypool-plain.txt')}
+                onClick={() => download(plainUrl, 'astroxy-plain.txt')}
               >
                 <Download className="h-4 w-4" />
                 {t('common.download')}

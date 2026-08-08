@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // anyTLSDialer implements the anyTLS client protocol (see
@@ -114,9 +114,9 @@ func (d *anyTLSDialer) Dial(ctx context.Context, p model.Proxy, target string) (
 
 	c := &anytlsConn{raw: tlsConn, streamID: 1}
 
-	// cmdSettings (stream 0): v=2\nclient=proxypool/1.0\npadding-md5=<md5>.
+	// cmdSettings (stream 0): v=2\nclient=astroxy/1.0\npadding-md5=<md5>.
 	padMD5 := fmt.Sprintf("%x", md5.Sum(anytlsDefaultPaddingScheme))
-	settings := "v=2\nclient=proxypool/1.0\npadding-md5=" + padMD5
+	settings := "v=2\nclient=astroxy/1.0\npadding-md5=" + padMD5
 	if err := c.writeFrame(anytlsCmdSettings, 0, []byte(settings)); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("anytls: write settings: %w", err)

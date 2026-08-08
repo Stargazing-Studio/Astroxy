@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // socks4Dialer implements the SOCKS4 / SOCKS4a client handshake: CONNECT to an

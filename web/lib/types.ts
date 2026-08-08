@@ -1,4 +1,4 @@
-// Type definitions for Easy Proxies UI.
+// Type definitions for Astroxy UI.
 // These mirror the JSON shapes defined in docs/API_CONTRACT.md (v2).
 // Fields the backend may omit are marked optional so the UI degrades gracefully.
 

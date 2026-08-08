@@ -1,4 +1,4 @@
-# ProxyPool — 代理池系统蓝图
+# Astroxy — 代理池系统蓝图
 
 ## 1. 目标
 一个 Go 后端的代理池软件，具备：
@@ -25,8 +25,8 @@
 
 ## 3. 顶层目录
 ```
-ProxyPool/
-  cmd/proxypool/main.go          # 入口
+Astroxy/
+  cmd/astroxy/main.go          # 入口
   internal/
     config/        # 加载/校验配置
     model/         # Proxy, Group, Health 等结构

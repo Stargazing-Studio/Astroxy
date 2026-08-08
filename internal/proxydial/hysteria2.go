@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/proxypool/proxypool/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // hysteria2Dialer implements the Hysteria 2 (hy2) client protocol: a QUIC +
