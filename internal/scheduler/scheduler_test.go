@@ -476,6 +476,108 @@ func TestFetchAddsNewNode(t *testing.T) {
 	assert.False(t, got.CreatedAt.IsZero(), "new node gets a CreatedAt")
 }
 
+// TestDedupByHostPortKeepsHighestPriority verifies that when the same IP:port
+// appears under several schemes, only the highest-priority scheme survives
+// (ss/trojan/vmess > socks5 > socks4 > https > http) — the pool's
+// cross-protocol dedup so the same endpoint is never tested twice.
+func TestDedupByHostPortKeepsHighestPriority(t *testing.T) {
+	in := []model.Proxy{
+		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeHTTP},
+		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeSocks5},
+		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeSocks4},
+		{Host: "5.6.7.8", Port: 3128, Scheme: model.SchemeHTTP}, // unique, kept
+	}
+	out := dedupByHostPort(in)
+	require.Len(t, out, 2)
+	// 1.2.3.4:8080 resolved to socks5 (priority 3 > socks4=2 > http=0).
+	var got model.Proxy
+	for _, p := range out {
+		if p.Host == "1.2.3.4" && p.Port == 8080 {
+			got = p
+		}
+	}
+	assert.Equal(t, model.SchemeSocks5, got.Scheme)
+}
+
+// TestDedupByHostPortPrefersEncrypted verifies ss beats socks5 for the same
+// endpoint (an encrypted node is harder to block and more anonymous).
+func TestDedupByHostPortPrefersEncrypted(t *testing.T) {
+	in := []model.Proxy{
+		{Host: "9.9.9.9", Port: 1080, Scheme: model.SchemeSocks5},
+		{Host: "9.9.9.9", Port: 1080, Scheme: model.SchemeSS},
+	}
+	out := dedupByHostPort(in)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeSS, out[0].Scheme)
+}
+
+// TestDedupByHostPortSameSchemeKeepsFirst verifies that an exact duplicate
+// (same host:port AND scheme) collapses to one record, keeping the first.
+func TestDedupByHostPortSameSchemeKeepsFirst(t *testing.T) {
+	in := []model.Proxy{
+		{Host: "1.1.1.1", Port: 80, Scheme: model.SchemeHTTP, Source: "srcA"},
+		{Host: "1.1.1.1", Port: 80, Scheme: model.SchemeHTTP, Source: "srcB"},
+	}
+	out := dedupByHostPort(in)
+	require.Len(t, out, 1)
+	assert.Equal(t, "srcA", out[0].Source, "first occurrence wins on tie")
+}
+
+// TestFetchDedupsCrossProtocol verifies the full fetch path collapses a
+// cross-protocol duplicate into a single stored node (no redundant testing).
+func TestFetchDedupsCrossProtocol(t *testing.T) {
+	st := store.NewMemStore()
+	f := &fakeFetcher{raws: []model.RawProxy{
+		{Host: "10.0.0.1", Port: 8080, Scheme: "http", Raw: "10.0.0.1:8080"},
+		{Host: "10.0.0.1", Port: 8080, Scheme: "socks5", Raw: "10.0.0.1:8080"},
+	}}
+	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+	require.NoError(t, s.TriggerFetch(context.Background()))
+	all, err := st.List(context.Background(), store.Filter{})
+	require.NoError(t, err)
+	require.Len(t, all, 1, "one endpoint -> one node regardless of scheme")
+	assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+}
+
+// TestFetchDeletesCrossProtocolOrphans verifies that a pre-existing lower-
+// priority cross-protocol record for an endpoint gets deleted when a higher-
+// priority scheme for the same host:port is fetched — so the pool stops
+// re-testing the same IP:port under a now-superseded scheme.
+func TestFetchDeletesCrossProtocolOrphans(t *testing.T) {
+	st := store.NewMemStore()
+	// Seed: 10.0.0.1:8080 already stored as http (low priority).
+	require.NoError(t, st.Save(context.Background(), model.Proxy{
+		ID: model.ProxyID("10.0.0.1", 8080, "http"), Host: "10.0.0.1", Port: 8080, Scheme: model.SchemeHTTP, Alive: true,
+	}))
+	// Fetch brings the same endpoint as socks5 (higher priority).
+	f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.1", Port: 8080, Scheme: "socks5", Raw: "10.0.0.1:8080"}}}
+	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+	require.NoError(t, s.TriggerFetch(context.Background()))
+	all, err := st.List(context.Background(), store.Filter{})
+	require.NoError(t, err)
+	require.Len(t, all, 1, "low-priority http orphan deleted, only socks5 kept")
+	assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+}
+
+// TestFetchKeepsLowerPriorityWhenNotSuperseded verifies we do NOT delete a
+// stored higher-priority node just because a lower-priority scheme for the same
+// endpoint appears in a later fetch (priority gate is one-directional).
+func TestFetchKeepsHigherPriorityOrphan(t *testing.T) {
+	st := store.NewMemStore()
+	// Seed: socks5 (priority 3) already stored and healthy.
+	require.NoError(t, st.Save(context.Background(), model.Proxy{
+		ID: model.ProxyID("10.0.0.2", 1080, "socks5"), Host: "10.0.0.2", Port: 1080, Scheme: model.SchemeSocks5, Alive: true,
+	}))
+	// Fetch brings only the http variant (priority 0) for the same endpoint.
+	f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.2", Port: 1080, Scheme: "http", Raw: "10.0.0.2:1080"}}}
+	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+	require.NoError(t, s.TriggerFetch(context.Background()))
+	all, err := st.List(context.Background(), store.Filter{})
+	require.NoError(t, err)
+	// Both kept: the existing socks5 is higher priority and not superseded by http.
+	require.Len(t, all, 2, "higher-priority socks5 not deleted by a lower-priority http fetch")
+}
+
 // TestRefreshSourceError verifies a failing fetch updates the source error.
 func TestRefreshSourceError(t *testing.T) {
 	bus := eventbus.New()

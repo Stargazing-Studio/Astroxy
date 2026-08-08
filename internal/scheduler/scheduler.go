@@ -14,6 +14,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -246,6 +249,64 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 // and only refresh the source-material fields (Source, Raw, Username, Password,
 // Name, Transport). A node the fetcher no longer returns is left untouched
 // (stale pruning is a separate concern).
+// schemePriority ranks schemes for host:port dedup — when the same IP:port is
+// offered under several protocols, only the highest-priority one is kept so the
+// pool never tests the same endpoint twice just because it advertised multiple
+// schemes. Encrypted/forwarding protocols beat SOCKS beat plain HTTP: a node
+// speaking ss/trojan/vmess is harder to block and more anonymous than the same
+// address running an open HTTP proxy, and socks5 beats socks4 because SOCKS4
+// can't do DNS or UDP.
+func schemePriority(scheme string) int {
+	switch scheme {
+	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess:
+		return 4
+	case model.SchemeSocks5:
+		return 3
+	case model.SchemeSocks4:
+		return 2
+	case model.SchemeHTTPS:
+		return 1
+	default: // http and anything unknown
+		return 0
+	}
+}
+
+// dedupByHostPort collapses fresh so each host:port appears at most once,
+// keeping the highest-priority scheme per endpoint (see schemePriority). When
+// two entries share both host:port and scheme, the first one wins so source
+// ordering stays stable. This is the pool's cross-protocol dedup gate: it runs
+// before saveFetched so the store never accumulates redundant records for the
+// same IP:port that would each be re-checked every cycle.
+func dedupByHostPort(fresh []model.Proxy) []model.Proxy {
+	if len(fresh) <= 1 {
+		return fresh
+	}
+	type pick struct {
+		index int
+		prio  int
+	}
+	best := make(map[string]pick, len(fresh))
+	for i, p := range fresh {
+		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
+		pr := schemePriority(p.Scheme)
+		cur, ok := best[key]
+		if !ok || pr > cur.prio {
+			best[key] = pick{index: i, prio: pr}
+		}
+	}
+	out := make([]model.Proxy, 0, len(best))
+	// Preserve original input order for stable source attribution.
+	idxByIDx := make([]int, 0, len(best))
+	for _, pk := range best {
+		idxByIDx = append(idxByIDx, pk.index)
+	}
+	sort.Ints(idxByIDx)
+	for _, i := range idxByIDx {
+		out = append(out, fresh[i])
+	}
+	return out
+}
+
 func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error {
 	if len(fresh) == 0 {
 		return nil
@@ -258,6 +319,39 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	idx := make(map[string]model.Proxy, len(existing))
 	for _, p := range existing {
 		idx[p.ID] = p
+	}
+	// Cross-protocol orphan cleanup: index existing nodes by host:port so we
+	// can delete lower-priority siblings of a kept node. dedupByHostPort
+	// already picked the highest-priority scheme for each endpoint in fresh;
+	// any stored node sharing that host:port but with a different ID is a
+	// redundant cross-protocol record that would otherwise be re-checked every
+	// cycle. Deleting it here finally makes "same IP:port tested once" true.
+	byHostPort := make(map[string][]model.Proxy, len(existing))
+	for _, p := range existing {
+		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
+		byHostPort[key] = append(byHostPort[key], p)
+	}
+	var orphans []string
+	kept := make(map[string]struct{}, len(fresh))
+	for i := range fresh {
+		kept[fresh[i].ID] = struct{}{}
+	}
+	for i := range fresh {
+		f := &fresh[i]
+		key := strings.ToLower(f.Host) + ":" + strconv.Itoa(f.Port)
+		for _, sib := range byHostPort[key] {
+			if sib.ID == f.ID {
+				continue
+			}
+			if _, stillKept := kept[sib.ID]; stillKept {
+				continue
+			}
+			// Only drop siblings the dedup gate actually superseded — a
+			// lower-or-equal priority scheme for the same endpoint.
+			if schemePriority(sib.Scheme) <= schemePriority(f.Scheme) {
+				orphans = append(orphans, sib.ID)
+			}
+		}
 	}
 	for i := range fresh {
 		f := &fresh[i]
@@ -292,7 +386,16 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 			f.Transport = old.Transport
 		}
 	}
-	return s.store.BulkSave(ctx, fresh)
+	if err := s.store.BulkSave(ctx, fresh); err != nil {
+		return err
+	}
+	// Drop the cross-protocol orphans identified above. Failures are
+	// non-fatal: a missed delete just leaves a redundant record to retry next
+	// cycle, and the healthy node we kept is already persisted.
+	for _, id := range orphans {
+		_ = s.store.Delete(ctx, id)
+	}
+	return nil
 }
 
 // Subscribe returns a channel that receives Event messages. The caller must
@@ -417,6 +520,7 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 		src := rp.Source
 		ps = append(ps, s.rawToProxy(rp, src))
 	}
+	ps = dedupByHostPort(ps)
 	if len(ps) > 0 {
 		if err := s.saveFetched(ctx, ps); err != nil {
 			s.publish(Event{Type: "fetch.error", Err: err.Error()})
@@ -689,6 +793,7 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 	for _, rp := range raws {
 		ps = append(ps, s.rawToProxy(rp, src.Name))
 	}
+	ps = dedupByHostPort(ps)
 	if len(ps) > 0 {
 		if err := s.saveFetched(ctx, ps); err != nil {
 			s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
