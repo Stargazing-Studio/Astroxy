@@ -133,7 +133,7 @@ func (s *Server) handleDiagProblematic(w http.ResponseWriter, r *http.Request) {
 		if i >= limit {
 			break
 		}
-		out = append(out, toNodeDTO(p))
+		out = append(out, s.nodeDTO(p))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -154,7 +154,7 @@ func (s *Server) handleDiagTopTraffic(w http.ResponseWriter, r *http.Request) {
 		if i >= limit {
 			break
 		}
-		out = append(out, toNodeDTO(p))
+		out = append(out, s.nodeDTO(p))
 	}
 	writeJSON(w, http.StatusOK, out)
 }

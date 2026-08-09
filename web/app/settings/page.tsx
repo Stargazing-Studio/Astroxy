@@ -26,7 +26,7 @@ import {
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
-import { Settings as SettingsType } from '@/lib/types'
+import { Settings as SettingsType, LogLevelSetting, Strategy, GeoIPDatabase } from '@/lib/types'
 import { useI18n } from '@/lib/i18n'
 import {
   Settings,
@@ -199,7 +199,7 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
 function mapFormToConfig(s: FormSettings): SettingsType {
   return {
     systemName: s.systemName,
-    logLevel: s.logLevel,
+    logLevel: s.logLevel as LogLevelSetting,
     enableMetrics: s.enableMetrics,
     httpPort: parseInt(s.httpPort) || 0,
     socksPort: parseInt(s.socksPort) || 0,
@@ -208,7 +208,7 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     enableMultiPort: s.enableMultiPort,
     portRangeStart: parseInt(s.portRangeStart) || 0,
     portRangeEnd: parseInt(s.portRangeEnd) || 0,
-    strategy: s.strategy,
+    strategy: s.strategy as Strategy,
     maxRetries: s.maxRetries[0] ?? 0,
     retryDelay: s.retryDelay[0] ?? 0,
     healthCheckInterval: parseInt(s.healthCheckInterval) || 0,
@@ -219,7 +219,7 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     refreshInterval: parseInt(s.refreshInterval) || 0,
     refreshOnStartup: s.refreshOnStartup,
     enableGeoIP: s.enableGeoIP,
-    geoIPDatabase: s.geoIPDatabase,
+    geoIPDatabase: s.geoIPDatabase as GeoIPDatabase,
     preferredRegions: s.preferredRegions,
   }
 }
@@ -415,7 +415,6 @@ export default function SettingsPage() {
   const handleReset = () => {
     if (baseline) {
       setSettings(baseline)
-      setBaseline(baseline)
     } else {
       setSettings(initialSettings)
     }
@@ -428,9 +427,10 @@ export default function SettingsPage() {
 
   const resetSection = (keys: (keyof typeof initialSettings)[]) => {
     const source = baseline || initialSettings
-    const newSettings = { ...settings }
+    const newSettings: FormSettings = { ...settings }
+    const patch = newSettings as Record<keyof FormSettings, unknown>
     keys.forEach((key) => {
-      newSettings[key] = source[key] as any
+      patch[key] = source[key]
     })
     setSettings(newSettings)
 

@@ -54,8 +54,10 @@ Node JSON (single object shape used everywhere):
   "status": "healthy|pending|unavailable|blacklisted|disabled",
   "latency": number,            // ms, 0 if unknown
   "activeConnections": number,  // live, 0 if listener disabled
-  "successCount": number,
-  "failureCount": number,
+  "successCount": number,       // probe survival (checker/scheduler probe path)
+  "failureCount": number,       // probe failures
+  "forwardSuccessCount": number, // real forward successes (entry listener, in-memory)
+  "forwardFailureCount": number, // real forward failures (entry listener, in-memory)
   "source": "string",
   "latestError": "string|null",
   "uploadTotal": number,        // bytes

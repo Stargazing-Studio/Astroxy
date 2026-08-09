@@ -93,6 +93,12 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const t = useCallback(
     (key: string, vars?: Record<string, string | number>) => {
       let str = resolve(DICTS[locale] ?? DICTS[DEFAULT_LOCALE], key)
+      // Fall back to the default-locale dictionary when the key is missing from
+      // the active locale (resolve returns the raw key on miss), so an
+      // untranslated entry shows the default language instead of "a.b.c".
+      if (str === key && locale !== DEFAULT_LOCALE) {
+        str = resolve(DICTS[DEFAULT_LOCALE], key)
+      }
       if (vars) {
         for (const [k, v] of Object.entries(vars)) {
           str = str.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v))

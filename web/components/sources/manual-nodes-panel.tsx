@@ -530,7 +530,7 @@ export function ManualNodesPanel() {
           <AlertDialogHeader>
             <AlertDialogTitle>{deleteConfirm && deleteConfirm.length > 1 ? t('manualNodes.deleteNodesTitle', { count: deleteConfirm.length }) : t('manualNodes.deleteNodeTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
-              {t('manualNodes.deleteConfirm', { count: deleteConfirm?.length })}
+              {t('manualNodes.deleteConfirm', { count: deleteConfirm?.length ?? 0 })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

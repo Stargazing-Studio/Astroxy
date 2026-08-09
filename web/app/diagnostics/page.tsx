@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { cn } from '@/lib/utils'
 import {
@@ -50,6 +50,7 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   Activity,
+  TrendingUp,
   CheckCircle,
   XCircle,
   AlertCircle,
@@ -130,6 +131,10 @@ export default function DiagnosticsPage() {
     unhealthy: number
     checked: number
   } | null>(null)
+  // Cleanup handles for the active health-check job (WS unsubs + poll). Held in a
+  // ref so the dialog close handler and unmount effect can tear them down without
+  // relying on a window-global.
+  const checkCleanup = useRef<(() => void) | null>(null)
 
   // Data from the backend.
   const [nodes, setNodes] = useState<ProxyNode[]>([])
@@ -143,7 +148,8 @@ export default function DiagnosticsPage() {
   const [logFilter, setLogFilter] = useState<'all' | 'info' | 'warn' | 'error'>('all')
   const [logSearch, setLogSearch] = useState('')
   const [isLogPaused, setIsLogPaused] = useState(false)
-  const [nextLogId, setNextLogId] = useState(1)
+  const nextLogId = useRef(1)
+  const isLogPausedRef = useRef(false)
 
   // Load diagnostics data once on mount.
   const loadAll = useCallback(async () => {
@@ -161,8 +167,7 @@ export default function DiagnosticsPage() {
       setTrafficData(tr || [])
       setErrorDist(ed || [])
       setLatencyDist(ld || [])
-      const logItems: LogEntry[] =
-        (lg as { items?: LogEntry[] })?.items || (lg as LogEntry[]) || []
+      const logItems: LogEntry[] = (lg && 'items' in lg ? lg.items : []) || []
       setEventLog(
         logItems.map((l, i) => ({
           id: i + 1,
@@ -181,17 +186,21 @@ export default function DiagnosticsPage() {
     loadAll()
   }, [loadAll])
 
-  // Subscribe to live log events over WS and prepend them.
+  // Subscribe to live log events over WS and prepend them. Refs keep the
+  // subscription stable across renders (nextLogId / pause toggles would
+  // otherwise tear down and re-open the socket on every event).
   useEffect(() => {
     let unsub: (() => void) | undefined
     try {
       const ws = getWSClient()
       unsub = ws.onLog((e) => {
-        if (isLogPaused) return
+        if (isLogPausedRef.current) return
+        const id = nextLogId.current
+        nextLogId.current += 1
         setEventLog((prev) =>
           [
             {
-              id: nextLogId,
+              id,
               time: e.timestamp ? new Date(e.timestamp).toLocaleTimeString(locale, { hour12: false }) : '',
               timestamp: e.timestamp ? new Date(e.timestamp) : new Date(),
               level: e.level,
@@ -200,7 +209,6 @@ export default function DiagnosticsPage() {
             ...prev,
           ].slice(0, 100),
         )
-        setNextLogId((p) => p + 1)
       })
     } catch {
       // WS unavailable
@@ -208,11 +216,28 @@ export default function DiagnosticsPage() {
     return () => {
       if (unsub) unsub()
     }
-  }, [isLogPaused, nextLogId])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locale])
+
+  // Tear down any in-flight health-check poll / WS subscriptions on unmount.
+  useEffect(() => {
+    return () => {
+      if (checkCleanup.current) {
+        checkCleanup.current()
+        checkCleanup.current = null
+      }
+    }
+  }, [])
 
   const totalRequests = nodes.reduce((acc, n) => acc + n.successCount + n.failureCount, 0)
   const successfulRequests = nodes.reduce((acc, n) => acc + n.successCount, 0)
   const successRate = totalRequests > 0 ? Math.round((successfulRequests / totalRequests) * 100) : 0
+  const totalForward = nodes.reduce(
+    (acc, n) => acc + (n.forwardSuccessCount ?? 0) + (n.forwardFailureCount ?? 0),
+    0,
+  )
+  const successfulForward = nodes.reduce((acc, n) => acc + (n.forwardSuccessCount ?? 0), 0)
+  const forwardRate = totalForward > 0 ? Math.round((successfulForward / totalForward) * 100) : null
 
   // Problematic nodes (highest failure rate) from backend-ranked list.
   const problematicNodes = useMemo(
@@ -272,6 +297,13 @@ export default function DiagnosticsPage() {
 
     let unsubDone: (() => void) | undefined
     let unsubProg: (() => void) | undefined
+    let poll: ReturnType<typeof setInterval> | undefined
+    const stopWS = () => {
+      if (unsubProg) unsubProg()
+      if (unsubDone) unsubDone()
+      unsubProg = undefined
+      unsubDone = undefined
+    }
     try {
       const ws = getWSClient()
       unsubProg = ws.onCheckProgress((e) => {
@@ -295,6 +327,11 @@ export default function DiagnosticsPage() {
           checked: e.done || total,
         })
         setIsRunningHealthCheck(false)
+        if (poll) {
+          clearInterval(poll)
+          poll = undefined
+        }
+        stopWS()
         toast.success(t('diagnostics.checkComplete'), {
           description: t('diagnostics.checkCompleteDesc', { healthy: e.healthy || 0, total }),
         })
@@ -311,13 +348,12 @@ export default function DiagnosticsPage() {
       toast.error(t('diagnostics.checkFailed'), {
         description: err instanceof Error ? err.message : t('common.unknown'),
       })
-      if (unsubProg) unsubProg()
-      if (unsubDone) unsubDone()
+      stopWS()
       return
     }
 
     // Fallback poll for active job in case WS events never arrive.
-    const poll = setInterval(async () => {
+    poll = setInterval(async () => {
       try {
         const active = await api.check.active()
         if (active && 'job_id' in active && active.job_id) {
@@ -332,24 +368,33 @@ export default function DiagnosticsPage() {
           })
           if (done >= total && total > 0) {
             clearInterval(poll)
+            poll = undefined
+            stopWS()
+            setIsRunningHealthCheck(false)
           }
         } else {
           clearInterval(poll)
+          poll = undefined
+          stopWS()
           setIsRunningHealthCheck(false)
         }
       } catch {
         clearInterval(poll)
+        poll = undefined
+        stopWS()
         setIsRunningHealthCheck(false)
       }
     }, 2000)
 
-    // Cleanup if dialog closes while running.
-    const stopAll = () => {
-      clearInterval(poll)
-      if (unsubProg) unsubProg()
-      if (unsubDone) unsubDone()
+    // Register cleanup so the dialog close handler and unmount effect can tear
+    // down the poll + WS subscriptions without a window-global.
+    checkCleanup.current = () => {
+      if (poll) {
+        clearInterval(poll)
+        poll = undefined
+      }
+      stopWS()
     }
-    ;(window as unknown as { __diagStop?: () => void }).__diagStop = stopAll
   }
 
   // Export logs
@@ -377,13 +422,25 @@ export default function DiagnosticsPage() {
     toast.success(t('diagnostics.logsCleared'))
   }
 
-  // Simulate disconnect for testing
-  const simulateDisconnect = () => {
-    setIsConnected(false)
-    toast.error(t('diagnostics.connLost'), {
-      description: t('diagnostics.connLostDesc'),
-    })
-  }
+  // Real backend connectivity: poll /api/health so the connection banner and
+  // status card reflect the live backend instead of a fake toggle.
+  useEffect(() => {
+    let active = true
+    const check = async () => {
+      try {
+        await api.system.health()
+        if (active) setIsConnected(true)
+      } catch {
+        if (active) setIsConnected(false)
+      }
+    }
+    check()
+    const id = setInterval(check, 15000)
+    return () => {
+      active = false
+      clearInterval(id)
+    }
+  }, [])
 
   return (
     <AppShell title={t('nav.diagnostics')} subtitle={t('diagnostics.subtitle')}>
@@ -467,10 +524,37 @@ export default function DiagnosticsPage() {
             </p>
           </div>
 
-          {/* Connection Status */}
+          {/* Forward Success Rate — real proxy forwarding from the entry listener */}
+          <div className="rounded-2xl border border-border bg-card p-5">
+            <div className="flex items-center gap-2 text-muted-foreground">
+              <TrendingUp className="h-4 w-4" />
+              <span className="text-sm">{t('nodeDrawer.forwardRate')}</span>
+            </div>
+            <p
+              className={cn(
+                'mt-3 text-3xl font-bold tabular-nums',
+                forwardRate === null
+                  ? 'text-muted-foreground'
+                  : forwardRate >= 90
+                    ? 'text-status-healthy'
+                    : forwardRate >= 70
+                      ? 'text-status-pending'
+                      : 'text-status-unavailable',
+              )}
+            >
+              {forwardRate === null ? '-' : `${forwardRate}%`}
+            </p>
+          </div>
+
+          {/* Connection Status — click to retry when disconnected */}
           <div
-            className="rounded-2xl border border-border bg-card p-5 cursor-pointer transition-colors hover:bg-muted/30"
-            onClick={isConnected ? simulateDisconnect : handleReconnect}
+            className={cn(
+              'rounded-2xl border border-border bg-card p-5 transition-colors',
+              !isConnected && 'cursor-pointer hover:bg-muted/30',
+            )}
+            onClick={() => {
+              if (!isConnected) handleReconnect()
+            }}
           >
             <div className="flex items-center gap-2 text-muted-foreground">
               {isConnected ? (
@@ -701,7 +785,7 @@ export default function DiagnosticsPage() {
                   className="flex items-center justify-between rounded-lg bg-muted/30 p-3 cursor-pointer transition-colors hover:bg-muted/50"
                   onClick={() => {
                     toast.info(node.name, {
-                      description: t('diagnostics.topTrafficToast', { upload: formatBytes(node.uploadTotal), download: formatBytes(node.downloadTotal) }),
+                      description: t('diagnostics.topTrafficToast', { upload: formatBytes(node.uploadTotal ?? 0), download: formatBytes(node.downloadTotal ?? 0) }),
                     })
                   }}
                 >
@@ -715,7 +799,7 @@ export default function DiagnosticsPage() {
                     </div>
                   </div>
                   <span className="text-sm font-medium text-foreground">
-                    {formatBytes(node.downloadTotal)}
+                    {formatBytes(node.downloadTotal ?? 0)}
                   </span>
                 </div>
               ))}
@@ -736,7 +820,12 @@ export default function DiagnosticsPage() {
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7"
-                  onClick={() => setIsLogPaused(!isLogPaused)}
+                  onClick={() => {
+                    setIsLogPaused((p) => {
+                      isLogPausedRef.current = !p
+                      return !p
+                    })
+                  }}
                 >
                   {isLogPaused ? (
                     <Play className="h-3.5 w-3.5" />
@@ -862,7 +951,16 @@ export default function DiagnosticsPage() {
       </div>
 
       {/* Health Check Dialog */}
-      <Dialog open={showHealthCheckDialog} onOpenChange={setShowHealthCheckDialog}>
+      <Dialog
+        open={showHealthCheckDialog}
+        onOpenChange={(open) => {
+          setShowHealthCheckDialog(open)
+          if (!open && checkCleanup.current) {
+            checkCleanup.current()
+            checkCleanup.current = null
+          }
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('diagnostics.healthCheckTitle')}</DialogTitle>

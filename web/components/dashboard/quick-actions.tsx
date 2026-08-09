@@ -113,16 +113,9 @@ export function QuickActions() {
     setProgress(0)
     setResult(null)
 
-    const progressInterval = setInterval(() => {
-      setProgress((prev) => {
-        if (prev >= 90) {
-          clearInterval(progressInterval)
-          return prev
-        }
-        return prev + Math.random() * 15
-      })
-    }, 300)
-
+    // The backend job runs asynchronously (progress streams over WS to the
+    // diagnostics page). Here we only need to confirm the job was started, so
+    // there is no fake progress bar — the spinner reflects the start request.
     let actionResult: ActionResult
     try {
       if (id === 'probe') {
@@ -147,7 +140,6 @@ export function QuickActions() {
       actionResult = { success: false, message: msg, details: t('quickActions.actionFailedDesc') }
     }
 
-    clearInterval(progressInterval)
     setProgress(100)
     setResult(actionResult)
 
@@ -157,7 +149,8 @@ export function QuickActions() {
       toast.error(actionResult.message, { description: actionResult.details })
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 2000))
+    // Hold the success/error state briefly so the user sees the outcome, then reset.
+    await new Promise((resolve) => setTimeout(resolve, 1200))
     setLoadingId(null)
     setProgress(0)
     setResult(null)

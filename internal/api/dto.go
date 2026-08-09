@@ -2,6 +2,7 @@ package api
 
 import (
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
@@ -10,29 +11,31 @@ import (
 // are camelCase and match the contract exactly. Nullable timestamps use
 // omitempty + pointer helpers.
 type nodeDTO struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	Protocol    string  `json:"protocol"`
-	Host        string  `json:"host"`
-	Port        int     `json:"port"`
-	Region      string  `json:"region"`
-	Country     string  `json:"country"`
-	CountryCode string  `json:"countryCode"`
-	Status      string  `json:"status"`
-	Latency     int     `json:"latency"`
-	ActiveConns int     `json:"activeConnections"`
-	SuccessCount int    `json:"successCount"`
-	FailureCount int    `json:"failureCount"`
-	Source      string  `json:"source"`
-	LatestError *string `json:"latestError"`
-	UploadTotal uint64  `json:"uploadTotal"`
-	DownloadTotal uint64 `json:"downloadTotal"`
-	LastSuccessAt *string `json:"lastSuccessAt"`
-	LastFailureAt *string `json:"lastFailureAt"`
-	CreatedAt   string  `json:"createdAt"`
-	SpeedTier   string  `json:"speedTier"`
-	Anonymity   string  `json:"anonymity"`
-	Raw         string  `json:"raw"`
+	ID                  string  `json:"id"`
+	Name                string  `json:"name"`
+	Protocol            string  `json:"protocol"`
+	Host                string  `json:"host"`
+	Port                int     `json:"port"`
+	Region              string  `json:"region"`
+	Country             string  `json:"country"`
+	CountryCode         string  `json:"countryCode"`
+	Status              string  `json:"status"`
+	Latency             int     `json:"latency"`
+	ActiveConns         int     `json:"activeConnections"`
+	SuccessCount        int     `json:"successCount"`
+	FailureCount        int     `json:"failureCount"`
+	ForwardSuccessCount int     `json:"forwardSuccessCount"`
+	ForwardFailureCount int     `json:"forwardFailureCount"`
+	Source              string  `json:"source"`
+	LatestError         *string `json:"latestError"`
+	UploadTotal         uint64  `json:"uploadTotal"`
+	DownloadTotal       uint64  `json:"downloadTotal"`
+	LastSuccessAt       *string `json:"lastSuccessAt"`
+	LastFailureAt       *string `json:"lastFailureAt"`
+	CreatedAt           string  `json:"createdAt"`
+	SpeedTier           string  `json:"speedTier"`
+	Anonymity           string  `json:"anonymity"`
+	Raw                 string  `json:"raw"`
 }
 
 // toNodeDTO converts a model.Proxy to the contract DTO. Protocol is the
@@ -63,6 +66,24 @@ func toNodeDTO(p model.Proxy) nodeDTO {
 		Anonymity:     p.AnonymityOrUnknown(),
 		Raw:           p.Raw,
 	}
+}
+
+// nodeDTOWithMetrics builds a nodeDTO and overlays the real forward
+// (entry-listener) success/failure counts from the metrics store when present.
+// SuccessCount/FailureCount on the model are probe-survival counters (incremented
+// only by the checker/scheduler probe path); the entry listener's forward outcomes
+// live exclusively in the metrics store and never touch the persisted model, so
+// without this overlay the API could only report probe survival, not real forward
+// success. m may be nil — in that case the forward fields stay 0.
+func nodeDTOWithMetrics(p model.Proxy, m *metrics.Metrics) nodeDTO {
+	d := toNodeDTO(p)
+	if m == nil {
+		return d
+	}
+	snap := m.Snapshot(p.ID)
+	d.ForwardSuccessCount = int(snap.SuccessCount)
+	d.ForwardFailureCount = int(snap.FailureCount)
+	return d
 }
 
 // protocolLabel returns the contract protocol label (upper-case scheme).
@@ -105,19 +126,19 @@ func strPtrOrEmpty(s string) *string {
 
 // sourceDTO is the JSON shape for a source (API_CONTRACT.md §4).
 type sourceDTO struct {
-	ID             string  `json:"id"`
-	Name           string  `json:"name"`
-	URL            string  `json:"url"`
-	Type           string  `json:"type"`
-	Format         string  `json:"format"`
-	Status         string  `json:"status"`
-	Enabled        bool    `json:"enabled"`
-	RefreshInterval string `json:"refreshInterval"`
-	LastRefresh    *string `json:"lastRefresh"`
-	NextRefresh    *string `json:"nextRefresh"`
-	NodeCount      int     `json:"nodeCount"`
-	Quality        string  `json:"quality"`
-	LastError      *string `json:"lastError"`
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	URL             string  `json:"url"`
+	Type            string  `json:"type"`
+	Format          string  `json:"format"`
+	Status          string  `json:"status"`
+	Enabled         bool    `json:"enabled"`
+	RefreshInterval string  `json:"refreshInterval"`
+	LastRefresh     *string `json:"lastRefresh"`
+	NextRefresh     *string `json:"nextRefresh"`
+	NodeCount       int     `json:"nodeCount"`
+	Quality         string  `json:"quality"`
+	LastError       *string `json:"lastError"`
 }
 
 // toSourceDTO converts a store.Source to its DTO, deriving the runtime status.

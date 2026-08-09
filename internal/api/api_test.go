@@ -26,11 +26,11 @@ import (
 
 // fakeScheduler implements the api.Scheduler interface for tests.
 type fakeScheduler struct {
-	mu             sync.Mutex
-	jobID          string
-	err            error
-	checkCalls     int
-	refreshCalls  int
+	mu              sync.Mutex
+	jobID           string
+	err             error
+	checkCalls      int
+	refreshCalls    int
 	refreshAllCalls int
 }
 
@@ -52,14 +52,14 @@ func (f *fakeScheduler) RefreshAll(context.Context) (string, error) {
 	f.refreshAllCalls++
 	return f.jobID, f.err
 }
-func (f *fakeScheduler) Subscribe() chan scheduler.Event { return make(chan scheduler.Event, 1) }
+func (f *fakeScheduler) Subscribe() chan scheduler.Event  { return make(chan scheduler.Event, 1) }
 func (f *fakeScheduler) Unsubscribe(chan scheduler.Event) {}
 
 // fakeEntry implements api.Entry for /api/health.
 type fakeEntry struct{ httpOn, socksOn bool }
 
-func (e fakeEntry) Disabled() bool                  { return !e.httpOn && !e.socksOn }
-func (e fakeEntry) Active() (bool, bool)            { return e.httpOn, e.socksOn }
+func (e fakeEntry) Disabled() bool       { return !e.httpOn && !e.socksOn }
+func (e fakeEntry) Active() (bool, bool) { return e.httpOn, e.socksOn }
 
 // seed fills the store with a small mixed set.
 func seed(t *testing.T, s store.Store) {
@@ -210,6 +210,14 @@ func TestNodesListAndFilters(t *testing.T) {
 	seed(t, st)
 	tok := loginOK(t, s)
 
+	// Record real forward outcomes for the first seeded node so the DTO overlay
+	// is exercised: probe survival (SuccessCount on the model) must stay 10,
+	// while forwardSuccessCount/forwardFailureCount reflect the metrics store.
+	us1ID := model.ProxyID("1.1.1.1", 8080, model.SchemeHTTP)
+	s.metrics.RecordSuccess(us1ID)
+	s.metrics.RecordSuccess(us1ID)
+	s.metrics.RecordFailure(us1ID)
+
 	w := do(s, "GET", "/api/nodes", tok)
 	require.Equal(t, http.StatusOK, w.Code)
 	var resp struct {
@@ -219,6 +227,18 @@ func TestNodesListAndFilters(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, 3, resp.Total)
 	require.Len(t, resp.Items, 3)
+
+	// Find the seeded US-1 node and assert the forward overlay + probe survival.
+	var us1 *nodeDTO
+	for i := range resp.Items {
+		if resp.Items[i].ID == us1ID {
+			us1 = &resp.Items[i]
+		}
+	}
+	require.NotNil(t, us1)
+	assert.Equal(t, 10, us1.SuccessCount, "probe survival counter from model")
+	assert.Equal(t, 2, us1.ForwardSuccessCount, "forward success from metrics overlay")
+	assert.Equal(t, 1, us1.ForwardFailureCount, "forward failure from metrics overlay")
 
 	// Filter by country.
 	w = do(s, "GET", "/api/nodes?country=US", tok)
@@ -392,7 +412,7 @@ func TestConfigGetPut(t *testing.T) {
 	w = do(s, "PUT", "/api/config", tok, []byte(body))
 	require.Equal(t, http.StatusOK, w.Code)
 	var resp struct {
-		OK            bool `json:"ok"`
+		OK             bool `json:"ok"`
 		RequiresReload bool `json:"requiresReload"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -431,7 +451,7 @@ func TestSubMeta(t *testing.T) {
 	var meta struct {
 		ClashURL string `json:"clashUrl"`
 		PlainURL string `json:"plainUrl"`
-		Groups   []any   `json:"groups"`
+		Groups   []any  `json:"groups"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&meta))
 	assert.NotEmpty(t, meta.ClashURL)

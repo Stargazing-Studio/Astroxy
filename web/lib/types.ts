@@ -53,6 +53,8 @@ export interface ProxyNode {
   activeConnections?: number
   successCount: number
   failureCount: number
+  forwardSuccessCount?: number
+  forwardFailureCount?: number
   source?: string
   latestError?: string | null
   uploadTotal?: number

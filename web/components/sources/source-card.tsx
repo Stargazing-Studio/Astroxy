@@ -205,7 +205,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
             <span
               className={cn(
                 'rounded-full border px-2.5 py-0.5 text-[10px] font-medium capitalize',
-                qualityStyles[source.quality]
+                qualityStyles[(source.quality ?? 'poor') as keyof typeof qualityStyles]
               )}
             >
               {source.quality}

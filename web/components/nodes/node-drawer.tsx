@@ -36,6 +36,7 @@ import {
   Trash2,
   Copy,
   Power,
+  PowerOff,
   CheckCircle,
   XCircle,
   Loader2,
@@ -48,7 +49,7 @@ interface NodeDrawerProps {
   onClose: () => void
 }
 
-type ActionType = 'probe' | 'blacklist' | 'remove' | 'enable'
+type ActionType = 'probe' | 'blacklist' | 'remove' | 'enable' | 'disable'
 
 export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
   const { t, locale } = useI18n()
@@ -68,6 +69,13 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
     node.successCount + node.failureCount > 0
       ? Math.round((node.successCount / (node.successCount + node.failureCount)) * 100)
       : 0
+  const fwdSuccess = node.forwardSuccessCount ?? 0
+  const fwdFailure = node.forwardFailureCount ?? 0
+  const forwardRate =
+    fwdSuccess + fwdFailure > 0
+      ? Math.round((fwdSuccess / (fwdSuccess + fwdFailure)) * 100)
+      : null
+  const hasForwardHistory = fwdSuccess + fwdFailure > 0
 
   // Filter timeline events for this node (match by name or id).
   const nodeEvents = (eventsFetch.data || [])
@@ -111,6 +119,9 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
       } else if (action === 'enable') {
         await api.nodes.enable(node.id)
         toast.success(t('nodeDrawer.enabledTitle'), { description: t('nodeDrawer.enabledDesc', { name: node.name }) })
+      } else if (action === 'disable') {
+        await api.nodes.disable(node.id)
+        toast.success(t('nodeDrawer.disabledTitle'), { description: t('nodeDrawer.disabledDesc', { name: node.name }) })
       }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodeDrawer.actionFailed')
@@ -214,7 +225,9 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                   <div className="rounded-lg bg-muted/50 p-4">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <Activity className="h-4 w-4" />
-                      <span className="text-xs">{t('nodeDrawer.successRate')}</span>
+                      <span className="text-xs" title={t('nodeDrawer.probeRateHint')}>
+                        {t('nodeDrawer.successRate')}
+                      </span>
                     </div>
                     <p
                       className={cn(
@@ -229,6 +242,38 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                       {successRate}%
                     </p>
                   </div>
+                </div>
+
+                {/* Forward success rate — real proxy forwarding from the entry
+                    listener, distinct from the probe-survival grid above. */}
+                <div className="rounded-lg border border-border bg-card p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      <TrendingUp className="h-4 w-4" />
+                      <span className="text-xs" title={t('nodeDrawer.forwardRateHint')}>
+                        {t('nodeDrawer.forwardRate')}
+                      </span>
+                    </div>
+                    <span className="text-xs text-muted-foreground">
+                      {hasForwardHistory
+                        ? `${fwdSuccess.toLocaleString()} / ${(fwdSuccess + fwdFailure).toLocaleString()}`
+                        : t('common.unknown')}
+                    </span>
+                  </div>
+                  <p
+                    className={cn(
+                      'mt-2 text-xl font-semibold',
+                      forwardRate === null
+                        ? 'text-muted-foreground'
+                        : forwardRate >= 90
+                          ? 'text-status-healthy'
+                          : forwardRate >= 70
+                            ? 'text-status-pending'
+                            : 'text-status-unavailable'
+                    )}
+                  >
+                    {forwardRate === null ? '-' : `${forwardRate}%`}
+                  </p>
                 </div>
 
                 {/* Latest error - prominent */}
@@ -290,7 +335,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                       <div>
                         <p className="text-xs text-muted-foreground">{t('dashboard.kpi.upload')}</p>
                         <p className="text-lg font-semibold text-foreground">
-                          {formatBytes(node.uploadTotal)}
+                          {formatBytes(node.uploadTotal ?? 0)}
                         </p>
                       </div>
                     </div>
@@ -301,7 +346,7 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                       <div>
                         <p className="text-xs text-muted-foreground">{t('dashboard.kpi.download')}</p>
                         <p className="text-lg font-semibold text-foreground">
-                          {formatBytes(node.downloadTotal)}
+                          {formatBytes(node.downloadTotal ?? 0)}
                         </p>
                       </div>
                     </div>
@@ -477,6 +522,23 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                     </div>
                   </Button>
                 )}
+
+                <Button
+                  className="w-full justify-start gap-3 h-12"
+                  variant="secondary"
+                  onClick={() => handleAction('disable')}
+                  disabled={loadingAction !== null}
+                >
+                  {loadingAction === 'disable' ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <PowerOff className="h-5 w-5" />
+                  )}
+                  <div className="text-left">
+                    <p className="font-medium">{t('nodeDrawer.disableNode')}</p>
+                    <p className="text-xs text-muted-foreground">{t('nodeDrawer.disableNodeDesc')}</p>
+                  </div>
+                </Button>
 
                 <Button
                   className="w-full justify-start gap-3 h-12 text-destructive hover:text-destructive"

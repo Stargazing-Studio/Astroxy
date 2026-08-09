@@ -226,7 +226,7 @@ export interface NodeListParams {
 
 export const nodes = {
   list: (params: NodeListParams = {}, signal?: AbortSignal) =>
-    request<Paginated<ProxyNode>>('nodes', { query: params as Record<string, unknown>, signal }),
+    request<Paginated<ProxyNode>>('nodes', { query: params as RequestOptions['query'], signal }),
   get: (id: string, signal?: AbortSignal) =>
     request<ProxyNode>(`nodes/${encodeURIComponent(id)}`, { signal }),
   create: (body: Partial<ProxyNode> & { name: string; protocol: string; host: string; port: number }) =>
@@ -324,7 +324,7 @@ export const events = {
 
 export const logs = {
   list: (params: { limit?: number; level?: string; search?: string } = {}, signal?: AbortSignal) =>
-    request<Paginated<LogEntry>>('logs', { query: params as Record<string, unknown>, signal }),
+    request<Paginated<LogEntry>>('logs', { query: params as RequestOptions['query'], signal }),
 }
 
 export const traffic = {
@@ -380,7 +380,7 @@ export const sub = {
     tier?: string
     alive?: boolean
   }) =>
-    request<string>('sub', { query: params as Record<string, unknown>, raw: true }),
+    request<string>('sub', { query: params as RequestOptions['query'], raw: true }),
 }
 
 // ---------------------------------------------------------------------------

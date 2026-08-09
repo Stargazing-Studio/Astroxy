@@ -43,6 +43,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date())
   const [sessionExpiry, setSessionExpiry] = useState<Date | null>(null)
+  const [searchValue, setSearchValue] = useState('')
 
   useEffect(() => {
     const checkSession = () => {
@@ -56,9 +57,42 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     return () => clearInterval(interval)
   }, [])
 
+  // Backend connectivity is real, not a toggle: poll /api/health and reflect
+  // the result. On failure the indicator turns red and shows a toast once.
+  useEffect(() => {
+    let prev = true
+    const check = async () => {
+      try {
+        await api.system.health()
+        if (!prev) {
+          prev = true
+          setIsConnected(true)
+          toast.success(t('topbar.connConnected'), { description: t('topbar.connRestoredDesc') })
+        } else {
+          setIsConnected(true)
+        }
+      } catch {
+        if (prev) {
+          prev = false
+          setIsConnected(false)
+          toast.error(t('topbar.connDisconnected'), { description: t('topbar.connLostDesc') })
+        } else {
+          setIsConnected(false)
+        }
+      }
+    }
+    check()
+    const id = setInterval(check, 15000)
+    return () => clearInterval(id)
+  }, [t])
+
   const handleRefresh = () => {
     setIsRefreshing(true)
     setLastUpdated(new Date())
+    // Broadcast a global refresh so every page's useFetch re-runs its fetcher.
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('app:refresh'))
+    }
     toast.success(t('topbar.refreshSuccess'), {
       description: t('topbar.refreshSuccessDesc'),
     })
@@ -112,15 +146,24 @@ export function TopBar({ title, subtitle }: TopBarProps) {
           <span>{t('topbar.updated', { time: formatLastUpdated() })}</span>
         </div>
 
-        {/* Search */}
-        <div className="relative hidden md:block">
+        {/* Search — jump to the nodes page with a search query on Enter */}
+        <form
+          className="relative hidden md:block"
+          onSubmit={(e) => {
+            e.preventDefault()
+            const q = searchValue.trim()
+            router.push(q ? `/nodes?search=${encodeURIComponent(q)}` : '/nodes')
+          }}
+        >
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             type="search"
+            value={searchValue}
+            onChange={(e) => setSearchValue(e.target.value)}
             placeholder={t('common.search')}
             className="h-9 w-[200px] pl-9 text-sm"
           />
-        </div>
+        </form>
 
         {/* Refresh */}
         <Button
@@ -140,17 +183,13 @@ export function TopBar({ title, subtitle }: TopBarProps) {
         {/* Language */}
         <LanguageSwitcher />
 
-        {/* Connection Status */}
+        {/* Connection Status — reflects live /api/health polling */}
         <Button
           variant="ghost"
           size="icon"
-          onClick={() => {
-            setIsConnected(!isConnected)
-            toast(isConnected ? t('topbar.connDisconnected') : t('topbar.connConnected'), {
-              description: isConnected ? t('topbar.connLostDesc') : t('topbar.connRestoredDesc'),
-            })
-          }}
           className="h-9 w-9"
+          aria-label={isConnected ? t('topbar.connConnected') : t('topbar.connDisconnected')}
+          tabIndex={-1}
         >
           {isConnected ? (
             <Wifi className="h-4 w-4 text-status-healthy" />
@@ -164,23 +203,14 @@ export function TopBar({ title, subtitle }: TopBarProps) {
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="icon" className="relative h-9 w-9">
               <Bell className="h-4 w-4 text-muted-foreground" />
-              <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-status-unavailable" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-[300px]">
             <div className="px-3 py-2 text-sm font-medium">{t('topbar.notifications')}</div>
-            <DropdownMenuItem className="flex flex-col items-start gap-1 py-3">
-              <span className="text-sm">{t('topbar.notif1Title')}</span>
-              <span className="text-xs text-muted-foreground">{t('topbar.notif1Time')}</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem className="flex flex-col items-start gap-1 py-3">
-              <span className="text-sm">{t('topbar.notif2Title')}</span>
-              <span className="text-xs text-muted-foreground">{t('topbar.notif2Time')}</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem className="flex flex-col items-start gap-1 py-3">
-              <span className="text-sm">{t('topbar.notif3Title')}</span>
-              <span className="text-xs text-muted-foreground">{t('topbar.notif3Time')}</span>
-            </DropdownMenuItem>
+            <div className="px-3 py-6 text-center">
+              <p className="text-sm text-muted-foreground">{t('topbar.noNotifications')}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{t('topbar.noNotificationsDesc')}</p>
+            </div>
           </DropdownMenuContent>
         </DropdownMenu>
 

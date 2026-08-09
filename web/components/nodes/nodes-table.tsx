@@ -208,12 +208,15 @@ export function NodesTable({
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('successRate')}
               >
-                <div className="flex items-center justify-end gap-1">
+                <div className="flex items-center justify-end gap-1" title={t('nodeDrawer.probeRateHint')}>
                   {t('nodesTable.success')}
                   <SortIndicator column="successRate" />
                 </div>
               </TableHead>
               <TableHead className="text-xs font-medium text-right">{t('nodesTable.failures')}</TableHead>
+              <TableHead className="text-xs font-medium text-right" title={t('nodeDrawer.forwardRateHint')}>
+                {t('nodesTable.forwardSuccess')}
+              </TableHead>
               <TableHead className="text-xs font-medium">{t('common.source')}</TableHead>
               <TableHead className="w-[40px]" />
             </TableRow>
@@ -241,7 +244,7 @@ export function NodesTable({
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
-                      <span className="text-lg">{getFlagEmoji(node.countryCode || '')}</span>
+                      <CountryBadge code={node.countryCode} name={node.country} />
                       <span className="text-sm font-medium text-foreground">
                         {node.name}
                       </span>
@@ -288,6 +291,11 @@ export function NodesTable({
                   <TableCell className="text-right">
                     <span className="text-sm tabular-nums text-status-unavailable">
                       {node.failureCount.toLocaleString()}
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-right" title={t('nodeDrawer.forwardRateHint')}>
+                    <span className="text-sm tabular-nums text-muted-foreground">
+                      {(node.forwardSuccessCount ?? 0).toLocaleString()}
                     </span>
                   </TableCell>
                   <TableCell>
@@ -365,6 +373,53 @@ export function NodesTable({
       </AlertDialog>
     </>
   )
+}
+
+// CountryBadge renders the country code as a logo-like pill: a colored
+// background keyed off the code (so each country gets a stable, distinct hue),
+// the flag emoji, and the ISO code text. Falls back to a muted "—/?" pill when
+// the country is unknown so the column stays visually consistent.
+function CountryBadge({ code, name }: { code?: string; name?: string }) {
+  const cc = (code || '').toUpperCase()
+  const flag = getFlagEmoji(cc)
+  if (!cc) {
+    return (
+      <span
+        title={name || 'Unknown'}
+        className="inline-flex h-5 min-w-[2rem] items-center justify-center gap-1 rounded-md bg-muted px-1.5 font-mono text-[10px] font-semibold tracking-wide text-muted-foreground"
+      >
+        ?
+      </span>
+    )
+  }
+  // Deterministic hue from the country code so each country always gets the
+  // same color. Light, pastel-ish background + a readable foreground that
+  // adapts to light/dark theme via color-mix.
+  const hue = codeToHue(cc)
+  return (
+    <span
+      title={name || cc}
+      style={{
+        backgroundColor: `hsl(${hue} 70% 45% / 0.14)`,
+        color: `hsl(${hue} 70% 38%)`,
+        borderColor: `hsl(${hue} 70% 45% / 0.25)`,
+      }}
+      className="inline-flex h-5 min-w-[2.25rem] items-center justify-center gap-1 rounded-md border px-1.5 font-mono text-[10px] font-semibold tracking-wide"
+    >
+      {flag && <span className="text-[11px] leading-none">{flag}</span>}
+      <span>{cc}</span>
+    </span>
+  )
+}
+
+// codeToHue maps a 2-letter country code to a stable 0-359 hue. It hashes the
+// characters so visually similar codes don't all collide on the same color.
+function codeToHue(code: string): number {
+  let h = 0
+  for (let i = 0; i < code.length; i++) {
+    h = (h * 31 + code.charCodeAt(i)) % 360
+  }
+  return h
 }
 
 // Helper function to get flag emoji from country code

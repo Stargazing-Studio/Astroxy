@@ -51,6 +51,7 @@ import {
   ChevronRight,
   Loader2,
   Power,
+  PowerOff,
   Bookmark,
 } from 'lucide-react'
 
@@ -58,7 +59,7 @@ const protocols = ['All', 'HTTP', 'HTTPS', 'SOCKS5', 'SS', 'VMess', 'Trojan']
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100]
 
 const DEFAULT_REGIONS = ['All', 'Asia Pacific', 'Europe', 'North America', 'Oceania', 'Other']
-const statuses: ('all' | NodeStatus)[] = ['all', 'healthy', 'pending', 'unavailable', 'blacklisted']
+const statuses: ('all' | NodeStatus)[] = ['all', 'healthy', 'pending', 'unavailable', 'blacklisted', 'disabled']
 
 // Saved filter presets
 const savedFilters = [
@@ -118,7 +119,7 @@ function NodesPageInner() {
   })
 
   // Bulk action state
-  const [bulkAction, setBulkAction] = useState<'probe' | 'blacklist' | 'remove' | 'enable' | null>(null)
+  const [bulkAction, setBulkAction] = useState<'probe' | 'blacklist' | 'remove' | 'enable' | 'disable' | null>(null)
   const [bulkLoading, setBulkLoading] = useState(false)
 
   // Stats for the status summary counts and region list.
@@ -396,6 +397,10 @@ function NodesPageInner() {
                 <Power className="h-3.5 w-3.5" />
                 {t('common.enable')}
               </Button>
+              <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('disable')}>
+                <PowerOff className="h-3.5 w-3.5" />
+                {t('common.disable')}
+              </Button>
               <Button variant="destructive" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('remove')}>
                 <Trash2 className="h-3.5 w-3.5" />
                 {t('common.delete')}
@@ -409,7 +414,7 @@ function NodesPageInner() {
 
         {/* Status summary */}
         <div className="flex items-center gap-4">
-          {(['healthy', 'pending', 'unavailable', 'blacklisted'] as NodeStatus[]).map((status) => {
+          {(['healthy', 'pending', 'unavailable', 'blacklisted', 'disabled'] as NodeStatus[]).map((status) => {
             const count = statusCounts[status] ?? 0
             return (
               <button
@@ -529,12 +534,14 @@ function NodesPageInner() {
               {bulkAction === 'blacklist' && t('nodes.bulkBlacklistTitle')}
               {bulkAction === 'remove' && t('nodes.bulkRemoveTitle')}
               {bulkAction === 'enable' && t('nodes.bulkEnableTitle')}
+              {bulkAction === 'disable' && t('nodes.bulkDisableTitle')}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {bulkAction === 'probe' && t('nodes.bulkProbeDesc', { count: selectedNodes.length })}
               {bulkAction === 'blacklist' && t('nodes.bulkBlacklistDesc', { count: selectedNodes.length })}
               {bulkAction === 'remove' && t('nodes.bulkRemoveDesc', { count: selectedNodes.length })}
               {bulkAction === 'enable' && t('nodes.bulkEnableDesc', { count: selectedNodes.length })}
+              {bulkAction === 'disable' && t('nodes.bulkDisableDesc', { count: selectedNodes.length })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

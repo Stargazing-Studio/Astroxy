@@ -78,5 +78,26 @@ export function useFetch<T>(
     return () => clearInterval(id)
   }, [pollMs])
 
+  // Respond to the global "refresh all" event dispatched by the top-bar refresh
+  // button so a single click re-fetches data on every page without each page
+  // having to wire up its own handler.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handler = () => {
+      fetcherRef
+        .current()
+        .then((result) => {
+          if (mountedRef.current) setData(result)
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return
+          if (err instanceof DOMException && err.name === 'AbortError') return
+          setError(err instanceof Error ? err.message : 'Failed to load data')
+        })
+    }
+    window.addEventListener('app:refresh', handler)
+    return () => window.removeEventListener('app:refresh', handler)
+  }, [])
+
   return { data, loading, error, refresh: run, setData }
 }

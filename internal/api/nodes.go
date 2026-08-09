@@ -27,6 +27,12 @@ type nodeCreateBody struct {
 	Password string `json:"password"`
 }
 
+// nodeDTO builds a node DTO and overlays the real forward success/failure
+// counters from the metrics store (s.metrics may be nil in tests).
+func (s *Server) nodeDTO(p model.Proxy) nodeDTO {
+	return nodeDTOWithMetrics(p, s.metrics)
+}
+
 // handleNodesList returns the paginated, filtered, sorted node list.
 func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -66,7 +72,7 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	pageItems := ps[start:end]
 	items := make([]nodeDTO, 0, len(pageItems))
 	for _, p := range pageItems {
-		items = append(items, toNodeDTO(p))
+		items = append(items, s.nodeDTO(p))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 }
@@ -78,7 +84,7 @@ func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusForErr(err), err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toNodeDTO(p))
+	writeJSON(w, http.StatusOK, s.nodeDTO(p))
 }
 
 // handleNodeCreate adds a manual node (201).
@@ -124,7 +130,7 @@ func (s *Server) handleNodeCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toNodeDTO(p))
+	writeJSON(w, http.StatusCreated, s.nodeDTO(p))
 }
 
 // handleNodeUpdate updates a manual node (partial).
@@ -144,7 +150,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toNodeDTO(p))
+	writeJSON(w, http.StatusOK, s.nodeDTO(p))
 }
 
 // handleNodeDelete removes a node (204).
@@ -220,7 +226,7 @@ func (s *Server) handleNodeBlacklist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toNodeDTO(p))
+	writeJSON(w, http.StatusOK, s.nodeDTO(p))
 }
 
 // handleNodeEnable re-enables a node (status -> healthy if alive, else pending).
@@ -238,7 +244,7 @@ func (s *Server) handleNodeEnable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toNodeDTO(p))
+	writeJSON(w, http.StatusOK, s.nodeDTO(p))
 }
 
 // handleNodeDisable disables a node.
@@ -254,7 +260,7 @@ func (s *Server) handleNodeDisable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toNodeDTO(p))
+	writeJSON(w, http.StatusOK, s.nodeDTO(p))
 }
 
 // handleNodesBulk applies an action to a set of node ids.

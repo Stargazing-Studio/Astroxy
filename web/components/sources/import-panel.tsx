@@ -341,7 +341,7 @@ export function ImportPanel() {
                   {importResult.message}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {t('importPanel.addedToPool', { count: importResult.imported })}
+                  {t('importPanel.addedToPool', { count: importResult.imported ?? 0 })}
                 </p>
                 <div className="mt-3 flex items-center gap-2">
                   <Button size="sm" variant="outline" onClick={handleReset}>
