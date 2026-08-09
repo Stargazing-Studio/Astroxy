@@ -693,7 +693,9 @@ func TestRefreshAllNoStore(t *testing.T) {
 }
 
 // TestCheckDerivesStatus verifies the check run derives healthy/unavailable
-// statuses and feeds metrics.
+// statuses and increments the probe-survival counters on the model (NOT the
+// metrics store — metrics is reserved for the entry listener's real forward
+// outcomes, so the scheduler must not pollute forwardSuccess/forwardFailure).
 func TestCheckDerivesStatus(t *testing.T) {
 	st := store.NewMemStore()
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
@@ -713,13 +715,16 @@ func TestCheckDerivesStatus(t *testing.T) {
 	require.Eventually(t, func() bool { return !s2.IsRunning() }, time.Second, 5*time.Millisecond)
 	got, _ := st.Get(context.Background(), "ok")
 	assert.Equal(t, model.StatusHealthy, got.Status)
+	assert.Equal(t, 1, got.SuccessCount, "probe survival counter increments on alive")
 	bad, _ := st.Get(context.Background(), "bad")
 	assert.Equal(t, model.StatusUnavailable, bad.Status)
+	assert.Equal(t, 1, bad.FailureCount, "probe failure counter increments on dead")
 	bl, _ := st.Get(context.Background(), "bl")
 	assert.Equal(t, model.StatusBlacklisted, bl.Status)
-	// Metrics fed.
-	assert.Equal(t, 1, m.succ["ok"])
-	assert.Equal(t, 1, m.fail["bad"])
+	// Metrics must NOT be fed by the probe path — forwardSuccess/forwardFailure
+	// belong to the entry listener only.
+	assert.Equal(t, 0, m.succ["ok"], "scheduler must not record forward success")
+	assert.Equal(t, 0, m.fail["bad"], "scheduler must not record forward failure")
 }
 
 // TestPublishToBus verifies scheduler progress events reach the eventbus.

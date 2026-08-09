@@ -188,7 +188,20 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 		go func() {
 			defer wg.Done()
 			for p := range jobs {
-				results <- c.checkOne(ctx, p)
+				// A panic in checkOne (e.g. a nil pointer in a malformed node)
+				// must not kill the worker and silently drop every remaining job
+				// it would have processed — recover, mark the node dead with the
+				// panic reason, and keep draining the queue.
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							p.Alive = false
+							p.LatestError = fmt.Sprintf("probe panic: %v", r)
+							results <- p
+						}
+					}()
+					results <- c.checkOne(ctx, p)
+				}()
 			}
 		}()
 	}
@@ -439,6 +452,13 @@ type realDoer struct{}
 func (*realDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (Result, error) {
 	client := &http.Client{Timeout: timeout}
 	client.Transport = proxyTransport(p)
+	// Probe connections are one-shot (a different proxy per call), so keep-alive
+	// only leaks idle sockets into TIME_WAIT. CloseIdleConnections on exit forces
+	// immediate socket release instead of waiting on the GC finalizer — under
+	// high concurrency (hundreds of nodes) the finalizer lag otherwise exhausts
+	// the OS ephemeral port pool and later dials fail instantly (WSAENOBUFS),
+	// which surfaces as "the back half of a check run all come back dead".
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedtestURL, nil)
 	if err != nil {
 		return Result{}, err
@@ -459,7 +479,13 @@ func (*realDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, dow
 // Only HTTP/HTTPS/SOCKS5 reach here (SOCKS4 is handled by proxyDialDoer via a
 // real handshake, since net/http can't speak socks4://).
 func proxyTransport(p model.Proxy) http.RoundTripper {
-	tr := &http.Transport{}
+	tr := &http.Transport{
+		// Probes hit a different proxy each call, so there is nothing to reuse.
+		// Disabling keep-alive prevents idle conns from piling up in TIME_WAIT
+		// and exhausting the ephemeral port pool under high concurrency.
+		DisableKeepAlives: true,
+		MaxIdleConns:      0,
+	}
 	switch p.Scheme {
 	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5:
 		tr.Proxy = http.ProxyURL(proxyURL(p))

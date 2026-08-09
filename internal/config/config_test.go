@@ -82,7 +82,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, 50, cfg.Checker.Concurrency)
 	assert.Equal(t, 8, cfg.Checker.TimeoutS)
 	assert.Equal(t, "http://www.gstatic.com/generate_204", cfg.Checker.SpeedtestURL)
-	assert.Equal(t, 1024*1024, cfg.Checker.DownloadBytes)
+	assert.Equal(t, 256*1024, cfg.Checker.DownloadBytes)
 	assert.Equal(t, 600, cfg.Scheduler.FetchIntervalS)
 	assert.Equal(t, 300, cfg.Scheduler.CheckIntervalS)
 	assert.Equal(t, "data/astroxy.db", cfg.Store.Path)

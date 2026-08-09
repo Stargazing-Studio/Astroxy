@@ -169,7 +169,11 @@ func (c *Config) ApplyDefaults() {
 		}
 	}
 	if c.Checker.DownloadBytes <= 0 {
-		c.Checker.DownloadBytes = 1 << 20 // 1 MiB
+		// 256KiB: enough to confirm a proxy can relay bytes and gauge a rough
+		// speed. 1MiB kept slow-but-alive nodes holding an ephemeral port for the
+		// full request timeout, which under high concurrency exhausted the OS port
+		// pool and made the back half of a run fail instantly.
+		c.Checker.DownloadBytes = 256 << 10 // 256 KiB
 	}
 	if c.Scheduler.FetchIntervalS <= 0 {
 		c.Scheduler.FetchIntervalS = 600

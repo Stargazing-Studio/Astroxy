@@ -647,16 +647,9 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		if p.Alive {
 			p.LastSuccessAt = now
 			p.SuccessCount++
-			if s.metrics != nil {
-				s.metrics.ResetFailStreak(p.ID)
-				s.metrics.RecordSuccess(p.ID)
-			}
 		} else {
 			p.LastFailureAt = now
 			p.FailureCount++
-			if s.metrics != nil {
-				s.metrics.RecordFailure(p.ID)
-			}
 		}
 	}
 
