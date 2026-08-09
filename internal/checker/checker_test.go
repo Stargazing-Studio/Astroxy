@@ -48,13 +48,19 @@ func (*pipeConn) SetDeadline(time.Time) error      { return nil }
 func (*pipeConn) SetReadDeadline(time.Time) error  { return nil }
 func (*pipeConn) SetWriteDeadline(time.Time) error { return nil }
 
-// stubDoer returns a canned Result per proxy host, or an error.
+// stubDoer is a fake Prober+Measurer. results/errs drive Probe; dlBytes drives
+// Measure (bytes returned for a given host). It implements both interfaces so it
+// can be wired via WithDoer.
 type stubDoer struct {
-	results map[string]Result
-	errs    map[string]error
+	results  map[string]Result
+	errs     map[string]error
+	dlBytes  map[string]int // host → bytes Measure returns; defaults to 4096
+	probes   int32
+	measures int32
 }
 
-func (s *stubDoer) Do(_ context.Context, p model.Proxy, _ string, _ int, _ time.Duration) (Result, error) {
+func (s *stubDoer) Probe(_ context.Context, p model.Proxy, _ string, _ time.Duration) (Result, error) {
+	atomic.AddInt32(&s.probes, 1)
 	if err, ok := s.errs[p.Host]; ok {
 		return Result{}, err
 	}
@@ -62,6 +68,14 @@ func (s *stubDoer) Do(_ context.Context, p model.Proxy, _ string, _ int, _ time.
 		return r, nil
 	}
 	return Result{LatencyMs: 100, Headers: http.Header{}}, nil
+}
+
+func (s *stubDoer) Measure(_ context.Context, p model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
+	atomic.AddInt32(&s.measures, 1)
+	if n, ok := s.dlBytes[p.Host]; ok {
+		return n, nil
+	}
+	return 4096, nil
 }
 
 // stubGeo returns a fixed country for a fixed set of IPs.
@@ -103,8 +117,8 @@ func TestCheckAlive(t *testing.T) {
 	c := New(2, 5, "http://speedtest", 1024,
 		WithDialer(&stubDialer{}),
 		WithDoer(&stubDoer{results: map[string]Result{
-			"good.example": {LatencyMs: 50, DownloadBytes: 4096, Headers: http.Header{}, EgressIP: "203.0.113.1"},
-		}}),
+			"good.example": {LatencyMs: 50, Headers: http.Header{}, EgressIP: "203.0.113.1"},
+		}, dlBytes: map[string]int{"good.example": 4096}}),
 		WithGeoResolver(&stubGeo{}),
 	)
 	out := c.Check(context.Background(), []model.Proxy{p})
@@ -131,12 +145,60 @@ func TestCheckDeadTCP(t *testing.T) {
 	assert.Equal(t, int32(0), atomic.LoadInt32(&doerCalls))
 }
 
-// countingDoer records how many times Do was invoked.
-type countingDoer struct{ n *int32 }
+// countingDoer records how many times Probe/Measure were invoked. It implements
+// both Prober and Measurer so it can be wired via WithDoer.
+type countingDoer struct {
+	n *int32
+}
 
-func (c *countingDoer) Do(ctx context.Context, p model.Proxy, url string, b int, to time.Duration) (Result, error) {
+func (c *countingDoer) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (Result, error) {
 	atomic.AddInt32(c.n, 1)
 	return Result{LatencyMs: 10, Headers: http.Header{}}, nil
+}
+
+func (c *countingDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
+	atomic.AddInt32(c.n, 1)
+	return 1024, nil
+}
+
+// TestCheckAliveButMeasureFails verifies the core two-phase invariant: a node
+// that is reachable (Probe succeeds) but whose speed measurement fails (Measure
+// returns an error) must stay ALIVE with SpeedKBps 0. Previously reachability
+// and download were one request, so a slow/short-read download flipped a
+// reachable node to dead — the "代理存活率不对" symptom. Now Measure failure
+// only means the speed is unknown.
+func TestCheckAliveButMeasureFails(t *testing.T) {
+	p := mkProxy("reach.example", 8080, model.SchemeHTTP)
+	d := &probeOnlyDoer{latency: 120}
+	c := New(2, 5, "http://speedtest", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(d),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive, "reachable node must stay alive even if Measure fails")
+	assert.Equal(t, 120, out[0].LatencyMs)
+	assert.Equal(t, 0.0, out[0].SpeedKBps, "speed unknown → 0, not dead")
+	assert.Empty(t, out[0].LatestError, "probe succeeded; no error to surface")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&d.probes))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&d.measures))
+}
+
+// probeOnlyDoer succeeds Probe (reachable) but fails Measure (speed unknown).
+type probeOnlyDoer struct {
+	latency  int
+	probes   int32
+	measures int32
+}
+
+func (d *probeOnlyDoer) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (Result, error) {
+	atomic.AddInt32(&d.probes, 1)
+	return Result{LatencyMs: d.latency, Headers: http.Header{}}, nil
+}
+
+func (d *probeOnlyDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
+	atomic.AddInt32(&d.measures, 1)
+	return 0, errors.New("measure: download reset")
 }
 
 // TestCheckDeadProxy verifies a TCP-reachable but proxy-unreachable host is
@@ -159,8 +221,8 @@ func TestCheckSlow(t *testing.T) {
 	c := New(2, 5, "http://speedtest", 1024,
 		WithDialer(&stubDialer{}),
 		WithDoer(&stubDoer{results: map[string]Result{
-			"slow.example": {LatencyMs: 2000, DownloadBytes: 1024, Headers: http.Header{}},
-		}}),
+			"slow.example": {LatencyMs: 2000, Headers: http.Header{}},
+		}, dlBytes: map[string]int{"slow.example": 1024}}),
 	)
 	out := c.Check(context.Background(), []model.Proxy{p})
 	require.Len(t, out, 1)
@@ -170,20 +232,26 @@ func TestCheckSlow(t *testing.T) {
 }
 
 // urlDoer fails every URL except those in ok, letting a test assert the
-// multi-target fallback loop. It records the order URLs were attempted.
+// multi-target fallback loop. It records the order URLs were attempted (via
+// Probe — the fallback loop runs on Probe, not Measure). Measure returns a
+// fixed 512 bytes so alive nodes get a non-zero speed.
 type urlDoer struct {
 	ok      []string
 	attempt []string
 }
 
-func (u *urlDoer) Do(_ context.Context, _ model.Proxy, url string, _ int, _ time.Duration) (Result, error) {
+func (u *urlDoer) Probe(_ context.Context, _ model.Proxy, url string, _ time.Duration) (Result, error) {
 	u.attempt = append(u.attempt, url)
 	for _, a := range u.ok {
 		if a == url {
-			return Result{LatencyMs: 80, DownloadBytes: 512, Headers: http.Header{}, EgressIP: "203.0.113.9"}, nil
+			return Result{LatencyMs: 80, Headers: http.Header{}, EgressIP: "203.0.113.9"}, nil
 		}
 	}
 	return Result{}, errors.New("proxy: target unreachable")
+}
+
+func (u *urlDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
+	return 512, nil
 }
 
 // TestCheckFallbackRecovers verifies that a proxy which fails the primary
@@ -435,18 +503,19 @@ func itoaT(n int) string {
 // TCP-dial-only false-alive path is gone.
 func TestNonHTTPSchemeUsesProxyDial(t *testing.T) {
 	calls := int32(0)
+	doer := &countingDoer{n: &calls}
 	c := New(1, 2, "http://x", 1024,
 		// Step-1 TCP reachability uses the stub (succeeds). Step-2 proxydial
 		// dials for real; 127.0.0.1:1 is closed so the handshake fails fast.
 		WithDialer(&stubDialer{}),
-		WithDoer(&countingDoer{n: &calls}),
+		WithDoer(doer),
 	)
 	p := mkProxy("127.0.0.1", 1, model.SchemeSS)
 	p.Password = "test-password"
 	out := c.Check(context.Background(), []model.Proxy{p})[0]
 	// Handshake fails (no ss server on 127.0.0.1:1) → not alive.
 	assert.False(t, out.Alive)
-	// The HTTP Doer must never be invoked for non-HTTP schemes.
+	// The HTTP doer must never be invoked for non-HTTP schemes.
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
 	// LatestError should carry the handshake failure reason.
 	assert.NotEmpty(t, out.LatestError)

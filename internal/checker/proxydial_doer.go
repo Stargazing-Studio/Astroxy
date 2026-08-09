@@ -15,30 +15,32 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
-// proxyDialDoer is a Doer for ss/vmess/trojan. It uses proxydial to establish a
-// real protocol handshake to the node and address the speedtest target, then
-// issues an HTTP GET through the tunnel to measure latency, download bytes and
-// (for geo) the egress IP. A handshake failure (bad cipher, wrong uuid, TLS
-// fail, node not speaking the protocol) surfaces as an error so the node is
-// marked NOT alive rather than falsely alive.
+// proxyDialDoer is the Prober + Measurer for ss/vmess/trojan (and SOCKS4). It
+// uses proxydial to establish a real protocol handshake to the node and tunnel
+// an HTTP GET to the probe target. A handshake failure (bad cipher, wrong uuid,
+// TLS fail, node not speaking the protocol) surfaces as a Probe error so the
+// node is marked NOT alive rather than falsely alive — bare TCP reachability is
+// not protocol verification.
 //
 // For vmess transports this package does not implement (grpc/h2) proxydial
-// returns proxydial.ErrUnsupported; the caller falls back to a best-effort
-// TCP-dial+alive-only path with a LatestError note (never a full pass).
+// returns proxydial.ErrUnsupported; the node fails the probe (never a full pass).
 type proxyDialDoer struct {
 	// targetHost lets tests pin the probe target (e.g. an in-process server).
 	// When empty the speedtest URL's host:port is used.
 	targetHost string
 }
 
-// Do performs a real handshake to the node and proxies an HTTP GET for
-// speedtestURL through it, returning the measured Result.
-func (d *proxyDialDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (Result, error) {
+// Probe opens a real handshake to the node and tunnels a bodyless HTTP GET to
+// targetURL to confirm the node can relay a request. It returns the measured
+// latency and response headers (for anonymity/geo). An error means the node is
+// NOT alive. No body is downloaded here — that is Measure's job, run only on
+// nodes that already passed Probe.
+func (d *proxyDialDoer) Probe(ctx context.Context, p model.Proxy, speedtestURL string, timeout time.Duration) (Result, error) {
 	target := d.targetHost
 	if target == "" {
 		tu, err := httpURLHostPort(speedtestURL)
 		if err != nil {
-			return Result{}, fmt.Errorf("probe: bad speedtest url: %w", err)
+			return Result{}, fmt.Errorf("probe: bad target url: %w", err)
 		}
 		target = tu
 	}
@@ -78,15 +80,63 @@ func (d *proxyDialDoer) Do(ctx context.Context, p model.Proxy, speedtestURL stri
 		return Result{}, fmt.Errorf("probe: read response: %w", err)
 	}
 	defer resp.Body.Close()
+	// Discard the body (connectivity only); drain so the conn closes promptly.
+	_, _ = io.Copy(io.Discard, resp.Body)
 	latency := int(time.Since(start).Milliseconds())
+	return Result{
+		LatencyMs: latency,
+		Headers:   resp.Header,
+		EgressIP:  egressIPFromResponse(resp),
+	}, nil
+}
+
+// Measure re-handshakes to the node and downloads downloadBytes to gauge KBps.
+// It is called ONLY on nodes already confirmed reachable by Probe, so an error
+// here means the speed is unknown (SpeedKBps stays 0) — NOT that the node is
+// dead. A fresh handshake is simplest given the tunnel from Probe is already
+// closed; alive ss/vmess/trojan nodes are rare, so the extra dial is cheap.
+func (d *proxyDialDoer) Measure(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (int, error) {
+	target := d.targetHost
+	if target == "" {
+		tu, err := httpURLHostPort(speedtestURL)
+		if err != nil {
+			return 0, fmt.Errorf("measure: bad target url: %w", err)
+		}
+		target = tu
+	}
+	dialer, err := proxydial.New(p)
+	if err != nil {
+		return 0, fmt.Errorf("measure: %w", err)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	conn, err := dialer.Dial(ctx, p, target)
+	if err != nil {
+		return 0, fmt.Errorf("measure: handshake: %w", err)
+	}
+	defer conn.Close()
+	if timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedtestURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeHTTPRequest(conn, req); err != nil {
+		return 0, fmt.Errorf("measure: write request: %w", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return 0, fmt.Errorf("measure: read response: %w", err)
+	}
+	defer resp.Body.Close()
 	buf := make([]byte, downloadBytes)
 	n, _ := io.ReadFull(resp.Body, buf)
-	return Result{
-		LatencyMs:     latency,
-		DownloadBytes: n,
-		Headers:       resp.Header,
-		EgressIP:      egressIPFromResponse(resp),
-	}, nil
+	return n, nil
 }
 
 // httpURLHostPort extracts host:port from an http(s) URL, defaulting to 80/443.

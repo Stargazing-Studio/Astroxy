@@ -1,7 +1,9 @@
-// Package checker verifies proxies: TCP reachability, proxy request latency,
+// Package checker verifies proxies: TCP reachability, connectivity probe,
 // download speed, anonymity classification, and country attribution.
 //
-// All network I/O is abstracted behind Dialer and Doer interfaces so tests can
+// Reachability and speed are measured in SEPARATE phases so a slow or
+// truncated download can never flip a reachable node back to dead. All network
+// I/O is abstracted behind Dialer, Prober, and Measurer interfaces so tests can
 // simulate alive/dead/slow/anonymity scenarios deterministically without any
 // real network.
 package checker
@@ -27,33 +29,47 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error)
 }
 
-// Doer abstracts a single proxy request. The implementation performs an HTTP
-// request through the proxy to the configured speedtest URL and returns the
-// measured latency, the number of download bytes received, and the response
-// headers (used for anonymity classification). An error means the proxy failed
-// the proxied request.
-type Doer interface {
-	Do(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (Result, error)
+// Prober abstracts the connectivity check: a single proxied request with NO
+// body download, used to decide alive/dead. Returning a non-nil error means the
+// proxy could not relay a request to the target; headers/egress IP are captured
+// for anonymity + geo attribution. This is intentionally separate from Measurer
+// so a speed-test failure (slow download, short read) can never flip a
+// reachable node back to dead.
+type Prober interface {
+	Probe(ctx context.Context, p model.Proxy, targetURL string, timeout time.Duration) (Result, error)
 }
 
-// Result captures the outcome of a proxied request.
+// Measurer abstracts the speed measurement: downloading downloadBytes through
+// an already-confirmed-reachable proxy to gauge KBps. A non-nil error means the
+// speed is unknown (SpeedKBps stays 0) — it MUST NOT be interpreted as dead.
+// The caller has already proved reachability via Prober.
+type Measurer interface {
+	Measure(ctx context.Context, p model.Proxy, targetURL string, downloadBytes int, timeout time.Duration) (int, error)
+}
+
+// Result captures the outcome of a connectivity probe.
 type Result struct {
-	LatencyMs     int
-	DownloadBytes int
-	Headers       http.Header
-	EgressIP      string // the IP the speedtest endpoint saw (used for geo)
+	LatencyMs int
+	Headers   http.Header
+	EgressIP  string // the IP the probe target saw (used for geo)
 }
 
 // Checker orchestrates a worker pool that checks proxies.
 type Checker struct {
 	dialer      Dialer
-	doer        Doer
+	prober      Prober
+	measurer    Measurer
 	geo         geo.Resolver
 	hostRes     HostResolver
 	concurrency int
 	timeout     time.Duration
 	dialTimeout time.Duration
-	speedtest   string
+	// probeTimeout bounds the connectivity probe (Step 2). It is a fraction of
+	// the full request timeout so a reachable-but-slow node is declared alive
+	// quickly without waiting on a body download that may never complete; the
+	// rest of the budget is reserved for the optional speed measurement.
+	probeTimeout time.Duration
+	speedtest    string
 	// speedtestFallbacks are extra probe targets tried in order when the primary
 	// target fails. A proxy is marked alive if it can reach ANY target — this
 	// recovers nodes whose egress can reach some capture portals / sites but not
@@ -78,14 +94,33 @@ type Option func(*Checker)
 // WithDialer overrides the default dialer.
 func WithDialer(d Dialer) Option { return func(c *Checker) { c.dialer = d } }
 
-// WithDoer overrides the default proxied-request doer.
-func WithDoer(d Doer) Option { return func(c *Checker) { c.doer = d } }
+// WithDoer overrides BOTH the prober and the measurer with a single object that
+// implements both interfaces (the real doers do). Kept as a convenience for
+// tests that stub a single fake "doer"; production wiring uses WithProber /
+// WithMeasurer separately. Panics at construction if d does not implement both.
+func WithDoer(d any) Option {
+	return func(c *Checker) {
+		c.prober = d.(Prober)
+		c.measurer = d.(Measurer)
+	}
+}
+
+// WithProber overrides the connectivity prober.
+func WithProber(p Prober) Option { return func(c *Checker) { c.prober = p } }
+
+// WithMeasurer overrides the speed measurer.
+func WithMeasurer(m Measurer) Option { return func(c *Checker) { c.measurer = m } }
 
 // WithDialTimeout overrides the TCP-reachability dial timeout (the ceiling for
 // the initial connect to the proxy host). Distinct from the proxied-request
 // timeout so silent-drop hosts fail fast while slow-but-alive proxies still get
 // a generous request window.
 func WithDialTimeout(d time.Duration) Option { return func(c *Checker) { c.dialTimeout = d } }
+
+// WithProbeTimeout overrides the connectivity-probe timeout (Step 2). Distinct
+// from the overall request timeout so a reachable-but-slow node is declared
+// alive quickly; the remainder of the budget is used for the speed measurement.
+func WithProbeTimeout(d time.Duration) Option { return func(c *Checker) { c.probeTimeout = d } }
 
 // WithSpeedtestFallbacks sets additional probe targets tried (in order) when the
 // primary speedtest URL fails. A proxy is alive if it can reach ANY target.
@@ -115,8 +150,11 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	if c.dialer == nil {
 		c.dialer = realDialer{}
 	}
-	if c.doer == nil {
-		c.doer = &realDoer{}
+	if c.prober == nil {
+		c.prober = &realDoer{}
+	}
+	if c.measurer == nil {
+		c.measurer = &realDoer{}
 	}
 	if c.hostRes == nil {
 		c.hostRes = realHostResolver{}
@@ -136,6 +174,16 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 		c.dialTimeout = c.timeout
 		if c.dialTimeout > dialCeiling {
 			c.dialTimeout = dialCeiling
+		}
+	}
+	// The connectivity probe gets the larger share of the budget so a
+	// reachable node is confirmed alive without waiting on a body download;
+	// the remainder is reserved for the speed measurement on alive nodes.
+	// WithProbeTimeout overrides this.
+	if c.probeTimeout <= 0 {
+		c.probeTimeout = c.timeout * 3 / 5
+		if c.probeTimeout < time.Second {
+			c.probeTimeout = time.Second
 		}
 	}
 	return c
@@ -231,7 +279,19 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 	return out
 }
 
-// checkOne performs the full verification for a single proxy.
+// checkOne performs the full verification for a single proxy in three phases:
+//
+//  1. TCP reachability (short dial timeout) — silent-drop hosts fail fast.
+//  2. Connectivity probe (probeTimeout) — a bodyless proxied request to a probe
+//     target, looping primary + fallbacks; alive on the first target that
+//     relays a response. This is the ONLY gate for Alive. ss/vmess/trojan go
+//     through proxydial's real handshake here.
+//  3. Speed measurement (remaining budget) — only for nodes already confirmed
+//     alive in step 2, a bounded download gauges KBps. A measurement failure
+//     (slow, short read, reset) leaves SpeedKBps at 0; it MUST NOT flip the
+//     node back to dead, because reachability was already proven.
+//
+// Country + anonymity are attributed from the probe response.
 func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	now := time.Now()
 	p.LastCheck = now
@@ -250,55 +310,26 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		_ = conn.Close()
 	}
 
-	// Step 2: proxied request. HTTP/HTTPS/SOCKS5/SOCKS4 go through the standard
-	// doer (an http.Transport routed through the proxy). ss/vmess/trojan go
-	// through proxydial, which performs a REAL protocol handshake to the node
-	// and tunnels an HTTP GET to the speedtest target; a port that accepts TCP
-	// but speaks the wrong protocol now fails the handshake and is marked dead.
-	if !supportsHTTPRequest(p.Scheme) {
-		pd := &proxyDialDoer{}
-		var res Result
-		var lastErr error
-		for _, target := range c.probeTargets() {
-			r, err := pd.Do(ctx, p, target, c.dlBytes, c.timeout)
-			if err == nil {
-				res = r
-				lastErr = nil
-				break
-			}
-			lastErr = err
-			if err == context.Canceled {
-				break
-			}
-		}
-		if lastErr != nil {
-			// Any handshake failure — including ErrUnsupported (vmess, incomplete
-			// clients) — marks the node NOT alive. Bare TCP reachability is not a
-			// protocol verification; LatestError carries the reason for the UI.
-			p.Alive = false
-			p.LatestError = lastErr.Error()
-			return p
-		}
-		p.Alive = true
-		p.LastSeen = now
-		p.LatencyMs = res.LatencyMs
-		if res.DownloadBytes > 0 {
-			secs := float64(res.LatencyMs) / 1000.0
-			if secs > 0 {
-				p.SpeedKBps = float64(res.DownloadBytes) / 1024.0 / secs
-			}
-		}
-		p.LatestError = ""
-		c.attributeCountry(ctx, &p, res.EgressIP)
-		return p
-	}
+	// Pick the doer pair for this scheme. HTTP/HTTPS/SOCKS5 use the standard
+	// transport-backed prober/measurer; SOCKS4/ss/vmess/trojan go through
+	// proxydial, which performs a REAL protocol handshake to the node — a port
+	// that accepts TCP but speaks the wrong protocol fails the handshake and is
+	// marked dead.
+	prober, measurer := c.doersForScheme(p.Scheme)
 
-	var res Result
-	var lastErr error
-	for _, target := range c.probeTargets() {
-		r, err := c.doer.Do(ctx, p, target, c.dlBytes, c.timeout)
+	// Step 2: connectivity probe. Loop primary + fallbacks; alive on the first
+	// target that relays a response. This is the sole gate for Alive.
+	probeCtx, probeCancel := context.WithTimeout(ctx, c.probeTimeout)
+	var (
+		res        Result
+		reachedIdx = -1
+		lastErr    error
+	)
+	for i, target := range c.probeTargets() {
+		r, err := prober.Probe(probeCtx, p, target, c.probeTimeout)
 		if err == nil {
 			res = r
+			reachedIdx = i
 			lastErr = nil
 			break
 		}
@@ -307,33 +338,65 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 			break
 		}
 	}
+	probeCancel()
 	if lastErr != nil {
-		// Surface the proxied-request failure so the UI's error-distribution
-		// diagnostics can categorize it (timeout / refused / tls / dns / other)
-		// instead of silently marking the node dead with an empty reason.
+		// No target reachable → dead. Surface the last failure so the UI's
+		// error-distribution diagnostics can categorize it (timeout / refused /
+		// tls / dns / other) instead of marking the node dead with no reason.
 		p.Alive = false
 		if lastErr != context.Canceled {
 			p.LatestError = lastErr.Error()
 		}
 		return p
 	}
+
+	// Step 3: speed measurement, only on the confirmed-reachable node, against
+	// the SAME target that just succeeded (don't re-loop). Use the remainder of
+	// the full timeout budget; a failure only means the speed is unknown.
 	p.Alive = true
 	p.LastSeen = now
 	p.LatencyMs = res.LatencyMs
-	if res.DownloadBytes > 0 {
-		// KBps = bytes / 1024 / seconds; use measured latency for the divisor.
-		secs := float64(res.LatencyMs) / 1000.0
-		if secs > 0 {
-			p.SpeedKBps = float64(res.DownloadBytes) / 1024.0 / secs
-		}
-	}
 	p.Anonymity = classifyAnonymity(res.Headers)
+	p.LatestError = ""
+	if reachedIdx >= 0 {
+		measureCtx, measureCancel := context.WithTimeout(ctx, c.measureTimeout())
+		n, mErr := measurer.Measure(measureCtx, p, c.probeTargets()[reachedIdx], c.dlBytes, c.measureTimeout())
+		measureCancel()
+		if mErr == nil && n > 0 {
+			secs := float64(p.LatencyMs) / 1000.0
+			if secs > 0 {
+				p.SpeedKBps = float64(n) / 1024.0 / secs
+			}
+		}
+		// mErr != nil → speed unknown, node stays alive. Don't overwrite
+		// LatestError: the probe succeeded, so the node is healthy.
+	}
 
-	// Step 3: country attribution. Prefer the egress IP observed by the
-	// speedtest endpoint; fall back to the node's host IP when no egress IP is
-	// available (transparent proxies, or schemes that only got a TCP dial).
+	// Step 4: country attribution. Prefer the egress IP observed by the probe
+	// target; fall back to the node's host IP when no egress IP is available
+	// (transparent proxies, or schemes that only got a TCP dial).
 	c.attributeCountry(ctx, &p, res.EgressIP)
 	return p
+}
+
+// doersForScheme returns the (prober, measurer) pair for the given scheme.
+func (c *Checker) doersForScheme(scheme string) (Prober, Measurer) {
+	if !supportsHTTPRequest(scheme) {
+		pd := &proxyDialDoer{}
+		return pd, pd
+	}
+	return c.prober, c.measurer
+}
+
+// measureTimeout is the budget reserved for the speed measurement: the full
+// request timeout minus the probe timeout, with a small floor so a sliver of
+// time is always available even when probeTimeout nearly equals timeout.
+func (c *Checker) measureTimeout() time.Duration {
+	d := c.timeout - c.probeTimeout
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
 }
 
 // probeTargets returns the primary speedtest URL followed by any configured
@@ -444,12 +507,17 @@ func (realHostResolver) LookupIP(ctx context.Context, host string) (string, erro
 	return addrs[0].IP.String(), nil
 }
 
-// realDoer performs an HTTP request through the proxy. It is used in
-// production; tests inject a stub Doer.
+// realDoer performs HTTP requests through the proxy. It is used in production;
+// tests inject stub Probers/Measurers. It implements both interfaces so it can
+// be wired via WithProber/WithMeasurer or the convenience WithDoer.
 type realDoer struct{}
 
-// Do issues a GET through the proxy and measures latency / downloaded bytes.
-func (*realDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (Result, error) {
+// Probe issues a GET through the proxy with NO body download — it only needs
+// the response status + headers to confirm the proxy can relay a request and
+// to read anonymity/egress-IP headers. The body is discarded immediately. This
+// is the connectivity gate for Alive; a timeout here means the proxy could not
+// reach the target, not that it is slow.
+func (*realDoer) Probe(ctx context.Context, p model.Proxy, targetURL string, timeout time.Duration) (Result, error) {
 	client := &http.Client{Timeout: timeout}
 	client.Transport = proxyTransport(p)
 	// Probe connections are one-shot (a different proxy per call), so keep-alive
@@ -459,20 +527,47 @@ func (*realDoer) Do(ctx context.Context, p model.Proxy, speedtestURL string, dow
 	// the OS ephemeral port pool and later dials fail instantly (WSAENOBUFS),
 	// which surfaces as "the back half of a check run all come back dead".
 	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedtestURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return Result{}, err
 	}
+	// Don't ask the server for a body we're going to throw away.
+	req.Header.Set("Accept", "text/html,*/*;q=0.8")
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return Result{}, err
 	}
 	defer resp.Body.Close()
+	// Drain + discard the body so the connection can be closed promptly rather
+	// than lingering until the server gives up. io.Copy to io.Discard is enough
+	// for a connectivity probe (the targets are tiny 204/trace responses); we do
+	// NOT read downloadBytes here — that's Measure's job, run only on alive nodes.
+	_, _ = io.Copy(io.Discard, resp.Body)
 	latency := int(time.Since(start).Milliseconds())
+	return Result{LatencyMs: latency, Headers: resp.Header}, nil
+}
+
+// Measure downloads downloadBytes through the proxy to gauge KBps. It is called
+// ONLY on nodes already confirmed reachable by Probe, so an error here means the
+// speed is unknown (SpeedKBps stays 0) — NOT that the node is dead. The caller
+// interprets a non-nil error as "no speed", never as "dead".
+func (*realDoer) Measure(ctx context.Context, p model.Proxy, targetURL string, downloadBytes int, timeout time.Duration) (int, error) {
+	client := &http.Client{Timeout: timeout}
+	client.Transport = proxyTransport(p)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
 	buf := make([]byte, downloadBytes)
 	n, _ := io.ReadFull(resp.Body, buf)
-	return Result{LatencyMs: latency, DownloadBytes: n, Headers: resp.Header}, nil
+	return n, nil
 }
 
 // proxyTransport returns an http.Transport routed through the given proxy.
