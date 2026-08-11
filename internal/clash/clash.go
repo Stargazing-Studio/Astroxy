@@ -248,6 +248,12 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 	case model.SchemeTUIC:
 		n.Type = "tuic"
 		n.UUID = p.Password
+		// TUIC v5 carries both a uuid and a password: the uuid maps to Password
+		// (the shared credential channel) and the tuic password maps to Username
+		// (so it round-trips through the source parsers). The clash YAML emits
+		// both as top-level uuid + password fields, so re-emit the password here
+		// rather than losing it. applyTUIC only handles transport (sni/alpn/...).
+		n.Password = p.Username
 		applyTUIC(&n, p)
 	default:
 		return node{}, false

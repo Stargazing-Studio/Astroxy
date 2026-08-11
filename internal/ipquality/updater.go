@@ -256,9 +256,13 @@ func (u *Updater) loadListFromDisk(kind string) (*prefixSet, bool) {
 // returns an open Reader. The reader is owned by the evaluator (closed on swap).
 // Only a BIN that parses successfully (valid header + non-zero column count) is
 // swapped in, so a corrupt download never replaces a working database.
+//
+// The downloaded file is validated with Open BEFORE the atomic rename replaces
+// the on-disk copy: a corrupt download is written to ip2proxy.bin.tmp, fails to
+// open, and is removed, leaving the previously-downloaded good BIN in place.
 func (u *Updater) refreshIP2(ctx context.Context) (*Reader, bool) {
 	for _, url := range u.ip2URLs {
-		path, ok := u.download(ctx, url, "ip2proxy.bin")
+		path, ok := u.downloadIP2(ctx, url, "ip2proxy.bin")
 		if !ok {
 			continue
 		}
@@ -270,6 +274,65 @@ func (u *Updater) refreshIP2(ctx context.Context) (*Reader, bool) {
 		return r, true
 	}
 	return nil, false
+}
+
+// downloadIP2 is like download but validates the downloaded file with Open
+// before the atomic rename, so a corrupt download never replaces a working BIN
+// on disk. The temp file is left in place for the caller's Open; on validation
+// failure it is removed.
+func (u *Updater) downloadIP2(ctx context.Context, url, name string) (string, bool) {
+	final := filepath.Join(u.dir, name)
+	tmp := final + ".tmp"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", false
+	}
+	if u.userAgent != "" {
+		req.Header.Set("User-Agent", u.userAgent)
+	}
+	resp, err := u.client.Do(req)
+	if err != nil {
+		u.logf("ipquality: get %s: %v", url, err)
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		u.logf("ipquality: %s: status %d", url, resp.StatusCode)
+		return "", false
+	}
+	f, err := os.Create(tmp)
+	if err != nil {
+		return "", false
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", false
+	}
+	_ = f.Close()
+	sum := hex.EncodeToString(h.Sum(nil))
+	// Content-identical to the existing file? Skip the swap.
+	if prev, err := os.ReadFile(final); err == nil {
+		psum := sha256.Sum256(prev)
+		if hex.EncodeToString(psum[:]) == sum {
+			_ = os.Remove(tmp)
+			return final, true
+		}
+	}
+	// Validate the downloaded file BEFORE replacing the good copy on disk. A
+	// corrupt/partial download fails to open and is removed, leaving the
+	// previously-downloaded good BIN in place.
+	if _, err := Open(tmp); err != nil {
+		_ = os.Remove(tmp)
+		u.logf("ipquality: %s: invalid ip2proxy bin (%v)", url, err)
+		return "", false
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		return "", false
+	}
+	return final, true
 }
 
 // loadIP2FromDisk opens the first on-disk IP2Proxy BIN (.bin) that the reader

@@ -287,6 +287,14 @@ func hy2TCPRequestFrame(host, port string) ([]byte, error) {
 	return buf, nil
 }
 
+// hy2TCPResponseMaxMsgLen is the maximum accepted TCP-response message length.
+// The hy2 wire format encodes msgLen and padLen as QUIC varints (up to 2^62),
+// but a real hy2 server never sends more than a short error string or a few
+// hundred bytes of padding. A malicious or buggy server announcing a huge
+// length would otherwise drive make([]byte, msgLen) into OOM. 65535 is far
+// above any legitimate value yet small enough to never threaten the process.
+const hy2TCPResponseMaxMsgLen = 65535
+
 // hy2ReadTCPResponse reads the TCP response frame:
 //
 //	status[1] + varint(msgLen) + msg + varint(padLen) + padding
@@ -303,6 +311,9 @@ func hy2ReadTCPResponse(r io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("read msg len: %w", err)
 	}
+	if msgLen > hy2TCPResponseMaxMsgLen {
+		return fmt.Errorf("server: tcp response msg length %d exceeds limit %d", msgLen, hy2TCPResponseMaxMsgLen)
+	}
 	if msgLen > 0 {
 		msg := make([]byte, msgLen)
 		if _, err := io.ReadFull(br, msg); err != nil {
@@ -315,6 +326,9 @@ func hy2ReadTCPResponse(r io.Reader) error {
 	padLen, err := quicvarint.Read(br)
 	if err != nil {
 		return fmt.Errorf("read pad len: %w", err)
+	}
+	if padLen > hy2TCPResponseMaxMsgLen {
+		return fmt.Errorf("server: tcp response pad length %d exceeds limit %d", padLen, hy2TCPResponseMaxMsgLen)
 	}
 	if padLen > 0 {
 		pad := make([]byte, padLen)
@@ -377,10 +391,6 @@ func (c *hysteria2Conn) SetWriteDeadline(t time.Time) error { return c.stream.Se
 type salamanderPacketConn struct {
 	conn net.PacketConn
 	psk  []byte
-	// keyInput is a reusable buffer of len(psk)+smSaltLen with the PSK
-	// pre-filled in the prefix; only the salt suffix is overwritten per
-	// packet. This avoids re-allocating on every packet.
-	keyInput []byte
 
 	readMu   sync.Mutex
 	readBuf  []byte
@@ -397,12 +407,9 @@ func wrapSalamander(conn net.PacketConn, psk []byte) (net.PacketConn, error) {
 	}
 	pskCopy := make([]byte, len(psk))
 	copy(pskCopy, psk)
-	keyInput := make([]byte, len(pskCopy)+smSaltLen)
-	copy(keyInput, pskCopy)
 	return &salamanderPacketConn{
 		conn:     conn,
 		psk:      pskCopy,
-		keyInput: keyInput,
 		readBuf:  make([]byte, salamanderBufferSize),
 		writeBuf: make([]byte, salamanderBufferSize),
 	}, nil
@@ -414,11 +421,16 @@ func wrapSalamander(conn net.PacketConn, psk []byte) (net.PacketConn, error) {
 const salamanderBufferSize = 2048
 
 // salamanderKey derives the per-packet key: blake2b.Sum256(PSK || salt).
-// The caller must hold no lock; keyInput's salt suffix is overwritten and
-// restored to a harmless value (the key is what matters, not the buffer state).
+// It constructs a fresh stack-local input buffer each call so concurrent
+// obfuscate (WriteTo, holding writeMu) and deobfuscate (ReadFrom, holding
+// readMu) calls never race on a shared buffer — the old keyInput field was
+// written by both paths under different mutexes, a data race that corrupted
+// the key under concurrent QUIC read/write and broke the handshake.
 func (c *salamanderPacketConn) salamanderKey(salt []byte) [smKeyLen]byte {
-	copy(c.keyInput[len(c.psk):], salt[:smSaltLen])
-	return blake2b.Sum256(c.keyInput)
+	input := make([]byte, len(c.psk)+smSaltLen)
+	copy(input, c.psk)
+	copy(input[len(c.psk):], salt[:smSaltLen])
+	return blake2b.Sum256(input)
 }
 
 // obfuscate writes the salamander-obfuscated form of in to out:

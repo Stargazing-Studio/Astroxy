@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
@@ -77,6 +79,14 @@ func TestParseVLESSUUID(t *testing.T) {
 // writes by stubbing the TCP dial with a loopback server (same listener pattern
 // as anytls_test.go). TLS is disabled so the VLESS header travels over raw TCP
 // and the server reads it directly — no TLS handshake is attempted.
+//
+// This is also the B1 regression guard: the header must be EXACTLY the spec
+// length (version 1 + uuid 16 + addonLen 1 + cmd 1 + atyp 1 + addr+port) with
+// NO trailing bytes. The old code appended the port twice (socksAddr already
+// encodes port, then Dial appended it again), producing a 36-byte header that a
+// real VLESS server would mis-parse. The server now reads exactly 34 bytes and
+// then a follow-up Read of 1 byte must return io.EOF — proving no stray port
+// bytes remain on the socket.
 func TestVLESSHandshakeHeader(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -85,8 +95,10 @@ func TestVLESSHandshakeHeader(t *testing.T) {
 	defer ln.Close()
 
 	type result struct {
-		hdr []byte
-		err error
+		hdr       []byte
+		err       error
+		extraRead int
+		extraErr  error
 	}
 	srvCh := make(chan result, 1)
 	go func() {
@@ -96,11 +108,26 @@ func TestVLESSHandshakeHeader(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		// version(1) + uuid(16) + addonLen(1) + cmd(1) + atyp(1) + len(1) +
-		// "example.com"(11) + port(2) = 34 bytes.
-		hdr := make([]byte, 34)
+		// Spec length for a domain target "example.com":80:
+		//   version(1) + uuid(16) + addonLen(1) + cmd(1) + atyp(1) +
+		//   len(1) + "example.com"(11) + port(2) = 34 bytes.
+		const specLen = 34
+		hdr := make([]byte, specLen)
 		_, err = io.ReadFull(c, hdr)
-		srvCh <- result{hdr: hdr, err: err}
+		if err != nil {
+			srvCh <- result{err: err}
+			return
+		}
+		// B1 regression: after reading exactly specLen bytes, a further Read
+		// must NOT return a byte — the client must NOT have appended extra
+		// bytes (the old double-port bug wrote 36 bytes, leaving 2 stray
+		// bytes). Give the follow-up Read a short deadline so it returns
+		// promptly (the client keeps the tunnel open, so without a deadline
+		// this Read would block until the test's deferred conn.Close).
+		_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		one := make([]byte, 1)
+		n, rerr := c.Read(one)
+		srvCh <- result{hdr: hdr, err: err, extraRead: n, extraErr: rerr}
 	}()
 
 	p := model.Proxy{
@@ -124,6 +151,14 @@ func TestVLESSHandshakeHeader(t *testing.T) {
 			t.Fatalf("server read: %v", r.err)
 		}
 		hdr := r.hdr
+		// B1 regression: header must be exactly 34 bytes, not 36.
+		require.Len(t, hdr, 34, "VLESS header must be exactly spec length (no double port)")
+		// B1 regression: no stray bytes after the header — the follow-up Read
+		// must return 0 bytes and an error (io.EOF once the client closes, or a
+		// timeout). The key invariant: it must NOT return 1 byte (which would
+		// mean a stray port byte was left on the wire).
+		require.Zero(t, r.extraRead, "no stray bytes may follow the header (old double-port bug left 2)")
+		require.Error(t, r.extraErr, "follow-up read must error (EOF/timeout), not return data")
 		// [0] version
 		if hdr[0] != 0x00 {
 			t.Errorf("version = %#x, want 0x00", hdr[0])

@@ -80,7 +80,9 @@ func URI(p model.Proxy) (string, bool) {
 }
 
 // httpURI builds scheme://[user:pass@]host:port. The fragment carries the node
-// name when set so clients label the entry.
+// name when set so clients label the entry. When the password is set without a
+// username (some HTTP proxies authenticate with a single secret), the password
+// is emitted as the sole userinfo component so it is not silently dropped.
 func httpURI(p model.Proxy) string {
 	scheme := p.Scheme
 	if scheme == "" {
@@ -89,12 +91,19 @@ func httpURI(p model.Proxy) string {
 	var b strings.Builder
 	b.WriteString(scheme)
 	b.WriteString("://")
-	if p.Username != "" {
+	switch {
+	case p.Username != "":
 		b.WriteString(url.QueryEscape(p.Username))
 		if p.Password != "" {
 			b.WriteByte(':')
 			b.WriteString(url.QueryEscape(p.Password))
 		}
+		b.WriteByte('@')
+	case p.Password != "":
+		// Password-only auth: emit ":password" so the credential survives the
+		// round-trip instead of being dropped because Username is empty.
+		b.WriteByte(':')
+		b.WriteString(url.QueryEscape(p.Password))
 		b.WriteByte('@')
 	}
 	b.WriteString(p.Host)
@@ -109,9 +118,15 @@ func httpURI(p model.Proxy) string {
 
 // ssURI builds ss://base64(method:password)@host:port?plugin=...#name, the
 // SIP003 share-link form. When the proxy carries a Transport (parsed from a
-// Clash/v2 source) its cipher + plugin-opts are re-emitted.
+// Clash/v2 source) its cipher + plugin-opts are re-emitted. A nil Transport
+// (a manually-created SS node with only user:pass) is tolerated: the cipher
+// defaults to aes-256-gcm and no plugin is emitted, so the builder never
+// panics on a hand-built Proxy.
 func ssURI(p model.Proxy) string {
-	cipher := p.Transport.Cipher
+	var cipher string
+	if t := p.Transport; t != nil {
+		cipher = t.Cipher
+	}
 	if cipher == "" {
 		cipher = "aes-256-gcm"
 	}
@@ -124,11 +139,11 @@ func ssURI(p model.Proxy) string {
 	b.WriteString(p.Host)
 	b.WriteByte(':')
 	b.WriteString(strconv.Itoa(p.Port))
-	if p.Transport != nil && p.Transport.Plugin != "" {
+	if t := p.Transport; t != nil && t.Plugin != "" {
 		b.WriteString("?plugin=")
-		b.WriteString(url.QueryEscape(p.Transport.Plugin))
-		if p.Transport.PluginOpts != nil {
-			for k, v := range p.Transport.PluginOpts {
+		b.WriteString(url.QueryEscape(t.Plugin))
+		if t.PluginOpts != nil {
+			for k, v := range t.PluginOpts {
 				b.WriteString("%3B") // ";" separating SIP003 opts, already-encoded
 				b.WriteString(url.QueryEscape(k))
 				b.WriteString("%3D")

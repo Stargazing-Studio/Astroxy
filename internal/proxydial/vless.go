@@ -189,23 +189,24 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 		}
 		conn = tlsConn
 	}
-	// VLESS request header.
+	// VLESS request header. socksAddr already encodes addr+port in addrBuf
+	// (port is appended as 2 BE bytes inside socksAddr — see addr.go), so the
+	// header is version + uuid + addonLen + cmd + atyp + addrBuf with NO extra
+	// port bytes. Appending the port again would add 2 stray bytes and corrupt
+	// the frame for a real VLESS server (this is exactly what trojan/anytls/hy2
+	// do: they append atyp + addrBuf and never re-add the port).
 	atyp, addrBuf, err := socksAddr(host, portStr)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("vless: encode addr: %w", err)
 	}
-	portN, _ := strconv.Atoi(portStr)
-	hdr := make([]byte, 0, 1+16+1+1+1+len(addrBuf)+2)
+	hdr := make([]byte, 0, 1+16+1+1+1+len(addrBuf))
 	hdr = append(hdr, 0x00)    // version
 	hdr = append(hdr, uuid...) // 16-byte uuid
 	hdr = append(hdr, 0x00)    // addon length = 0
 	hdr = append(hdr, 0x01)    // command: TCP CONNECT
 	hdr = append(hdr, atyp)
 	hdr = append(hdr, addrBuf...)
-	var pbuf [2]byte
-	binary.BigEndian.PutUint16(pbuf[:], uint16(portN))
-	hdr = append(hdr, pbuf[:]...)
 	if _, err := conn.Write(hdr); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("vless: write header: %w", err)

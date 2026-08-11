@@ -36,11 +36,11 @@ type Resolver interface {
 // bad response would permanently blank a node's country for the process
 // lifetime (ip-api.com free tier throttles hard under concurrent checks).
 type httpResolver struct {
-	url     string // format string with %s for the IP
-	client  *http.Client
-	cache   map[string]entry
-	mu      sync.Mutex
-	ttl     time.Duration
+	url    string // format string with %s for the IP
+	client *http.Client
+	cache  map[string]entry
+	mu     sync.Mutex
+	ttl    time.Duration
 
 	// inflift serializes concurrent lookups for the same IP so 50 checker
 	// goroutines probing one egress IP do not fan out into 50 ip-api calls
@@ -98,7 +98,10 @@ func NewHTTPResolverWithTTL(urlTemplate string, timeout time.Duration, client *h
 	}
 }
 
-// ipLock returns the per-IP mutex used to single-flight concurrent lookups.
+// ipLock returns the per-IP mutex used to single-flight concurrent lookups. Each
+// lookup that creates an entry is responsible for removing it via ipUnlock once
+// no waiters remain, so the inflight map does not grow unboundedly over the
+// process lifetime (one entry per ever-queried IP is a memory leak).
 func (r *httpResolver) ipLock(ip string) *sync.Mutex {
 	r.ifMu.Lock()
 	defer r.ifMu.Unlock()
@@ -110,10 +113,32 @@ func (r *httpResolver) ipLock(ip string) *sync.Mutex {
 	return m
 }
 
+// ipUnlock removes the per-IP mutex from the inflight map once the last goroutine
+// holding it is done. It only deletes the entry when the stored mutex is still
+// the one the caller holds (another goroutine may have already swapped in a new
+// one); and only when TryLock succeeds (no other goroutine is waiting on it). A
+// waiter still blocked on Lock() means a follower will re-enter the gate and
+// recreate its own entry, so we leave the current one in place for them.
+func (r *httpResolver) ipUnlock(ip string, m *sync.Mutex) {
+	// If we cannot acquire the lock uncontended, another goroutine is waiting
+	// on it; leave the entry so the follower re-checks the cache under the gate.
+	if !m.TryLock() {
+		return
+	}
+	m.Unlock()
+	r.ifMu.Lock()
+	defer r.ifMu.Unlock()
+	if cur, ok := r.inflight[ip]; ok && cur == m {
+		delete(r.inflight, ip)
+	}
+}
+
 // Country resolves the IP via the configured endpoint, caching successful
 // results for the configured TTL. Errors are never cached so a transient
 // rate-limit or network blip is retried on the next call. Concurrent lookups
-// for the same IP are single-flighted to protect the upstream rate limit.
+// for the same IP are single-flighted to protect the upstream rate limit, and
+// the per-IP gate is cleaned up once no goroutine is waiting on it so the
+// inflight map does not leak memory.
 func (r *httpResolver) Country(ctx context.Context, ip string) (string, string, error) {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
@@ -129,14 +154,16 @@ func (r *httpResolver) Country(ctx context.Context, ip string) (string, string, 
 
 	// Single-flight: only the first goroutine for this IP does the fetch; the
 	// rest wait, then read whatever it cached.
-	r.ipLock(ip).Lock()
-	defer r.ipLock(ip).Unlock()
+	mu := r.ipLock(ip)
+	mu.Lock()
 
 	// Re-check under the gate: the leader may have populated the cache while
 	// we were queued.
 	r.mu.Lock()
 	if e, ok := r.cache[ip]; ok && time.Since(e.stamp) < r.ttl {
 		r.mu.Unlock()
+		mu.Unlock()
+		r.ipUnlock(ip, mu)
 		return e.code, e.name, e.err
 	}
 	r.mu.Unlock()
@@ -147,6 +174,12 @@ func (r *httpResolver) Country(ctx context.Context, ip string) (string, string, 
 		r.cache[ip] = entry{result: result{code, name, nil}, stamp: time.Now()}
 		r.mu.Unlock()
 	}
+	// Release the per-IP lock, then clean up the inflight entry. The cleanup
+	// must happen AFTER the unlock so ipUnlock's TryLock sees a free lock (no
+	// waiter). When a follower is still queued on the lock, TryLock fails and
+	// the entry is left in place for the follower's own cache re-check.
+	mu.Unlock()
+	r.ipUnlock(ip, mu)
 	return code, name, err
 }
 

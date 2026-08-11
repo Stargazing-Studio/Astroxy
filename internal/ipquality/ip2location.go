@@ -302,7 +302,7 @@ func (r *Reader) lookupIPv6(ip [16]byte) (Record, error) {
 		if !ok {
 			return Record{}, ErrNotFound
 		}
-		return r.readRow(rowOff)
+		return r.readRowIPv6(rowOff)
 	}
 	if r.header.IPv6Count == 0 || r.header.IPv6Base == 0 {
 		return Record{}, ErrNotFound
@@ -328,7 +328,7 @@ func (r *Reader) lookupIPv6(ip [16]byte) (Record, error) {
 	if lo == 0 {
 		return Record{}, ErrNotFound
 	}
-	return r.readRow(base + (lo-1)*rowSize)
+	return r.readRowIPv6(base + (lo-1)*rowSize)
 }
 
 // bsearchIPv6Index uses the 65536-bucket IPv6 index block (12 bytes each: 8-byte
@@ -389,52 +389,72 @@ func (r *Reader) bsearchIPv6Index(ip [16]byte) (int, bool) {
 	return start + (lo-1)*rowSize, true
 }
 
-// readRow reads a record row at file offset off and decodes the PX11 fields it
-// recognizes. Unknown / absent columns are left as their zero values.
+// readRow reads an IPv4 record row at file offset off and decodes the PX11
+// fields it recognizes. Unknown / absent columns are left as their zero values.
 //
-// Column layout (0-indexed; column 0 = IP-from):
+// Column layout (0-indexed; column 0 = IP-from, a single 4-byte uint32):
 //
 //	0: ip_from, 1: is_proxy, 2: proxy_type, 3: country_short, 4: country_long,
 //	5: region, 6: city, 7: isp, 8: domain, 9: usage_type, 10: asn,
 //	11: as_name, 12: last_seen, 13: threat
 func (r *Reader) readRow(off int) (Record, error) {
+	return r.readRowCols(off, 1)
+}
+
+// readRowIPv6 reads an IPv6 record row at file offset off. IPv6 records use the
+// same database_column count, but the IP-from key is 128-bit (16 bytes) and
+// occupies the first 4 columns (columns 0-3); the data fields therefore start
+// at column 4 (is_proxy) rather than column 1. Without this offset the IPv6
+// path would decode bytes inside the IP-from key as field pointers.
+func (r *Reader) readRowIPv6(off int) (Record, error) {
+	return r.readRowCols(off, 4)
+}
+
+// readRowCols reads a record row at file offset off, decoding data columns
+// starting at startCol. For IPv4 startCol=1 (column 0 is the 4-byte IP-from);
+// for IPv6 startCol=4 (columns 0-3 are the 16-byte IP-from). The semantic
+// mapping (is_proxy, proxy_type, ...) is the same — only the starting column
+// differs. Caller must guarantee off is within r.data.
+func (r *Reader) readRowCols(off, startCol int) (Record, error) {
 	row, ok := r.readBytesAt(off, r.rowSize)
 	if !ok {
 		return Record{}, fmt.Errorf("ip2location: row at %d out of bounds", off)
 	}
 	rec := Record{}
-	for i := 1; i < int(r.header.DatabaseCol) && i*4+4 <= len(row); i++ {
-		ptr := binary.LittleEndian.Uint32(row[i*4 : i*4+4])
+	// Field index relative to startCol: field 0 = is_proxy, 1 = proxy_type, ...
+	// Map the relative field index to the same column indices readRow used.
+	for fieldIdx, col := 0, startCol; col < int(r.header.DatabaseCol) && col*4+4 <= len(row); fieldIdx, col = fieldIdx+1, col+1 {
+		ptr := binary.LittleEndian.Uint32(row[col*4 : col*4+4])
 		if ptr == 0 {
 			continue
 		}
 		val := r.readString(ptr)
-		switch i {
-		case 1:
+		switch fieldIdx {
+		case 0:
 			rec.IsProxy = byte(safeAtoi(val))
-		case 2:
+		case 1:
 			rec.ProxyType = val
-		case 3:
+		case 2:
 			rec.CountryCode = val
-		case 4:
+		case 3:
 			rec.Country = val
-		case 5:
+		case 4:
 			rec.Region = val
-		case 6:
+		case 5:
 			rec.City = val
-		case 7:
+		case 6:
 			rec.ISP = val
-		case 8:
+		case 7:
 			rec.Domain = val
-		case 9:
+		case 8:
 			rec.UsageType = val
-		case 10:
+		case 9:
 			rec.ASN = val
-		case 11:
+		case 10:
 			rec.ASName = val
-		case 12:
+		case 11:
 			rec.LastSeen = val
-		case 13:
+		case 12:
 			rec.Threat = val
 		}
 	}
@@ -505,16 +525,27 @@ func compareBytes(a, b []byte) int {
 
 // safeAtoi parses s as a non-negative integer, returning 0 on any error or
 // overflow. Used for the is_proxy column which is stored as a string digit.
+//
+// The is_proxy column is a small enum (0-5), but the same routine is reused for
+// ASN backfilling where the value can be a full uint32 ASN (max 4294967295). The
+// previous implementation capped the accumulator at 1<<31 (2147483648) and only
+// checked for overflow AFTER the addition, so any ASN > 2^31 (a legal uint32)
+// was silently zeroed. We now check overflow BEFORE the multiply/add so the
+// running total can never wrap, and reject anything exceeding the int range.
 func safeAtoi(s string) int {
+	const intMax = int(^uint(0) >> 1) // max int for the platform
 	n := 0
 	for _, c := range s {
 		if c < '0' || c > '9' {
 			return 0
 		}
-		n = n*10 + int(c-'0')
-		if n > 1<<31 {
+		digit := int(c - '0')
+		// Guard against overflow BEFORE multiplying: if n*10 would exceed intMax
+		// we stop and return 0 rather than wrapping. n is non-negative here.
+		if n > (intMax-digit)/10 {
 			return 0
 		}
+		n = n*10 + digit
 	}
 	return n
 }

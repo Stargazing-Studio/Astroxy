@@ -140,7 +140,6 @@ func parseSS(uri string) (model.RawProxy, bool) {
 			Port:      p,
 			Scheme:    model.SchemeSS,
 			Password:  password,
-			Username:  method, // SS uses method as the first userinfo field
 			Raw:       uri,
 			Transport: t,
 		}, true
@@ -185,18 +184,16 @@ func decodeSSUserinfo(ui string) (method, password string) {
 	return ui, ""
 }
 
-// parseTrojan parses trojan://password@host:port URI.
+// parseTrojan parses trojan://password@host:port URI. The port is optional and
+// defaults to 443 (the conventional trojan port), matching hy2/vless/anytls/tuic
+// which all default to 443 when the authority omits a port.
 func parseTrojan(uri string) (model.RawProxy, bool) {
 	u, err := url.Parse(uri)
 	if err != nil || u.Host == "" {
 		return model.RawProxy{}, false
 	}
-	host, portStr, err := splitHostPort(u.Host)
-	if err != nil {
-		return model.RawProxy{}, false
-	}
-	port, _ := strconv.Atoi(portStr)
-	if port <= 0 {
+	host, port := hostPortOrDefault(u.Host, 443)
+	if host == "" {
 		return model.RawProxy{}, false
 	}
 	return model.RawProxy{

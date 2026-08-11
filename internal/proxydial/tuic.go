@@ -122,6 +122,7 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	tr := &quic.Transport{Conn: pktConn}
 	qconn, err := tr.Dial(ctx, serverAddr, tlsCfg, quicCfg)
 	if err != nil {
+		_ = tr.Close()
 		_ = pktConn.Close()
 		return nil, fmt.Errorf("tuic: quic dial %s: %w", serverAddr, err)
 	}
@@ -130,12 +131,14 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	authStream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
+		_ = tr.Close()
 		_ = pktConn.Close()
 		return nil, fmt.Errorf("tuic: open auth stream: %w", err)
 	}
 	if _, err := authStream.Write(buildTuicAuthenticate(uuid, []byte(password))); err != nil {
 		_ = authStream.Close()
 		_ = qconn.CloseWithError(0, "")
+		_ = tr.Close()
 		_ = pktConn.Close()
 		return nil, fmt.Errorf("tuic: write auth: %w", err)
 	}
@@ -147,6 +150,7 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	connStream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
+		_ = tr.Close()
 		_ = pktConn.Close()
 		return nil, fmt.Errorf("tuic: open connect stream: %w", err)
 	}
@@ -154,12 +158,14 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	if err != nil {
 		_ = connStream.Close()
 		_ = qconn.CloseWithError(0, "")
+		_ = tr.Close()
 		_ = pktConn.Close()
 		return nil, fmt.Errorf("tuic: encode addr: %w", err)
 	}
 	if _, err := connStream.Write(buildTuicConnect(atyp, addrBuf)); err != nil {
 		_ = connStream.Close()
 		_ = qconn.CloseWithError(0, "")
+		_ = tr.Close()
 		_ = pktConn.Close()
 		return nil, fmt.Errorf("tuic: write connect: %w", err)
 	}
@@ -167,6 +173,7 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	return &tuicConn{
 		stream:  connStream,
 		qconn:   qconn,
+		tr:      tr,
 		pktConn: pktConn,
 	}, nil
 }
@@ -203,11 +210,14 @@ func buildTuicConnect(atyp byte, addrBuf []byte) []byte {
 }
 
 // tuicConn wraps the TUIC Connect stream as a net.Conn. Close tears down the
-// whole QUIC connection and the underlying UDP socket so resources (notably
-// Windows ephemeral ports) are released promptly.
+// whole QUIC connection, the QUIC transport and the underlying UDP socket so
+// resources (notably Windows ephemeral ports and the transport's background
+// goroutines) are released promptly. The transport's goroutine leak if left
+// open is why hy2's hysteria2Conn.Close closes tr — tuic must do the same.
 type tuicConn struct {
 	stream  *quic.Stream
 	qconn   *quic.Conn
+	tr      *quic.Transport
 	pktConn net.PacketConn
 
 	closeOnce sync.Once
@@ -220,10 +230,13 @@ func (c *tuicConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		// Cancel the Connect stream (RESET_STREAM) so the server stops relaying
-		// immediately, then close the QUIC connection and the UDP socket.
+		// immediately, then close the QUIC connection, the QUIC transport (which
+		// stops its background goroutines — hy2's hysteria2Conn.Close does the
+		// same), and the UDP socket.
 		c.stream.CancelWrite(0)
 		_ = c.stream.Close()
 		err = c.qconn.CloseWithError(0, "")
+		_ = c.tr.Close()
 		_ = c.pktConn.Close()
 	})
 	return err

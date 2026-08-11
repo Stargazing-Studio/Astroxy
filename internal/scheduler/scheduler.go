@@ -688,6 +688,13 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	// Streaming path: persist + publish per batch.
 	if pc, ok := s.checker.(progressChecker); ok {
 		batchSize := 50
+		// streamErr captures the first error returned by the progress callback
+		// (typically a BulkSave failure). CheckWithProgress's own return value
+		// is the fully-checked slice, not the callback's error, so without
+		// capturing it here a persistence failure on an early batch would be
+		// silently swallowed and the run would publish a "check.done" that
+		// looks successful while only the pre-failure batches were persisted.
+		var streamErr error
 		progress := func(batch []model.Proxy) error {
 			for i := range batch {
 				finish(&batch[i])
@@ -696,6 +703,12 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 				}
 			}
 			if err := s.store.BulkSave(ctx, batch); err != nil {
+				// Remember the first failure so the terminal check.done
+				// carries it; abort further batch processing by returning the
+				// error to CheckWithProgress.
+				if streamErr == nil {
+					streamErr = err
+				}
 				return err
 			}
 			s.addProgress(len(batch), alive)
@@ -709,11 +722,15 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 			return nil
 		}
 		_ = pc.CheckWithProgress(ctx, ps, progress, batchSize)
-		s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone})
+		if streamErr != nil {
+			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone, Err: streamErr.Error()})
+		} else {
+			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone})
+		}
 		if s.afterCheck != nil {
 			s.afterCheck(jobID, alive)
 		}
-		return nil
+		return streamErr
 	}
 
 	// Fallback: non-streaming checker (tests). Check all, then persist once.

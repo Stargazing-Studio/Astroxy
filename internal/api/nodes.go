@@ -389,6 +389,14 @@ func schemeFromProtocol(p string) string {
 		return model.SchemeVMess
 	case "trojan":
 		return model.SchemeTrojan
+	case "vless":
+		return model.SchemeVLESS
+	case "tuic":
+		return model.SchemeTUIC
+	case "hysteria2", "hy2":
+		return model.SchemeHysteria2
+	case "anytls":
+		return model.SchemeAnyTLS
 	}
 	return ""
 }

@@ -111,6 +111,14 @@ func protocolLabel(scheme string) string {
 		return "VMess"
 	case model.SchemeTrojan:
 		return "Trojan"
+	case model.SchemeVLESS:
+		return "VLESS"
+	case model.SchemeTUIC:
+		return "TUIC"
+	case model.SchemeHysteria2:
+		return "Hysteria2"
+	case model.SchemeAnyTLS:
+		return "AnyTLS"
 	}
 	return scheme
 }
