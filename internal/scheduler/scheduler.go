@@ -3,10 +3,21 @@
 // and checker are interfaces so tests can drive it deterministically with a
 // fake clock and stub dependencies.
 //
-// The scheduler emits progress events on a channel that the WebSocket layer
-// subscribes to. Manual triggers (TriggerCheck / TriggerFetch) are idempotent:
-// a concurrent TriggerCheck while a run is active returns the in-flight job id
-// instead of starting a second run.
+// The scheduler emits progress/lifecycle events on a channel that the WebSocket
+// layer subscribes to: check.progress / check.done during a check run, and
+// fetch.start / fetch.done / fetch.error during a fetch or per-source refresh.
+// runRefreshAll publishes an aggregate fetch.start (with the enabled source
+// count) plus a per-source fetch.start for each card, then a final aggregate
+// fetch.done.
+//
+// RefreshOnStartup controls the boot kick (Start): when true (the production
+// default) Start runs an immediate fetch THEN a check — sequenced, not
+// concurrently — so the check probes the freshly-fetched nodes rather than
+// stale persisted state. Manual triggers (TriggerCheck / TriggerFetch /
+// RefreshSource / RefreshAll) are idempotent: a concurrent TriggerCheck while
+// a run is active returns the in-flight job id instead of starting a second
+// run. Manual triggers run under the scheduler's long-lived root context, not
+// the per-HTTP-request context, so probes outlive the originating handler.
 package scheduler
 
 import (

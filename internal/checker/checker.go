@@ -1,11 +1,18 @@
-// Package checker verifies proxies: TCP reachability, connectivity probe,
-// download speed, anonymity classification, and country attribution.
+// Package checker verifies proxies through a multi-phase pipeline: TCP
+// reachability, connectivity probe (with multi-target fallbacks), download
+// speed, anonymity classification, exit-IP geo attribution, and offline
+// IP-quality scoring.
 //
-// Reachability and speed are measured in SEPARATE phases so a slow or
-// truncated download can never flip a reachable node back to dead. All network
-// I/O is abstracted behind Dialer, Prober, and Measurer interfaces so tests can
-// simulate alive/dead/slow/anonymity scenarios deterministically without any
-// real network.
+// The phases run in SEPARATE steps so a slow or truncated download can never
+// flip a reachable node back to dead, and so the exit IP used for country +
+// IP-quality attribution is the one the proxy actually egresses with (captured
+// by tunnelling a GET to an echo endpoint through the node), not the node's
+// host IP. IP-quality scoring (ASN / VPN CIDR / Tor, via internal/ipquality)
+// runs last and only on the exit IP of an already-confirmed-alive node.
+//
+// All network I/O is abstracted behind Dialer, Prober, and Measurer interfaces
+// so tests can simulate alive/dead/slow/anonymity scenarios deterministically
+// without any real network.
 package checker
 
 import (
@@ -331,7 +338,7 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 	return out
 }
 
-// checkOne performs the full verification for a single proxy in three phases:
+// checkOne performs the full verification for a single proxy in five phases:
 //
 //  1. TCP reachability (short dial timeout) — silent-drop hosts fail fast.
 //  2. Connectivity probe (probeTimeout) — a bodyless proxied request to a probe
@@ -342,8 +349,14 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 //     alive in step 2, a bounded download gauges KBps. A measurement failure
 //     (slow, short read, reset) leaves SpeedKBps at 0; it MUST NOT flip the
 //     node back to dead, because reachability was already proven.
+//  4. Country attribution — prefer the EXIT IP the proxy egresses with
+//     (captured by tunnelling a GET to an echo endpoint through the node); fall
+//     back to the node host IP only when no egress IP can be captured.
+//  5. IP-quality scoring (offline only) — run on the same exit IP country was
+//     attributed from, when a QualityEvaluator is configured; attaches a 0-100
+//     score + type label (residential/datacenter/vpn/tor/proxy) + ASN/org.
 //
-// Country + anonymity are attributed from the probe response.
+// Anonymity is classified from the step-2 probe response headers.
 func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	now := time.Now()
 	p.LastCheck = now

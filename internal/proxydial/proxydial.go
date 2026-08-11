@@ -1,23 +1,53 @@
-// Package proxydial implements per-scheme proxy-client handshakes for ss,
-// vmess, vless and trojan so the checker (probe) and the entry listener (forward)
-// share one implementation. Each scheme exposes a Dial that returns a net.Conn
-// already handshaken with the node and addressed to the requested target, so
-// the caller can read/write it as a plain tunnel.
+// Package proxydial implements per-scheme proxy-client handshakes so the
+// checker (probe) and the entry listener (forward) share one implementation.
+// Each scheme exposes a Dial that returns a net.Conn already handshaken with
+// the node and addressed to the requested target, so the caller can read/write
+// it as a plain tunnel.
 //
-// HTTP/HTTPS/SOCKS5 are handled in-process via the standard http.Transport
-// (net/http supports http/https/socks5/socks5h proxy URLs). SOCKS4 is NOT
-// supported by net/http, so it lives here alongside ss/vmess/vless/trojan.
+// Supported schemes (see New for the switch):
+//   - ss:        shadowsocks AEAD cipher + framing, via
+//     github.com/shadowsocks/go-shadowsocks2 (Apache-2.0). This is the only
+//     external crypto dependency; the rest are in-package or stdlib.
+//   - vmess:     legacy (non-AEAD) AES-128-CFB header parsing exists, but the
+//     in-process client is NOT reliable against modern AEAD servers, so Dial
+//     returns ErrUnsupported for ALL vmess variants. Nodes still import and
+//     re-emit into Clash subscriptions (Clash/Mihomo speaks vmess); they are
+//     just not probed/forwarded in-process here.
+//   - vless:     raw UUID auth + optional XTLS vision flow, in-package. TLS is
+//     forged with utls (github.com/refraction-networking/utls, BSD-3) so the
+//     ClientHello matches a real-browser fingerprint (chrome/firefox/safari/…)
+//     instead of Go's default. VLESS + reality is fully implemented: the
+//     X25519-ECDH + HKDF-SHA256 + AES-256-GCM auth blob is sealed into the TLS
+//     1.3 session_id and the server is authenticated via HMAC-SHA512 over the
+//     leaf cert (see vless.go dialReality). ws/grpc/h2/http return
+//     ErrUnsupported.
+//   - trojan:    TLS + SHA224 password auth, in-package.
+//   - anytls:    TLS 1.3 + session-multiplexed frames, in-package (stdlib
+//     crypto/tls, ALPN "anytls").
+//   - hysteria2: hy2 over QUIC + TLS 1.3 (ALPN "hysteria"), in-package on top
+//     of github.com/quic-go/quic-go (MIT). Salamander obfuscation is fully
+//     implemented as a net.PacketConn wrapper layered between the UDP socket
+//     and quic.Transport (no apernet/hysteria code vendored).
+//   - tuic:      TUIC v5 over QUIC + TLS 1.3 (ALPN "tuic"), in-package on top
+//     of quic-go. Authenticate + TCP-CONNECT frames are implemented; UDP relay
+//     is not (not needed for a connectivity probe).
+//   - socks4:    SOCKS4/SOCKS4a CONNECT handshake, in-package.
 //
-// License notes:
-//   - ss uses github.com/shadowsocks/go-shadowsocks2 (Apache-2.0) for AEAD
-//     cipher + framing. This is the only external dependency added.
-//   - vmess (legacy AES-128-CFB header), vless (raw UUID auth + optional XTLS
-//     vision flow) and trojan (TLS + SHA224) are implemented in-package to keep
-//     the dependency surface minimal and to avoid GPL-licensed clash-family
-//     libraries.
-//   - hysteria2 / tuic are QUIC-based and remain import/dedup-only: the QUIC
-//     stack (quic-go, MIT) cannot be fetched from this environment, so their
-//     Dial returns ErrUnsupported. Nodes still round-trip into Clash subs.
+// HTTP/HTTPS/SOCKS5 are NOT handled here: they go through the standard
+// http.Transport (net/http supports http/https/socks5/socks5h proxy URLs),
+// which the checker's realDoer and the entry listener use directly. SOCKS4 is
+// not supported by net/http, so it lives in this package.
+//
+// Concurrency: each Dial returns an independent net.Conn; dialers hold no
+// shared mutable state and are safe for concurrent use. The QUIC-based dialers
+// (hy2/tuic) create a per-call UDP socket + QUIC connection that is torn down
+// on Close, so callers MUST close the returned conn to avoid leaking sockets
+// (the checker's probe path closes promptly and sets DisableKeepAlives to
+// avoid exhausting the OS ephemeral port pool under high concurrency).
+//
+// Dependencies: model (Proxy + scheme constants). The only third-party imports
+// are go-shadowsocks2 (ss AEAD), refraction-networking/utls (vless TLS
+// fingerprint + reality) and quic-go (hy2 + tuic).
 package proxydial
 
 import (

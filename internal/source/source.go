@@ -1,7 +1,18 @@
 // Package source defines pluggable proxy fetch sources and a Manager that
 // builds them from config. Each source adapter implements the Source interface
 // and turns raw remote content (text, YAML, base64, JSON) into a slice of
-// model.RawProxy.
+// model.RawProxy:
+//   - ListParser: a plain text list of share-link URIs / "host:port" lines.
+//   - ClashYAML: a Clash/Mihomo subscription YAML (http/socks5/ss/vmess/trojan
+//     anytls/hy2/tuic/vless + ws/grpc/tls/reality transports).
+//   - V2Base64: a v2ray base64 subscription (one URI per line, base64-encoded).
+//   - GeoNode: a JSON API source (geonode.com free-proxy endpoint).
+//
+// The pipeline is: source adapter → []model.RawProxy, then the scheduler's
+// rawToProxy converts each RawProxy into an unchecked model.Proxy (Alive=false)
+// and the checker enriches it (liveness / speed / anonymity / country /
+// IP-quality). This package only parses; it does no probing and writes nothing
+// to the store.
 //
 // All HTTP I/O is performed through the Fetcher interface so tests can inject
 // canned responses without touching the network.

@@ -2,7 +2,7 @@
 // type label (residential / datacenter / vpn / tor / proxy), derived purely
 // from OFFLINE databases — no online IP/country service is ever queried.
 //
-// Three offline signals are combined:
+// Four offline signals are combined:
 //
 //  1. ASN (MaxMind GeoLite2-ASN, an MMDB read with the existing geoip2 reader):
 //     the Autonomous System number + organization name. The org name is matched
@@ -12,6 +12,10 @@
 //     listed range is a known VPN exit.
 //  3. Tor exit list (check.torproject.org bulk exit list, plain IP text): a
 //     listed IP is a Tor exit.
+//  4. IP2Location/IP2Proxy BIN (PX11 LITE, read by the in-package ip2location
+//     Reader): a dedicated proxy/VPN detection database. It refines the
+//     proxy/vpn/tor classification (is_proxy + proxy_type) and backfills ASN/org
+//     when the ASN MMDB has no record. Loaded via SetIP2; optional.
 //
 // Scoring (penalties subtracted from a residential baseline of 100):
 //
@@ -22,10 +26,14 @@
 //	otherwise        → type "residential", score 100
 //
 // When multiple signals match, the most severe (lowest-score) type wins so a
-// Tor exit that also sits in a datacenter ASN is reported as "tor".
+// Tor exit that also sits in a datacenter ASN is reported as "tor". The
+// IP2Location BIN is consulted last and may override the type with its own
+// proxy_type when it reports a more specific classification.
 //
 // The Evaluator is safe for concurrent use; its underlying readers/lists are
-// swapped atomically by the updaters so a refresh never blocks a lookup.
+// swapped atomically by the updaters (SetASN / SetVPN / SetTor / SetIP2) so a
+// refresh never blocks a lookup. With no source loaded it returns a zero-value
+// Quality so the checker degrades gracefully.
 package ipquality
 
 import (

@@ -18,24 +18,25 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
-// vmessDialer implements the vmess client protocol. It supports the legacy
-// (non-AEAD) request format with an AES-128-CFB header keyed by MD5(UUID), and
-// the tcp + ws transports. grpc and h2 are NOT implemented (return ErrUnsupported
-// so callers can mark the node best-effort rather than falsely dead).
-//
-// Body encryption is AES-128-CFB (security=3), which the legacy server accepts
-// without a separate key-derivation round and keeps the implementation small.
-// This is enough to verify a node actually speaks vmess and to relay bytes.
+// vmessDialer implements the vmess client protocol. It parses the legacy
+// (non-AEAD) request format with an AES-128-CFB header keyed by MD5(UUID) and
+// understands the tcp + ws transports, BUT the in-process client is not
+// reliable against modern AEAD servers and the WS layering does not match real
+// deployments. Rather than falsely mark nodes healthy or hang entry clients,
+// Dial returns ErrUnsupported for ALL vmess variants. Nodes still import and
+// re-emit correctly into Clash subscriptions (Clash/Mihomo speaks vmess); they
+// are simply not used for in-process probe or entry forwarding.
 type vmessDialer struct{}
 
 // Dial dials target through the vmess node p.
 //
-// The in-package legacy AES-128-CFB client is not reliable against modern
-// (AEAD) VMess servers, and the WS layering does not match real deployments.
-// Rather than falsely mark nodes healthy or hang entry clients, we return
-// ErrUnsupported for all VMess variants. Nodes remain importable and are
-// re-emitted correctly into Clash subscriptions (Clash/Mihomo speaks VMess);
-// they are simply not used for in-process probe or entry forwarding.
+// Always returns ErrUnsupported: the in-package legacy AES-128-CFB client is
+// not reliable against modern (AEAD) VMess servers, and the WS layering does
+// not match real deployments. Rather than falsely mark nodes healthy or hang
+// entry clients, we return ErrUnsupported for all VMess variants. Nodes remain
+// importable and are re-emitted correctly into Clash subscriptions
+// (Clash/Mihomo speaks VMess); they are simply not used for in-process probe or
+// entry forwarding.
 func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (net.Conn, error) {
 	_ = ctx
 	_ = p
@@ -118,18 +119,18 @@ func (d *vmessDialer) dialTCP(ctx context.Context, p model.Proxy, target, transp
 // the body AES-128-CFB key/IV (random, carried in the header). Layout, per the
 // vmess spec:
 //
-//   [1]  version = 0x01
-//   [16] responseAuth (random, server echoes back)
-//   [1]  options = 0x01 (chunked not required; legacy accepts)
-//   [1]  security = 0x03 (AES-128-CFB body)
-//   [1]  reserved
-//   [1]  command = 0x01 (TCP)
-//   [2]  port (big-endian)
-//   [1]  addrType (1=ipv4,2=domain,3=ipv6)
-//   [N]  addr
-//   [16] bodyKey (random)
-//   [16] bodyIV (random)
-//   [4]  padding (random)
+//	[1]  version = 0x01
+//	[16] responseAuth (random, server echoes back)
+//	[1]  options = 0x01 (chunked not required; legacy accepts)
+//	[1]  security = 0x03 (AES-128-CFB body)
+//	[1]  reserved
+//	[1]  command = 0x01 (TCP)
+//	[2]  port (big-endian)
+//	[1]  addrType (1=ipv4,2=domain,3=ipv6)
+//	[N]  addr
+//	[16] bodyKey (random)
+//	[16] bodyIV (random)
+//	[4]  padding (random)
 func buildVMessHeader(uuid [16]byte, host string, port int) (hdr, bodyKey, bodyIV []byte, err error) {
 	var b []byte
 	b = append(b, 0x01) // version
