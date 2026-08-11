@@ -26,7 +26,9 @@ const (
 	EventNode          EventType = "node.event"     // { nodeId, nodeName, status, message, timestamp }
 	EventCheckProgress EventType = "check.progress" // { done, total, healthy, unhealthy, job_id }
 	EventCheckDone     EventType = "check.done"     // { done, total, healthy, unhealthy, job_id, duration_ms }
+	EventFetchStart    EventType = "fetch.start"    // { source?, count?, job_id?, total }
 	EventFetchDone     EventType = "fetch.done"     // { source, count, job_id, err? }
+	EventFetchError    EventType = "fetch.error"    // { source, job_id, err }
 )
 
 // Event is a bus message. The Type field selects which other fields are
@@ -190,4 +192,18 @@ func FetchDone(source string, count int, jobID string, errMsg string) Event {
 		e.Err = errMsg
 	}
 	return e
+}
+
+// FetchStart constructs a fetch.start event. source is empty for the aggregate
+// "all sources started" event and set for the per-source start. total is the
+// number of sources being refreshed (aggregate) or 0 (per-source).
+func FetchStart(source string, jobID string, total int) Event {
+	return Event{Type: EventFetchStart, Source: source, JobID: jobID, Total: total, Timestamp: time.Now()}
+}
+
+// FetchError constructs a fetch.error event for a per-source refresh failure.
+// The source name is preserved so the frontend source-card can attribute the
+// failure and show its error toast + stop the refresh animation.
+func FetchError(source string, jobID string, errMsg string) Event {
+	return Event{Type: EventFetchError, Source: source, JobID: jobID, Err: errMsg, Timestamp: time.Now()}
 }

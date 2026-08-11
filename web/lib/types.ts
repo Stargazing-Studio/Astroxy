@@ -9,7 +9,7 @@ export type NodeStatus =
   | 'blacklisted'
   | 'disabled'
 
-export type Protocol = 'HTTP' | 'HTTPS' | 'SOCKS5' | 'SS' | 'VMess' | 'Trojan'
+export type Protocol = 'HTTP' | 'HTTPS' | 'SOCKS5' | 'SOCKS4' | 'SS' | 'VMess' | 'Trojan' | 'VLESS' | 'TUIC' | 'Hysteria2' | 'AnyTLS'
 
 export type SpeedTier = 'ultrafast' | 'fast' | 'medium' | 'slow' | 'auto'
 
@@ -278,7 +278,7 @@ export interface WSLogEvent {
 export interface WSTrafficEvent {
   upload: number
   download: number
-  ts: number
+  ts?: string
 }
 export interface WSNodeEvent {
   nodeId: string
@@ -293,6 +293,17 @@ export interface WSFetchDone {
   job_id?: string
   err?: string
 }
+export interface WSFetchStart {
+  source?: string
+  count?: number
+  job_id?: string
+  total?: number
+}
+export interface WSFetchError {
+  source: string
+  job_id?: string
+  err: string
+}
 
 export type WSEvent =
   | { type: 'check.progress'; payload: WSCheckProgress }
@@ -300,5 +311,7 @@ export type WSEvent =
   | { type: 'log'; payload: WSLogEvent }
   | { type: 'traffic'; payload: WSTrafficEvent }
   | { type: 'node.event'; payload: WSNodeEvent }
+  | { type: 'fetch.start'; payload: WSFetchStart }
   | { type: 'fetch.done'; payload: WSFetchDone }
+  | { type: 'fetch.error'; payload: WSFetchError }
   | { type: string; payload: unknown }

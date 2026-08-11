@@ -184,7 +184,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
     }
     const off = ws.onFetch((e) => {
       if (!e.source || e.source !== source.name) return
-      if (e.err) {
+      if ('err' in e && e.err) {
         // fetch.error: show failure then clear.
         toast.error(t('sourceCard.refreshFailed'), { description: e.err })
         stopAnim()
@@ -195,10 +195,11 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       // The backend emits fetch.done for both per-source completion and the
       // aggregate "all done" (no source name); we only react to events that
       // carry our source name so the aggregate doesn't double-fire.
-      if (e.count !== undefined && e.source === source.name) {
+      const count = 'count' in e ? e.count : undefined
+      if (count !== undefined) {
         // per-source fetch.done (count set, source set) → finished.
         stopAnim()
-      } else if (e.count === undefined) {
+      } else {
         // fetch.start (no count) → just began.
         startAnim()
       }

@@ -68,10 +68,11 @@ func (s *Server) streamScheduler(ctx context.Context, c *websocket.Conn, sub cha
 				return
 			}
 			msg := map[string]any{
-				"type":  ev.Type,
-				"done":  ev.Done,
-				"total": ev.Total,
-				"alive": ev.Alive,
+				"type":      ev.Type,
+				"done":      ev.Done,
+				"total":     ev.Total,
+				"healthy":   ev.Alive,
+				"unhealthy": ev.Total - ev.Alive,
 			}
 			if ev.JobID != "" {
 				msg["job_id"] = ev.JobID

@@ -205,3 +205,70 @@ func readFullDeadlined(c net.Conn, buf []byte, timeout time.Duration) (int, erro
 	_ = c.SetReadDeadline(time.Now().Add(timeout))
 	return io.ReadFull(c, buf)
 }
+
+// TestSocks4HandshakeDeadlineClearedAfterSuccess verifies the B8 follow-up
+// regression: the read deadline applied to bound the handshake reply read
+// (ctx deadline or the 30s fallback) must be CLEARED before the tunnel conn
+// is returned, otherwise a long-lived forward relay (the entry layer's pipe)
+// is killed 30s into the relay. anytls does the same with
+// defer SetReadDeadline(time.Time{}).
+//
+// We drive this with a short context deadline so the test is fast: after a
+// successful handshake the deadline would fire ~immediately if it were left in
+// place. We confirm the tunnel survives a Read that outlasts the original
+// deadline.
+func TestSocks4HandshakeDeadlineClearedAfterSuccess(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	// Server: read the SOCKS4 request, grant, then write a marker byte the
+	// client tunnel should be able to read AFTER the original ctx deadline.
+	const marker = byte(0xAB)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		hdr := make([]byte, 9)
+		if _, err := readFullDeadlined(c, hdr, 3*time.Second); err != nil {
+			return
+		}
+		// Grant reply.
+		_, _ = c.Write([]byte{0x00, 0x5a, 0, 0, 0, 0, 0, 0})
+		// Wait beyond the client's ctx deadline, then push a byte. If the
+		// tunnel still has the handshake deadline set, this byte is never
+		// received (the client Read errors out first).
+		time.Sleep(400 * time.Millisecond)
+		_, _ = c.Write([]byte{marker})
+		// Keep the conn open so the client Read does not get EOF prematurely.
+		<-time.After(2 * time.Second)
+	}()
+
+	p := model.Proxy{
+		Scheme: model.SchemeSocks4,
+		Host:   ln.Addr().(*net.TCPAddr).IP.String(),
+		Port:   ln.Addr().(*net.TCPAddr).Port,
+	}
+	d, err := New(p)
+	require.NoError(t, err)
+	// Short ctx deadline: if it leaked onto the tunnel Read, the Read below
+	// would fail at ~200ms instead of returning the marker at ~400ms.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	conn, err := d.Dial(ctx, p, "1.2.3.4:80")
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Read with a generous deadline that outlasts both the original ctx
+	// deadline (200ms) and the server's marker write (400ms). If the tunnel
+	// inherited the handshake deadline, this Read returns a timeout error
+	// instead of the marker byte.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	one := make([]byte, 1)
+	n, err := conn.Read(one)
+	require.NoError(t, err, "tunnel Read must not be bounded by the handshake deadline")
+	require.Equal(t, 1, n)
+	assert.Equal(t, marker, one[0], "tunnel must deliver post-deadline data")
+}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
 // TestSubscribePublish verifies a subscriber receives published events.
 func TestSubscribePublish(t *testing.T) {
 	b := New()
@@ -121,6 +122,17 @@ func TestEventConstructors(t *testing.T) {
 	fd := FetchDone("src", 5, "job", "boom")
 	assert.Equal(t, "src", fd.Source)
 	assert.Equal(t, "boom", fd.Err)
+
+	fs := FetchStart("src", "job", 3)
+	assert.Equal(t, EventFetchStart, fs.Type)
+	assert.Equal(t, "src", fs.Source)
+	assert.Equal(t, "job", fs.JobID)
+	assert.Equal(t, 3, fs.Total)
+
+	fe := FetchError("src", "job", "boom")
+	assert.Equal(t, EventFetchError, fe.Type)
+	assert.Equal(t, "src", fe.Source)
+	assert.Equal(t, "boom", fe.Err)
 }
 
 // TestConcurrentPublish verifies the bus is safe under concurrent publishers.

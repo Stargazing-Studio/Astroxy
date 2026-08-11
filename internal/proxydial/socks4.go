@@ -83,6 +83,11 @@ func (d *socks4Dialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		_ = raw.Close()
 		return nil, fmt.Errorf("socks4: read reply: %w", err)
 	}
+	// The deadline above was only meant to bound the handshake reply read. Clear
+	// it before returning the tunnel so a long-lived forward relay (entry layer's
+	// pipe) is not killed 30s (or at the ctx deadline) into the relay. anytls
+	// does the same with defer SetReadDeadline(time.Time{}).
+	_ = raw.SetReadDeadline(time.Time{})
 	if rep[1] != 0x5a {
 		_ = raw.Close()
 		return nil, fmt.Errorf("socks4: connect rejected 0x%02x", rep[1])

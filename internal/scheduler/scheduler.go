@@ -80,7 +80,7 @@ func allFilter() store.Filter { return store.Filter{} }
 // Event is a progress / lifecycle message published by the scheduler.
 type Event struct {
 	JobID  string
-	Type   string // "check.progress" | "check.done" | "fetch.done" | "fetch.error"
+	Type   string // "check.progress" | "check.done" | "fetch.start" | "fetch.done" | "fetch.error"
 	Done   int
 	Total  int
 	Alive  int
@@ -493,11 +493,15 @@ func (s *Scheduler) publish(ev Event) {
 			s.bus.Publish(eventbus.CheckDone(ev.Done, ev.Total, ev.Alive, ev.Total-ev.Alive, ev.JobID, 0))
 		case "fetch.done":
 			s.bus.Publish(eventbus.FetchDone(ev.Source, ev.Total, ev.JobID, ev.Err))
+		case "fetch.start":
+			s.bus.Publish(eventbus.FetchStart(ev.Source, ev.JobID, ev.Total))
 		case "fetch.error":
-			et = eventbus.EventLog
-			s.bus.Publish(eventbus.LogEvent("error", "fetch: "+ev.Err))
+			// Publish as a fetch.error event (not a log) so the frontend's
+			// source-card onFetch handler can attribute the failure to the
+			// source and show its error toast + stop the refresh animation.
+			s.bus.Publish(eventbus.FetchError(ev.Source, ev.JobID, ev.Err))
 		default:
-			s.bus.Publish(eventbus.Event{Type: et, JobID: ev.JobID, Err: ev.Err, Total: ev.Total, Done: ev.Done})
+			s.bus.Publish(eventbus.Event{Type: et, JobID: ev.JobID, Err: ev.Err, Total: ev.Total, Done: ev.Done, Source: ev.Source})
 		}
 	}
 }

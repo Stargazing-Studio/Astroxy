@@ -515,8 +515,8 @@ func TestPublishBusTranslation(t *testing.T) {
 	s.publish(Event{JobID: "j2", Type: "check.done", Done: 10, Total: 10, Alive: 8})
 	// fetch.done → eventbus.EventFetchDone.
 	s.publish(Event{JobID: "j3", Type: "fetch.done", Total: 5, Source: "src"})
-	// fetch.error → eventbus.EventLog (translated).
-	s.publish(Event{JobID: "j4", Type: "fetch.error", Err: "boom"})
+	// fetch.error → eventbus.EventFetchError (preserved, not translated to log).
+	s.publish(Event{JobID: "j4", Type: "fetch.error", Err: "boom", Source: "src"})
 
 	var got []eventbus.Event
 	require.Eventually(t, func() bool {
@@ -541,7 +541,7 @@ func TestPublishBusTranslation(t *testing.T) {
 	assert.True(t, types[eventbus.EventCheckProgress], "check.progress translated to bus")
 	assert.True(t, types[eventbus.EventCheckDone], "check.done translated to bus")
 	assert.True(t, types[eventbus.EventFetchDone], "fetch.done translated to bus")
-	assert.True(t, types[eventbus.EventLog], "fetch.error translated to log event")
+	assert.True(t, types[eventbus.EventFetchError], "fetch.error preserved as fetch.error event")
 }
 
 // --- Item 39: Progress() with no active job ----------------------------------
