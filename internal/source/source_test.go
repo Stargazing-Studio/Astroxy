@@ -158,6 +158,92 @@ func TestClashYAMLFetch(t *testing.T) {
 	assert.Equal(t, "clash", s.Name())
 }
 
+func TestParseClashVless(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: vless1
+    type: vless
+    server: vless.example.com
+    port: 443
+    uuid: b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12
+    network: tcp
+    tls: true
+    servername: real.example.com
+    flow: xtls-rprx-vision
+    client-fingerprint: chrome
+    alpn: [h2, http/1.1]
+`)
+	out, err := ParseClashYAML(body, "clash")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "vless.example.com", out[0].Host)
+	assert.Equal(t, 443, out[0].Port)
+	assert.Equal(t, model.SchemeVLESS, out[0].Scheme)
+	assert.Equal(t, "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", out[0].Password)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "tcp", out[0].Transport.Network)
+	assert.True(t, out[0].Transport.TLS)
+	assert.Equal(t, "real.example.com", out[0].Transport.SNI)
+	assert.Equal(t, "xtls-rprx-vision", out[0].Transport.Flow)
+	assert.Equal(t, "chrome", out[0].Transport.Fingerprint)
+	assert.Equal(t, []string{"h2", "http/1.1"}, out[0].Transport.ALPN)
+}
+
+func TestParseClashVlessReality(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: vless1
+    type: vless
+    server: vless.example.com
+    port: 443
+    uuid: b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12
+    network: tcp
+    tls: true
+    servername: real.example.com
+    client-fingerprint: chrome
+    alpn: [h2, http/1.1]
+    reality-opts:
+      public-key: BBBB
+      short-id: ab12cd34
+      spider-x: "/"
+`)
+	out, err := ParseClashYAML(body, "clash")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeVLESS, out[0].Scheme)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "BBBB", out[0].Transport.PublicKey)
+	assert.Equal(t, "ab12cd34", out[0].Transport.ShortID)
+	assert.Equal(t, "/", out[0].Transport.SPX)
+}
+
+func TestParseClashTuic(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: tuic1
+    type: tuic
+    server: tuic.example.com
+    port: 8443
+    uuid: b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12
+    password: secretpass
+    sni: real.example.com
+    skip-cert-verify: true
+    alpn: [h3]
+`)
+	out, err := ParseClashYAML(body, "clash")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "tuic.example.com", out[0].Host)
+	assert.Equal(t, 8443, out[0].Port)
+	assert.Equal(t, model.SchemeTUIC, out[0].Scheme)
+	assert.Equal(t, "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", out[0].Password)
+	assert.Equal(t, "secretpass", out[0].Username)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "real.example.com", out[0].Transport.SNI)
+	assert.True(t, out[0].Transport.SkipCert)
+	assert.Equal(t, []string{"h3"}, out[0].Transport.ALPN)
+}
+
 // --- v2base64 --------------------------------------------------------------
 
 func TestParseV2Base64Plaintext(t *testing.T) {
@@ -247,6 +333,54 @@ func TestParseV2AnyTLS(t *testing.T) {
 	assert.Equal(t, "real.example.com", out[0].Transport.SNI)
 	assert.True(t, out[0].Transport.SkipCert)
 	assert.Equal(t, "abc", out[0].Transport.ClientID)
+}
+
+func TestParseV2Vless(t *testing.T) {
+	body := []byte("vless://b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12@example.com:8443/?type=tcp&security=tls&sni=real.example.com&flow=xtls-rprx-vision&fp=chrome&alpn=h2,http/1.1#node\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "example.com", out[0].Host)
+	assert.Equal(t, 8443, out[0].Port)
+	assert.Equal(t, model.SchemeVLESS, out[0].Scheme)
+	assert.Equal(t, "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", out[0].Password)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "tcp", out[0].Transport.Network)
+	assert.True(t, out[0].Transport.TLS)
+	assert.Equal(t, "real.example.com", out[0].Transport.SNI)
+	assert.Equal(t, "xtls-rprx-vision", out[0].Transport.Flow)
+	assert.Equal(t, "chrome", out[0].Transport.Fingerprint)
+	assert.Equal(t, []string{"h2", "http/1.1"}, out[0].Transport.ALPN)
+}
+
+func TestParseV2VlessReality(t *testing.T) {
+	body := []byte("vless://b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12@example.com:443/?security=reality&pbk=BBBB&sid=ab12cd34&spx=%2F&fp=firefox#node\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeVLESS, out[0].Scheme)
+	require.NotNil(t, out[0].Transport)
+	assert.True(t, out[0].Transport.TLS) // security=reality implies tls
+	assert.Equal(t, "BBBB", out[0].Transport.PublicKey)
+	assert.Equal(t, "ab12cd34", out[0].Transport.ShortID)
+	assert.Equal(t, "/", out[0].Transport.SPX)
+	assert.Equal(t, "firefox", out[0].Transport.Fingerprint)
+}
+
+func TestParseV2Tuic(t *testing.T) {
+	body := []byte("tuic://b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12:secretpass@example.com:8443/?sni=real.example.com&allowInsecure=1&alpn=h3#node\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "example.com", out[0].Host)
+	assert.Equal(t, 8443, out[0].Port)
+	assert.Equal(t, model.SchemeTUIC, out[0].Scheme)
+	assert.Equal(t, "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", out[0].Password)
+	assert.Equal(t, "secretpass", out[0].Username)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "real.example.com", out[0].Transport.SNI)
+	assert.True(t, out[0].Transport.SkipCert)
+	assert.Equal(t, []string{"h3"}, out[0].Transport.ALPN)
 }
 
 // --- geonode ---------------------------------------------------------------

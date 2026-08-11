@@ -75,29 +75,48 @@ func clashProxyToRaw(p map[string]any) (model.RawProxy, bool) {
 		Scheme: scheme,
 		Raw:    name,
 	}
-	if u, ok := p["username"].(string); ok {
-		rp.Username = u
-	}
-	if pw, ok := p["password"].(string); ok {
-		rp.Password = pw
-	}
-	// vmess stores the uuid under the "uuid" key; fold it into Password so it
-	// flows through the same credential channel as the v2base64 parser.
-	if u, ok := p["uuid"].(string); ok && rp.Password == "" && scheme == model.SchemeVMess {
-		rp.Password = u
+	// TUIC carries its uuid as the primary credential (Password) and the
+	// password as the username; all other schemes use the conventional
+	// username/password keys, with vmess/vless folding the uuid into Password.
+	switch scheme {
+	case model.SchemeTUIC:
+		if u, ok := p["uuid"].(string); ok {
+			rp.Password = u
+		}
+		if pw, ok := p["password"].(string); ok {
+			rp.Username = pw
+		}
+	default:
+		if u, ok := p["username"].(string); ok {
+			rp.Username = u
+		}
+		if pw, ok := p["password"].(string); ok {
+			rp.Password = pw
+		}
+		// vmess/vless store the uuid under the "uuid" key; fold it into Password
+		// so it flows through the same credential channel as the v2base64 parser.
+		if u, ok := p["uuid"].(string); ok && rp.Password == "" &&
+			(scheme == model.SchemeVMess || scheme == model.SchemeVLESS) {
+			rp.Password = u
+		}
 	}
 	// Capture the full transport so the Clash builder can re-emit it faithfully.
-	// Only ss/vmess carry transport metadata the builder can't reconstruct from
-	// the base fields; for other schemes the builder emits the standard fields.
+	// Only ss/vmess/vless/hy2/anytls carry transport metadata the builder can't
+	// reconstruct from the base fields; for other schemes the builder emits the
+	// standard fields.
 	switch scheme {
 	case model.SchemeSS:
 		rp.Transport = ssTransport(p)
 	case model.SchemeVMess:
 		rp.Transport = vmessTransport(p)
+	case model.SchemeVLESS:
+		rp.Transport = vlessTransport(p)
 	case model.SchemeHysteria2:
 		rp.Transport = hy2Transport(p)
 	case model.SchemeAnyTLS:
 		rp.Transport = anytlsTransport(p)
+	case model.SchemeTUIC:
+		rp.Transport = tuicTransport(p)
 	}
 	return rp, true
 }
@@ -167,8 +186,11 @@ func ssTransport(p map[string]any) *model.Transport {
 }
 
 // applyTLSBase copies the TLS/SNI/skip-cert-verify/alpn fields shared by
-// tls-bearing schemes (trojan, hy2, anytls) off a Clash proxy map.
+// tls-bearing schemes (vless, trojan, hy2, anytls, tuic) off a Clash proxy map.
 func applyTLSBase(t *model.Transport, p map[string]any) {
+	if v, ok := p["tls"].(bool); ok {
+		t.TLS = v
+	}
 	if v, ok := p["sni"].(string); ok {
 		t.SNI = v
 	} else if v, ok := p["servername"].(string); ok {
@@ -231,6 +253,67 @@ func anytlsTransport(p map[string]any) *model.Transport {
 	return t
 }
 
+// tuicTransport reads the TUIC fields from a Clash proxy map: the shared TLS
+// base (sni/skip-cert-verify/alpn). The uuid and password are captured at the
+// top level by clashProxyToRaw, so they are NOT read here.
+func tuicTransport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	applyTLSBase(t, p)
+	return t
+}
+
+// vlessTransport reads the vless + reality fields from a Clash proxy map. It
+// captures the shared TLS base (sni/skip-cert-verify/alpn), the network/ws-opts/
+// grpc-opts used by vless transports, and the reality fields (public-key /
+// short-id / spider-x / fingerprint / flow). The uuid lives at the top level
+// (folded into Password by clashProxyToRaw), so it is NOT read here.
+func vlessTransport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	applyTLSBase(t, p)
+	if v, ok := p["network"].(string); ok {
+		t.Network = v
+	}
+	if v, ok := p["flow"].(string); ok {
+		t.Flow = v
+	}
+	// reality block: reality-opts.public-key / short-id / spider-x, plus the
+	// top-level client-fingerprint. Clash/mihomo spellings both covered.
+	if r, ok := p["reality-opts"].(map[string]any); ok {
+		if v, ok := r["public-key"].(string); ok {
+			t.PublicKey = v
+		}
+		if v, ok := r["short-id"].(string); ok {
+			t.ShortID = v
+		}
+		if v, ok := r["spider-x"].(string); ok {
+			t.SPX = v
+		}
+	}
+	if v, ok := p["client-fingerprint"].(string); ok {
+		t.Fingerprint = v
+	}
+	// ws / grpc transports reuse the vmess transport fields.
+	if ws, ok := p["ws-opts"].(map[string]any); ok {
+		if v, ok := ws["path"].(string); ok {
+			t.WSPath = v
+		}
+		if h, ok := ws["headers"].(map[string]any); ok {
+			t.WSHeaders = make(map[string]string, len(h))
+			for k, v := range h {
+				if s, ok := v.(string); ok {
+					t.WSHeaders[k] = s
+				}
+			}
+		}
+	}
+	if grpc, ok := p["grpc-opts"].(map[string]any); ok {
+		if v, ok := grpc["grpc-service-name"].(string); ok {
+			t.GRPCService = v
+		}
+	}
+	return t
+}
+
 // clashTypeToScheme maps a Clash node type to our scheme constants.
 func clashTypeToScheme(t string) string {
 	switch strings.ToLower(t) {
@@ -248,6 +331,10 @@ func clashTypeToScheme(t string) string {
 		return model.SchemeHysteria2
 	case "anytls":
 		return model.SchemeAnyTLS
+	case "vless":
+		return model.SchemeVLESS
+	case "tuic":
+		return model.SchemeTUIC
 	default:
 		return ""
 	}

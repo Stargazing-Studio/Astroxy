@@ -76,8 +76,8 @@ func decodeBase64(body []byte) ([]byte, error) {
 	return nil, fmt.Errorf("not base64")
 }
 
-// parseV2URI parses a single ss://, vmess://, trojan://, hysteria2:// / hy2://
-// or anytls:// URI.
+// parseV2URI parses a single ss://, vmess://, trojan://, vless://, tuic://,
+// hysteria2:// / hy2:// or anytls:// URI.
 func parseV2URI(uri string) (model.RawProxy, bool) {
 	switch {
 	case strings.HasPrefix(uri, "ss://"):
@@ -86,6 +86,10 @@ func parseV2URI(uri string) (model.RawProxy, bool) {
 		return parseVmess(uri)
 	case strings.HasPrefix(uri, "trojan://"):
 		return parseTrojan(uri)
+	case strings.HasPrefix(uri, "vless://"):
+		return parseVless(uri)
+	case strings.HasPrefix(uri, "tuic://"):
+		return parseTuic(uri)
 	case strings.HasPrefix(uri, "hysteria2://"), strings.HasPrefix(uri, "hy2://"):
 		return parseHy2(uri)
 	case strings.HasPrefix(uri, "anytls://"):
@@ -285,6 +289,121 @@ func parseAnyTLS(uri string) (model.RawProxy, bool) {
 		Port:      port,
 		Scheme:    model.SchemeAnyTLS,
 		Password:  u.User.Username(),
+		Raw:       uri,
+		Transport: t,
+	}, true
+}
+
+// parseVless parses vless://uuid@host:port/?params#name URIs. The uuid is in the
+// userinfo; the query carries type (network: ws/grpc/tcp), flow (vision),
+// security (tls/reality/none), sni, fp (client-fingerprint), pbk (reality public
+// key), sid (reality short-id), spx (reality spider-x), alpn, host/path/headers
+// (for ws), and allowInsecure. See the v2rayN vless share-link convention.
+func parseVless(uri string) (model.RawProxy, bool) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Host == "" {
+		return model.RawProxy{}, false
+	}
+	host, port := hostPortOrDefault(u.Host, 443)
+	if host == "" {
+		return model.RawProxy{}, false
+	}
+	t := &model.Transport{}
+	q := u.Query()
+	if v := q.Get("type"); v != "" {
+		t.Network = v
+	}
+	if v := q.Get("flow"); v != "" {
+		t.Flow = v
+	}
+	if v := q.Get("security"); v != "" {
+		// reality implies tls; we record the reality knobs explicitly.
+		t.TLS = v == "tls" || v == "reality"
+	}
+	if v := q.Get("sni"); v != "" {
+		t.SNI = v
+	} else if v := q.Get("peer"); v != "" {
+		t.SNI = v
+	}
+	if v := q.Get("fp"); v != "" {
+		t.Fingerprint = v
+	}
+	if v := q.Get("pbk"); v != "" {
+		t.PublicKey = v
+	}
+	if v := q.Get("sid"); v != "" {
+		t.ShortID = v
+	}
+	if v := q.Get("spx"); v != "" {
+		t.SPX = v
+	}
+	if v := q.Get("allowInsecure"); v == "1" || v == "true" {
+		t.SkipCert = true
+	}
+	if v := q.Get("alpn"); v != "" {
+		t.ALPN = strings.Split(v, ",")
+	}
+	// ws transport fields.
+	if v := q.Get("path"); v != "" {
+		t.WSPath = v
+	}
+	if v := q.Get("host"); v != "" {
+		if t.WSHeaders == nil {
+			t.WSHeaders = map[string]string{}
+		}
+		t.WSHeaders["Host"] = v
+	}
+	if v := q.Get("serviceName"); v != "" {
+		t.GRPCService = v
+	}
+	return model.RawProxy{
+		Host:      host,
+		Port:      port,
+		Scheme:    model.SchemeVLESS,
+		Password:  u.User.Username(), // vless uuid
+		Raw:       uri,
+		Transport: t,
+	}, true
+}
+
+// parseTuic parses tuic://uuid:password@host:port/?params#name URIs (the TUIC v5
+// share-link convention). The token-based form (tuic://token@host:port) folds the
+// token into Password. Query carries sni, allowInsecure, alpn, and congestion
+// control. TUIC is QUIC-based and is import/dedup-only here (no in-process probe,
+// same as hy2) pending a permissive QUIC stack.
+func parseTuic(uri string) (model.RawProxy, bool) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Host == "" {
+		return model.RawProxy{}, false
+	}
+	host, port := hostPortOrDefault(u.Host, 443)
+	if host == "" {
+		return model.RawProxy{}, false
+	}
+	t := &model.Transport{}
+	q := u.Query()
+	if v := q.Get("sni"); v != "" {
+		t.SNI = v
+	}
+	if v := q.Get("allowInsecure"); v == "1" || v == "true" {
+		t.SkipCert = true
+	}
+	if v := q.Get("alpn"); v != "" {
+		t.ALPN = strings.Split(v, ",")
+	}
+	// uuid:password → Password holds the uuid; Username holds the password so both
+	// round-trip. Token form: Password holds the token.
+	user := u.User.Username()
+	pw, hasPw := u.User.Password()
+	if hasPw {
+		t.ClientID = pw // reuse clientID slot for the tuic password (not clash-exact)
+	}
+	return model.RawProxy{
+		Host:      host,
+		Port:      port,
+		Scheme:    model.SchemeTUIC,
+		Password:  user,
+		Username:  pw,
 		Raw:       uri,
 		Transport: t,
 	}, true

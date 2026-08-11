@@ -268,7 +268,7 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 // can't do DNS or UDP.
 func schemePriority(scheme string) int {
 	switch scheme {
-	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess, model.SchemeHysteria2, model.SchemeAnyTLS:
+	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess, model.SchemeHysteria2, model.SchemeAnyTLS, model.SchemeVLESS, model.SchemeTUIC:
 		return 4
 	case model.SchemeSocks5:
 		return 3

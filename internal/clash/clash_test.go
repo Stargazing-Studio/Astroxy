@@ -174,6 +174,80 @@ func TestAnyTLSFields(t *testing.T) {
 	assert.Equal(t, 3, n.IdleSessions)
 }
 
+// TestVlessFields checks the vless transport is re-emitted: type, uuid, flow,
+// client-fingerprint, sni, skip-cert-verify, alpn. Without a reality public key
+// the reality-opts block must be omitted.
+func TestVlessFields(t *testing.T) {
+	p := model.Proxy{
+		Host: "vless.example", Port: 443, Scheme: model.SchemeVLESS, Alive: true,
+		Password: "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", Raw: "vlessnode",
+		Transport: &model.Transport{
+			TLS: true, SNI: "real.example", SkipCert: true,
+			Flow: "xtls-rprx-vision", Fingerprint: "chrome",
+			Network: "tcp", ALPN: []string{"h2", "http/1.1"}, PublicKey: "",
+		},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "vless", n.Type)
+	assert.Equal(t, "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", n.UUID)
+	assert.Equal(t, "xtls-rprx-vision", n.Flow)
+	assert.Equal(t, "chrome", n.ClientFingerprint)
+	assert.Equal(t, "real.example", n.SNIClash)
+	assert.True(t, n.SkipCertVerify)
+	assert.Equal(t, []string{"h2", "http/1.1"}, n.ALPN)
+	assert.Nil(t, n.RealityOpts)
+}
+
+// TestVlessRealityFields checks the vless reality block is re-emitted:
+// reality-opts (public-key / short-id / spider-x) and client-fingerprint.
+func TestVlessRealityFields(t *testing.T) {
+	p := model.Proxy{
+		Host: "vless.example", Port: 443, Scheme: model.SchemeVLESS, Alive: true,
+		Password: "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", Raw: "vlessreal",
+		Transport: &model.Transport{
+			TLS: true, SNI: "r.example",
+			PublicKey: "BBBB", ShortID: "ab12cd34", SPX: "/",
+			Fingerprint: "firefox",
+		},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "vless", n.Type)
+	require.NotNil(t, n.RealityOpts)
+	assert.Equal(t, "BBBB", n.RealityOpts["public-key"])
+	assert.Equal(t, "ab12cd34", n.RealityOpts["short-id"])
+	assert.Equal(t, "/", n.RealityOpts["spider-x"])
+	assert.Equal(t, "firefox", n.ClientFingerprint)
+}
+
+// TestTuicFields checks the tuic transport is re-emitted: type, uuid, sni,
+// skip-cert-verify, alpn.
+func TestTuicFields(t *testing.T) {
+	p := model.Proxy{
+		Host: "tuic.example", Port: 443, Scheme: model.SchemeTUIC, Alive: true,
+		Password: "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", Username: "secretpass",
+		Raw:       "tuicnode",
+		Transport: &model.Transport{SNI: "r.example", SkipCert: true, ALPN: []string{"h3"}},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "tuic", n.Type)
+	assert.Equal(t, "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12", n.UUID)
+	assert.Equal(t, "r.example", n.SNIClash)
+	assert.True(t, n.SkipCertVerify)
+	assert.Equal(t, []string{"h3"}, n.ALPN)
+}
+
 // TestVMessFields checks uuid/alterId/network/ws for vmess nodes.
 func TestVMessFields(t *testing.T) {
 	p := model.Proxy{Host: "v.example", Port: 443, Scheme: model.SchemeVMess, Alive: true, Password: "abc-uuid", Raw: "vnode"}

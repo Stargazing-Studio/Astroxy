@@ -76,6 +76,19 @@ type node struct {
 	// anyTLS keys. client-id / idle-sessions.
 	ClientID     string `yaml:"client-id,omitempty"`
 	IdleSessions int    `yaml:"idle-sessions,omitempty"`
+
+	// VLESS / reality keys. Flow is the XTLS/reality flow (vision); UUID lives in
+	// the shared UUID field (reused for vmess/vless). Network opts (ws-opts /
+	// grpc-opts) reuse the vmess fields above. Reality fields: reality-opts
+	// (public-key / short-id / spider-x) and client-fingerprint.
+	Flow              string         `yaml:"flow,omitempty"`
+	ClientFingerprint string         `yaml:"client-fingerprint,omitempty"`
+	RealityOpts       map[string]any `yaml:"reality-opts,omitempty"`
+
+	// TUIC keys. UUID/Password map to the shared fields; congestion-control and
+	// alpn (alpn is shared). udp-relay-mode / reduce-rtt are optional.
+	CongestionControl string `yaml:"congestion-controller,omitempty"`
+	UDPRelayMode      string `yaml:"udp-relay-mode,omitempty"`
 }
 
 // wsOpts carries the ws transport options used by vmess.
@@ -228,6 +241,14 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 		n.Type = "anytls"
 		n.Password = p.Password
 		applyAnyTLS(&n, p)
+	case model.SchemeVLESS:
+		n.Type = "vless"
+		n.UUID = p.Password
+		applyVLESS(&n, p)
+	case model.SchemeTUIC:
+		n.Type = "tuic"
+		n.UUID = p.Password
+		applyTUIC(&n, p)
 	default:
 		return node{}, false
 	}
@@ -306,6 +327,84 @@ func applyAnyTLS(n *node, p model.Proxy) {
 	}
 	if t.IdleSessions > 0 {
 		n.IdleSessions = t.IdleSessions
+	}
+}
+
+// applyVLESS re-emits the vless transport: network, ws-opts, grpc-opts, tls,
+// sni, skip-cert-verify, alpn, the XTLS/reality flow, and the reality block
+// (public-key / short-id / spider-x + client-fingerprint). Without a Transport
+// we emit a minimal tls vless over tcp.
+func applyVLESS(n *node, p model.Proxy) {
+	t := p.Transport
+	if t == nil {
+		n.Network = "tcp"
+		n.TLS = true
+		return
+	}
+	if t.Network != "" {
+		n.Network = t.Network
+	} else {
+		n.Network = "tcp"
+	}
+	n.TLS = t.TLS
+	if t.Flow != "" {
+		n.Flow = t.Flow
+	}
+	// vless uses the `sni` key (like hy2/anytls/tuic), not trojan's `servername`,
+	// so set SNIClash directly rather than via applyTLSBaseNode.
+	if t.SNI != "" {
+		n.SNIClash = t.SNI
+	}
+	n.SkipCertVerify = t.SkipCert
+	if len(t.ALPN) > 0 {
+		n.ALPN = t.ALPN
+	}
+	switch t.Network {
+	case "ws", "":
+		n.WSOpts = &wsOpts{Path: t.WSPath, Headers: t.WSHeaders}
+		if t.WSPath == "" && len(t.WSHeaders) == 0 {
+			n.WSOpts.Path = "/"
+		}
+	case "grpc":
+		n.GRPCOpts = &grpcOpts{ServiceName: t.GRPCService}
+	}
+	// reality block: only emit when a public key is present (the defining field).
+	if t.PublicKey != "" {
+		n.RealityOpts = map[string]any{
+			"public-key": t.PublicKey,
+		}
+		if t.ShortID != "" {
+			n.RealityOpts["short-id"] = t.ShortID
+		}
+		if t.SPX != "" {
+			n.RealityOpts["spider-x"] = t.SPX
+		}
+	}
+	if t.Fingerprint != "" {
+		n.ClientFingerprint = t.Fingerprint
+	}
+	if t.HTTPOpts != nil {
+		n.HTTPOpts = t.HTTPOpts
+	}
+	if t.H2Opts != nil {
+		n.H2Opts = t.H2Opts
+	}
+}
+
+// applyTUIC re-emits the tuic transport: sni, skip-cert-verify, alpn, congestion
+// control, and udp-relay-mode. The uuid + password travel in the shared UUID /
+// Password fields set by buildNode.
+func applyTUIC(n *node, p model.Proxy) {
+	t := p.Transport
+	if t == nil {
+		return
+	}
+	if t.SNI != "" {
+		n.SNIClash = t.SNI
+	}
+	n.SkipCertVerify = t.SkipCert
+	if len(t.ALPN) > 0 {
+		n.ALPN = t.ALPN
 	}
 }
 

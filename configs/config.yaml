@@ -138,6 +138,37 @@ sources:
       enabled: true
       scheme: ""
       timeout_s: 30
+    # --- free Clash YAML subscription sources (vmess/vless/trojan/ss/hy2) ---
+    - name: anaer-clash
+      type: clashyaml
+      url: https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: v2rayaggregator-eternity
+      type: clashyaml
+      url: https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.yml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: barabama-clashmeta
+      type: clashyaml
+      url: https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/clashmeta.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: barabama-yudou66
+      type: clashyaml
+      url: https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/yudou66.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: barabama-nodefree
+      type: clashyaml
+      url: https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/nodefree.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
 checker:
     concurrency: 100
     timeout_s: 5

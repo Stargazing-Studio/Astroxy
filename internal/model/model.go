@@ -24,6 +24,8 @@ const (
 	SchemeTrojan    = "trojan"
 	SchemeHysteria2 = "hysteria2" // hy2: QUIC-based, see proxydial/hysteria2.go
 	SchemeAnyTLS    = "anytls"    // TLS 1.3 + padding framing, see proxydial/anytls.go
+	SchemeVLESS     = "vless"     // vless: TLS/TCP + reality, see proxydial/vless.go
+	SchemeTUIC      = "tuic"      // tuic: QUIC-based; import/dedup only (no in-process probe)
 )
 
 // --- Anonymity -------------------------------------------------------------
@@ -135,6 +137,17 @@ type Transport struct {
 	// idle-session pool size hint (Clash key: idle-sessions).
 	ClientID     string `json:"anytls_client_id,omitempty"`
 	IdleSessions int    `json:"anytls_idle_sessions,omitempty"`
+
+	// VLESS / reality transport. Flow is the XTLS/reality flow control marker
+	// (e.g. "xtls-rprx-vision"); PublicKey/ShortID are the reality server public
+	// key and short-id (hex); SPX is the reality spiderX path; Fingerprint is
+	// the uTLS fingerprint (chrome/firefox/...). For non-reality vless, only
+	// Flow may be set (vision). Used by proxydial/vless.go for the real probe.
+	Flow        string `json:"vless_flow,omitempty"`
+	PublicKey   string `json:"vless_public_key,omitempty"`
+	ShortID     string `json:"vless_short_id,omitempty"`
+	SPX         string `json:"vless_spx,omitempty"`
+	Fingerprint string `json:"vless_fingerprint,omitempty"`
 }
 
 // Proxy is the fully-verified, stored representation of a proxy.
