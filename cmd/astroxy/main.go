@@ -249,8 +249,9 @@ func run(args []string) int {
 
 	// Scheduler.
 	sched := scheduler.New(mf, chk, st, scheduler.Config{
-		FetchInterval: cfg.FetchInterval(),
-		CheckInterval: cfg.CheckInterval(),
+		FetchInterval:    cfg.FetchInterval(),
+		CheckInterval:    cfg.CheckInterval(),
+		RefreshOnStartup: cfg.RefreshOnStartup,
 	}, scheduler.WithEventBus(bus),
 		scheduler.WithSourceStore(st),
 		scheduler.WithSourceManager(mgr),

@@ -92,6 +92,12 @@ type Event struct {
 type Config struct {
 	FetchInterval time.Duration
 	CheckInterval time.Duration
+	// RefreshOnStartup controls the startup kick: when true (the default the API
+	// layer applies) Start() runs an immediate fetch+check on boot so a freshly
+	// restarted instance re-acquires its proxy set and re-probes liveness instead
+	// of serving stale persisted state until the first tick. When false the loops
+	// only fire on their intervals (useful for tests).
+	RefreshOnStartup bool
 }
 
 // Scheduler orchestrates the fetch + check loops and publishes progress.
@@ -498,6 +504,13 @@ func (s *Scheduler) publish(ev Event) {
 
 // Start launches the fetch and check loops until ctx is cancelled. It blocks
 // until both loops have exited.
+//
+// On startup, when cfg.RefreshOnStartup is set, it runs an immediate fetch THEN a
+// check — in that order, not concurrently. Without ordering, the check kicks off
+// against whatever proxies are already persisted (possibly stale from a prior
+// run) while the fetch is still saving the freshly-fetched set, so the check
+// probes the wrong (stale) nodes and finishes suspiciously fast. Sequencing
+// guarantees the check runs against the just-fetched set.
 func (s *Scheduler) Start(ctx context.Context) error {
 	s.rootCtxMu.Lock()
 	s.rootCtx = ctx
@@ -507,9 +520,26 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	checkTick := s.clock.NewTicker(s.cfg.CheckInterval)
 	defer checkTick.Stop()
 
-	// Kick once immediately so a fresh install isn't idle until the first tick.
-	go func() { _ = s.runFetch(ctx) }()
-	go func() { _ = s.runCheck(ctx) }()
+	// Startup kick. Two modes:
+	//  - RefreshOnStartup: fetch first, THEN check — sequenced so the check
+	//    probes the freshly-fetched nodes rather than stale persisted state.
+	//    Without ordering, the check kicks off against whatever proxies are
+	//    already persisted while the fetch is still saving the freshly-fetched
+	//    set, so the check probes the wrong (stale) nodes and finishes
+	//    suspiciously fast. This is the production default.
+	//  - !RefreshOnStartup (tests): both kick immediately + concurrently, so the
+	//    loops are testable without waiting for a fetch.
+	if s.cfg.RefreshOnStartup {
+		go func() {
+			_ = s.runFetch(ctx)
+			if ps, err := s.store.List(ctx, allFilter()); err == nil && len(ps) > 0 {
+				_ = s.runCheck(ctx)
+			}
+		}()
+	} else {
+		go func() { _ = s.runFetch(ctx) }()
+		go func() { _ = s.runCheck(ctx) }()
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -879,7 +909,14 @@ func (s *Scheduler) runRefreshAll(jobID string, srcs []store.Source) {
 	const concurrency = 6
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
+	// total counts the sources we actually attempt (enabled ones); the UI uses
+	// it to render "x of N sources refreshed" progress per-card.
+	total := len(enabled)
+	s.publish(Event{JobID: jobID, Type: "fetch.start", Total: total})
 	for _, src := range enabled {
+		// Per-source "fetch.start" so each card can flip to its refreshing state
+		// immediately, mirroring the single-source refresh button.
+		s.publish(Event{JobID: jobID, Type: "fetch.start", Source: src.Name})
 		wg.Add(1)
 		go func(src store.Source) {
 			defer wg.Done()
@@ -889,7 +926,7 @@ func (s *Scheduler) runRefreshAll(jobID string, srcs []store.Source) {
 		}(src)
 	}
 	wg.Wait()
-	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: len(enabled)})
+	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: total})
 }
 
 // refreshInterval parses a "6h"-style duration; defaults to 6h.

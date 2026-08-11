@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils'
 import { Source } from '@/lib/types'
 import { formatRelativeTime } from '@/lib/format'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
-import { api, ApiError } from '@/lib/api'
+import { api, ApiError, getWSClient } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import {
@@ -155,6 +155,59 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       }, 500)
     }
   }
+
+  // WS subscription: mirror the single-source refresh state during a "refresh
+  // all" run. The backend publishes fetch.start (per source, carrying the source
+  // name) then fetch.done/fetch.error when each source finishes. Without this,
+  // clicking "refresh all" leaves every card idle-looking even though sources
+  // are refreshing in the background — only the single-card refresh button
+  // showed progress.
+  useEffect(() => {
+    const ws = getWSClient()
+    let animInterval: ReturnType<typeof setInterval> | null = null
+    const startAnim = () => {
+      setIsRefreshing(true)
+      setRefreshProgress(0)
+      animInterval = setInterval(() => {
+        setRefreshProgress((prev) => (prev >= 90 ? prev : prev + Math.random() * 20))
+      }, 200)
+    }
+    const stopAnim = () => {
+      if (animInterval) clearInterval(animInterval)
+      animInterval = null
+      setRefreshProgress(100)
+      onChanged?.()
+      setTimeout(() => {
+        setIsRefreshing(false)
+        setRefreshProgress(0)
+      }, 500)
+    }
+    const off = ws.onFetch((e) => {
+      if (!e.source || e.source !== source.name) return
+      if (e.err) {
+        // fetch.error: show failure then clear.
+        toast.error(t('sourceCard.refreshFailed'), { description: e.err })
+        stopAnim()
+        return
+      }
+      // fetch.start with a source name = this source just began refreshing.
+      // fetch.done with a source name = this source finished (count = nodes).
+      // The backend emits fetch.done for both per-source completion and the
+      // aggregate "all done" (no source name); we only react to events that
+      // carry our source name so the aggregate doesn't double-fire.
+      if (e.count !== undefined && e.source === source.name) {
+        // per-source fetch.done (count set, source set) → finished.
+        stopAnim()
+      } else if (e.count === undefined) {
+        // fetch.start (no count) → just began.
+        startAnim()
+      }
+    })
+    return () => {
+      if (animInterval) clearInterval(animInterval)
+      off()
+    }
+  }, [source.name, onChanged, t])
 
   const handleOpenUrl = () => {
     window.open(source.url, '_blank')

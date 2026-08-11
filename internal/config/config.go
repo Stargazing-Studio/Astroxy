@@ -317,10 +317,14 @@ func (c *Config) ApplyDefaults() {
 	if c.Entry.BindAddress == "" {
 		c.Entry.BindAddress = "0.0.0.0"
 	}
-	// EnableMetrics defaults to true; EnableGeoIP/AutoRefresh/RefreshOnStartup
-	// default to false (zero value) unless set.
+	// EnableMetrics defaults to true; EnableGeoIP/AutoRefresh default to false.
+	// RefreshOnStartup defaults to true: a restarted instance re-acquires its
+	// proxy set and re-probes liveness on boot rather than serving stale state.
 	if !c.EnableMetrics {
 		c.EnableMetrics = true
+	}
+	if !c.RefreshOnStartup {
+		c.RefreshOnStartup = true
 	}
 }
 

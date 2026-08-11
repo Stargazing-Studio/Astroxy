@@ -28,6 +28,7 @@ import {
   WSCheckProgress,
   WSLogEvent,
   WSNodeEvent,
+  WSFetchDone,
   WSTrafficEvent,
 } from '@/lib/types'
 import { clearSession } from '@/lib/session'
@@ -515,6 +516,15 @@ export class WSClient {
   onNodeEvent(h: (e: WSNodeEvent) => void) {
     return this.subscribe((type, payload) => {
       if (type === 'node.event') h(payload as WSNodeEvent)
+    })
+  }
+  // onFetch subscribes to fetch.start / fetch.done / fetch.error. The payload
+  // carries `source` (the source name) so a card can filter to its own node.
+  onFetch(h: (e: WSFetchDone) => void) {
+    return this.subscribe((type, payload) => {
+      if (type === 'fetch.start' || type === 'fetch.done' || type === 'fetch.error') {
+        h(payload as WSFetchDone)
+      }
     })
   }
 }
