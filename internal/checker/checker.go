@@ -78,6 +78,15 @@ type Checker struct {
 	// being recoverable this way.
 	speedtestFallbacks []string
 	dlBytes            int
+	// echoURLs are HTTP endpoints that echo the caller's IP (Cloudflare
+	// cdn-cgi/trace, ipify, …). After a node is confirmed alive, ONE small GET to
+	// each (in order) is tunnelled through the proxy to capture the EXIT IP for
+	// country attribution — the node host IP is only a fallback. Empty = skip the
+	// egress step entirely (country falls back to the node host IP).
+	echoURLs []string
+	// echoTimeout bounds each egress GET. It is a fraction of the request
+	// timeout so a slow echo endpoint can't stall the worker past its budget.
+	echoTimeout time.Duration
 }
 
 // HostResolver maps a hostname to an IP address, used as a GeoIP fallback when
@@ -126,6 +135,14 @@ func WithProbeTimeout(d time.Duration) Option { return func(c *Checker) { c.prob
 // primary speedtest URL fails. A proxy is alive if it can reach ANY target.
 func WithSpeedtestFallbacks(urls []string) Option {
 	return func(c *Checker) { c.speedtestFallbacks = urls }
+}
+
+// WithEchoURLs sets the HTTP endpoints used to capture each alive node's EXIT
+// IP for country attribution. They are tried in order after the liveness probe;
+// the first that yields a parseable IP wins. The node host IP is only a fallback
+// when none echo an IP.
+func WithEchoURLs(urls []string) Option {
+	return func(c *Checker) { c.echoURLs = urls }
 }
 
 // WithGeoResolver overrides the geo resolver.
@@ -184,6 +201,14 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 		c.probeTimeout = c.timeout * 3 / 5
 		if c.probeTimeout < time.Second {
 			c.probeTimeout = time.Second
+		}
+	}
+	// The egress GET is bounded to ~2/5 of the request budget — enough to fetch a
+	// tiny echo body on a reachable node without stealing the whole per-node slot.
+	if c.echoTimeout <= 0 {
+		c.echoTimeout = c.timeout * 2 / 5
+		if c.echoTimeout < time.Second {
+			c.echoTimeout = time.Second
 		}
 	}
 	return c
@@ -372,10 +397,20 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		// LatestError: the probe succeeded, so the node is healthy.
 	}
 
-	// Step 4: country attribution. Prefer the egress IP observed by the probe
-	// target; fall back to the node's host IP when no egress IP is available
-	// (transparent proxies, or schemes that only got a TCP dial).
-	c.attributeCountry(ctx, &p, res.EgressIP)
+	// Step 4: country attribution. Prefer the EXIT IP the proxy actually
+	// egresses with (captured by tunnelling a GET to an echo endpoint through the
+	// node) — that is the IP the wider internet sees and the one the GeoIP DB
+	// must classify. Only when no egress IP can be captured (no echo endpoint
+	// configured, or the node can't reach any) do we fall back to the node's host
+	// IP: this misattributes relaying proxies (DE node egressing via US) but is
+	// better than no country. echoCtx bounds the echo fetch.
+	egressIP := res.EgressIP
+	if egressIP == "" {
+		echoCtx, echoCancel := context.WithTimeout(ctx, c.echoTimeout)
+		egressIP = captureEgressIP(echoCtx, prober, p, c.echoURLs, c.echoTimeout)
+		echoCancel()
+	}
+	c.attributeCountry(ctx, &p, egressIP)
 	return p
 }
 
@@ -545,7 +580,7 @@ func (*realDoer) Probe(ctx context.Context, p model.Proxy, targetURL string, tim
 	// NOT read downloadBytes here — that's Measure's job, run only on alive nodes.
 	_, _ = io.Copy(io.Discard, resp.Body)
 	latency := int(time.Since(start).Milliseconds())
-	return Result{LatencyMs: latency, Headers: resp.Header}, nil
+	return Result{LatencyMs: latency, Headers: resp.Header, EgressIP: egressIPFromResponse(resp)}, nil
 }
 
 // Measure downloads downloadBytes through the proxy to gauge KBps. It is called

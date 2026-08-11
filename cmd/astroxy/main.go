@@ -167,7 +167,9 @@ func run(args []string) int {
 	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
 		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
 		checker.WithGeoResolver(resolver),
-		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks))
+		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks),
+		checker.WithEchoURLs(cfg.Checker.EgressEchoURLs),
+	)
 
 	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.
 	bus := eventbus.New()

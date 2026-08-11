@@ -181,6 +181,15 @@ checker:
         - http://www.baidu.com/
         - http://1.1.1.1/cdn-cgi/trace
         - http://detectportal.firefox.com/canonical.html
+    # Endpoints that echo the caller's IP, used to capture each alive node's EXIT
+    # IP (the IP the wider internet sees — may differ from the node's own host IP
+    # for relaying proxies). Tried in order after a node is confirmed alive; the
+    # first that yields a parseable IP wins. Country is then attributed from the
+    # exit IP via the offline MMDB federation below — never an online IP service.
+    egress_echo_urls:
+        - http://1.1.1.1/cdn-cgi/trace   # body "ip=<addr>" (Cloudflare)
+        - http://checkip.amazonaws.com/  # bare IP
+        - http://api.ipify.org/          # bare IP
     # 256KB is enough to confirm a proxy can actually relay bytes and measure a
     # rough speed; 1MB kept slow-but-alive nodes holding an ephemeral port for
     # the full 5s timeout, which under high concurrency exhausted the Windows
@@ -196,9 +205,15 @@ api:
 geo:
     mmdb_path: ""
     mmdb_dir: data/geo
+    # Federation: each source's blind spots are covered by another. MaxMind
+    # GeoLite2-Country is the global baseline; Loyalsoldier is CN-optimized (and
+    # also carries ASN labels that isISOCountryCode rejects cleanly); db-ip lite
+    # adds an independent country view that resolves ranges the other two miss.
+    # Queried in priority order; first valid 2-letter ISO country wins.
     mmdb_sources:
         - https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-Country.mmdb
         - https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb
+        - https://download.db-ip.com/free/dbip-country-lite.mmdb
     mmdb_refresh_interval: 24h
     online_url: http://ip-api.com/json/%s
     timeout_s: 5

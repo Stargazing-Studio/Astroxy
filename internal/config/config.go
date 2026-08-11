@@ -75,6 +75,12 @@ type CheckerConfig struct {
 	SpeedtestURL       string   `yaml:"speedtest_url"`
 	SpeedtestFallbacks []string `yaml:"speedtest_fallbacks"` // extra probe targets tried in order when the primary fails
 	DownloadBytes      int      `yaml:"download_bytes"`
+	// EgressEchoURLs are HTTP endpoints that echo the caller's IP (Cloudflare
+	// cdn-cgi/trace, ipify, …). After a node is confirmed alive, a small GET to
+	// each is tunnelled through the proxy to capture its EXIT IP — the IP the
+	// wider internet sees — which the offline GeoIP DB then maps to a country.
+	// Empty disables egress capture (country falls back to the node host IP).
+	EgressEchoURLs []string `yaml:"egress_echo_urls"`
 }
 
 // SchedulerConfig holds the periodic fetch / check intervals.
@@ -166,6 +172,18 @@ func (c *Config) ApplyDefaults() {
 			"http://www.baidu.com/",
 			"http://1.1.1.1/cdn-cgi/trace",
 			"http://detectportal.firefox.com/canonical.html",
+		}
+	}
+	if len(c.Checker.EgressEchoURLs) == 0 {
+		// Endpoints that echo the caller's IP, used to capture each alive node's
+		// EXIT IP (the IP the wider internet sees, which may differ from the node's
+		// own host IP for relaying proxies). Tried in order; the first that yields a
+		// parseable IP wins. All are plain HTTP so they work through http/socks
+		// proxies and the in-package ss/vmess/trojan/vless handshakes.
+		c.Checker.EgressEchoURLs = []string{
+			"http://1.1.1.1/cdn-cgi/trace",  // body "ip=<addr>" (Cloudflare)
+			"http://checkip.amazonaws.com/", // bare IP
+			"http://api.ipify.org/",         // bare IP
 		}
 	}
 	if c.Checker.DownloadBytes <= 0 {
