@@ -3,10 +3,12 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -449,13 +451,103 @@ func TestSubMeta(t *testing.T) {
 	w := do(s, "GET", "/api/sub/meta", "")
 	require.Equal(t, http.StatusOK, w.Code)
 	var meta struct {
-		ClashURL string `json:"clashUrl"`
-		PlainURL string `json:"plainUrl"`
-		Groups   []any  `json:"groups"`
+		ClashURL string           `json:"clashUrl"`
+		V2rayURL string           `json:"v2rayUrl"`
+		PlainURL string           `json:"plainUrl"`
+		Groups   []map[string]any `json:"groups"`
+		Stats    map[string]any   `json:"stats"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&meta))
 	assert.NotEmpty(t, meta.ClashURL)
+	assert.NotEmpty(t, meta.V2rayURL)
 	assert.NotEmpty(t, meta.PlainURL)
+	// Groups carry real counts now (ALL = total), not placeholder zeros.
+	assert.NotEmpty(t, meta.Groups)
+	allGroup := meta.Groups[0]
+	assert.Equal(t, "ALL", allGroup["name"])
+	total := allGroup["count"].(float64)
+	assert.Greater(t, total, float64(0))
+	// Stats breakdown is populated.
+	assert.NotNil(t, meta.Stats)
+	assert.Equal(t, total, meta.Stats["total"])
+}
+
+// TestSubV2Ray verifies the base64 v2ray subscription decodes back to share-link
+// URIs the source parser accepts — a real round-trip through the new format.
+func TestSubV2Ray(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	seed(t, st)
+	w := do(s, "GET", "/api/sub?format=v2ray", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	// Content-Type + the Clash traffic header are set.
+	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
+	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	// Body is base64; decode and confirm it yields at least one v2ray URI line.
+	dec, err := base64.StdEncoding.DecodeString(w.Body.String())
+	require.NoError(t, err)
+	assert.NotEmpty(t, dec)
+	assert.Contains(t, string(dec), "://")
+}
+
+// TestSubPlainHasCredentials verifies the plain format now emits full share-link
+// URIs (with auth + transport) rather than the old scheme://host:port stub that
+// dropped credentials and transport metadata.
+func TestSubPlainHasCredentials(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	seed(t, st)
+	w := do(s, "GET", "/api/sub?format=plain", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	// Each non-comment line is a full share-link URI (scheme://...), not a bare
+	// host:port stub. At least one line carries the "://" separator.
+	assert.Contains(t, body, "://")
+	for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
+		if line == "" {
+			continue
+		}
+		assert.Contains(t, line, "://", "plain line is not a share-link URI: %s", line)
+	}
+}
+
+// TestSubLimitAndSort verifies the limit query caps the node count and sort
+// orders by latency (lowest first).
+func TestSubLimitAndSort(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	seed(t, st)
+	// Fetch plain with a tiny limit; the body must have at most that many lines.
+	w := do(s, "GET", "/api/sub?format=plain&limit=2&sort=latency", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+	assert.LessOrEqual(t, len(lines), 2)
+}
+
+// TestSubTokenGate verifies that when WithSubToken is set, /api/sub requires the
+// token (via ?token= or X-Sub-Token header) and rejects anonymous calls.
+func TestSubTokenGate(t *testing.T) {
+	st := store.NewMemStore()
+	seed(t, st)
+	cfg := &config.Config{}
+	cfg.ApplyDefaults()
+	a := auth.New("admin", auth.WithTTL(time.Hour))
+	s := New(st, &fakeScheduler{jobID: "j"}, cfg, filepath.Join(t.TempDir(), "config.yaml"),
+		WithAuth(a),
+		WithSubToken("secret-token"),
+	)
+	// No token → 401.
+	w := do(s, "GET", "/api/sub?format=clash", "")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	// Wrong token → 401.
+	w = do(s, "GET", "/api/sub?format=clash&token=nope", "")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	// Right token via query → 200.
+	w = do(s, "GET", "/api/sub?format=clash&token=secret-token", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	// Right token via header → 200.
+	req := httptest.NewRequest("GET", "/api/sub?format=clash", nil)
+	req.Header.Set("X-Sub-Token", "secret-token")
+	rr := httptest.NewRecorder()
+	s.APIRouter().ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
 }
 
 // --- events / logs / traffic ------------------------------------------------

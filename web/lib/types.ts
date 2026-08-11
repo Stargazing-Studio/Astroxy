@@ -230,10 +230,19 @@ export interface SubGroup {
   count: number
 }
 
+export interface SubStats {
+  total: number
+  byCountry: Record<string, number>
+  byTier: Record<string, number>
+  byScheme: Record<string, number>
+}
+
 export interface SubMeta {
   clashUrl: string
+  v2rayUrl?: string
   plainUrl: string
   groups: SubGroup[]
+  stats?: SubStats
 }
 
 // System

@@ -241,6 +241,10 @@ ip_quality:
 user_agent: Astroxy/1.0
 auth:
     password: admin
+    # When set, /api/sub requires ?token=<sub_token> (or X-Sub-Token header).
+    # Lets you share a subscription URL without exposing the pool anonymously.
+    # Empty = public subscriptions (default; Clash clients have no session).
+    sub_token: ""
 entry:
     http_port: 8081
     socks_port: 1080

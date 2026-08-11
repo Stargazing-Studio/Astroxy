@@ -260,6 +260,7 @@ func run(args []string) int {
 	srv := api.New(st, sched, cfg, *cfgPath,
 		api.WithClashOptions(clash.Options{URLTestURL: cfg.Checker.SpeedtestURL}),
 		api.WithAuth(authenticator),
+		api.WithSubToken(cfg.Auth.SubToken),
 		api.WithEventBus(bus),
 		api.WithLogBuffer(logs),
 		api.WithMetrics(mtr),

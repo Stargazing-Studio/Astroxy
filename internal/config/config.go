@@ -45,6 +45,11 @@ type Config struct {
 // AuthConfig holds the session password.
 type AuthConfig struct {
 	Password string `yaml:"password"`
+	// SubToken, when non-empty, gates /api/sub behind a ?token= query that must
+	// match. Lets an operator share a subscription URL without exposing the
+	// full pool to anonymous callers. Empty (default) leaves /api/sub public
+	// (Clash clients have no session) — the original behaviour.
+	SubToken string `yaml:"sub_token"`
 }
 
 // EntryConfig configures the entry listeners (HTTP CONNECT + SOCKS5).

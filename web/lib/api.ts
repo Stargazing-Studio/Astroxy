@@ -372,13 +372,16 @@ export const groups = {
 
 export const sub = {
   meta: (signal?: AbortSignal) => request<SubMeta>('sub/meta', { signal }),
-  // Returns text (clash YAML or plain uri list).
+  // Returns text (clash YAML, v2ray base64, or plain uri list).
   download: (params: {
-    format: 'clash' | 'plain'
+    format: 'clash' | 'v2ray' | 'plain'
     group?: string
     country?: string
     tier?: string
     alive?: boolean
+    limit?: number
+    sort?: 'latency' | 'quality' | 'country' | string
+    token?: string
   }) =>
     request<string>('sub', { query: params as RequestOptions['query'], raw: true }),
 }

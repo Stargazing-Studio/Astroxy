@@ -54,22 +54,23 @@ type Entry interface {
 
 // Server is the HTTP API server.
 type Server struct {
-	store      store.Store
-	sched      Scheduler
-	clashOpts  clash.Options
-	cfg        *config.Config
-	cfgPath    string
-	cfgMu      sync.RWMutex
-	onSave     func(*config.Config) error
+	store     store.Store
+	sched     Scheduler
+	clashOpts clash.Options
+	cfg       *config.Config
+	cfgPath   string
+	cfgMu     sync.RWMutex
+	onSave    func(*config.Config) error
 
-	auth    *auth.Authenticator
-	bus     *eventbus.Bus
-	logs    *logbuf.Buffer
-	metrics *metrics.Metrics
-	entry   Entry
-	checker *checker.Checker
-	events  *eventRing
-	clock   func() time.Time
+	auth     *auth.Authenticator
+	subToken string // when set, /api/sub requires ?token= matching this
+	bus      *eventbus.Bus
+	logs     *logbuf.Buffer
+	metrics  *metrics.Metrics
+	entry    Entry
+	checker  *checker.Checker
+	events   *eventRing
+	clock    func() time.Time
 }
 
 // Option configures a Server.
@@ -80,6 +81,10 @@ func WithClashOptions(o clash.Options) Option { return func(s *Server) { s.clash
 
 // WithAuth sets the session authenticator (required for protected routes).
 func WithAuth(a *auth.Authenticator) Option { return func(s *Server) { s.auth = a } }
+
+// WithSubToken gates /api/sub behind a ?token= query that must match. Empty
+// (default) keeps /api/sub public (Clash clients have no session).
+func WithSubToken(t string) Option { return func(s *Server) { s.subToken = t } }
 
 // WithEventBus sets the event bus streamed over /api/ws.
 func WithEventBus(b *eventbus.Bus) Option { return func(s *Server) { s.bus = b } }
