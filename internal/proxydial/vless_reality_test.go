@@ -1,7 +1,9 @@
 package proxydial
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
 	"strings"
@@ -9,6 +11,8 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
@@ -66,7 +70,78 @@ func TestFingerprintMappingNonZero(t *testing.T) {
 	}
 }
 
-// TestVLESSRealityProbeAttempted exercises the reality branch of the vless
+// TestRealityPublicKeyParse verifies the reality public-key is decoded as
+// base64url into a 32-byte X25519 key. This is the first step of the reality
+// handshake; a wrong-length or non-base64 value must fail clearly so the node
+// is reported unreachable rather than probing with a garbage key.
+func TestRealityPublicKeyParse(t *testing.T) {
+	// A 32-byte X25519 public key, base64url-encoded (no padding).
+	raw32 := bytes.Repeat([]byte{0xAB}, 32)
+	good := base64.RawURLEncoding.EncodeToString(raw32)
+
+	t.Run("valid", func(t *testing.T) {
+		rc, err := parseRealityConfig(&model.Transport{PublicKey: good, ShortID: "0123"})
+		require.NoError(t, err)
+		require.NotNil(t, rc.publicKey)
+		assert.Equal(t, 32, len(rc.publicKey.Bytes()))
+	})
+
+	t.Run("wrong_length", func(t *testing.T) {
+		// 31 bytes — must be rejected.
+		bad := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x01}, 31))
+		_, err := parseRealityConfig(&model.Transport{PublicKey: bad, ShortID: "01"})
+		assert.Error(t, err)
+	})
+
+	t.Run("not_base64", func(t *testing.T) {
+		_, err := parseRealityConfig(&model.Transport{PublicKey: "!!!not-base64!!!", ShortID: "01"})
+		assert.Error(t, err)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		// Empty public-key: base64 decode yields 0 bytes != 32, so it fails.
+		// (Dial guards on t.PublicKey != "" before calling parseRealityConfig,
+		// so an empty key never reaches here in practice; we assert the parser
+		// still rejects it rather than probing with a nil key.)
+		_, err := parseRealityConfig(&model.Transport{PublicKey: "", ShortID: "01"})
+		assert.Error(t, err)
+	})
+}
+
+// TestRealityShortIDParse verifies the reality short-id is decoded as hex,
+// capped at realityMaxShortIDLen (8) bytes. Over-long or non-hex values fail.
+func TestRealityShortIDParse(t *testing.T) {
+	raw32 := bytes.Repeat([]byte{0xAB}, 32)
+	good := base64.RawURLEncoding.EncodeToString(raw32)
+
+	t.Run("valid_4_bytes", func(t *testing.T) {
+		rc, err := parseRealityConfig(&model.Transport{PublicKey: good, ShortID: "01234567"})
+		require.NoError(t, err)
+		// shortID is stored as a fixed-size array; the decoded 4 bytes land in
+		// the first 4 positions.
+		assert.Equal(t, byte(0x01), rc.shortID[0])
+		assert.Equal(t, byte(0x67), rc.shortID[3])
+	})
+
+	t.Run("valid_8_bytes", func(t *testing.T) {
+		rc, err := parseRealityConfig(&model.Transport{PublicKey: good, ShortID: "0123456789abcdef"})
+		require.NoError(t, err)
+		assert.Equal(t, byte(0x01), rc.shortID[0])
+		assert.Equal(t, byte(0xef), rc.shortID[7])
+	})
+
+	t.Run("too_long", func(t *testing.T) {
+		// 9 bytes = 18 hex chars — exceeds the 8-byte cap.
+		_, err := parseRealityConfig(&model.Transport{PublicKey: good, ShortID: "0123456789abcdef01"})
+		assert.Error(t, err)
+	})
+
+	t.Run("not_hex", func(t *testing.T) {
+		_, err := parseRealityConfig(&model.Transport{PublicKey: good, ShortID: "xyz"})
+		assert.Error(t, err)
+	})
+}
+
 // dialer against a loopback TCP listener. There is no real reality server on
 // the loopback, so the uTLS handshake MUST fail — but the failure must come
 // from the TLS handshake layer (a TLS alert / connection reset), proving the

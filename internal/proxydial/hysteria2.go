@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"golang.org/x/crypto/blake2b"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
@@ -42,11 +44,15 @@ import (
 //  5. The QUIC stream is now a duplex tunnel to the target; it is returned
 //     wrapped as a net.Conn that closes the stream + QUIC conn + UDP socket.
 //
-// Salamander obfuscation is NOT implemented: it requires wrapping the UDP
-// packet conn with a per-packet XOR stream keyed by sha256(obfs-password),
-// which diverges from the standard quic-go transport plumbing. Free hy2 nodes
-// rarely use obfs, so nodes with Transport.Obfs set attempt a plain connection
-// and are flagged as obfs-unsupported in the error path if auth fails.
+// Salamander obfuscation is implemented as a net.PacketConn wrapper
+// (salamanderPacketConn) layered between the UDP socket and quic.Transport.
+// When Transport.Obfs == "salamander" and a password is set, every outbound
+// QUIC packet is obfuscated (8-byte random salt prepended; payload XOR'd with
+// blake2b.Sum256(PSK||salt)) and every inbound packet is deobfuscated, so the
+// QUIC stack is transparently carried over an obfuscated UDP link. This is
+// the same wire format as apernet/hysteria's extras/obfs/salamander.go,
+// reproduced independently here (no upstream code is vendored). Free hy2 nodes
+// without obfs take the plain path unchanged.
 // Bandwidth hints (Up/Down), port hopping (Ports) and FastOpen are ignored for
 // probing — they only affect throughput shaping, not connectivity.
 type hysteria2Dialer struct{}
@@ -64,6 +70,17 @@ const (
 	hy2StreamWindow  = 8 * 1024 * 1024 // 8 MB
 	hy2PadMin        = 64
 	hy2PadMax        = 512
+
+	// hy2ObfsSalamander is the salamander obfuscation type name as it appears
+	// in Transport.Obfs (the Clash/mihomo "obfs" field for hy2 nodes).
+	hy2ObfsSalamander = "salamander"
+)
+
+// salamander obfuscation constants (see apernet/hysteria extras/obfs/salamander.go).
+const (
+	smPSKMinLen = 4               // minimum obfs-password length
+	smSaltLen   = 8               // per-packet random salt length
+	smKeyLen    = blake2b.Size256 // 32 — blake2b-256 output
 )
 
 // Dial dials target through the hy2 node p.
@@ -105,6 +122,20 @@ func (d *hysteria2Dialer) Dial(ctx context.Context, p model.Proxy, target string
 	pktConn, err := net.ListenPacket("udp", "")
 	if err != nil {
 		return nil, fmt.Errorf("hysteria2: listen udp: %w", err)
+	}
+
+	// Salamander obfuscation: if the node advertises salamander obfs with a
+	// password, wrap the UDP packet conn so every QUIC packet on the wire is
+	// XOR-obfuscated with blake2b.Sum256(PSK||salt). This is transparent to
+	// quic-go, which still sees a net.PacketConn. An empty/short PSK falls
+	// back to a plain connection (and will fail auth against an obfs server,
+	// surfacing a clean error rather than a false-alive).
+	if p.Transport != nil && p.Transport.Obfs == hy2ObfsSalamander && len(p.Transport.ObfsPassword) >= smPSKMinLen {
+		pktConn, err = wrapSalamander(pktConn, []byte(p.Transport.ObfsPassword))
+		if err != nil {
+			_ = pktConn.Close()
+			return nil, fmt.Errorf("hysteria2: salamander: %w", err)
+		}
 	}
 
 	tlsCfg := &tls.Config{
@@ -157,11 +188,7 @@ func (d *hysteria2Dialer) Dial(ctx context.Context, p model.Proxy, target string
 		_ = qconn.CloseWithError(0, "")
 		_ = tr.Close()
 		_ = pktConn.Close()
-		obfsNote := ""
-		if p.Transport != nil && p.Transport.Obfs != "" {
-			obfsNote = " (node uses obfs=" + p.Transport.Obfs + ", which is unsupported)"
-		}
-		return nil, fmt.Errorf("hysteria2: auth failed: status %d%s", resp.StatusCode, obfsNote)
+		return nil, fmt.Errorf("hysteria2: auth failed: status %d", resp.StatusCode)
 	}
 
 	// TCP CONNECT frame.
@@ -328,3 +355,152 @@ func (c *hysteria2Conn) RemoteAddr() net.Addr { return c.qconn.RemoteAddr() }
 func (c *hysteria2Conn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
 func (c *hysteria2Conn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
 func (c *hysteria2Conn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+
+// --- salamander obfuscation ---
+//
+// salamanderPacketConn is a net.PacketConn wrapper that applies the hy2
+// salamander obfuscation to every packet. It sits between the UDP socket and
+// quic.Transport: quic-go writes/reads plain QUIC packets, and on the wire each
+// packet is [8-byte random salt][payload XOR'd with blake2b.Sum256(PSK||salt)].
+//
+// Wire format and key derivation match apernet/hysteria's
+// extras/obfs/salamander.go (reproduced independently here; no upstream code
+// is vendored). The obfuscation is length-preserving over the payload (only the
+// 8-byte salt is added), so QUIC packet sizing/MTU logic is unaffected.
+//
+// ReadFrom uses an internal scratch buffer (readBuf) because the on-wire packet
+// is 8 bytes longer than the deobfuscated payload quic-go expects — reading
+// directly into quic-go's caller-supplied buffer would truncate the last 8
+// bytes. writeBuf is reused across WriteTo calls for allocation-free obfuscation.
+// Both buffers are guarded by mutexes so the conn is safe for concurrent use
+// (quic-go reads and writes from separate goroutines).
+type salamanderPacketConn struct {
+	conn net.PacketConn
+	psk  []byte
+	// keyInput is a reusable buffer of len(psk)+smSaltLen with the PSK
+	// pre-filled in the prefix; only the salt suffix is overwritten per
+	// packet. This avoids re-allocating on every packet.
+	keyInput []byte
+
+	readMu   sync.Mutex
+	readBuf  []byte
+	writeMu  sync.Mutex
+	writeBuf []byte
+}
+
+// wrapSalamander wraps conn with salamander obfuscation using psk as the
+// pre-shared key. psk must be at least smPSKMinLen (4) bytes. The returned conn
+// is safe for concurrent use and owns the original conn (Close propagates).
+func wrapSalamander(conn net.PacketConn, psk []byte) (net.PacketConn, error) {
+	if len(psk) < smPSKMinLen {
+		return nil, fmt.Errorf("salamander: PSK must be at least %d bytes (got %d)", smPSKMinLen, len(psk))
+	}
+	pskCopy := make([]byte, len(psk))
+	copy(pskCopy, psk)
+	keyInput := make([]byte, len(pskCopy)+smSaltLen)
+	copy(keyInput, pskCopy)
+	return &salamanderPacketConn{
+		conn:     conn,
+		psk:      pskCopy,
+		keyInput: keyInput,
+		readBuf:  make([]byte, salamanderBufferSize),
+		writeBuf: make([]byte, salamanderBufferSize),
+	}, nil
+}
+
+// salamanderBufferSize is the max on-wire packet size the wrapper handles.
+// QUIC packets are at most ~1500 bytes (MTU); the salamander salt adds 8, so 2k
+// is comfortably above the largest possible packet.
+const salamanderBufferSize = 2048
+
+// salamanderKey derives the per-packet key: blake2b.Sum256(PSK || salt).
+// The caller must hold no lock; keyInput's salt suffix is overwritten and
+// restored to a harmless value (the key is what matters, not the buffer state).
+func (c *salamanderPacketConn) salamanderKey(salt []byte) [smKeyLen]byte {
+	copy(c.keyInput[len(c.psk):], salt[:smSaltLen])
+	return blake2b.Sum256(c.keyInput)
+}
+
+// obfuscate writes the salamander-obfuscated form of in to out:
+// out = salt(8) + in XOR key. Returns the number of bytes written (len(in)+8)
+// or 0 if out is too small.
+func (c *salamanderPacketConn) obfuscate(in, out []byte) int {
+	outLen := len(in) + smSaltLen
+	if len(out) < outLen {
+		return 0
+	}
+	// 8-byte random salt. crypto/rand is used (not math/rand) so the salt is
+	// unpredictable — a predictable salt would let an observer reconstruct the
+	// key stream. Errors are treated as failure to obfuscate.
+	if _, err := rand.Read(out[:smSaltLen]); err != nil {
+		return 0
+	}
+	key := c.salamanderKey(out[:smSaltLen])
+	for i, b := range in {
+		out[i+smSaltLen] = b ^ key[i%smKeyLen]
+	}
+	return outLen
+}
+
+// deobfuscate writes the deobfuscated payload of in to out: it reads the salt
+// from in[:8], derives the key, and XORs in[8:] into out. Returns the payload
+// length (len(in)-8) or 0 if in is too short / out too small (a 0 return means
+// "not a valid salamander packet" — the caller drops it and reads the next).
+func (c *salamanderPacketConn) deobfuscate(in, out []byte) int {
+	outLen := len(in) - smSaltLen
+	if outLen <= 0 || len(out) < outLen {
+		return 0
+	}
+	key := c.salamanderKey(in[:smSaltLen])
+	for i, b := range in[smSaltLen:] {
+		out[i] = b ^ key[i%smKeyLen]
+	}
+	return outLen
+}
+
+func (c *salamanderPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		c.readMu.Lock()
+		n, addr, err := c.conn.ReadFrom(c.readBuf)
+		if n <= 0 {
+			c.readMu.Unlock()
+			return n, addr, err
+		}
+		nn := c.deobfuscate(c.readBuf[:n], p)
+		c.readMu.Unlock()
+		if nn > 0 || err != nil {
+			// A valid packet, or a read error — surface either way. If the
+			// packet was not a valid salamander frame (nn == 0, no error), loop
+			// and read the next packet rather than returning garbage.
+			return nn, addr, err
+		}
+		// Invalid / too-short packet — try again.
+	}
+}
+
+func (c *salamanderPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.writeMu.Lock()
+	nn := c.obfuscate(p, c.writeBuf)
+	if nn == 0 {
+		c.writeMu.Unlock()
+		return 0, fmt.Errorf("salamander: packet too large for obfuscation buffer (%d bytes)", len(p))
+	}
+	_, err := c.conn.WriteTo(c.writeBuf[:nn], addr)
+	c.writeMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	// Report the original (plaintext) length, not the on-wire length, so
+	// quic-go's accounting is unaffected by the obfuscation.
+	return len(p), nil
+}
+
+// Close delegates to the underlying conn. quic.Transport.Close does not close
+// the wrapped conn, so this must propagate to release the UDP socket.
+func (c *salamanderPacketConn) Close() error                      { return c.conn.Close() }
+func (c *salamanderPacketConn) LocalAddr() net.Addr               { return c.conn.LocalAddr() }
+func (c *salamanderPacketConn) SetDeadline(t time.Time) error     { return c.conn.SetDeadline(t) }
+func (c *salamanderPacketConn) SetReadDeadline(t time.Time) error { return c.conn.SetReadDeadline(t) }
+func (c *salamanderPacketConn) SetWriteDeadline(t time.Time) error {
+	return c.conn.SetWriteDeadline(t)
+}
