@@ -272,6 +272,23 @@ export const en: Record<string, unknown> = {
     removedTitle: 'Removed',
     removedDesc: 'Node has been removed',
   },
+  quality: {
+    label: 'IP quality',
+    labelHint: 'Offline-scored from the exit IP after liveness',
+    score: 'Score',
+    asn: 'ASN',
+    asOrg: 'AS organization',
+    notEvaluatedHint: 'Not evaluated (node was dead or no IP-quality DB loaded)',
+    hint: 'Exit-IP quality: {type}, score {score}/100 (offline)',
+    type: {
+      residential: 'residential',
+      datacenter: 'datacenter',
+      vpn: 'vpn',
+      tor: 'tor',
+      proxy: 'proxy',
+      unknown: 'unknown',
+    },
+  },
   nodeDrawer: {
     details: 'Details',
     tabOverview: 'Overview',

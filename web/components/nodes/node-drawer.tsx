@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
+import { QualityBadge } from '@/components/quality-badge'
 import { ProxyNode, HealthEvent } from '@/lib/types'
 import { formatBytes, formatRelativeTime } from '@/lib/format'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
@@ -41,6 +42,7 @@ import {
   XCircle,
   Loader2,
   ExternalLink,
+  ShieldCheck,
 } from 'lucide-react'
 
 interface NodeDrawerProps {
@@ -274,6 +276,51 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
                   >
                     {forwardRate === null ? '-' : `${forwardRate}%`}
                   </p>
+                </div>
+
+                {/* IP quality — offline-scored from the exit IP after liveness.
+                    Shows the 0-100 score, the type label, and the AS number +
+                    organization when the ASN MMDB was loaded. */}
+                <div className="rounded-lg border border-border bg-card p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      <ShieldCheck className="h-4 w-4" />
+                      <span className="text-xs" title={t('quality.labelHint')}>
+                        {t('quality.label')}
+                      </span>
+                    </div>
+                    <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} showScore={false} size="md" />
+                  </div>
+                  <div className="mt-3 flex items-end gap-2">
+                    <p
+                      className={cn(
+                        'text-2xl font-semibold',
+                        (node.ipQualityScore ?? 0) === 0
+                          ? 'text-muted-foreground'
+                          : (node.ipQualityScore ?? 0) >= 80
+                            ? 'text-status-healthy'
+                            : (node.ipQualityScore ?? 0) >= 50
+                              ? 'text-status-pending'
+                              : 'text-status-unavailable',
+                      )}
+                    >
+                      {(node.ipQualityScore ?? 0) > 0 ? `${node.ipQualityScore}/100` : '-'}
+                    </p>
+                  </div>
+                  <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                    <div>
+                      <span className="text-muted-foreground">{t('quality.asn')}</span>
+                      <p className="font-mono text-foreground">
+                        {node.asn && node.asn > 0 ? `AS${node.asn}` : '-'}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">{t('quality.asOrg')}</span>
+                      <p className="truncate text-foreground" title={node.asOrg || ''}>
+                        {node.asOrg || '-'}
+                      </p>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Latest error - prominent */}

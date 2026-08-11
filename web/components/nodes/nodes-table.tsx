@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils'
 import { ProxyNode } from '@/lib/types'
 import { api, ApiError } from '@/lib/api'
 import { StatusBadge } from '@/components/status-badge'
+import { QualityBadge } from '@/components/quality-badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
   Table,
@@ -217,6 +218,9 @@ export function NodesTable({
               <TableHead className="text-xs font-medium text-right" title={t('nodeDrawer.forwardRateHint')}>
                 {t('nodesTable.forwardSuccess')}
               </TableHead>
+              <TableHead className="text-xs font-medium text-right" title={t('quality.labelHint')}>
+                {t('quality.label')}
+              </TableHead>
               <TableHead className="text-xs font-medium">{t('common.source')}</TableHead>
               <TableHead className="w-[40px]" />
             </TableRow>
@@ -297,6 +301,9 @@ export function NodesTable({
                     <span className="text-sm tabular-nums text-muted-foreground">
                       {(node.forwardSuccessCount ?? 0).toLocaleString()}
                     </span>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} />
                   </TableCell>
                   <TableCell>
                     <span className="text-sm text-muted-foreground">{node.source}</span>

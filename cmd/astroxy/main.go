@@ -28,6 +28,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/ipquality"
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
@@ -74,6 +75,18 @@ func parseGeoInterval(s string) time.Duration {
 		return 24 * time.Hour
 	}
 	return d
+}
+
+// ipqualityAdapter bridges ipquality.Evaluator to the checker's
+// QualityEvaluator interface (which redeclares the result type so the checker
+// package stays decoupled from ipquality). It is a thin field-copy shim.
+type ipqualityAdapter struct {
+	e *ipquality.Evaluator
+}
+
+func (a *ipqualityAdapter) Evaluate(ctx context.Context, ip string) checker.QualityResult {
+	q := a.e.Evaluate(ctx, ip)
+	return checker.QualityResult{Score: q.Score, Type: q.Type, ASN: q.ASN, Org: q.Org}
 }
 
 // run is the entrypoint; split out for testability.
@@ -146,6 +159,30 @@ func run(args []string) int {
 	}
 	_ = resolver // used by the checker below
 
+	// IP-quality evaluator (offline only). Downloads the ASN MMDB + VPN CIDR +
+	// Tor exit lists into the geo dir, hot-swaps them into the evaluator on a
+	// schedule, and scores each alive node's EXIT IP. Empty URL lists disable
+	// the corresponding signal; all-empty disables scoring (the evaluator stays
+	// disabled and the checker skips step 5).
+	qualityEval := ipquality.New()
+	qualityUpdater := ipquality.NewUpdater(cfg.IPQuality.Dir,
+		cfg.IPQuality.ASNSources, cfg.IPQuality.VPNSources, cfg.IPQuality.TorSources,
+		parseGeoInterval(cfg.IPQuality.RefreshInterval), qualityEval,
+		ipquality.WithUpdaterUserAgent(cfg.UserAgent),
+		ipquality.WithUpdaterLogger(func(format string, args ...any) {
+			log.Printf("ipquality: "+format, args...)
+		}),
+	)
+	qualityUpdater.InitialBuild()
+	if qualityEval.Enabled() {
+		log.Printf("ipquality: evaluator ready (asn+vpn+tor from disk); refreshing in background")
+	} else {
+		log.Printf("ipquality: no local DBs yet; downloading in background")
+	}
+	qualityCtx, qualityCancel := context.WithCancel(context.Background())
+	go qualityUpdater.Start(qualityCtx)
+	defer func() { qualityCancel(); qualityUpdater.Stop() }()
+
 	// Sources.
 	fetcher := &source.HTTPFetcher{Client: http.DefaultClient, UserAgent: cfg.UserAgent}
 	mgr, err := source.NewManager(cfg, fetcher)
@@ -169,6 +206,7 @@ func run(args []string) int {
 		checker.WithGeoResolver(resolver),
 		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks),
 		checker.WithEchoURLs(cfg.Checker.EgressEchoURLs),
+		checker.WithQualityEvaluator(&ipqualityAdapter{e: qualityEval}),
 	)
 
 	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.

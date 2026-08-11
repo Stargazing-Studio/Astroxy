@@ -64,6 +64,14 @@ export interface ProxyNode {
   createdAt?: string
   speedTier?: SpeedTier
   anonymity?: Anonymity
+  /** IP-quality score (0-100, 100=residential; 0=not evaluated). Offline-only. */
+  ipQualityScore?: number
+  /** IP-quality type: residential | datacenter | vpn | tor | proxy | unknown. */
+  ipQualityType?: string
+  /** Exit IP's Autonomous System number (0 when unknown). */
+  asn?: number
+  /** Exit IP's AS organization name. */
+  asOrg?: string
   raw?: string
 }
 

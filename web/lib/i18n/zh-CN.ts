@@ -273,6 +273,23 @@ export const zhCN: Record<string, unknown> = {
     removedTitle: '已删除',
     removedDesc: '节点已删除',
   },
+  quality: {
+    label: 'IP 质量',
+    labelHint: '测活后基于出口 IP 离线评分',
+    score: '评分',
+    asn: 'ASN',
+    asOrg: 'AS 组织',
+    notEvaluatedHint: '未评估（节点已死或未加载 IP 质量数据库）',
+    hint: '出口 IP 质量：{type}，评分 {score}/100（离线）',
+    type: {
+      residential: '住宅',
+      datacenter: '数据中心',
+      vpn: 'VPN',
+      tor: 'Tor',
+      proxy: '代理',
+      unknown: '未知',
+    },
+  },
   nodeDrawer: {
     details: '详情',
     tabOverview: '概览',

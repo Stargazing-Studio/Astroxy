@@ -19,6 +19,7 @@ type Config struct {
 	Store     StoreConfig     `yaml:"store"`
 	API       APIConfig       `yaml:"api"`
 	Geo       GeoConfig       `yaml:"geo"`
+	IPQuality IPQualityConfig `yaml:"ip_quality"`
 	UserAgent string          `yaml:"user_agent"`
 
 	// --- v2 API contract fields (API_CONTRACT.md §8) ---------------------
@@ -115,6 +116,22 @@ type GeoConfig struct {
 	MMDBRefreshInterval string   `yaml:"mmdb_refresh_interval"` // e.g. "24h"; default 24h
 	OnlineURL           string   `yaml:"online_url"`            // template, %s replaced by IP
 	TimeoutS            int      `yaml:"timeout_s"`
+}
+
+// IPQualityConfig configures offline IP-quality scoring of each alive node's
+// EXIT IP. The ASN MMDB (MaxMind GeoLite2-ASN) yields the AS number + org name
+// (org-name keyword match flags datacenter ranges); the VPN CIDR list (X4BNet
+// lists_vpn) and Tor exit list (check.torproject.org) flag known proxy exits.
+// All sources are plain HTTP/text/MMDB — no online IP/country service is used.
+// Dir defaults to "data/geo" (shared with Geo). RefreshInterval defaults to 24h.
+// Empty URL lists disable the corresponding signal (the evaluator degrades
+// gracefully); all-empty disables quality scoring entirely.
+type IPQualityConfig struct {
+	Dir             string   `yaml:"dir"`
+	ASNSources      []string `yaml:"asn_sources"`
+	VPNSources      []string `yaml:"vpn_sources"`
+	TorSources      []string `yaml:"tor_sources"`
+	RefreshInterval string   `yaml:"refresh_interval"`
 }
 
 // Load reads and parses the YAML file at path, then applies defaults and
@@ -216,6 +233,33 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Geo.MMDBRefreshInterval == "" {
 		c.Geo.MMDBRefreshInterval = "24h"
+	}
+	// --- IP quality defaults ----------------------------------------------
+	if c.IPQuality.Dir == "" {
+		c.IPQuality.Dir = "data/geo" // share the geo dir
+	}
+	if c.IPQuality.RefreshInterval == "" {
+		c.IPQuality.RefreshInterval = "24h"
+	}
+	if len(c.IPQuality.ASNSources) == 0 {
+		// MaxMind GeoLite2-ASN (via the P3TERX mirror that bundles all GeoLite2
+		// editions). Gives the AS number + org name; org-name keyword match flags
+		// datacenter ranges.
+		c.IPQuality.ASNSources = []string{
+			"https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-ASN.mmdb",
+		}
+	}
+	if len(c.IPQuality.VPNSources) == 0 {
+		// X4BNet lists_vpn: curated VPN CIDR list, MIT-licensed.
+		c.IPQuality.VPNSources = []string{
+			"https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt",
+		}
+	}
+	if len(c.IPQuality.TorSources) == 0 {
+		// The Tor Project's bulk exit list — one IP per line, refreshed hourly.
+		c.IPQuality.TorSources = []string{
+			"https://check.torproject.org/torbulkexitlist",
+		}
 	}
 	for i := range c.Sources {
 		if c.Sources[i].TimeoutS <= 0 {

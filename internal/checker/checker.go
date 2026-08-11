@@ -87,6 +87,27 @@ type Checker struct {
 	// echoTimeout bounds each egress GET. It is a fraction of the request
 	// timeout so a slow echo endpoint can't stall the worker past its budget.
 	echoTimeout time.Duration
+	// quality scores the exit IP (after liveness) against offline IP-quality
+	// databases (ASN + VPN CIDR + Tor). nil = skip quality scoring.
+	quality QualityEvaluator
+}
+
+// QualityEvaluator scores an IP's quality (0-100 + type label) using offline
+// databases only. It is the internal/ipquality.Evaluator interface, redeclared
+// here so the checker does not import ipquality directly (avoids a cycle risk
+// and keeps the checker testable with a stub).
+type QualityEvaluator interface {
+	Evaluate(ctx context.Context, ip string) QualityResult
+}
+
+// QualityResult is the quality outcome the checker attaches to a node. It
+// mirrors internal/ipquality.Quality but is redeclared here to keep the
+// checker decoupled from the ipquality package.
+type QualityResult struct {
+	Score int
+	Type  string
+	ASN   int
+	Org   string
 }
 
 // HostResolver maps a hostname to an IP address, used as a GeoIP fallback when
@@ -143,6 +164,12 @@ func WithSpeedtestFallbacks(urls []string) Option {
 // when none echo an IP.
 func WithEchoURLs(urls []string) Option {
 	return func(c *Checker) { c.echoURLs = urls }
+}
+
+// WithQualityEvaluator sets the offline IP-quality scorer run on each alive
+// node's exit IP after liveness. nil (the default) disables quality scoring.
+func WithQualityEvaluator(q QualityEvaluator) Option {
+	return func(c *Checker) { c.quality = q }
 }
 
 // WithGeoResolver overrides the geo resolver.
@@ -411,6 +438,18 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		echoCancel()
 	}
 	c.attributeCountry(ctx, &p, egressIP)
+
+	// Step 5: IP-quality scoring (offline only). Run only on the EXIT IP (the
+	// same IP country was attributed from) and only when an evaluator is
+	// configured. A dead node or an evaluator with no DBs loaded leaves the
+	// zero value (Score 0, Type "") so the UI can show "not evaluated".
+	if c.quality != nil && egressIP != "" {
+		q := c.quality.Evaluate(ctx, egressIP)
+		p.IPQualityScore = q.Score
+		p.IPQualityType = q.Type
+		p.ASN = q.ASN
+		p.ASOrg = q.Org
+	}
 	return p
 }
 

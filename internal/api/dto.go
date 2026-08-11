@@ -35,6 +35,10 @@ type nodeDTO struct {
 	CreatedAt           string  `json:"createdAt"`
 	SpeedTier           string  `json:"speedTier"`
 	Anonymity           string  `json:"anonymity"`
+	IPQualityScore      int     `json:"ipQualityScore"`
+	IPQualityType       string  `json:"ipQualityType"`
+	ASN                 int     `json:"asn"`
+	ASOrg               string  `json:"asOrg"`
 	Raw                 string  `json:"raw"`
 }
 
@@ -42,29 +46,33 @@ type nodeDTO struct {
 // upper-cased scheme (HTTP/HTTPS/SOCKS5/SS/VMess/Trojan).
 func toNodeDTO(p model.Proxy) nodeDTO {
 	return nodeDTO{
-		ID:            p.ID,
-		Name:          p.DisplayName(),
-		Protocol:      protocolLabel(p.Scheme),
-		Host:          p.Host,
-		Port:          p.Port,
-		Region:        regionOr(p),
-		Country:       p.CountryName,
-		CountryCode:   p.Country,
-		Status:        string(p.CurrentStatus()),
-		Latency:       p.LatencyMs,
-		ActiveConns:   p.ActiveConnections,
-		SuccessCount:  p.SuccessCount,
-		FailureCount:  p.FailureCount,
-		Source:        p.Source,
-		LatestError:   strPtrOrEmpty(p.LatestError),
-		UploadTotal:   p.UploadTotal,
-		DownloadTotal: p.DownloadTotal,
-		LastSuccessAt: ptrTime(p.LastSuccessAt),
-		LastFailureAt: ptrTime(p.LastFailureAt),
-		CreatedAt:     formatTime(p.CreatedAt),
-		SpeedTier:     model.SpeedTier(p.LatencyMs),
-		Anonymity:     p.AnonymityOrUnknown(),
-		Raw:           p.Raw,
+		ID:             p.ID,
+		Name:           p.DisplayName(),
+		Protocol:       protocolLabel(p.Scheme),
+		Host:           p.Host,
+		Port:           p.Port,
+		Region:         regionOr(p),
+		Country:        p.CountryName,
+		CountryCode:    p.Country,
+		Status:         string(p.CurrentStatus()),
+		Latency:        p.LatencyMs,
+		ActiveConns:    p.ActiveConnections,
+		SuccessCount:   p.SuccessCount,
+		FailureCount:   p.FailureCount,
+		Source:         p.Source,
+		LatestError:    strPtrOrEmpty(p.LatestError),
+		UploadTotal:    p.UploadTotal,
+		DownloadTotal:  p.DownloadTotal,
+		LastSuccessAt:  ptrTime(p.LastSuccessAt),
+		LastFailureAt:  ptrTime(p.LastFailureAt),
+		CreatedAt:      formatTime(p.CreatedAt),
+		SpeedTier:      model.SpeedTier(p.LatencyMs),
+		Anonymity:      p.AnonymityOrUnknown(),
+		IPQualityScore: p.IPQualityScore,
+		IPQualityType:  p.IPQualityType,
+		ASN:            p.ASN,
+		ASOrg:          p.ASOrg,
+		Raw:            p.Raw,
 	}
 }
 

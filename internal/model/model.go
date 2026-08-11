@@ -219,6 +219,20 @@ type Proxy struct {
 	// from a Clash or v2base64 source round-trips into the generated Clash
 	// YAML with its transport intact. Nil when not applicable.
 	Transport *Transport
+
+	// --- IP quality (offline-scored after liveness) ----------------------
+
+	// IPQualityScore is the 0-100 quality score of the node's EXIT IP (100 =
+	// residential, lower = datacenter/vpn/tor). 0 means "not evaluated" (the
+	// node was dead or no IP-quality DB was loaded). See internal/ipquality.
+	IPQualityScore int
+	// IPQualityType is the quality label: residential / datacenter / vpn / tor
+	// / proxy / unknown. Empty when not evaluated.
+	IPQualityType string
+	// ASN is the exit IP's Autonomous System number (0 when unknown).
+	ASN int
+	// ASOrg is the exit IP's AS organization name ("" when unknown).
+	ASOrg string
 }
 
 // Health is a compact summary of a proxy's last check result, suitable for

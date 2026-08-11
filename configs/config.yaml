@@ -217,6 +217,22 @@ geo:
     mmdb_refresh_interval: 24h
     online_url: http://ip-api.com/json/%s
     timeout_s: 5
+# IP-quality scoring runs ONLY on alive nodes, AFTER liveness, using OFFLINE
+# databases only (no online IP/country service). The exit IP (captured by the
+# egress-echo step) is scored: ASN MMDB (datacenter detection via org-name
+# keywords), VPN CIDR list (X4BNet), Tor exit list. A 0-100 score + type label
+# (residential/datacenter/vpn/tor) is attached to each node and surfaced in the
+# UI. All sources are plain HTTP/text/MMDB. Empty URL lists disable a signal;
+# all-empty disables scoring entirely. Dir defaults to data/geo (shared).
+ip_quality:
+    dir: data/geo
+    refresh_interval: 24h
+    asn_sources:
+        - https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-ASN.mmdb
+    vpn_sources:
+        - https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt
+    tor_sources:
+        - https://check.torproject.org/torbulkexitlist
 user_agent: Astroxy/1.0
 auth:
     password: admin
