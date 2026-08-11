@@ -167,6 +167,7 @@ func run(args []string) int {
 	qualityEval := ipquality.New()
 	qualityUpdater := ipquality.NewUpdater(cfg.IPQuality.Dir,
 		cfg.IPQuality.ASNSources, cfg.IPQuality.VPNSources, cfg.IPQuality.TorSources,
+		cfg.IPQuality.IP2ProxySources,
 		parseGeoInterval(cfg.IPQuality.RefreshInterval), qualityEval,
 		ipquality.WithUpdaterUserAgent(cfg.UserAgent),
 		ipquality.WithUpdaterLogger(func(format string, args ...any) {
@@ -175,7 +176,7 @@ func run(args []string) int {
 	)
 	qualityUpdater.InitialBuild()
 	if qualityEval.Enabled() {
-		log.Printf("ipquality: evaluator ready (asn+vpn+tor from disk); refreshing in background")
+		log.Printf("ipquality: evaluator ready (asn+vpn+tor+ip2 from disk); refreshing in background")
 	} else {
 		log.Printf("ipquality: no local DBs yet; downloading in background")
 	}

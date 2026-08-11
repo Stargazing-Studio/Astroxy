@@ -63,6 +63,7 @@ type Evaluator struct {
 	asn     *geoip2.Reader // may be nil; ASN MMDB
 	vpn     *prefixSet     // may be nil
 	tor     *prefixSet     // may be nil
+	ip2     *Reader        // may be nil; IP2Location/IP2Proxy BIN (PX11 LITE)
 	enabled bool           // false until at least one source loaded
 }
 
@@ -107,10 +108,23 @@ func (e *Evaluator) SetTor(s *prefixSet) {
 	e.mu.Unlock()
 }
 
+// SetIP2 atomically swaps the IP2Location/IP2Proxy BIN reader. Passing nil
+// clears it. The reader is owned by the evaluator (closed on swap).
+func (e *Evaluator) SetIP2(r *Reader) {
+	e.mu.Lock()
+	old := e.ip2
+	e.ip2 = r
+	e.recomputeEnabled()
+	e.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+}
+
 // recomputeEnabled sets the enabled flag from the currently-loaded sources.
 // Caller must hold e.mu.
 func (e *Evaluator) recomputeEnabled() {
-	e.enabled = e.asn != nil || (e.vpn != nil && e.vpn.len() > 0) || (e.tor != nil && e.tor.len() > 0)
+	e.enabled = e.asn != nil || (e.vpn != nil && e.vpn.len() > 0) || (e.tor != nil && e.tor.len() > 0) || e.ip2 != nil
 }
 
 // Evaluate scores ip. With no sources loaded it returns {Score:0, Type:Unknown}
@@ -151,6 +165,59 @@ func (e *Evaluator) Evaluate(_ context.Context, ip string) Quality {
 	if e.tor != nil && e.tor.contains(addr) {
 		q.Score = 15
 		q.Type = TypeTor
+	}
+
+	// IP2Location/IP2Proxy BIN (PX11 LITE) — a dedicated proxy/VPN detection
+	// database. When loaded it both refines the proxy/vpn/tor classification
+	// (it carries is_proxy + proxy_type) and, when the ASN MMDB is absent or
+	// returned no record, fills in ASN/ASName from its own columns. The PX11
+	// is_proxy values: 0=not proxy, 1=proxy, 2=SOCKS, 3=HTTPS proxy, 4=Tor,
+	// 5=hosting/proxy (datacenter exit). proxy_type labels: VPN/TOR/DCH/PUB/WEB/SES.
+	if e.ip2 != nil {
+		if rec, err := e.ip2.Lookup(ip); err == nil {
+			// Backfill ASN/org from the BIN when the MMDB had nothing.
+			if q.ASN == 0 && rec.ASN != "" {
+				q.ASN = safeAtoi(strings.TrimPrefix(rec.ASN, "AS"))
+				if q.ASN == 0 {
+					// Non-numeric ASN: keep 0 but preserve the org text.
+					q.ASN = 0
+				}
+			}
+			if q.Org == "" && rec.ASName != "" {
+				q.Org = rec.ASName
+			}
+			switch rec.IsProxy {
+			case 4:
+				// Tor — most severe.
+				q.Score = 15
+				q.Type = TypeTor
+			case 1, 2, 3:
+				// Proxy / SOCKS / HTTPS proxy.
+				if q.Score > 50 {
+					q.Score = 50
+					q.Type = TypeProxy
+				}
+			case 5:
+				// Hosting/datacenter proxy.
+				if q.Score > 60 {
+					q.Score = 60
+					q.Type = TypeDatacenter
+				}
+			}
+			// proxy_type VPN is a strong, specific signal even when is_proxy is 0
+			// or 5 (some VPN exits are tagged DCH/hosting rather than is_proxy=1).
+			if strings.EqualFold(rec.ProxyType, "VPN") {
+				if q.Score > 30 {
+					q.Score = 30
+					q.Type = TypeVPN
+				}
+			} else if strings.EqualFold(rec.ProxyType, "TOR") {
+				if q.Score > 15 {
+					q.Score = 15
+					q.Type = TypeTor
+				}
+			}
+		}
 	}
 	return q
 }

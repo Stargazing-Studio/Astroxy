@@ -233,6 +233,11 @@ ip_quality:
         - https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt
     tor_sources:
         - https://check.torproject.org/torbulkexitlist
+    # IP2Proxy BIN (IP2Location PX11 LITE). Empty = disabled. To enable, sign up
+    # free at ip2location.com and set your token URL:
+    #   - https://www.ip2location.com/download/?product=PX11LITEBIN&token=YOUR_TOKEN
+    # The reader also accepts any PX*/DB* BIN, so a GitHub-mirrored copy works too.
+    ip2proxy_sources: []
 user_agent: Astroxy/1.0
 auth:
     password: admin

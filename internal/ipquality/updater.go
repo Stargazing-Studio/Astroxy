@@ -24,12 +24,14 @@ import (
 //
 // All three source kinds share one download primitive but validate + parse
 // differently: the ASN file is opened with geoip2 (any valid MMDB), the VPN and
-// Tor lists are parsed as text into prefixSets.
+// Tor lists are parsed as text into prefixSets, and the IP2Proxy BIN is opened
+// with the in-package ip2location.Reader.
 type Updater struct {
 	dir       string
 	asnURLs   []string
 	vpnURLs   []string
 	torURLs   []string
+	ip2URLs   []string
 	interval  time.Duration
 	client    *http.Client
 	target    *Evaluator
@@ -62,15 +64,16 @@ func WithUpdaterLogger(fn func(format string, args ...any)) UpdaterOption {
 	}
 }
 
-// NewUpdater builds an Updater that fetches the ASN / VPN / Tor sources into dir
-// and pushes the results into target on interval. An initial download runs
-// immediately when Start is called.
-func NewUpdater(dir string, asn, vpn, tor []string, interval time.Duration, target *Evaluator, opts ...UpdaterOption) *Updater {
+// NewUpdater builds an Updater that fetches the ASN / VPN / Tor / IP2Proxy
+// sources into dir and pushes the results into target on interval. An initial
+// download runs immediately when Start is called.
+func NewUpdater(dir string, asn, vpn, tor, ip2 []string, interval time.Duration, target *Evaluator, opts ...UpdaterOption) *Updater {
 	u := &Updater{
 		dir:      dir,
 		asnURLs:  asn,
 		vpnURLs:  vpn,
 		torURLs:  tor,
+		ip2URLs:  ip2,
 		interval: interval,
 		client:   &http.Client{Timeout: 90 * time.Second},
 		target:   target,
@@ -125,6 +128,9 @@ func (u *Updater) InitialBuild() {
 	if s, ok := u.loadListFromDisk("tor"); ok {
 		u.target.SetTor(s)
 	}
+	if r, ok := u.loadIP2FromDisk(); ok {
+		u.target.SetIP2(r)
+	}
 }
 
 // refresh downloads every source (skipping unchanged) and atomically swaps each
@@ -160,6 +166,15 @@ func (u *Updater) refresh(ctx context.Context) {
 		if s, ok := u.refreshList(ctx, "tor", u.torURLs); ok {
 			u.target.SetTor(s)
 			u.logf("ipquality: tor list loaded (%d prefixes)", s.len())
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if r, ok := u.refreshIP2(ctx); ok {
+			u.target.SetIP2(r)
+			u.logf("ipquality: ip2proxy bin loaded (type=%d col=%d ipv4=%d)",
+				r.Header().DatabaseType, r.Header().DatabaseCol, r.Header().IPv4Count)
 		}
 	}()
 	wg.Wait()
@@ -235,6 +250,50 @@ func (u *Updater) loadListFromDisk(kind string) (*prefixSet, bool) {
 		return nil, false
 	}
 	return s, true
+}
+
+// refreshIP2 downloads the first IP2Proxy BIN URL that opens as a valid BIN and
+// returns an open Reader. The reader is owned by the evaluator (closed on swap).
+// Only a BIN that parses successfully (valid header + non-zero column count) is
+// swapped in, so a corrupt download never replaces a working database.
+func (u *Updater) refreshIP2(ctx context.Context) (*Reader, bool) {
+	for _, url := range u.ip2URLs {
+		path, ok := u.download(ctx, url, "ip2proxy.bin")
+		if !ok {
+			continue
+		}
+		r, err := Open(path)
+		if err != nil {
+			u.logf("ipquality: open ip2proxy %s: %v", path, err)
+			continue
+		}
+		return r, true
+	}
+	return nil, false
+}
+
+// loadIP2FromDisk opens the first on-disk IP2Proxy BIN (.bin) that the reader
+// can parse.
+func (u *Updater) loadIP2FromDisk() (*Reader, bool) {
+	// Prefer the canonical name first.
+	if r, err := Open(filepath.Join(u.dir, "ip2proxy.bin")); err == nil {
+		return r, true
+	}
+	// Fall back to any .bin file in the dir.
+	entries, err := os.ReadDir(u.dir)
+	if err != nil {
+		return nil, false
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".bin") {
+			continue
+		}
+		r, err := Open(filepath.Join(u.dir, e.Name()))
+		if err == nil {
+			return r, true
+		}
+	}
+	return nil, false
 }
 
 // download fetches url into dir/name, skipping the write when the body's sha256

@@ -121,8 +121,10 @@ type GeoConfig struct {
 // IPQualityConfig configures offline IP-quality scoring of each alive node's
 // EXIT IP. The ASN MMDB (MaxMind GeoLite2-ASN) yields the AS number + org name
 // (org-name keyword match flags datacenter ranges); the VPN CIDR list (X4BNet
-// lists_vpn) and Tor exit list (check.torproject.org) flag known proxy exits.
-// All sources are plain HTTP/text/MMDB — no online IP/country service is used.
+// lists_vpn) and Tor exit list (check.torproject.org) flag known proxy exits; the
+// IP2Proxy BIN (IP2Location PX11 LITE) adds dedicated proxy/VPN/Tor detection
+// with is_proxy/proxy_type/ASN/threat fields. All sources are plain HTTP/text/
+// MMDB/BIN — no online IP/country service is used.
 // Dir defaults to "data/geo" (shared with Geo). RefreshInterval defaults to 24h.
 // Empty URL lists disable the corresponding signal (the evaluator degrades
 // gracefully); all-empty disables quality scoring entirely.
@@ -131,6 +133,7 @@ type IPQualityConfig struct {
 	ASNSources      []string `yaml:"asn_sources"`
 	VPNSources      []string `yaml:"vpn_sources"`
 	TorSources      []string `yaml:"tor_sources"`
+	IP2ProxySources []string `yaml:"ip2proxy_sources"`
 	RefreshInterval string   `yaml:"refresh_interval"`
 }
 
@@ -261,6 +264,13 @@ func (c *Config) ApplyDefaults() {
 			"https://check.torproject.org/torbulkexitlist",
 		}
 	}
+	// IP2Proxy BIN (IP2Location PX11 LITE) — left empty by default. The LITE
+	// BIN requires a free IP2Location account token to download (the direct URL
+	// is https://www.ip2location.com/download/?product=PX11LITEBIN&token=<TOKEN>).
+	// To enable, set ip2proxy_sources in config to your token-bearing URL. The
+	// reader works with any PX* or DB* BIN file, so a GitHub-mirrored copy also
+	// works if you find one. Empty = this signal is disabled (the evaluator still
+	// uses ASN + VPN + Tor).
 	for i := range c.Sources {
 		if c.Sources[i].TimeoutS <= 0 {
 			c.Sources[i].TimeoutS = 30

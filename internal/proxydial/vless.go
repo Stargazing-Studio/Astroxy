@@ -2,11 +2,12 @@ package proxydial
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"net"
 	"strconv"
+
+	utls "github.com/refraction-networking/utls"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
@@ -27,25 +28,67 @@ import (
 //
 // After the header the connection is a raw bidirectional relay to the target.
 //
-// Scope: plain VLESS over TLS (and plain VLESS over raw TCP when Transport.TLS
-// is unset) is supported. Transports that need a QUIC stack (TUIC is separate)
-// or a uTLS fingerprint are NOT supported here:
-//   - VLESS + reality requires a uTLS client to forge a genuine browser
-//     ClientHello (public-key/short-id are a TLS-extension handshake, not a
-//     password). stdlib crypto/tls cannot do this, and the uTLS library cannot
-//     be fetched from this environment. A reality node therefore fails the probe
-//     with ErrUnsupported (clear reason, not a false-alive) — it still
-//     round-trips into Clash subscriptions for Mihomo.
-//   - VLESS + ws/grpc transport is routed through the proxyDialDoer's HTTP GET
-//     path only when the node is exercised via the standard doers; the in-band
-//     vless handshake here covers the tcp/TLS case (the dominant one).
+// TLS layer:
+//   - Plain VLESS over TLS uses utls (github.com/refraction-networking/utls,
+//     BSD-3) to forge a real-browser ClientHello instead of Go's default
+//     crypto/tls fingerprint. The fingerprint is selected by
+//     Transport.Fingerprint (chrome/firefox/safari/edge, default chrome). This
+//     matches what Mihomo/sing-box emit for the same node, so a probe that
+//     succeeds here also succeeds through the forward path.
+//   - VLESS + reality: reality is a TLS-layer handshake defined by XTLS where
+//     the client authenticates to the server by embedding an X25519-derived
+//     AEAD blob into the TLS session_ticket extension (type 35), with the SNI
+//     set to the camouflage domain (the "real" site the reality node
+//     impersonates). utls v1.8.2 ships NO reality helper (the package has zero
+//     references to reality/short-id), so the full X25519+AEAD auth blob would
+//     have to be re-implemented from the protocol spec. This build implements
+//     the uTLS browser-fingerprint part of reality (the ClientHello looks like
+//     genuine Chrome/Firefox to the server and to any DPI) and attempts the
+//     VLESS handshake over the utls-TLS connection with the camouflage SNI,
+//     but does NOT forge the reality session_ticket auth blob. A strict
+//     reality server (the common case) will therefore reject the probe with a
+//     TLS alert — a clear false-dead, not a false-alive. Nodes with a relaxed
+//     fallback may still succeed. This is an honest partial implementation:
+//     "uTLS fingerprint forgery", not a complete reality handshake.
+//   - Plain VLESS over raw TCP (Transport.TLS unset) needs no TLS layer.
 //   - flow=xtls-rprx-vision adds a direct-read padding dance layered on the TLS
-//     1.3 application-data frames. Implementing vision correctly without uTLS
-//     is fragile; we accept the flow field but probe with the plain VLESS
-//     header — a vision server still accepts a plain VLESS connect, so the node
-//     is confirmed reachable (the flow only matters for high-throughput relay,
-//     not for a connectivity probe).
+//     1.3 application-data frames; we accept the flow field but probe with the
+//     plain VLESS header — a vision server still accepts a plain VLESS connect,
+//     so the node is confirmed reachable (the flow only matters for
+//     high-throughput relay, not for a connectivity probe).
+//   - network ws/grpc/h2/http transport is not implemented in-band (routed
+//     through the proxyDialDoer's HTTP GET path when exercised via the standard
+//     doers); the in-band vless handshake here covers the tcp/TLS case.
 type vlessDialer struct{}
+
+// utlsFingerprint maps a clash/mihomo fingerprint string ("chrome",
+// "firefox", "safari", "edge", ...) to a utls ClientHelloID. Empty or
+// unrecognised values default to Chrome, the most common and broadly accepted
+// browser fingerprint.
+func utlsFingerprint(name string) utls.ClientHelloID {
+	switch name {
+	case "firefox":
+		return utls.HelloFirefox_Auto
+	case "safari":
+		return utls.HelloSafari_Auto
+	case "edge":
+		return utls.HelloEdge_Auto
+	case "ios":
+		return utls.HelloIOS_Auto
+	case "360":
+		return utls.Hello360_Auto
+	case "qq":
+		return utls.HelloQQ_Auto
+	case "random":
+		return utls.HelloRandomized
+	case "chrome", "":
+		return utls.HelloChrome_Auto
+	default:
+		// Unknown fingerprint string: fall back to Chrome rather than refusing
+		// the probe — Chrome is the safest default (most servers accept it).
+		return utls.HelloChrome_Auto
+	}
+}
 
 // Dial dials target through the vless node p.
 func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (net.Conn, error) {
@@ -63,16 +106,26 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 	sni := p.Host
 	skipCert := false
 	useTLS := true
+	fingerprint := "" // default chrome
+	isReality := false
 	if t := p.Transport; t != nil {
 		if t.SNI != "" {
 			sni = t.SNI
 		}
 		skipCert = t.SkipCert
-		// reality nodes cannot be probed in-package (need uTLS); fail fast with
-		// a clear reason instead of a bogus handshake.
 		if t.PublicKey != "" {
-			return nil, fmt.Errorf("%w: vless+reality (uTLS unavailable in this environment)", ErrUnsupported)
+			// reality node: the SNI is the camouflage domain (the real site
+			// the reality server impersonates). Use uTLS to forge a real
+			// browser ClientHello so the probe traffic looks genuine; the
+			// reality auth blob is NOT forged (see package doc for the honest
+			// scope note). SkipCert is forced true: a reality server presents
+			// the camouflage site's cert chain (or a forwarded copy) and the
+			// cert will not match our SNI/probe origin, so strict verification
+			// would reject it before the VLESS layer runs.
+			isReality = true
+			skipCert = true
 		}
+		fingerprint = t.Fingerprint
 		// network ws/grpc transport is not implemented in-band.
 		switch t.Network {
 		case "ws", "grpc", "h2", "http":
@@ -93,13 +146,12 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 	}
 	var conn net.Conn = raw
 	if useTLS {
-		tlsConn := tls.Client(raw, &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: skipCert,
-			MinVersion:         tls.VersionTLS12,
-		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = tlsConn.Close()
+		tlsConn, err := dialVLESSTLS(ctx, raw, sni, skipCert, fingerprint, isReality)
+		if err != nil {
+			_ = raw.Close()
+			if isReality {
+				return nil, fmt.Errorf("vless: reality/uTLS handshake (fingerprint only, no auth blob): %w", err)
+			}
 			return nil, fmt.Errorf("vless: tls handshake: %w", err)
 		}
 		conn = tlsConn
@@ -126,6 +178,25 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 		return nil, fmt.Errorf("vless: write header: %w", err)
 	}
 	return conn, nil
+}
+
+// dialVLESSTLS wraps the raw TCP conn in a utls UConn and drives the TLS
+// handshake. For reality nodes the ClientHello is forged with the selected
+// browser fingerprint and the camouflage SNI; for plain VLESS-over-TLS the same
+// fingerprint forgery is applied (it matches what Mihomo emits for fingerprint
+// nodes, so the probe is representative). Returns a net.Conn (the *utls.UConn)
+// ready for the VLESS header.
+func dialVLESSTLS(ctx context.Context, raw net.Conn, sni string, skipCert bool, fingerprint string, isReality bool) (net.Conn, error) {
+	cfg := &utls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: skipCert,
+		MinVersion:         utls.VersionTLS12,
+	}
+	uConn := utls.UClient(raw, cfg, utlsFingerprint(fingerprint))
+	if err := uConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return uConn, nil
 }
 
 // parseVLESSUUID parses a vless uuid in the canonical 8-4-4-4-12 hex form (with
