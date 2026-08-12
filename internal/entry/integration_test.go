@@ -106,7 +106,7 @@ func socksUpstream(t *testing.T) (addr string) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				target, err := socks5Handshake(c)
+				target, err := socks5Handshake(c, "")
 				if err != nil {
 					return
 				}
@@ -145,7 +145,7 @@ func TestServeHTTPReal(t *testing.T) {
 	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP, Host: "127.0.0.1", Port: 1}}}
 	rec := newStubRecorder()
 	fw := &tcpForwarder{dialer: &dialToUpstream{upstream: up}}
-	cfg := Config{HTTPPort: pickPort(t), Strategy: StrategyRoundRobin}
+	cfg := Config{HTTPPort: pickPort(t), Strategy: StrategyRoundRobin, AllowPrivateTargets: true}
 	svc := New(cfg, src, WithForwarder(fw), WithRecorder(rec), WithBlacklister(&stubBlacklister{}))
 	require.NoError(t, svc.Start(context.Background()))
 	defer svc.Stop()
@@ -192,7 +192,7 @@ func TestServeSOCKSReal(t *testing.T) {
 	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeSocks5, Host: "127.0.0.1", Port: 1}}}
 	rec := newStubRecorder()
 	fw := &tcpForwarder{dialer: &dialToUpstream{upstream: up}}
-	cfg := Config{SOCKSPort: pickPort(t), Strategy: StrategyRoundRobin}
+	cfg := Config{SOCKSPort: pickPort(t), Strategy: StrategyRoundRobin, AllowPrivateTargets: true}
 	svc := New(cfg, src, WithForwarder(fw), WithRecorder(rec), WithBlacklister(&stubBlacklister{}))
 	require.NoError(t, svc.Start(context.Background()))
 	defer svc.Stop()

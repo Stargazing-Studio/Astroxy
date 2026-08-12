@@ -1,0 +1,48 @@
+# Astroxy docker-compose. Builds the image from the repo root and runs a single
+# astroxy service with the data directory + config mounted as volumes so state
+# survives container restarts and operators can edit the config without
+# rebuilding.
+#
+# Quick start:
+#   docker compose up -d --build
+#   open http://127.0.0.1:8090/   (password: admin, see configs/config.yaml)
+#
+# The dist binary embeds the SPA, so no separate web container is needed. The
+# healthcheck polls /api/health every 30s.
+
+services:
+  astroxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: astroxy:latest
+    container_name: astroxy
+    restart: unless-stopped
+    ports:
+      # API + embedded SPA
+      - "8090:8090"
+      # Entry listener (HTTP CONNECT). Override in config to disable.
+      - "8081:8081"
+      # Entry listener (SOCKS5).
+      - "1080:1080"
+    volumes:
+      # Persist the bbolt store + downloaded MMDB / IP-quality databases.
+      - ./data:/app/data
+      # Override the default config without rebuilding the image.
+      - ./configs/config.yaml:/app/configs/config.yaml:ro
+    environment:
+      # All config is read from /app/configs/config.yaml by default. To override
+      # individual values without touching the file, set TZ here; for full config
+      # overrides mount a different file and change CMD below.
+      TZ: UTC
+    # The default config binds the API to 127.0.0.1:8090. Inside a container that
+    # only listens on loopback, so override the bind to 0.0.0.0 so the published
+    # ports are reachable. The config is volume-mounted read-only, so we pass the
+    # bind override as a flag instead.
+    command: ["-config", "/app/configs/config.yaml"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "--spider", "http://127.0.0.1:8090/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

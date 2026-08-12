@@ -50,6 +50,15 @@ func (f *stubForwarder) Forward(_ context.Context, _ net.Conn, node model.Proxy,
 	return f.up, f.down, f.err
 }
 
+// Calls returns the number of Forward invocations. Safe for polling from a
+// test goroutine (e.g. inside require.Eventually) — reads the mutex so it
+// doesn't race the writer like a bare field read would.
+func (f *stubForwarder) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
 // stubRecorder records every call for assertions.
 type stubRecorder struct {
 	mu         sync.Mutex

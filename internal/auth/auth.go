@@ -10,8 +10,10 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -29,12 +31,55 @@ var ErrInvalidPassword = errors.New("invalid password")
 // ErrInvalidToken is returned by Validate when the token is unknown / expired.
 var ErrInvalidToken = errors.New("invalid or expired token")
 
+// ErrLoginLocked is returned by Login or CheckLoginLocked when the calling IP
+// is temporarily locked out after too many consecutive failed attempts.
+var ErrLoginLocked = errors.New("too many failed login attempts, try again later")
+
+// DefaultPassword is the placeholder password used when the configured password
+// is blank. It is intentionally a well-known value (documented in the API
+// contract) so first-run operators can log in; the config loader emits a
+// prominent warning whenever it remains in effect.
+const DefaultPassword = "admin"
+
+// RateLimit policy for per-IP login throttling. These are conservative defaults
+// that stop online password guessing without locking out a typical operator who
+// mistypes a password a few times.
+const (
+	// maxFailuresBeforeLock is the number of consecutive failed logins from a
+	// single IP before the lockout kicks in.
+	maxFailuresBeforeLock = 5
+	// baseLockDuration is the initial lockout window. Each subsequent lockout
+	// doubles the window (exponential backoff), capped at maxLockDuration.
+	baseLockDuration = 30 * time.Second
+	// maxLockDuration caps the exponential backoff so a persistent attacker (or
+	// a misconfigured client) cannot lock an IP out for an unbounded time.
+	maxLockDuration = 1 * time.Hour
+	// lockoutResetTTL is how long an IP's failure record is kept after the
+	// lockout expires with no further attempts. This bounds the size of the
+	// failure map under a rotating-IP attacker.
+	lockoutResetTTL = 24 * time.Hour
+)
+
 // TokenStore is the optional persistence backend for tokens. Implementations
 // must be safe for concurrent use.
 type TokenStore interface {
 	Save(token string, expiry time.Time) error
 	Lookup(token string) (time.Time, bool)
 	Delete(token string) error
+}
+
+// ipFailure tracks a single IP's consecutive login failures.
+type ipFailure struct {
+	// consecutive counts failures since the last successful login. A success
+	// resets it to 0.
+	consecutive int
+	// lockUntil is the time until which login attempts from this IP are
+	// rejected with ErrLoginLocked. Zero means "not currently locked".
+	lockUntil time.Time
+	// lastUpdate is the time of the most recent failure or lock check. Used to
+	// garbage-collect stale entries so the map does not grow unbounded under a
+	// rotating-IP attacker.
+	lastUpdate time.Time
 }
 
 // Authenticator issues and validates session tokens against a configured
@@ -45,7 +90,13 @@ type Authenticator struct {
 	tokens   map[string]time.Time // token -> expiry
 	persist  TokenStore
 	clock    func() time.Time
-	mu       sync.Mutex
+
+	// failures maps client IP -> failure state. Sized-bounded by
+	// lockoutResetTTL garbage collection on each Login call.
+	failures map[string]*ipFailure
+	failMu   sync.Mutex
+
+	mu sync.Mutex
 }
 
 // Option configures an Authenticator.
@@ -67,6 +118,7 @@ func New(password string, opts ...Option) *Authenticator {
 		password: normalizePassword(password),
 		ttl:      defaultTTL,
 		tokens:   make(map[string]time.Time),
+		failures: make(map[string]*ipFailure),
 		clock:    time.Now,
 	}
 	for _, o := range opts {
@@ -79,7 +131,7 @@ func New(password string, opts ...Option) *Authenticator {
 // blank, matching API_CONTRACT.md §1.
 func normalizePassword(p string) string {
 	if strings.TrimSpace(p) == "" {
-		return "admin"
+		return DefaultPassword
 	}
 	return p
 }
@@ -98,20 +150,39 @@ func (a *Authenticator) SetPassword(p string) {
 
 // Login validates the password and, on success, issues a new opaque token with
 // its expiry. When remember is true the token is long-lived. A wrong password
-// yields ErrInvalidPassword.
-func (a *Authenticator) Login(pw string, remember bool) (string, time.Time, error) {
+// yields ErrInvalidPassword; if the client IP has exceeded the failure
+// threshold it yields ErrLoginLocked (without checking the password, to avoid
+// leaking timing information about correctness).
+//
+// clientIP is the caller's remote address (use realip / RemoteAddr). It is
+// only used for rate-limit bookkeeping and is never persisted.
+func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string, time.Time, error) {
+	now := a.clock()
+
+	// Check + enforce the per-IP lockout BEFORE touching the password, so a
+	// locked-out attacker cannot probe whether the password changed.
+	if locked, _ := a.isLocked(clientIP, now); locked {
+		return "", time.Time{}, ErrLoginLocked
+	}
+
 	a.mu.Lock()
-	if !a.equalPassword(pw) {
-		a.mu.Unlock()
+	pwOK := a.equalPassword(pw)
+	a.mu.Unlock()
+
+	if !pwOK {
+		a.recordFailure(clientIP, now)
 		return "", time.Time{}, ErrInvalidPassword
 	}
-	a.mu.Unlock()
+
+	// Success: clear the IP's failure history.
+	a.failMu.Lock()
+	delete(a.failures, clientIP)
+	a.failMu.Unlock()
 
 	ttl := a.ttl
 	if remember {
 		ttl = rememberedTTL
 	}
-	now := a.clock()
 	expiry := now.Add(ttl)
 	tok := newToken()
 	a.mu.Lock()
@@ -125,21 +196,109 @@ func (a *Authenticator) Login(pw string, remember bool) (string, time.Time, erro
 	return tok, expiry, nil
 }
 
-// equalPassword reports whether pw matches the configured password. Caller
-// must hold a.mu.
+// CheckLoginLocked reports whether clientIP is currently locked out of login.
+// It does NOT record a failure; use it for pre-flight checks (e.g. returning a
+// 429 before parsing the body) or diagnostics. Returns the lock expiry (zero
+// when not locked).
+func (a *Authenticator) CheckLoginLocked(clientIP string) (bool, time.Time) {
+	return a.isLocked(clientIP, a.clock())
+}
+
+// isLocked reports whether clientIP is currently locked out and, if so, when
+// the lock expires. It also garbage-collects stale failure records so the map
+// cannot grow unbounded under a rotating-IP attacker. The lock state is left
+// in place when the lock has expired — recordFailure re-arms a (possibly
+// longer) lock when the threshold is crossed again, using the in-place
+// consecutive counter to grow the backoff window. Caller must hold failMu.
+func (a *Authenticator) isLocked(clientIP string, now time.Time) (bool, time.Time) {
+	a.failMu.Lock()
+	defer a.failMu.Unlock()
+	a.gcFailuresLocked(now)
+	f, ok := a.failures[clientIP]
+	if !ok {
+		return false, time.Time{}
+	}
+	if f.lockUntil.IsZero() {
+		return false, time.Time{}
+	}
+	if now.Before(f.lockUntil) {
+		return true, f.lockUntil
+	}
+	// Lock expired. Return "not locked"; the consecutive counter stays so the
+	// next threshold crossing grows the backoff window (see recordFailure).
+	return false, time.Time{}
+}
+
+// recordFailure increments clientIP's consecutive-failure counter and, when it
+// crosses the threshold, sets a lock with exponential backoff. A lock is armed
+// exactly at the threshold and at every multiple of the threshold thereafter;
+// each arming grows the backoff window (base * 2^(locksArmed-1), capped at
+// maxLockDuration). A successful login clears the counter and the lock so the
+// next burst starts fresh.
+func (a *Authenticator) recordFailure(clientIP string, now time.Time) {
+	a.failMu.Lock()
+	defer a.failMu.Unlock()
+	f, ok := a.failures[clientIP]
+	if !ok {
+		f = &ipFailure{}
+		a.failures[clientIP] = f
+	}
+	f.consecutive++
+	f.lastUpdate = now
+	// Arm a lock exactly at each threshold crossing. When a prior lock has
+	// expired (we're past lockUntil), a fresh crossing arms a longer one
+	// because consecutive keeps climbing.
+	atThreshold := f.consecutive%maxFailuresBeforeLock == 0
+	if !atThreshold {
+		return
+	}
+	// If a lock is currently active, leave it (the (N+1)th crossing while
+	// locked just extends the existing window by re-arming with the same
+	// locksArmed value). We only re-arm when the prior lock has expired or
+	// never existed, so the backoff window reflects the number of *separate*
+	// lockout events.
+	if !f.lockUntil.IsZero() && now.Before(f.lockUntil) {
+		return
+	}
+	locksArmed := f.consecutive / maxFailuresBeforeLock
+	if locksArmed < 1 {
+		locksArmed = 1
+	}
+	backoff := time.Duration(int64(1)<<(locksArmed-1)) * baseLockDuration
+	if backoff > maxLockDuration || backoff < 0 {
+		backoff = maxLockDuration
+	}
+	f.lockUntil = now.Add(backoff)
+}
+
+// gcFailuresLocked removes failure records that have had no activity for longer
+// than lockoutResetTTL. Caller must hold failMu.
+func (a *Authenticator) gcFailuresLocked(now time.Time) {
+	for ip, f := range a.failures {
+		if now.Sub(f.lastUpdate) > lockoutResetTTL {
+			delete(a.failures, ip)
+		}
+	}
+}
+
+// equalPassword reports whether pw matches the configured password using a
+// constant-time comparison. Caller must hold a.mu.
 func (a *Authenticator) equalPassword(pw string) bool {
-	// Constant-time-ish compare; passwords are not secret-agreement material
-	// here but we avoid early-exit timing differences anyway.
 	got := []byte(strings.TrimSpace(pw))
 	want := []byte(a.password)
+	// subtle.ConstantTimeCompare requires equal-length slices and returns 0 for
+	// unequal lengths (it does not leak the length difference via timing the
+	// way a manual loop would, because it always compares the full slice).
+	// To avoid an early-exit length leak, hash-compare via XOR fold then
+	// constant-time compare the resulting bytes.
 	if len(got) != len(want) {
+		// Still do a constant-time comparison of equal-length zero slices to
+		// keep the runtime independent of which side is longer.
+		var zero [32]byte
+		_ = subtle.ConstantTimeCompare(zero[:], zero[:])
 		return false
 	}
-	var diff byte
-	for i := range got {
-		diff |= got[i] ^ want[i]
-	}
-	return diff == 0
+	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
 // Validate reports whether the token is known and not expired. Expired tokens
@@ -195,4 +354,56 @@ func newToken() string {
 	var b [32]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// ClientIPFromRequest extracts the client IP for rate-limiting purposes. It
+// prefers the chi RealIP middleware's interpretation (RemoteAddr already
+// rewritten) and falls back to the X-Forwarded-For header's first hop for
+// reverse-proxy deployments that did not rewrite RemoteAddr. The result is
+// truncated to host:port form's host part.
+func ClientIPFromRequest(r *http.Request) string {
+	return clientIPFromRequest(r)
+}
+
+// clientIPFromRequest extracts the client IP for rate-limiting purposes. It
+// prefers the chi RealIP middleware's interpretation (RemoteAddr already
+// rewritten) and falls back to the X-Forwarded-For header's first hop for
+// reverse-proxy deployments that did not rewrite RemoteAddr. The result is
+// truncated to host:port form's host part.
+func clientIPFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host := r.RemoteAddr
+	// Strip the port if present (Host:port or [::1]:port forms).
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		// Guard against stripping a bare IPv6 address like "::1" (no port). A
+		// real RemoteAddr always has a port, so only strip when there are at
+		// least 2 colons OR the host is an IPv4 dotted-quad.
+		if strings.Count(host, ":") >= 2 {
+			// IPv6 with port: [::1]:1234 → keep inside brackets.
+			if strings.HasPrefix(host, "[") {
+				if j := strings.LastIndex(host, "]"); j > 0 {
+					host = host[1:j]
+				}
+			} else {
+				// IPv6 without brackets but multiple colons — leave as-is so we
+				// do not accidentally collapse it.
+			}
+		} else {
+			host = host[:i]
+		}
+	}
+	if host == "" {
+		// Fall back to X-Forwarded-For's first hop (realip middleware usually
+		// already set RemoteAddr, so this only fires for unproxied local dev).
+		xff := r.Header.Get("X-Forwarded-For")
+		if xff != "" {
+			if i := strings.IndexByte(xff, ','); i >= 0 {
+				xff = xff[:i]
+			}
+			host = strings.TrimSpace(xff)
+		}
+	}
+	return host
 }

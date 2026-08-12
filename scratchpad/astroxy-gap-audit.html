@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title>Astroxy Feature Gap Audit</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{
+  --bg:#f6f4ef;
+  --surface:#ffffff;
+  --surface-2:#efece3;
+  --ink:#1a1d24;
+  --ink-soft:#454a55;
+  --ink-faint:#6b7180;
+  --line:#d8d3c7;
+  --accent:#b14a2c;
+  --accent-soft:#e3c4b5;
+  --green:#2f6f4e;
+  --amber:#9a6a1a;
+  --red:#9a3a3a;
+  --blue:#3a5a8a;
+}
+
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#15171c;
+    --surface:#1c1f26;
+    --surface-2:#232730;
+    --ink:#e8e6e1;
+    --ink-soft:#b5b2aa;
+    --ink-faint:#87807a;
+    --line:#2e323c;
+    --accent:#d9684a;
+    --accent-soft:#3a2620;
+    --green:#6fbf8a;
+    --amber:#d4a35a;
+    --red:#d97070;
+    --blue:#7da3d9;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#15171c;
+  --surface:#1c1f26;
+  --surface-2:#232730;
+  --ink:#e8e6e1;
+  --ink-soft:#b5b2aa;
+  --ink-faint:#87807a;
+  --line:#2e323c;
+  --accent:#d9684a;
+  --accent-soft:#3a2620;
+  --green:#6fbf8a;
+  --amber:#d4a35a;
+  --red:#d97070;
+  --blue:#7da3d9;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--bg);
+  color:var(--ink);
+  font-family:"Iowan Old Style","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;
+  font-size:17px;
+  line-height:1.55;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+.wrap{max-width:1080px;margin:0 auto;padding:0 28px}
+.mono{font-family:"SF Mono",ui-monospace,"Cascadia Mono","Roboto Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.sans{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+header.hero{padding:64px 0 40px;border-bottom:1px solid var(--line)}
+.eyebrow{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:var(--accent);font-weight:600;margin-bottom:18px}
+h1.title{font-family:"Iowan Old Style","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;font-size:42px;line-height:1.1;font-weight:700;margin:0 0 14px;text-wrap:balance;letter-spacing:-0.01em}
+.lede{font-size:18px;line-height:1.5;color:var(--ink-soft);max-width:62ch;text-wrap:pretty}
+.meta-row{display:flex;flex-wrap:wrap;gap:18px 28px;margin-top:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:13px;color:var(--ink-faint)}
+.meta-row b{color:var(--ink-soft);font-weight:600}
+section.block{padding:40px 0;border-bottom:1px solid var(--line)}
+section.block:last-of-type{border-bottom:none}
+h2.section-head{font-family:"Iowan Old Style","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;font-size:26px;font-weight:700;margin:0 0 6px;letter-spacing:-0.005em}
+.section-sub{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:13px;color:var(--ink-faint);margin-bottom:22px}
+.legend{display:flex;flex-wrap:wrap;gap:8px 14px;margin-bottom:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:12px;color:var(--ink-faint)}
+.legend .dot{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:1px}
+.legend .dot.high{background:var(--red)}
+.legend .dot.med{background:var(--amber)}
+.legend .dot.low{background:var(--green)}
+.legend .dot.done{background:var(--blue)}
+.gap-card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:22px 24px;margin-bottom:16px;display:grid;grid-template-columns:1fr;gap:14px}
+.gap-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.gap-title{font-family:"Iowan Old Style","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;font-size:20px;font-weight:700;margin:0;letter-spacing:-0.005em;line-height:1.25}
+.pill{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;white-space:nowrap;letter-spacing:0.02em}
+.pill.high{background:rgba(154,58,58,0.14);color:var(--red)}
+.pill.med{background:rgba(154,106,26,0.16);color:var(--amber)}
+.pill.low{background:rgba(47,111,78,0.14);color:var(--green)}
+.pill.dim{background:var(--surface-2);color:var(--ink-faint)}
+.gap-body{display:grid;grid-template-columns:1fr;gap:12px}
+.gap-row{display:grid;grid-template-columns:130px 1fr;gap:8px 16px;align-items:start}
+.gap-row .label{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:12px;font-weight:600;color:var(--ink-faint);letter-spacing:0.04em;text-transform:uppercase;padding-top:2px}
+.gap-row .val{font-size:15px;line-height:1.5;color:var(--ink-soft)}
+.gap-row .val code{font-family:"SF Mono",ui-monospace,"Cascadia Mono","Roboto Mono",Menlo,Consolas,monospace;font-size:13px;background:var(--surface-2);padding:1px 5px;border-radius:3px;color:var(--ink)}
+.gap-row .val a{color:var(--accent);text-decoration:none;border-bottom:1px solid var(--accent-soft)}
+.gap-row .val a:hover{border-bottom-color:var(--accent)}
+.proj-list{margin:6px 0 0;padding:0;list-style:none;font-size:14px;line-height:1.5}
+.proj-list li{padding:2px 0;color:var(--ink-soft)}
+.proj-list li b{color:var(--ink);font-weight:600}
+.proj-list li .src{font-family:"SF Mono",ui-monospace,"Cascadia Mono","Roboto Mono",Menlo,Consolas,monospace;font-size:12px;color:var(--ink-faint);margin-left:4px}
+.status-line{font-size:14px;color:var(--ink-soft);line-height:1.5}
+.status-line code{font-family:"SF Mono",ui-monospace,"Cascadia Mono","Roboto Mono",Menlo,Consolas,monospace;font-size:13px;background:var(--surface-2);padding:1px 5px;border-radius:3px;color:var(--ink)}
+.suggest{font-size:14.5px;line-height:1.55;color:var(--ink-soft);padding:12px 14px;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 4px 4px 0}
+.suggest b{color:var(--ink);font-weight:600}
+.footnote{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:12px;color:var(--ink-faint);margin-top:8px}
+footer{padding:40px 0 56px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:12px;color:var(--ink-faint);text-align:center}
+@media (max-width:640px){
+  h1.title{font-size:32px}
+  .gap-row{grid-template-columns:1fr;gap:2px 0}
+  .gap-row .label{margin-top:6px}
+  .gap-card{padding:18px}
+  header.hero{padding:40px 0 28px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="hero">
+<div class="eyebrow">Feature Gap Audit &middot; 2026-08-12</div>
+<h1 class="title">Astroxy against the field: what&rsquo;s missing, what to build next</h1>
+<p class="lede">A grounded comparison of Astroxy (the Go proxy pool at <span class="mono">D:\Project\ProxyPool</span>) against seven active open-source projects across seven dimensions. Each gap is scored by user value, not novelty &mdash; what a person running the pool actually notices is missing.</p>
+<div class="meta-row">
+<div><b>Compared with</b> ssrlive/proxypool, jhao104/proxy_pool, Python3WebSpider/ProxyPool, henson/proxypool, tindy2013/subconverter, snail007/goproxy, nadoo/glider, go-gost/gost</div>
+<div><b>Astroxy state</b> protocol matrix: 10 schemes (9 with real-handshake liveness), 26 sources, 3-format subs, HTTP CONNECT + SOCKS5 entry, Next.js UI</div>
+</div>
+</header>
+<section class="block">
+<h2 class="section-head">Tier 1 &mdash; Build these first</h2>
+<p class="section-sub">High-value gaps. Users who try Astroxy alongside a mature pool will notice each of these within a day.</p>
+<div class="legend">
+<span><span class="dot high"></span>high value</span>
+<span><span class="dot med"></span>medium value</span>
+<span><span class="dot low"></span>low value</span>
+<span><span class="dot done"></span>already present</span>
+</div>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">1. Docker / container deployment story</h3>
+<span class="pill high">high value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>Python3WebSpider/ProxyPool</b> ships a <code>docker-compose.yml</code> with Redis + proxypool side-by-side; one command brings up the whole stack <span class="src">README.md</span></li>
+<li><b>jhao104/proxy_pool</b> publishes <code>jhao104/proxy_pool</code> on Docker Hub; <code>docker run --env DB_CONN=... -p 5010:5010 jhao104/proxy_pool</code> <span class="src">README.md</span></li>
+<li><b>ssrlive/proxypool</b> publishes <code>lukemin/ssrlive-proxypool</code>; config dir mounted at <code>/config</code> <span class="src">README.md</span></li>
+<li><b>go-gost/gost</b> publishes <code>gogost/gost</code>; <code>docker run --rm gogost/gost -V</code> <span class="src">README.md</span></li>
+<li><b>nadoo/glider</b> publishes <code>nadoo/glider</code>; Homebrew + Arch + MacPorts also available <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">No Dockerfile, no docker-compose, no Helm chart, no published image. The only deployment paths are <code>.\start.ps1</code> and <code>./start.sh</code> (build + run locally). <code>internal/web/dist</code> must be populated before the <code>-tags dist</code> build, so a naive Dockerfile that skips the frontend stage ships a broken binary.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Multi-stage Dockerfile: stage 1 <code>node:20-alpine</code> runs <code>cd web && npm ci && npm run build</code> and copies <code>web/out</code> to <code>internal/web/dist</code>; stage 2 <code>golang:1.26-alpine</code> runs <code>go build -tags dist -o /astroxy ./cmd/astroxy</code>; stage 3 <code>alpine</code> copies the binary + a default <code>config.yaml</code>, exposes 8090, volume at <code>/data</code>. Ship a <code>docker-compose.yml</code> with one service (bbolt is file-based, no Redis needed). Publish to GHCR on tag via the existing GitHub Actions. <b>One Dockerfile unlocks the &ldquo;just run it&rdquo; use case the Python pools already own.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">2. Prometheus <code>/metrics</code> endpoint</h3>
+<span class="pill high">high value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>go-gost/gost</b> exposes <code>/metrics</code> in Prometheus format with per-listener and per-service counters <span class="src">README.md &mdash; &ldquo;Prometheus监控指标&rdquo;</span></li>
+<li><b>snail007/goproxy</b> has a metrics API surface <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Has a rich in-memory metrics package (<code>internal/metrics</code>: per-node up/down bytes, success/failure counts, active connections, speed EWMA, 168-bucket traffic time-series) but the only surface is the <code>/api/traffic</code> JSON endpoint and the WebSocket stream. <b>No Prometheus exposition format, no <code>/metrics</code> route.</b> The existing metrics are already computed &mdash; only the serialization is missing.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add <code>GET /metrics</code> (public or behind the existing auth middleware) that walks the <code>metrics.Metrics</code> state and emits Prometheus text format: <code>astroxy_node_traffic_bytes_total{node=&quot;...&quot;,direction=&quot;up|down&quot;}</code>, <code>astroxy_node_requests_total{...,&quot;success|failure&quot;}</code>, <code>astroxy_node_active_connections</code>, <code>astroxy_node_speed_kbps</code>, <code>astroxy_pool_size{scheme=&quot;...&quot;,status=&quot;healthy|dead|blacklisted&quot;}</code>. Register <code>promhttp</code> or hand-roll &mdash; the data is small enough that hand-rolling avoids the <code>prometheus/client_golang</code> dependency. <b>Unlocks Grafana dashboards, alerting on pool shrinkage, and &ldquo;is my pool healthy&rdquo; checks that operators already have wired up.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">3. External store option (Redis / Postgres) for persistence across restarts</h3>
+<span class="pill high">high value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>jhao104/proxy_pool</b> stores everything in Redis with score-based sorting; <code>DB_CONN=redis://:pwd@ip:port/0</code> <span class="src">setting.py</span></li>
+<li><b>Python3WebSpider/ProxyPool</b> uses Redis as the primary store, with score sorting so the best proxies surface first <span class="src">README.md</span></li>
+<li><b>henson/proxypool</b> uses <code>xorm</code> with mysql / mssql / postgres / sqlite3 backends <span class="src">README.md &mdash; &ldquo;使用 xorm 来处理数据库&rdquo;</span></li>
+<li><b>ssrlive/proxypool</b> supports <code>database_url</code> for Postgresql <span class="src">config.yaml</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Bbolt-only via <code>internal/store/store.go</code> with <code>proxies</code> + <code>sources</code> buckets. <code>memstore.go</code> exists for tests but there&rsquo;s no Redis/Postgres adapter. Bbolt is fine for single-node, but the pool state (hundreds of nodes with geo/quality/speed data) is lost on every cold restart unless the file survives &mdash; and even then a corrupt bbolt file means a full re-fetch + re-check cycle.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Abstract the <code>store.Store</code> interface (it&rsquo;s already clean: <code>List</code>, <code>Save</code>, <code>Delete</code>, <code>Filter</code>) behind a <code>Store</code> interface and add a <code>redisstore</code> package using <code>github.com/redis/go-redis/v9</code>. Keep bbolt as the zero-dep default. Config: <code>store.driver: bbolt|redis</code> + <code>store.redis_addr</code>. <b>This is the single biggest &ldquo;will it survive a deploy&rdquo; gap vs. the Python pools, which treat Redis as the obvious default.</b></div></div>
+</div>
+</div>
+</div>
+</section>
+<section class="block">
+<h2 class="section-head">Tier 2 &mdash; Source &amp; protocol reach</h2>
+<p class="section-sub">Astroxy already has 26 sources and 10 schemes. These gaps are about <em>coverage</em> &mdash; finding more nodes from sources the competitors tap but Astroxy doesn&rsquo;t.</p>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">4. Telegram channel source (<code>tgchannel</code> type)</h3>
+<span class="pill high">high value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>ssrlive/proxypool</b> and <b>Sansui233/proxypool</b> ship a <code>tgchannel</code> source type in <code>source.yaml</code>: <code>type: tgchannel / options: channel: ssrList / num: 200</code> <span class="src">source.yaml</span></li>
+<li>Telegram channels are where free-node aggregators post the freshest vmess/vless/trojan links; the static GitHub lists Astroxy uses are typically mirrors of TG posts, hours to days late.</li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Four source types: <code>listparser</code>, <code>clashyaml</code>, <code>v2base64</code>, <code>geonode</code> (the last configured but not in the default config). <b>No Telegram scraper.</b> Every configured source is a static HTTP URL.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add a <code>tgchannel</code> source adapter in <code>internal/source/</code> that fetches a channel&rsquo;s messages via <code>https://t.me/s/&lt;channel&gt;</code> (the public web preview, no Telegram client or API token needed) and regex-extracts share links the same way <code>v2base64</code> parses them. Config: <code>type: tgchannel / url: https://t.me/s/freejiedian / pages: 3</code>. <b>This is the single highest-yield source addition &mdash; TG channels post nodes that GitHub mirrors haven&rsquo;t copied yet.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">5. Web fuzzy scraping (<code>webfuzz</code> / <code>webfuzzsub</code>)</h3>
+<span class="pill med">medium value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>ssrlive/proxypool</b> source types <code>webfuzz</code> (regex-scrape a web page for share links) and <code>webfuzzsub</code> (scrape a page for subscription URLs, then fetch each) <span class="src">source.yaml</span></li>
+<li>Also <code>web-fanqiangdang</code> (forum HTML scraping) and <code>web-freessrxyz</code> (site-specific scraper) source types</li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line"><code>listparser</code> already handles plain-text lists and share-link URIs from a URL. The gap is fetching an HTML page and extracting links from inline <code>&lt;code&gt;</code> blocks, <code>&lt;pre&gt;</code> blocks, or embedded JS. Astroxy doesn&rsquo;t do HTML parsing in any source.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add a <code>webfuzz</code> source type that fetches a page, strips HTML to text via <code>golang.org/x/net/html</code>, then runs the same link-extraction regexes <code>listparser</code> already uses. <b>Lower yield than TG channels in 2026 (most free-node sites have moved to TG or GitHub), but cheap to add and picks up long-tail sources.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">6. VMess real-handshake liveness probe</h3>
+<span class="pill med">medium value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>ssrlive/proxypool</b> tests vmess nodes via the Dreamacro/clash library URLTest <span class="src">README.md &mdash; speedtest</span></li>
+<li><b>nadoo/glider</b> lists VMess as a forward (client) protocol with TCP+UDP support <span class="src">README.md protocol table</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">The README protocol matrix marks VMess liveness as <code>&#10060; (returns ErrUnsupported)</code>. The comment in <code>internal/clash/clash.go</code> and the memory note say the AES-128-CFB legacy cipher is considered unreliable to implement in-process. Meanwhile vless, trojan, hy2, anytls, and tuic all have full real-protocol handshake probes &mdash; vmess is the lone unsupported among the 10 schemes.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Use <code>github.com/sagernet/sing-vmess</code> (already a transitive dependency via the sing-box ecosystem) to implement a real <code>vmess.Dialer</code> in <code>internal/proxydial/vmess.go</code>, then route it through <code>proxydial_doer.go</code> the same way ss/vless/trojan are. <b>This closes the last protocol gap &mdash; vmess is still the most common free-node scheme after ss/trojan, and leaving it unprobed means a meaningful fraction of fetched vmess nodes are dead-on-arrival.</b></div></div>
+</div>
+</div>
+</div>
+</section>
+<section class="block">
+<h2 class="section-head">Tier 2 &mdash; Subscription &amp; entry reach</h2>
+<p class="section-sub">Astroxy emits clash / v2ray / plain and forwards via HTTP CONNECT + SOCKS5. The field goes further on <em>client compatibility</em> and <em>forwarding flexibility</em>.</p>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">7. Surge / Quantumult / Loon / Surfboard subscription targets</h3>
+<span class="pill high">high value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>tindy2013/subconverter</b> converts between 15+ formats as both source and target: Clash, ClashR, Quantumult, Quantumult X, Loon, SS (SIP002), SS Android, SSD, SSR, Surfboard, Surge 2/3/4, V2Ray, Telegram-liked HTTP/Socks 5 links <span class="src">README.md &mdash; Supported Types table</span></li>
+<li><b>ssrlive/proxypool</b> provides Clash + Surge config files and ss/ssr/vmess/sip002 subscriptions <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Three formats: <code>clash</code> (full Mihomo YAML with groups), <code>v2ray</code> (base64 share-link list), <code>plain</code> (raw share-links). <b>No Surge, Quantumult X, Loon, or Surfboard output.</b> The internal sub package (<code>internal/sub/v2uri.go</code>, 387 lines) already has per-scheme URI builders &mdash; the data model supports it, only the per-client config serializer is missing.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add <code>format=surge</code>, <code>format=quanx</code>, <code>format=loon</code>, <code>format=surfboard</code> query params on <code>/api/sub</code>. Each is a thin serializer over the existing <code>[]model.Proxy</code> &mdash; Surge uses INI-style <code>[Proxy]</code> stanzas, Quantumult X uses its own server-line format, Loon uses a plist-ish text. Reference: subconverter&rsquo;s <code>./src/generator/config</code> per-target directories. <b>Surge 4 and Quantumult X are the two most-used paid clients on Apple platforms; not supporting them means iOS users can&rsquo;t consume an Astroxy subscription directly.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">8. External subconverter URL pass-through (merge upstream subscriptions)</h3>
+<span class="pill med">medium value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>tindy2013/subconverter</b> <code>/sub?target=clash&amp;url=%URL%</code> accepts multiple upstream subscription URLs joined with <code>|</code>, URL-encodes the whole thing, and merges them into one output <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line"><code>/api/sub</code> only serves nodes already in the Astroxy store. There&rsquo;s no way to merge an external subscription URL into the output &mdash; a user who has a paid subscription plus Astroxy&rsquo;s free pool must run subconverter separately to combine them.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add an optional <code>?merge=&lt;url1&gt;|&lt;url2&gt;</code> query param that fetches each URL at request time, parses it via the existing <code>clashyaml</code> / <code>v2base64</code> fetchers, and concatenates the nodes with the store&rsquo;s own. <b>This turns Astroxy into a self-hostable subconverter replacement &mdash; a &ldquo;one subscription URL to rule them all&rdquo; value prop that subconverter alone owns today.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">9. Entry forwarding for vmess / vless / trojan / hy2 / anytls / tuic</h3>
+<span class="pill med">medium value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>nadoo/glider</b> forwards through vmess, vless, trojan, anytls, ssh, socks4/4a as full client protocols <span class="src">README.md &mdash; Protocols table, &ldquo;Forward/TCP&rdquo; and &ldquo;Forward/UDP&rdquo; columns</span></li>
+<li><b>snail007/goproxy</b> supports chained N-level proxies across HTTP/SOCKS5/SS/Websocket <span class="src">README.md</span></li>
+<li><b>go-gost/gost</b> supports multi-level forwarding chains across all its protocols <span class="src">README.md &mdash; &ldquo;多级转发链&rdquo;</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">The README protocol matrix marks entry forwarding as <code>&#10060;</code> for vmess/vless/trojan/anytls/hy2/tuic. The <code>storeNodeSource.HealthyNodes</code> filter in <code>cmd/astroxy/main.go</code> explicitly drops these schemes via <code>forwardable(p)</code> because the entry <code>tcpForwarder</code> only speaks HTTP/SOCKS4/SOCKS5/ss. Yet <code>internal/proxydial</code> already has working client implementations for vless, trojan, hy2, anytls, and tuic &mdash; they&rsquo;re used by the checker, not the forwarder.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Generalize the entry <code>Forwarder</code> interface to accept a <code>proxydial.Dialer</code> per node rather than a single TCP dialer. The forwarder then bridges client &harr; <code>proxydial.New(node).DialContext(target)</code> for any scheme. Start with trojan and vless (TLS-based, no QUIC complications), then hy2/tuic (need a UDP forwarder path, more work). <b>This is the difference between &ldquo;Astroxy is a pool that also forwards&rdquo; and &ldquo;Astroxy is a forward proxy that picks its own upstreams&rdquo; &mdash; the glider/gost positioning.</b></div></div>
+</div>
+</div>
+</div>
+</section>
+<section class="block">
+<h2 class="section-head">Tier 2 &mdash; Ops &amp; forwarding sophistication</h2>
+<p class="section-sub">Where Astroxy is a clean pool-and-forward, glider/gost/goproxy are full traffic-routing tools. Pick the ideas that fit a pool&rsquo;s job, not a tunnel&rsquo;s.</p>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">10. Per-client API key auth on the entry listener</h3>
+<span class="pill med">medium value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>jhao104/proxy_pool</b> gates <code>/random</code>, <code>/all</code>, <code>/count</code> behind an <code>API_KEY</code> header <span class="src">setting.py &mdash; API_KEY</span></li>
+<li><b>snail007/goproxy</b> has API authentication on the proxy itself and per-user speed/connection limits <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">The API server (<code>/api/*</code>) has password auth with session tokens. <b>The entry listeners (HTTP CONNECT on 8081, SOCKS5 on 1080) have no auth at all</b> &mdash; they rely on <code>bind_address: 127.0.0.1</code> for isolation. <code>allow_lan: false</code> is the only access control. The moment someone sets <code>allow_lan: true</code> or binds to <code>0.0.0.0</code>, the proxy is open.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add <code>Proxy-Authorization</code> (HTTP CONNECT) and SOCKS5 username/password auth methods to the entry listeners. Config: <code>entry.auth_required: true</code> + a simple <code>entry.users</code> list, or reuse the existing <code>auth.password</code>. <b>Closes a real security gap when the pool is exposed, and enables per-user traffic accounting via the existing metrics recorder.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">11. Domain-based routing rules (allowlist / blocklist / bypass)</h3>
+<span class="pill med">medium value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>snail007/goproxy</b> has domain black/white lists and a &ldquo;smart proxy&rdquo; mode that auto-detects blocked sites <span class="src">README.md</span></li>
+<li><b>go-gost/gost</b> has <code>bypass</code> (route control), <code>admission</code> (access control), and <code>resolver</code> (DNS) as first-class concepts <span class="src">README.md &mdash; 功能特性</span></li>
+<li><b>nadoo/glider</b> has rule-file-based forwarder choosing with priorities <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">The entry forwarder forwards everything unconditionally. There&rsquo;s no domain allowlist/blocklist, no &ldquo;direct for X, proxy for Y&rdquo; rule, no DNS resolution layer. The selector picks a node and bridges &mdash; the target is whatever the client asked for.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add a <code>rules</code> config section: <code>direct: [.domain]</code> (bypass the pool), <code>block: [.domain]</code> (reject), <code>proxy_only: [.domain]</code> (force through pool even if local works). Evaluate in <code>entry.protocol.readCONNECTRequest</code> / <code>socks5Handshake</code> before selecting a node. <b>The &ldquo;smart proxy&rdquo; feature in goproxy is its most-praised single feature; a lightweight version is a high-leverage add.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">12. Latency-based high-availability selector (<code>lha</code>)</h3>
+<span class="pill low">low value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>nadoo/glider</b> has <code>lha</code> (latency-based high availability): stick with the current forwarder until a meaningfully faster one appears, with a tolerance window and N-sample averaging <span class="src">README.md &mdash; <code>-checktolerance</code>, <code>-checklatencysamples</code></span></li>
+<li><b>snail007/goproxy</b> has dynamic upstream selection via external API <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Five selectors in <code>internal/entry/selector.go</code>: round-robin, random, least-latency, least-connections, weighted. <code>least-latency</code> picks the single lowest-latency node every time (no tolerance, no averaging) &mdash; so it hammers one node until it dies, then flips. The metrics recorder already tracks per-node EWMA speed (alpha 0.3) and fail-streaks, but the selector doesn&rsquo;t consume the speed EWMA.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add a <code>sticky-latency</code> strategy: keep the current node while its EWMA speed is within <code>tolerance_pct</code> of the best; only switch when the current drops below <code>threshold</code> or fails <code>max_failures</code> times in a row. Pull from the metrics package&rsquo;s speed EWMA. <b>Nice-to-have, not gap-closing &mdash; round-robin with auto-blacklist is fine for most pool users.</b></div></div>
+</div>
+</div>
+</div>
+</section>
+<section class="block">
+<h2 class="section-head">Tier 3 &mdash; Already strong here</h2>
+<p class="section-sub">Astroxy is ahead of the field on these. Listed so the gap analysis isn&rsquo;t one-sided &mdash; these are things <em>not</em> to spend time on.</p>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">13. Three-phase liveness with multi-target probe fallback</h3>
+<span class="pill done">already present</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>jhao104/proxy_pool</b> validates HTTP and HTTPS separately against <code>HTTP_URL</code> / <code>HTTPS_URL</code>, single target each, no fallback <span class="src">setting.py</span></li>
+<li><b>Python3WebSpider/ProxyPool</b> uses a single <code>TEST_URL</code> with <code>TEST_VALID_STATUS</code> <span class="src">README.md &mdash; env vars</span></li>
+<li><b>ssrlive/proxypool</b> does a single connectivity test</li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">TCP reachability &rarr; multi-target connectivity probe (cloudflare primary + 4 fallbacks) &rarr; speed measurement (256 KB, never kills) &rarr; anonymity classification &rarr; egress-IP capture &rarr; offline IP-quality scoring. The probe-vs-measure separation and multi-target fallback are <b>more sophisticated than every compared project</b>.</div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">14. Exit-IP geo attribution + offline IP-quality scoring</h3>
+<span class="pill done">already present</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>jhao104/proxy_pool</b> calls <code>https://api.ip.sb/geoip/%s</code> on the proxy host IP for country, no quality scoring <span class="src">check.py &mdash; regionGetter</span></li>
+<li><b>Python3WebSpider/ProxyPool</b> uses GeoLite2 offline for country only, no quality signal <span class="src">README.md &mdash; <code>area=CN</code></span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Country is resolved from the <b>exit IP</b> (via echo endpoints) not the node host IP, through a federated MMDB (MaxMind + Loyalsoldier + db-ip). IP-quality scoring is fully offline (ASN MMDB + VPN CIDR + Tor + optional IP2Proxy BIN), producing a 0&ndash;100 score and a type label (residential / datacenter / vpn / tor). <b>No compared project does exit-IP attribution or quality scoring.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">15. Real-time WebSocket UI with live event stream</h3>
+<span class="pill done">already present</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>ssrlive/proxypool</b> has a static HTML page with speedtest/fast screenshots <span class="src">README.md</span></li>
+<li><b>jhao104/proxy_pool</b> has no UI, API-only <span class="src">README.md</span></li>
+<li><b>Python3WebSpider/ProxyPool</b> has no UI, API-only <span class="src">README.md</span></li>
+<li><b>snail007/goproxy</b> ships <code>ProxyAdmin</code>, a separate web console binary <span class="src">README.md</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Next.js 16 + React 19 + shadcn/ui SPA embedded in the Go binary. Dashboard, nodes, sources, subscriptions, diagnostics, groups, settings pages. WebSocket <code>/api/ws</code> streams live events (check.progress, fetch.done, etc.). i18n (zh-CN + en). <b>The most polished UI of any compared project.</b></div></div>
+</div>
+</div>
+</div>
+</section>
+<section class="block">
+<h2 class="section-head">Tier 3 &mdash; Lower-value additions</h2>
+<p class="section-sub">Worth considering once Tier 1 and Tier 2 are done, but not gap-closing.</p>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">16. Speedtest.net-based real-world speed measurement</h3>
+<span class="pill low">low value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>ssrlive/proxypool</b> uses speedtest.net servers with lat/lon-based selection and distance sorting for the speed test <span class="src">README.md &mdash; &ldquo;Speedtest&rdquo; screenshot</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Measures speed by downloading a fixed 256 KB file from <code>cp.cloudflare.com/generate_204</code> and the fallback targets. The download is tiny by design (to avoid Windows port exhaustion under high concurrency) and only produces a rough KBps figure.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Optional: a separate <code>/api/nodes/{id}/speedtest</code> endpoint that downloads a larger file (1&ndash;5 MB) from a geographically-nearby speedtest server, run on-demand for a single node. <b>Don&rsquo;t add this to the bulk check path &mdash; it would re-introduce the port-exhaustion bug the 256 KB limit was designed to prevent.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">17. Anonymous-proxy-only filter (<code>TEST_ANONYMOUS</code>)</h3>
+<span class="pill low">low value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>Python3WebSpider/ProxyPool</b> has <code>TEST_ANONYMOUS</code> (only keep anonymous proxies) and <code>TEST_ANONYMOUS_URL</code> for exit-IP detection <span class="src">README.md &mdash; env vars</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Astroxy&rsquo;s checker already classifies anonymity (<code>classifyAnonymity</code>: transparent / anonymous / elite) based on response headers. The anonymity is stored on the node but <b>not exposed as a subscription or API filter</b>.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Add <code>?anonymity=elite|anonymous|transparent</code> to <code>/api/sub</code> and <code>/api/nodes</code>. Trivial: the field is already on <code>model.Proxy</code>. <b>Low yield because free proxies are almost all transparent anyway, but the data is free.</b></div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">18. Auto-upload generated subscription to GitHub Gist</h3>
+<span class="pill low">low value</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">How others do it</div><div class="val"><ul class="proj-list">
+<li><b>tindy2013/subconverter</b> <code>&amp;upload=true</code> auto-uploads the generated subscription to a GitHub Gist configured via <code>gistconf.ini</code> <span class="src">README.md &mdash; Auto Upload</span></li>
+</ul></div></div>
+<div class="gap-row"><div class="label">Astroxy status</div><div class="status-line">Subscriptions are served live from <code>/api/sub</code>. There&rsquo;s no scheduled push to an external store. A Clash client that can&rsquo;t reach the Astroxy server (e.g. behind a NAT without port forwarding) has no way to consume the subscription.</div></div>
+<div class="gap-row"><div class="label">Suggestion</div><div class="suggest">Optional scheduler task that POSTs the current clash/v2ray subscriptions to a Gist every N hours, giving a public raw URL that Clash clients can subscribe to. <b>Niche &mdash; most users will just expose the Astroxy port.</b></div></div>
+</div>
+</div>
+</section>
+<section class="block">
+<h2 class="section-head">What not to build</h2>
+<p class="section-sub">Features the field has that don&rsquo;t fit Astroxy&rsquo;s identity as a pool, not a tunnel.</p>
+<div class="wrap">
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">Transparent proxy (iptables / TProxy / Redir)</h3>
+<span class="pill dim">not a fit</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">Why skip</div><div class="val">snail007/goproxy and go-gost/gost support transparent proxying (intercept gateway traffic at the iptables level). This is a Linux-kernel-specific feature for a router/gateway deployment &mdash; Astroxy is a personal pool that runs on Windows, macOS, and Linux equally. Adding TProxy would mean platform-specific build tags and a deployment model Astroxy doesn&rsquo;t target.</div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">TUN/TAP device + TUN2SOCKS</h3>
+<span class="pill dim">not a fit</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">Why skip</div><div class="val">go-gost/gost supports TUN/TAP devices and TUN2SOCKS for system-wide transparent proxying. This is the domain of Clash Premium / Mihomo / sing-box as a client &mdash; Astroxy is a server-side pool, not a client-side tunnel. Users who want this run Clash locally and point it at an Astroxy subscription.</div></div>
+</div>
+</div>
+<div class="gap-card">
+<div class="gap-head">
+<h3 class="gap-title">DNS forwarding server</h3>
+<span class="pill dim">not a fit</span>
+</div>
+<div class="gap-body">
+<div class="gap-row"><div class="label">Why skip</div><div class="val">nadoo/glider and go-gost/gost both ship a DNS forwarding server (DNS over proxy, force TCP, custom records, cache). This is a tunnel feature &mdash; it belongs in the forward proxy the client uses, not in the pool that supplies upstreams. Astroxy should focus on node quality and selection, not name resolution.</div></div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<footer>
+<p>Astroxy Feature Gap Audit &middot; compared against ssrlive/proxypool, jhao104/proxy_pool, Python3WebSpider/ProxyPool, henson/proxypool, tindy2013/subconverter, snail007/goproxy, nadoo/glider, go-gost/gost &middot; all citations from each project&rsquo;s README or source files on the default branch as of 2026-08.</p>
+</footer>
+</div>
+</body>
+</html>

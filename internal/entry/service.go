@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -26,18 +27,18 @@ import (
 
 // Strategy names matching API_CONTRACT.md §8.
 const (
-	StrategyRoundRobin      = "round-robin"
-	StrategyRandom         = "random"
-	StrategyLeastLatency  = "least-latency"
+	StrategyRoundRobin       = "round-robin"
+	StrategyRandom           = "random"
+	StrategyLeastLatency     = "least-latency"
 	StrategyLeastConnections = "least-connections"
-	StrategyWeighted      = "weighted"
+	StrategyWeighted         = "weighted"
 )
 
 // Config configures the entry service.
 type Config struct {
 	BindAddress        string
 	HTTPPort           int
-	SOCKSPort           int
+	SOCKSPort          int
 	AllowLan           bool
 	EnableMultiPort    bool
 	PortRangeStart     int
@@ -47,6 +48,20 @@ type Config struct {
 	RetryDelayMs       int
 	UnhealthyThreshold int
 	AutoBlacklist      bool
+
+	// AuthToken, when non-empty, requires clients to authenticate on the entry
+	// listener: HTTP CONNECT clients send Proxy-Authorization: Basic <token>,
+	// SOCKS5 clients perform the username/password sub-negotiation (RFC 1929)
+	// with password == AuthToken. Empty (default) leaves the listener open for
+	// backward compatibility — Start logs a warning in that case so operators
+	// notice the open-proxy exposure.
+	AuthToken string
+
+	// AllowPrivateTargets, when true, disables the SSRF target filter so the
+	// listener will tunnel to loopback / RFC 1918 / link-local / cloud-metadata
+	// addresses. Reserved for trusted intranet deployments that deliberately
+	// proxy to internal services. Defaults to false (filter on).
+	AllowPrivateTargets bool
 }
 
 // NodeSource supplies the candidate nodes the selector picks from. The
@@ -99,6 +114,7 @@ type Service struct {
 	forwarder Forwarder
 	recorder  Recorder
 	blacklist Blacklister
+	filter    targetFilterConfig
 
 	mu      sync.Mutex
 	httpLn  net.Listener
@@ -136,6 +152,7 @@ func New(cfg Config, source NodeSource, opts ...Option) *Service {
 		cfg:      cfg,
 		source:   source,
 		selector: NewSelector(cfg.Strategy),
+		filter:   targetFilterConfig{allowPrivate: cfg.AllowPrivateTargets},
 	}
 	for _, o := range opts {
 		o(s)
@@ -166,6 +183,16 @@ func (s *Service) Active() (http, socks bool) {
 func (s *Service) Start(ctx context.Context) error {
 	if s.Disabled() {
 		return nil
+	}
+	// Surface the open-proxy risk loudly at startup so a misconfigured deployment
+	// doesn't silently expose an unauthenticated entry listener to the LAN /
+	// internet. The empty-token case is the default (backward-compatible) but
+	// almost certainly not what an operator allowing bind_address 0.0.0.0 wants.
+	if s.cfg.AuthToken == "" {
+		log.Printf("entry: WARNING entry listener has no auth — open proxy (set entry.auth_token)")
+	}
+	if s.cfg.AllowPrivateTargets {
+		log.Printf("entry: WARNING allow_private_targets=true — SSRF filter disabled, clients may reach internal/metadata addresses")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -291,10 +318,44 @@ func (s *Service) serveHTTP(ctx context.Context, ln net.Listener) {
 // a selected node. Only the CONNECT method is supported (the entry proxy is a
 // tunnel, not a forwarding HTTP proxy). It writes the standard 200 reply to
 // the client before bridging so the client knows the tunnel is up.
+//
+// Security: when AuthToken is configured the client must present a matching
+// Proxy-Authorization: Basic <token> header (constant-time compare) or a 407
+// is sent and the connection is closed. The target is also run through the SSRF
+// filter; a blocked target yields a 403.
 func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	br := bufio.NewReader(client)
-	target, err := readCONNECTRequest(br)
+	target, proxyAuth, err := readCONNECTRequest(br)
 	if err != nil {
+		_ = client.Close()
+		return
+	}
+	// Auth check: when a token is configured, require Proxy-Authorization: Basic
+	// <token>. A missing/wrong header yields 407 (proxy auth required) so a
+	// well-behaved client can retry with credentials.
+	if s.cfg.AuthToken != "" {
+		if !constTimeEq([]byte(s.cfg.AuthToken), []byte(proxyAuth)) {
+			_, _ = client.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"astroxy\"\r\nContent-Length: 0\r\n\r\n"))
+			_ = client.Close()
+			return
+		}
+	}
+	// SSRF check: refuse to tunnel to private / loopback / link-local /
+	// cloud-metadata addresses before acknowledging the tunnel. The host part
+	// of the target is resolved (if a domain) then every resolved IP is checked.
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		// Malformed target line — let the upstream reject it rather than
+		// guessing; a CONNECT with no host:port is not an SSRF vector.
+		host = target
+	}
+	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
+		if berr != nil {
+			log.Printf("entry: SSRF block %q: %v", target, berr)
+		} else {
+			log.Printf("entry: SSRF block %q (private/reserved target)", target)
+		}
+		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
 		_ = client.Close()
 		return
 	}
@@ -324,11 +385,31 @@ func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
 	}
 }
 
-// serveSOCKSConn performs the SOCKS5 handshake (no-auth) then bridges to the
-// target via a selected node.
+// serveSOCKSConn performs the SOCKS5 handshake then bridges to the target via
+// a selected node. When AuthToken is configured the SOCKS5 layer advertises
+// username/password auth (RFC 1929, method 0x02) and rejects clients that fail
+// it. The target is also run through the SSRF filter.
 func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
-	target, err := socks5Handshake(client)
+	target, err := socks5Handshake(client, s.cfg.AuthToken)
 	if err != nil {
+		_ = client.Close()
+		return
+	}
+	// SSRF check: same policy as the HTTP path. A blocked target gets a SOCKS5
+	// 0x02 (connection not allowed by ruleset) reply before the connection is
+	// dropped, so a well-behaved SOCKS client surfaces the refusal rather than
+	// hanging on a bare close.
+	host, _, splitErr := net.SplitHostPort(target)
+	if splitErr != nil {
+		host = target
+	}
+	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
+		if berr != nil {
+			log.Printf("entry: SSRF block %q: %v", target, berr)
+		} else {
+			log.Printf("entry: SSRF block %q (private/reserved target)", target)
+		}
+		_ = writeSocksReply(client, 0x02) // connection not allowed
 		_ = client.Close()
 		return
 	}
@@ -376,12 +457,12 @@ func itoaE(n int) string {
 
 type noopRecorder struct{}
 
-func (noopRecorder) RecordTraffic(string, uint64, uint64)  {}
-func (noopRecorder) RecordSuccess(string)                  {}
-func (noopRecorder) RecordFailure(string) int64            { return 0 }
-func (noopRecorder) ResetFailStreak(string)                {}
-func (noopRecorder) IncActive(string)                      {}
-func (noopRecorder) DecActive(string)                      {}
+func (noopRecorder) RecordTraffic(string, uint64, uint64) {}
+func (noopRecorder) RecordSuccess(string)                 {}
+func (noopRecorder) RecordFailure(string) int64           { return 0 }
+func (noopRecorder) ResetFailStreak(string)               {}
+func (noopRecorder) IncActive(string)                     {}
+func (noopRecorder) DecActive(string)                     {}
 
 // --- default dialer --------------------------------------------------------
 

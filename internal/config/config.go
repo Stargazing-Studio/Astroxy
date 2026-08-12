@@ -5,11 +5,24 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
+
+// DefaultPassword is the placeholder password used when the configured password
+// is blank. It mirrors auth.DefaultPassword so the config layer can warn about
+// it without importing the auth package (avoids a cycle via the API layer).
+const DefaultPassword = "admin"
+
+// warnf writes a security-relevant warning to the standard logger. It is a
+// separate function so tests can assert on the message via log.SetOutput.
+func warnf(format string, args ...any) {
+	log.Printf("[security] "+format, args...)
+}
 
 // Config is the top-level configuration object.
 type Config struct {
@@ -61,6 +74,24 @@ type EntryConfig struct {
 	EnableMultiPort bool   `yaml:"enable_multi_port"`
 	PortRangeStart  int    `yaml:"port_range_start"`
 	PortRangeEnd    int    `yaml:"port_range_end"`
+
+	// AuthToken, when non-empty, requires clients to authenticate on the entry
+	// listener. HTTP CONNECT clients must send
+	//   Proxy-Authorization: Basic <auth_token>
+	// and SOCKS5 clients must perform the RFC 1929 username/password
+	// sub-negotiation with password == auth_token. The compare is constant-time.
+	// Empty (default) leaves the listener open for backward compatibility — the
+	// entry service logs an "open proxy" warning at Start so the operator notices
+	// the exposure. Set this to a strong random token whenever the listener is
+	// reachable beyond the loopback.
+	AuthToken string `yaml:"auth_token"`
+
+	// AllowPrivateTargets, when true, disables the SSRF target filter so the
+	// listener will tunnel to loopback / RFC 1918 / CGNAT / link-local / cloud-
+	// metadata / multicast / reserved addresses. Reserved for trusted intranet
+	// deployments that deliberately proxy to internal services. Defaults to
+	// false (filter on); the entry service logs a warning when it is enabled.
+	AllowPrivateTargets bool `yaml:"allow_private_targets"`
 }
 
 // SourceConfig describes a single fetch source. The Type selects which source
@@ -103,6 +134,15 @@ type StoreConfig struct {
 // APIConfig configures the HTTP server.
 type APIConfig struct {
 	Addr string `yaml:"addr"`
+	// CORSOrigins is the allowlist of origins permitted to make credentialed
+	// (cookie-bearing) cross-site requests to the API. When non-empty, a
+	// request's Origin must match an entry exactly (scheme://host[:port]) to
+	// receive Access-Control-Allow-Credentials: true and a reflected
+	// Access-Control-Allow-Origin. When empty (backward compatibility), the API
+	// falls back to a wildcard CORS policy (AllowedOrigins: ["*"]) with
+	// AllowCredentials: false — permissive but never credentialed, which avoids
+	// the dangerous "*" + credentials combination that enables CSRF.
+	CORSOrigins []string `yaml:"cors_origins"`
 }
 
 // GeoConfig configures GeoIP resolution. MMDBPath is optional; when absent the
@@ -144,7 +184,8 @@ type IPQualityConfig struct {
 
 // Load reads and parses the YAML file at path, then applies defaults and
 // validates the result. It returns an error if the file cannot be read, parsed
-// or fails validation.
+// or fails validation. After loading, it emits a prominent warning when the
+// auth password is still the well-known default.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -158,7 +199,23 @@ func Load(path string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	cfg.warnInsecureDefaults()
 	return cfg, nil
+}
+
+// warnInsecureDefaults emits prominent log warnings when the loaded config is
+// using a well-known insecure default (default password, etc.). It does NOT
+// refuse to start — existing deployments may rely on the default during
+// first-run bootstrap — but the warning is loud so operators see it in the
+// logs and rotate the secret.
+func (c *Config) warnInsecureDefaults() {
+	if c.Auth.Password == DefaultPassword {
+		warnf("USING DEFAULT PASSWORD \"admin\" — change it via config.yaml auth.password " +
+			"(leaving the default in production allows anyone who can reach the API to log in)")
+	}
+	if len(strings.TrimSpace(c.Auth.Password)) > 0 && len(strings.TrimSpace(c.Auth.Password)) < 4 {
+		warnf("auth.password is shorter than 4 characters — consider a longer password to resist guessing")
+	}
 }
 
 // applyDefaults fills in zero values with sensible defaults. It mutates the
@@ -229,6 +286,19 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.API.Addr == "" {
 		c.API.Addr = "127.0.0.1:8080"
+	}
+	if len(c.API.CORSOrigins) == 0 {
+		// Sensible local-only defaults so a freshly deployed instance does not
+		// silently ship credentialed cross-origin access. Operators exposing the
+		// API behind a reverse proxy should add their public origin here. An
+		// empty list is NOT forced to these defaults at load time — see the
+		// backward-compat note in APIConfig — but ApplyDefaults seeds them so
+		// freshly written configs (e.g. via the settings page) carry a safe
+		// baseline.
+		c.API.CORSOrigins = []string{
+			"http://127.0.0.1:8090",
+			"http://localhost:8090",
+		}
 	}
 	if c.Geo.OnlineURL == "" {
 		c.Geo.OnlineURL = "http://ip-api.com/json/%s"
@@ -392,6 +462,14 @@ func (c *Config) Validate() error {
 	case "", "maxmind", "ipinfo", "ip2location":
 	default:
 		return fmt.Errorf("geoip_database %q is not supported", c.GeoIPDatabase)
+	}
+	// Auth password: we do NOT hard-reject a short password (that would break
+	// existing deployments and the first-run bootstrap that relies on the
+	// documented "admin" default), but we surface a warning so the operator
+	// is aware. A blank password is also allowed (it disables auth entirely
+	// via main.go), so only warn on non-blank short passwords.
+	if pw := strings.TrimSpace(c.Auth.Password); pw != "" && len(pw) < 4 && pw != DefaultPassword {
+		warnf("auth.password is only %d characters — consider >= 4 to resist guessing", len(pw))
 	}
 	return nil
 }

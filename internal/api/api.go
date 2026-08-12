@@ -160,19 +160,17 @@ func (s *Server) mountAPI(r chi.Router) {
 	r.Use(middleware.RealIP)
 	r.Use(s.requestLogger)
 	r.Use(middleware.Recoverer)
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   []string{"*"},
-		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"*"},
-		AllowCredentials: true, // cookies for session
-		MaxAge:           300,
-	}))
+	r.Use(s.corsMiddleware())
 
 	r.Route("/api", func(r chi.Router) {
 		// Public routes (no auth).
 		r.Post("/auth/login", s.handleLogin)
 		r.Get("/health", s.handleHealth)
 		r.Get("/version", s.handleVersion)
+		// /metrics is public (like /health) so Prometheus scrapers with no
+		// session token can poll it. The exposition is read-only and carries
+		// no sensitive data (counts + durations only).
+		r.Get("/metrics", s.handleMetrics)
 		// Subscription endpoints are public (Clash clients have no session).
 		r.Get("/sub", s.handleSub)
 		r.Get("/sub/meta", s.handleSubMeta)
@@ -228,6 +226,50 @@ func (s *Server) mountAPI(r chi.Router) {
 
 			r.Get("/ws", s.handleWS)
 		})
+	})
+}
+
+// corsMiddleware builds a CORS handler from the configured allowlist. When
+// api.cors_origins is non-empty, only those origins receive reflected
+// Access-Control-Allow-Origin + Allow-Credentials: true (the safe form that
+// permits cookie/session credentialed requests from a known set of origins).
+// When the allowlist is empty we degrade to a wildcard policy with
+// AllowCredentials: false — permissive, but never credentialed, which avoids
+// the dangerous "*" + credentials combination that enabled CSRF.
+//
+// The WS Origin check (handleWS) reads the same allowlist via
+// originAllowedBy so the WS upgrade decision is consistent with the REST
+// CORS policy.
+func (s *Server) corsMiddleware() func(http.Handler) http.Handler {
+	s.cfgMu.RLock()
+	origins := append([]string(nil), s.cfg.API.CORSOrigins...)
+	s.cfgMu.RUnlock()
+
+	if len(origins) == 0 {
+		// Backward-compat: no allowlist configured. Permit any origin but never
+		// echo credentials. Browsers will still send simple cross-origin
+		// requests; they simply cannot carry the session cookie, so a
+		// logged-in operator's session cannot be driven from a third-party
+		// site.
+		return cors.Handler(cors.Options{
+			AllowedOrigins:   []string{"*"},
+			AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+			AllowedHeaders:   []string{"*"},
+			AllowCredentials: false,
+			MaxAge:           300,
+		})
+	}
+	// Normalize for case-insensitive matching against the request Origin.
+	normalized := make([]string, 0, len(origins))
+	for _, o := range origins {
+		normalized = append(normalized, strings.ToLower(strings.TrimSpace(o)))
+	}
+	return cors.Handler(cors.Options{
+		AllowedOrigins:   normalized,
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"*"},
+		AllowCredentials: true, // safe: origins is a finite allowlist, never "*"
+		MaxAge:           300,
 	})
 }
 

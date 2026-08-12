@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -267,4 +269,72 @@ func TestSetPassword(t *testing.T) {
 	cfg := &Config{}
 	SetPassword(cfg, "new")
 	assert.Equal(t, "new", cfg.Auth.Password)
+}
+
+// --- C1/C2/C3 security defaults --------------------------------------------
+
+// TestApplyDefaultsSeedsCORSOrigins verifies the CORS allowlist gets safe
+// local-only defaults when empty, so a freshly deployed instance does not
+// silently ship credentialed cross-origin access.
+func TestApplyDefaultsSeedsCORSOrigins(t *testing.T) {
+	cfg := &Config{}
+	cfg.ApplyDefaults()
+	require.NotEmpty(t, cfg.API.CORSOrigins)
+	assert.Contains(t, cfg.API.CORSOrigins, "http://127.0.0.1:8090")
+	assert.Contains(t, cfg.API.CORSOrigins, "http://localhost:8090")
+}
+
+// TestApplyDefaultsPreservesExplicitCORSOrigins verifies a config that
+// explicitly sets CORS origins is not overwritten by the defaults.
+func TestApplyDefaultsPreservesExplicitCORSOrigins(t *testing.T) {
+	cfg := &Config{}
+	cfg.API.CORSOrigins = []string{"https://panel.example.com"}
+	cfg.ApplyDefaults()
+	require.Len(t, cfg.API.CORSOrigins, 1)
+	assert.Equal(t, "https://panel.example.com", cfg.API.CORSOrigins[0])
+}
+
+// TestWarnInsecureDefaultsEmittedOnDefaultPassword verifies the config loader
+// emits a prominent warning when the password is still the well-known default
+// "admin". We capture the log output via a bytes.Buffer to assert the message.
+func TestWarnInsecureDefaultsEmittedOnDefaultPassword(t *testing.T) {
+	// Capture log output.
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	// Build a config with the default password and trigger the warning.
+	cfg := &Config{}
+	cfg.ApplyDefaults()
+	assert.Equal(t, DefaultPassword, cfg.Auth.Password)
+	cfg.warnInsecureDefaults()
+
+	out := buf.String()
+	assert.Contains(t, out, "USING DEFAULT PASSWORD", "must warn on default password")
+	assert.Contains(t, out, "admin", "warning must name the default value")
+}
+
+// TestWarnInsecureDefaultsShortPassword verifies the loader warns about a
+// non-blank but short password (< 4 chars), without rejecting it.
+func TestWarnInsecureDefaultsShortPassword(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	cfg := &Config{}
+	cfg.ApplyDefaults()
+	cfg.Auth.Password = "ab" // short but not default
+	cfg.warnInsecureDefaults()
+	assert.Contains(t, buf.String(), "shorter than 4")
+}
+
+// TestValidateDoesNotRejectDefaultPassword verifies Validate does NOT hard
+// reject the documented "admin" default — first-run bootstrap depends on it.
+func TestValidateDoesNotRejectDefaultPassword(t *testing.T) {
+	cfg := &Config{}
+	cfg.ApplyDefaults()
+	// ApplyDefaults sets password to "admin"; Validate must not error.
+	assert.NoError(t, cfg.Validate())
 }

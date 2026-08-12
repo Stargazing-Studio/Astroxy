@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
@@ -30,15 +33,42 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"token": "dev", "expires_at": "2099-01-01T00:00:00Z"})
 		return
 	}
-	tok, exp, err := s.auth.Login(body.Password, body.Remember)
+	// Pre-flight lockout check so a locked-out client gets a 429 (with the
+	// Retry-After hint) before we even parse or probe the password.
+	if locked, until := s.auth.CheckLoginLocked(auth.ClientIPFromRequest(r)); locked {
+		retryAfter := int(time.Until(until).Seconds())
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, errors.New("too many failed login attempts, try again later"))
+		return
+	}
+	tok, exp, err := s.auth.Login(body.Password, body.Remember, auth.ClientIPFromRequest(r))
 	if err != nil {
+		if errors.Is(err, auth.ErrLoginLocked) {
+			retryAfter := 30
+			if locked, until := s.auth.CheckLoginLocked(auth.ClientIPFromRequest(r)); locked {
+				ra := int(time.Until(until).Seconds())
+				if ra > 0 {
+					retryAfter = ra
+				}
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeError(w, http.StatusTooManyRequests, err)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, err)
 		return
 	}
-	// Also set a session cookie for browsers that prefer it.
+	// Also set a session cookie for browsers that prefer it. SameSite=Strict
+	// prevents the cookie from being sent on cross-site requests (CSRF
+	// defense-in-depth: even with a credentialed CORS allowlist, a third-party
+	// site cannot ride the user's session).
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: tok, Path: "/", HttpOnly: true,
-		Expires: exp, SameSite: http.SameSiteLaxMode,
+		Expires: exp, SameSite: http.SameSiteStrictMode,
+		Secure: r.TLS != nil,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
 }

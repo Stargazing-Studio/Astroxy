@@ -23,7 +23,7 @@ func newTestAuth(password string, clk *fakeClock) *Authenticator {
 func TestLoginSuccess(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("secret", clk)
-	tok, exp, err := a.Login("secret", false)
+	tok, exp, err := a.Login("secret", false, "1.2.3.4")
 	require.NoError(t, err)
 	assert.NotEmpty(t, tok)
 	assert.True(t, exp.After(clk.now))
@@ -34,8 +34,8 @@ func TestLoginSuccess(t *testing.T) {
 func TestLoginRememberLonger(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("secret", clk)
-	_, short, _ := a.Login("secret", false)
-	_, long, _ := a.Login("secret", true)
+	_, short, _ := a.Login("secret", false, "1.2.3.4")
+	_, long, _ := a.Login("secret", true, "1.2.3.4")
 	assert.True(t, long.After(short))
 }
 
@@ -43,7 +43,7 @@ func TestLoginRememberLonger(t *testing.T) {
 func TestLoginWrongPassword(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("secret", clk)
-	_, _, err := a.Login("nope", false)
+	_, _, err := a.Login("nope", false, "1.2.3.4")
 	assert.ErrorIs(t, err, ErrInvalidPassword)
 }
 
@@ -51,7 +51,7 @@ func TestLoginWrongPassword(t *testing.T) {
 func TestDefaultPassword(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("", clk)
-	tok, _, err := a.Login("admin", false)
+	tok, _, err := a.Login("admin", false, "1.2.3.4")
 	require.NoError(t, err)
 	assert.True(t, a.Validate(tok))
 }
@@ -60,7 +60,7 @@ func TestDefaultPassword(t *testing.T) {
 func TestValidateLogout(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("secret", clk)
-	tok, _, _ := a.Login("secret", false)
+	tok, _, _ := a.Login("secret", false, "1.2.3.4")
 	assert.True(t, a.Validate(tok))
 	a.Logout(tok)
 	assert.False(t, a.Validate(tok))
@@ -70,7 +70,7 @@ func TestValidateLogout(t *testing.T) {
 func TestTestValidateExpired(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("secret", clk)
-	tok, _, _ := a.Login("secret", false)
+	tok, _, _ := a.Login("secret", false, "1.2.3.4")
 	// Advance past the TTL (default 8h).
 	clk.now = clk.now.Add(9 * time.Hour)
 	assert.False(t, a.Validate(tok))
@@ -87,12 +87,12 @@ func TestValidateEmptyAndUnknown(t *testing.T) {
 func TestSetPassword(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("old", clk)
-	tok, _, _ := a.Login("old", false)
+	tok, _, _ := a.Login("old", false, "1.2.3.4")
 	assert.True(t, a.Validate(tok))
 	a.SetPassword("new")
-	_, _, err := a.Login("old", false)
+	_, _, err := a.Login("old", false, "1.2.3.4")
 	assert.ErrorIs(t, err, ErrInvalidPassword)
-	tok2, _, _ := a.Login("new", false)
+	tok2, _, _ := a.Login("new", false, "1.2.3.4")
 	assert.True(t, a.Validate(tok2))
 	// Existing session remains valid after rotation.
 	assert.True(t, a.Validate(tok))
@@ -102,7 +102,7 @@ func TestSetPassword(t *testing.T) {
 func TestTokenStorePersistence(t *testing.T) {
 	store := &memTokenStore{tokens: map[string]time.Time{}}
 	a := New("secret", WithTokenStore(store))
-	tok, exp, _ := a.Login("secret", false)
+	tok, exp, _ := a.Login("secret", false, "1.2.3.4")
 	// Persisted.
 	got, ok := store.Lookup(tok)
 	require.True(t, ok)
@@ -110,4 +110,90 @@ func TestTokenStorePersistence(t *testing.T) {
 	// Drop in-memory copy; persistence still validates.
 	a.Logout(tok)
 	assert.False(t, a.Validate(tok))
+}
+
+// --- login rate limiting -----------------------------------------------------
+
+// TestLoginLockoutAfterFailures verifies that maxFailuresBeforeLock consecutive
+// wrong passwords from the same IP arm a lockout, after which even the correct
+// password is rejected until the lock expires.
+func TestLoginLockoutAfterFailures(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	a := newTestAuth("secret", clk)
+	ip := "10.0.0.1"
+
+	// (maxFailuresBeforeLock - 1) wrong attempts: still allowed (not locked).
+	for i := 1; i < maxFailuresBeforeLock; i++ {
+		_, _, err := a.Login("wrong", false, ip)
+		require.ErrorIs(t, err, ErrInvalidPassword, "attempt %d", i)
+	}
+	// A correct login here should succeed (we're below the lock threshold) and
+	// clear the failure history.
+	tok, _, err := a.Login("secret", false, ip)
+	require.NoError(t, err)
+	require.NotEmpty(t, tok)
+
+	// Now burn the threshold to arm the lock.
+	for i := 0; i < maxFailuresBeforeLock; i++ {
+		_, _, err := a.Login("wrong", false, ip)
+		require.ErrorIs(t, err, ErrInvalidPassword, "post-threshold attempt %d", i)
+	}
+	// The next attempt from the same IP should be locked even with the right
+	// password (no password probing while locked).
+	_, _, err = a.Login("secret", false, ip)
+	assert.ErrorIs(t, err, ErrLoginLocked)
+
+	// A different IP is unaffected.
+	_, _, err = a.Login("secret", false, "10.0.0.2")
+	assert.NoError(t, err)
+}
+
+// TestLoginLockoutExponentialBackoff verifies that successive lockouts grow the
+// lock window (exponential backoff).
+func TestLoginLockoutExponentialBackoff(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	a := newTestAuth("secret", clk)
+	ip := "10.0.0.7"
+
+	armLock := func() time.Time {
+		for i := 0; i < maxFailuresBeforeLock; i++ {
+			_, _, _ = a.Login("wrong", false, ip)
+		}
+		locked, until := a.CheckLoginLocked(ip)
+		require.True(t, locked, "should be locked after %d failures", maxFailuresBeforeLock)
+		return until
+	}
+
+	first := armLock()
+	// Advance just past the first lock window; the next batch should arm a
+	// longer lock.
+	clk.now = first.Add(baseLockDuration + time.Second)
+	second := armLock()
+	assert.Greater(t, second.Sub(first), time.Duration(0), "second lock should be longer (backoff)")
+	assert.Greater(t, second.Sub(clk.now), baseLockDuration, "second lock window exceeds base")
+}
+
+// TestLoginSuccessClearsFailures verifies that a successful login resets the
+// failure counter so a subsequent burst starts fresh.
+func TestLoginSuccessClearsFailures(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	a := newTestAuth("secret", clk)
+	ip := "10.0.0.9"
+
+	// A few failures, then a success.
+	for i := 0; i < maxFailuresBeforeLock-1; i++ {
+		_, _, _ = a.Login("wrong", false, ip)
+	}
+	_, _, err := a.Login("secret", false, ip)
+	require.NoError(t, err)
+
+	// Now accumulate maxFailuresBeforeLock-1 failures again — should NOT lock
+	// because the counter was reset.
+	for i := 0; i < maxFailuresBeforeLock-1; i++ {
+		_, _, err := a.Login("wrong", false, ip)
+		require.ErrorIs(t, err, ErrInvalidPassword, "post-success attempt %d", i)
+	}
+	// One more correct attempt succeeds, proving no lock is armed.
+	_, _, err = a.Login("secret", false, ip)
+	assert.NoError(t, err)
 }

@@ -60,6 +60,23 @@ type Metrics struct {
 	// Totals across all nodes (cumulative bytes since start).
 	totalUpload   atomic.Uint64
 	totalDownload atomic.Uint64
+
+	// --- Prometheus exposition runtime statistics --------------------------
+	// These are updated infrequently (once per check/fetch/forward) and read
+	// together by PrometheusText. Guarded by their own mutexes so a /metrics
+	// scrape never sees a half-updated snapshot.
+
+	checkMu  sync.Mutex
+	checkDur float64 // last check run wall-clock duration (seconds)
+	checkAli int     // alive count from the last run
+	checkTot int     // total count from the last run
+	checkRat float64 // alive/total ratio from the last run
+
+	fetchMu sync.Mutex
+	fetch   map[string]*sourceFetch
+
+	forwardMu sync.Mutex
+	forward   forwardTotals
 }
 
 // New creates a Metrics store. seriesBuckets <= 0 uses the default.
@@ -68,8 +85,8 @@ func New(seriesBuckets int) *Metrics {
 		seriesBuckets = defaultSeriesBuckets
 	}
 	return &Metrics{
-		now:      time.Now,
-		node:     make(map[string]*nodeStats),
+		now:       time.Now,
+		node:      make(map[string]*nodeStats),
 		seriesCap: seriesBuckets,
 	}
 }
@@ -298,6 +315,18 @@ func (m *Metrics) Reset() {
 	m.seriesMu.Unlock()
 	m.totalUpload.Store(0)
 	m.totalDownload.Store(0)
+	m.checkMu.Lock()
+	m.checkDur = 0
+	m.checkAli = 0
+	m.checkTot = 0
+	m.checkRat = 0
+	m.checkMu.Unlock()
+	m.fetchMu.Lock()
+	m.fetch = nil
+	m.fetchMu.Unlock()
+	m.forwardMu.Lock()
+	m.forward = forwardTotals{}
+	m.forwardMu.Unlock()
 }
 
 // RemoveNode drops the counters for a deleted node.

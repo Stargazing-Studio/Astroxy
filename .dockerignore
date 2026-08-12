@@ -1,0 +1,63 @@
+# Build context exclusions for the Astroxy Docker image. Keeps the context small
+# and prevents local state (build artifacts, data, agent harness) from leaking
+# into the image.
+
+# VCS
+.git
+.gitignore
+.gitattributes
+
+# Build artifacts / binaries
+bin
+dist
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+proxypool-dist.exe
+proxypool-dist.exe~
+astroxy.exe
+
+# Frontend node_modules + build output (rebuilt inside the image)
+web/node_modules
+web/out
+web/.next
+web/.vite
+internal/web/dist
+
+# Go build cache / vendor
+vendor
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Runtime data (persisted via volumes, not baked into the image)
+data
+*.db
+*.mmdb
+*.log
+
+# IDE / OS
+.idea
+.vscode
+*.swp
+.DS_Store
+Thumbs.db
+
+# Agent harness / scratch
+.claude
+scratchpad
+artifacts
+smoke.out
+smoke.err
+smoke.pid
+
+# Local-only configs
+configs/config.local.yaml
+
+# Docker files themselves (not needed in the build context)
+Dockerfile
+docker-compose.yml
+.dockerignore

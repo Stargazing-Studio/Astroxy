@@ -60,7 +60,7 @@ func TestSocks5HandshakeBadVersion(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	go func() { _, _ = server.Write([]byte{0x04, 0x01, 0x00}) }()
-	_, err := socks5Handshake(client)
+	_, err := socks5Handshake(client, "")
 	assert.Error(t, err)
 }
 
@@ -76,7 +76,7 @@ func TestSocks5ClientHandshakeBadPort(t *testing.T) {
 // TestReadCONNECTRequestEOF verifies a short read is an error.
 func TestReadCONNECTRequestEOF(t *testing.T) {
 	r := bufio.NewReader(strings.NewReader("CONNECT x"))
-	_, err := readCONNECTRequest(r)
+	_, _, err := readCONNECTRequest(r)
 	assert.Error(t, err)
 }
 

@@ -45,6 +45,32 @@
 ./start.sh --no-build      # 跑已有的 bin/astroxy
 ```
 
+## 快速开始 (Docker)
+
+多阶段 `Dockerfile` 自带前端构建 + Go 编译 + 精简 Alpine 运行时,二进制用
+`//go:embed` 内嵌 SPA,运行镜像无需额外静态资源。
+
+```bash
+docker compose up -d --build      # 构建并后台启动
+docker compose logs -f astroxy    # 查看日志
+docker compose down              # 停止
+```
+
+默认暴露端口(见 `docker-compose.yml`,可按需删除不用的映射):
+
+| 端口 | 用途 |
+|---|---|
+| `8090` | API + 内嵌 SPA(默认密码 `admin`) |
+| `8081` | 入口监听 HTTP CONNECT(在 config 中开启) |
+| `1080` | 入口监听 SOCKS5(在 config 中开启) |
+
+容器内默认绑定 `0.0.0.0` 以便端口映射可达;`data/` 与 `configs/config.yaml`
+通过卷挂载持久化/可编辑,无需重建镜像。健康检查走公开的
+`GET /api/health`(30s 一次)。
+
+> 生产部署强烈建议修改 `configs/config.yaml` 中的 `auth.password`,并在
+> `docker-compose.yml` 中只发布实际需要的端口。
+
 ## 构建流程
 
 `build.ps1` / `build.sh` 三步:
@@ -117,3 +143,30 @@ cd web; npm run build    # 静态导出必须通过
 ```
 
 有 `make` 的环境亦可用 `make test` / `make web` / `make run`。
+
+## Prometheus 指标
+
+`GET /api/metrics` 是**公开路由**(无 auth,等价于 `/api/health`),输出
+Prometheus 0.0.4 text exposition,无需引入任何第三方 client 库(纯 stdlib
+手写)。指标族:
+
+| 指标 | 类型 | 说明 |
+|---|---|---|
+| `astroxy_up` | gauge | 进程存活(1=运行中) |
+| `astroxy_nodes_total` | gauge | 按状态标签(healthy/unavailable/blacklisted/disabled/pending)的节点数 |
+| `astroxy_nodes_alive` | gauge | 健康(存活)节点数 |
+| `astroxy_traffic_bytes_total` | counter | 累计代理流量字节,按 direction(upload/download)标签 |
+| `astroxy_check_duration_seconds` | gauge | 最近一次 check 运行的耗时(秒) |
+| `astroxy_check_alive_ratio` | gauge | 最近一次 check 的存活比率(0..1) |
+| `astroxy_fetch_duration_seconds` | gauge | 按 source 标签的最近抓取耗时(秒) |
+| `astroxy_forward_requests_total` | counter | 转发请求计数,按 outcome(success/failure)标签 |
+| `astroxy_active_connections` | gauge | 当前入口活动连接数 |
+| `astroxy_sources_total` | gauge | 按状态(enabled/disabled/ok/error)的源数 |
+
+`scheduler` 在每次 check/fetch 完成后写入耗时与存活比率;`entry` 的转发结果
+通过 `metrics` 的 `Record*` 方法汇聚。抓取示例:
+
+```bash
+curl http://127.0.0.1:8090/api/metrics
+```
+

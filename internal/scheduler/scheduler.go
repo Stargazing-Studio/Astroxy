@@ -192,6 +192,14 @@ type SchedulerMetrics interface {
 	ResetFailStreak(nodeID string)
 }
 
+// promSchedulerMetrics is the optional interface the scheduler uses to record
+// check/fetch durations for the Prometheus /metrics endpoint. The concrete
+// *metrics.Metrics satisfies it; the stub used in tests does not.
+type promSchedulerMetrics interface {
+	RecordCheckResult(duration time.Duration, alive, total int)
+	RecordFetchResult(source string, duration time.Duration, err error)
+}
+
 // Option configures a Scheduler.
 type Option func(*Scheduler)
 
@@ -602,9 +610,16 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 	if s.fetcher == nil {
 		return errors.New("no fetcher")
 	}
+	fetchStart := s.clock.Now()
 	raws, err := s.fetcher.FetchAll(ctx)
 	if err != nil {
 		s.publish(Event{Type: "fetch.error", Err: err.Error()})
+		// Record the fetch duration even on failure so /metrics shows the
+		// wall-clock cost of a failed fetch (the source label is "_aggregate"
+		// because runFetch fetches all sources at once).
+		if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+			pm.RecordFetchResult("_aggregate", s.clock.Now().Sub(fetchStart), err)
+		}
 		return err
 	}
 	ps := make([]model.Proxy, 0, len(raws))
@@ -618,6 +633,9 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 			s.publish(Event{Type: "fetch.error", Err: err.Error()})
 			return err
 		}
+	}
+	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+		pm.RecordFetchResult("_aggregate", s.clock.Now().Sub(fetchStart), nil)
 	}
 	s.publish(Event{Type: "fetch.done", Total: len(ps)})
 	return nil
@@ -676,6 +694,7 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		s.mu.Unlock()
 	}()
 
+	checkStart := s.clock.Now()
 	ps, err := s.store.List(ctx, allFilter())
 	if err != nil {
 		s.publish(Event{JobID: jobID, Type: "check.done", Err: err.Error()})
@@ -742,6 +761,9 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		} else {
 			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone})
 		}
+		if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+			pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, total)
+		}
 		if s.afterCheck != nil {
 			s.afterCheck(jobID, alive)
 		}
@@ -763,6 +785,9 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	s.setProgress(total, alive)
 	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: total, Alive: alive})
 	s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive})
+	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+		pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, total)
+	}
 	if s.afterCheck != nil {
 		s.afterCheck(jobID, alive)
 	}
@@ -871,7 +896,9 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 		}
 		src = got
 	}
+	fetchStart := s.clock.Now()
 	raws, err := s.sourceMgr.FetchSource(ctx, id)
+	fetchDur := s.clock.Now().Sub(fetchStart)
 	now := s.clock.Now()
 	if s.sourceStore != nil {
 		src.ID = id
@@ -886,6 +913,9 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 			src.Quality = qualityFor(len(raws))
 		}
 		_ = s.sourceStore.SaveSource(ctx, src)
+	}
+	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+		pm.RecordFetchResult(src.Name, fetchDur, err)
 	}
 	if err != nil {
 		s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})

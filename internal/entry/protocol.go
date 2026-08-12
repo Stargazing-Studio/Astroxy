@@ -18,41 +18,61 @@ import (
 // --- HTTP CONNECT ----------------------------------------------------------
 
 // readCONNECTRequest parses a "CONNECT host:port HTTP/1.1" request from the
-// client, consumes the trailing CRLF, and returns the target host:port. Only
+// client, consumes the trailing CRLF, and returns the target host:port along
+// with the value of the Proxy-Authorization header (empty if absent). Only
 // CONNECT is supported; other methods yield an error.
-func readCONNECTRequest(r *bufio.Reader) (string, error) {
+//
+// The Proxy-Authorization header is surfaced (rather than consumed silently)
+// so the caller can apply constant-time token comparison after the request line
+// is parsed. Keeping the read + auth extraction together avoids a second pass
+// over the headers.
+func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 	line, err := r.ReadString('\n')
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	line = strings.TrimRight(line, "\r\n")
 	parts := strings.SplitN(line, " ", 3)
 	if len(parts) < 3 {
-		return "", fmt.Errorf("malformed request: %q", line)
+		return "", "", fmt.Errorf("malformed request: %q", line)
 	}
 	method, target := parts[0], parts[1]
 	if !strings.EqualFold(method, "CONNECT") {
-		return "", fmt.Errorf("unsupported method %q", method)
+		return "", "", fmt.Errorf("unsupported method %q", method)
 	}
-	// Consume headers up to the blank line.
+	// Consume headers up to the blank line, capturing Proxy-Authorization.
 	for {
 		hl, err := r.ReadString('\n')
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if hl == "\r\n" || hl == "\n" {
 			break
 		}
+		if proxyAuth == "" {
+			// Case-insensitive header match per RFC 7230. Only the first
+			// occurrence is kept; duplicate headers are ignored.
+			const prefix = "Proxy-Authorization:"
+			if len(hl) >= len(prefix) && strings.EqualFold(hl[:len(prefix)], prefix) {
+				proxyAuth = strings.TrimSpace(hl[len(prefix):])
+			}
+		}
 	}
-	return target, nil
+	return target, proxyAuth, nil
 }
 
 // --- SOCKS5 handshake ------------------------------------------------------
 
-// socks5Handshake performs a no-auth SOCKS5 server handshake and returns the
-// requested target host:port. It writes a success reply before returning so the
-// forwarder can begin bridging.
-func socks5Handshake(client net.Conn) (string, error) {
+// socks5Handshake performs a SOCKS5 server handshake and returns the requested
+// target host:port. When authToken is non-empty it advertises username/password
+// authentication (method 0x02) and rejects the connection if the client does
+// not offer it or supplies the wrong password; when authToken is empty it falls
+// back to no-auth (0x00) to preserve the original open-proxy behaviour (a
+// caller that left auth_token unset is warned at Start time).
+//
+// It writes the success reply before returning so the forwarder can begin
+// bridging. A failure leaves the connection in a state the caller should close.
+func socks5Handshake(client net.Conn, authToken string) (string, error) {
 	br := bufio.NewReader(client)
 	// Greeting: version, nmethods, methods.
 	var ver [1]byte
@@ -70,9 +90,28 @@ func socks5Handshake(client net.Conn) (string, error) {
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return "", err
 	}
-	// Select no-auth (0x00).
-	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
-		return "", err
+	// Negotiate auth. When a token is configured we require user/pass (0x02);
+	// otherwise we select no-auth (0x00). If the client offers neither the
+	// required method nor no-auth, we reply 0xFF (no acceptable methods).
+	if authToken != "" {
+		if !byteIn(methods, 0x02) {
+			_, _ = client.Write([]byte{0x05, 0xFF}) // no acceptable methods
+			return "", errors.New("socks: client refused username/password auth")
+		}
+		if _, err := client.Write([]byte{0x05, 0x02}); err != nil { // select user/pass
+			return "", err
+		}
+		if err := socks5ServerAuth(br, client, authToken); err != nil {
+			return "", err
+		}
+	} else {
+		if !byteIn(methods, 0x00) {
+			_, _ = client.Write([]byte{0x05, 0xFF})
+			return "", errors.New("socks: client offered no acceptable auth")
+		}
+		if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+			return "", err
+		}
 	}
 
 	// Request: ver, cmd, rsv, atyp, addr, port.
@@ -127,6 +166,82 @@ func socks5Handshake(client net.Conn) (string, error) {
 		return "", err
 	}
 	return target, nil
+}
+
+// socks5ServerAuth performs the RFC 1929 username/password sub-negotiation on
+// the server side. The password is compared against authToken in constant time.
+// On mismatch it replies 0x01 (failure) and returns an error so the caller
+// closes the connection; the client MUST close on 0x01 per the RFC.
+func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string) error {
+	// Sub-negotiation version (0x01), username length, username, password
+	// length, password.
+	var ver [1]byte
+	if _, err := io.ReadFull(br, ver[:]); err != nil {
+		return err
+	}
+	if ver[0] != 0x01 {
+		return errors.New("socks: bad auth subnegotiation version")
+	}
+	var ulen [1]byte
+	if _, err := io.ReadFull(br, ulen[:]); err != nil {
+		return err
+	}
+	user := make([]byte, ulen[0])
+	if _, err := io.ReadFull(br, user); err != nil {
+		return err
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(br, plen[:]); err != nil {
+		return err
+	}
+	pass := make([]byte, plen[0])
+	if _, err := io.ReadFull(br, pass); err != nil {
+		return err
+	}
+	// The username is not used for auth (single shared token); it is still
+	// consumed so the request framing stays aligned. Only the password must
+	// match. Constant-time compare avoids leaking the token length / prefix.
+	if !constTimeEq([]byte(authToken), pass) {
+		_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
+		return errors.New("socks: auth failed")
+	}
+	if _, err := client.Write([]byte{0x01, 0x00}); err != nil { // v1, success
+		return err
+	}
+	return nil
+}
+
+// constTimeEq reports whether a and b are byte-equal in constant time. It does
+// not short-circuit on length mismatch: the loop runs over the longer slice
+// (xor'd against a synthetic zero tail) so the timing is independent of the
+// secret's length up to the longer of the two inputs.
+func constTimeEq(a, b []byte) bool {
+	n := len(a)
+	if m := len(b); m > n {
+		n = m
+	}
+	var diff byte
+	for i := 0; i < n; i++ {
+		var x, y byte
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		diff |= x ^ y
+	}
+	return diff == 0
+}
+
+// byteIn reports whether v is present in set. Used for SOCKS5 method selection.
+func byteIn(set []byte, v byte) bool {
+	for _, m := range set {
+		if m == v {
+			return true
+		}
+	}
+	return false
 }
 
 // writeSocksReply writes a SOCKS5 reply with the given code.

@@ -16,7 +16,7 @@ import (
 func TestReadCONNECTRequest(t *testing.T) {
 	body := "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
 	r := bufio.NewReader(bytes.NewReader([]byte(body)))
-	target, err := readCONNECTRequest(r)
+	target, _, err := readCONNECTRequest(r)
 	require.NoError(t, err)
 	assert.Equal(t, "example.com:443", target)
 }
@@ -24,15 +24,25 @@ func TestReadCONNECTRequest(t *testing.T) {
 // TestReadCONNECTRequestBadMethod verifies non-CONNECT is rejected.
 func TestReadCONNECTRequestBadMethod(t *testing.T) {
 	r := bufio.NewReader(bytes.NewReader([]byte("GET / HTTP/1.1\r\n\r\n")))
-	_, err := readCONNECTRequest(r)
+	_, _, err := readCONNECTRequest(r)
 	assert.Error(t, err)
 }
 
 // TestReadCONNECTRequestMalformed verifies a bad line is rejected.
 func TestReadCONNECTRequestMalformed(t *testing.T) {
 	r := bufio.NewReader(bytes.NewReader([]byte("garbage")))
-	_, err := readCONNECTRequest(r)
+	_, _, err := readCONNECTRequest(r)
 	assert.Error(t, err)
+}
+
+// TestReadCONNECTRequestProxyAuth verifies the Proxy-Authorization header is
+// surfaced (case-insensitively) to the caller for constant-time comparison.
+func TestReadCONNECTRequestProxyAuth(t *testing.T) {
+	body := "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nproxy-authorization: Basic c2VjcmV0\r\n\r\n"
+	r := bufio.NewReader(bytes.NewReader([]byte(body)))
+	_, auth, err := readCONNECTRequest(r)
+	require.NoError(t, err)
+	assert.Equal(t, "Basic c2VjcmV0", auth)
 }
 
 // TestSocks5HandshakeEndToEnd drives the server handshake against a client
@@ -44,7 +54,7 @@ func TestSocks5HandshakeEndToEnd(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := socks5Handshake(server)
+		_, err := socks5Handshake(server, "")
 		errCh <- err
 	}()
 
@@ -60,7 +70,7 @@ func TestSocks5HandshakeIPv4(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := socks5Handshake(server)
+		_, err := socks5Handshake(server, "")
 		errCh <- err
 	}()
 
@@ -105,10 +115,10 @@ func (s *singleConn) Read(p []byte) (int, error) {
 	s.off += n
 	return n, nil
 }
-func (s *singleConn) Write([]byte) (int, error)           { return 0, io.EOF }
-func (s *singleConn) Close() error                       { return nil }
-func (s *singleConn) LocalAddr() net.Addr                { return nil }
-func (s *singleConn) RemoteAddr() net.Addr               { return nil }
-func (s *singleConn) SetDeadline(time.Time) error        { return nil }
-func (s *singleConn) SetReadDeadline(time.Time) error   { return nil }
-func (s *singleConn) SetWriteDeadline(time.Time) error   { return nil }
+func (s *singleConn) Write([]byte) (int, error)        { return 0, io.EOF }
+func (s *singleConn) Close() error                     { return nil }
+func (s *singleConn) LocalAddr() net.Addr              { return nil }
+func (s *singleConn) RemoteAddr() net.Addr             { return nil }
+func (s *singleConn) SetDeadline(time.Time) error      { return nil }
+func (s *singleConn) SetReadDeadline(time.Time) error  { return nil }
+func (s *singleConn) SetWriteDeadline(time.Time) error { return nil }
