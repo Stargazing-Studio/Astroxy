@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { cn } from '@/lib/utils'
 import { Source } from '@/lib/types'
 import { formatRelativeTime } from '@/lib/format'
@@ -156,6 +156,21 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
     }
   }
 
+  // Stable refs for the WS effect so the subscription persists across parent
+  // re-renders. The "refresh all" flow calls sourcesFetch.refresh() on every
+  // onChanged, which makes the parent pass a NEW onChanged closure to every
+  // card; if onChanged were in the effect deps, the WS subscription would be
+  // torn down + re-subscribed on each re-render, racing the fetch.start event
+  // and dropping it — so cards never flip to refreshing. Keeping the effect dep
+  // to just source.name (stable) subscribes once per card and the callbacks
+  // read the latest props via refs.
+  const onChangedRef = useRef(onChanged)
+  const tRef = useRef(t)
+  useEffect(() => {
+    onChangedRef.current = onChanged
+    tRef.current = t
+  }, [onChanged, t])
+
   // WS subscription: mirror the single-source refresh state during a "refresh
   // all" run. The backend publishes fetch.start (per source, carrying the source
   // name) then fetch.done/fetch.error when each source finishes. Without this,
@@ -176,7 +191,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       if (animInterval) clearInterval(animInterval)
       animInterval = null
       setRefreshProgress(100)
-      onChanged?.()
+      onChangedRef.current?.()
       setTimeout(() => {
         setIsRefreshing(false)
         setRefreshProgress(0)
@@ -186,7 +201,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       if (!e.source || e.source !== source.name) return
       if ('err' in e && e.err) {
         // fetch.error: show failure then clear.
-        toast.error(t('sourceCard.refreshFailed'), { description: e.err })
+        toast.error(tRef.current('sourceCard.refreshFailed'), { description: e.err })
         stopAnim()
         return
       }
@@ -208,7 +223,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       if (animInterval) clearInterval(animInterval)
       off()
     }
-  }, [source.name, onChanged, t])
+  }, [source.name])
 
   const handleOpenUrl = () => {
     window.open(source.url, '_blank')
