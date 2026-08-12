@@ -39,18 +39,18 @@ type ParseError struct {
 
 // ParseResult is the dry-run output of Parse.
 type ParseResult struct {
-	DetectedFormat string      `json:"detectedFormat"`
-	Valid         []model.Proxy `json:"valid"`
-	Invalid       int          `json:"invalid"`
-	Duplicate     int          `json:"duplicate"`
-	Errors        []ParseError `json:"errors"`
+	DetectedFormat string        `json:"detectedFormat"`
+	Valid          []model.Proxy `json:"valid"`
+	Invalid        int           `json:"invalid"`
+	Duplicate      int           `json:"duplicate"`
+	Errors         []ParseError  `json:"errors"`
 }
 
 // ImportResult is the output of Import.
 type ImportResult struct {
-	Imported int `json:"imported"`
-	Valid    int `json:"valid"`
-	Invalid  int `json:"invalid"`
+	Imported  int `json:"imported"`
+	Valid     int `json:"valid"`
+	Invalid   int `json:"invalid"`
 	Duplicate int `json:"duplicate"`
 }
 
@@ -113,8 +113,8 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 	}
 	res := Parse(content, format)
 	out := ImportResult{
-		Valid:    len(res.Valid),
-		Invalid:  res.Invalid,
+		Valid:     len(res.Valid),
+		Invalid:   res.Invalid,
 		Duplicate: res.Duplicate,
 	}
 	if len(res.Valid) == 0 {

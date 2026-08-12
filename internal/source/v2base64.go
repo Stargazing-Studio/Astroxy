@@ -108,6 +108,11 @@ func parseV2URI(uri string) (model.RawProxy, bool) {
 // and its options; we capture them so the Clash builder can re-emit plugin-opts.
 func parseSS(uri string) (model.RawProxy, bool) {
 	body := strings.TrimPrefix(uri, "ss://")
+	// Capture the #fragment (node name) before stripping it — the fragment is
+	// the human label subscription clients display, so it becomes Raw (mirroring
+	// clashyaml where Raw = name). url.PathEscape decodes the percent-encoded
+	// form url.Parse would produce, without pulling the whole URL machinery in.
+	name := fragmentFromURI(uri)
 	// Strip fragment (#name).
 	if idx := strings.Index(body, "#"); idx >= 0 {
 		body = body[:idx]
@@ -140,11 +145,40 @@ func parseSS(uri string) (model.RawProxy, bool) {
 			Port:      p,
 			Scheme:    model.SchemeSS,
 			Password:  password,
-			Raw:       uri,
+			Raw:       name,
 			Transport: t,
 		}, true
 	}
 	return model.RawProxy{}, false
+}
+
+// fragmentFromURI extracts the #fragment (node name) from a share-link URI,
+// URL-decoding it the way url.Parse would (so %20 → space, + is literal in a
+// fragment). Returns "" when there is no fragment. The fragment is the canonical
+// node label every v2ray/clash subscription carries, so it becomes Raw.
+func fragmentFromURI(uri string) string {
+	idx := strings.Index(uri, "#")
+	if idx < 0 {
+		return ""
+	}
+	frag := uri[idx+1:]
+	// The fragment ends at the start of a query ("?") if the URI is unusual, but
+	// v2ray share-links never put a query after the fragment — still, guard.
+	if q := strings.Index(frag, "?"); q >= 0 {
+		frag = frag[:q]
+	}
+	dec, err := url.PathUnescape(frag)
+	if err != nil {
+		return frag // fall back to the raw form; never lose the name entirely
+	}
+	return dec
+}
+
+// fallbackName produces a "scheme-host:port" node label for v2ray share-links
+// that carry no #fragment. It keeps the node readable in subscription output
+// instead of leaving it anonymous (which would make clash emit an auto-name).
+func fallbackName(scheme, host string, port int) string {
+	return scheme + "-" + host + ":" + strconv.Itoa(port)
 }
 
 // applySSPluginQuery parses a SIP003 ?plugin=... query into the Transport's
@@ -201,7 +235,7 @@ func parseTrojan(uri string) (model.RawProxy, bool) {
 		Port:     port,
 		Scheme:   model.SchemeTrojan,
 		Password: u.User.Username(),
-		Raw:      uri,
+		Raw:      nameOrFallback(u.Fragment, model.SchemeTrojan, host, port),
 	}, true
 }
 
@@ -251,9 +285,20 @@ func parseHy2(uri string) (model.RawProxy, bool) {
 		Port:      port,
 		Scheme:    model.SchemeHysteria2,
 		Password:  u.User.Username(),
-		Raw:       uri,
+		Raw:       nameOrFallback(u.Fragment, model.SchemeHysteria2, host, port),
 		Transport: t,
 	}, true
+}
+
+// nameOrFallback returns the fragment if non-empty, otherwise a "scheme-host:port"
+// fallback so v2ray nodes without a #fragment still get a readable name. This
+// keeps the M3 fix consistent across the url.Parse-based parsers (trojan/hy2/
+// anytls/vless/tuic) without duplicating the fallback logic.
+func nameOrFallback(fragment, scheme, host string, port int) string {
+	if fragment != "" {
+		return fragment
+	}
+	return fallbackName(scheme, host, port)
 }
 
 // parseAnyTLS parses anytls://password@host:port/?params#name URIs. The password
@@ -286,7 +331,7 @@ func parseAnyTLS(uri string) (model.RawProxy, bool) {
 		Port:      port,
 		Scheme:    model.SchemeAnyTLS,
 		Password:  u.User.Username(),
-		Raw:       uri,
+		Raw:       nameOrFallback(u.Fragment, model.SchemeAnyTLS, host, port),
 		Transport: t,
 	}, true
 }
@@ -358,7 +403,7 @@ func parseVless(uri string) (model.RawProxy, bool) {
 		Port:      port,
 		Scheme:    model.SchemeVLESS,
 		Password:  u.User.Username(), // vless uuid
-		Raw:       uri,
+		Raw:       nameOrFallback(u.Fragment, model.SchemeVLESS, host, port),
 		Transport: t,
 	}, true
 }
@@ -401,7 +446,7 @@ func parseTuic(uri string) (model.RawProxy, bool) {
 		Scheme:    model.SchemeTUIC,
 		Password:  user,
 		Username:  pw,
-		Raw:       uri,
+		Raw:       nameOrFallback(u.Fragment, model.SchemeTUIC, host, port),
 		Transport: t,
 	}, true
 }
@@ -477,12 +522,20 @@ func parseVmess(uri string) (model.RawProxy, bool) {
 	if scy, ok := v["scy"].(string); ok && scy != "" {
 		t.Cipher = scy
 	}
+	// The vmess JSON "ps" field carries the node name (the label v2rayN displays
+	// in its node list). It is the vmess equivalent of a v2ray share-link
+	// #fragment, so it becomes Raw — mirroring clashyaml where Raw = name. Fall
+	// back to "vmess-host:port" when absent so the node is never anonymous.
+	name := asString(v["ps"])
+	if name == "" {
+		name = fallbackName(model.SchemeVMess, host, port)
+	}
 	return model.RawProxy{
 		Host:      host,
 		Port:      port,
 		Scheme:    model.SchemeVMess,
 		Password:  asString(v["id"]),
-		Raw:       uri,
+		Raw:       name,
 		Transport: t,
 	}, true
 }

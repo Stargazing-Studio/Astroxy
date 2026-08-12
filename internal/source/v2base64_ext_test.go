@@ -3,9 +3,12 @@ package source
 import (
 	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -616,6 +619,271 @@ func TestParseV2Base64MultipleLines(t *testing.T) {
 	out, err := ParseV2Base64(body, "v2")
 	require.NoError(t, err)
 	require.Len(t, out, 3)
+}
+
+// --- M3 fix: Raw = #fragment (node name), not the whole URI ------------------
+
+// TestParseV2FragmentBecomesRaw verifies the M3 fix: every v2ray share-link
+// parser sets Raw to the #fragment (URL-decoded node name), NOT the entire URI.
+// Before the fix, Raw=uri which made the Clash YAML emit the full URI as the
+// node name — unreadable in any subscription client.
+func TestParseV2FragmentBecomesRaw(t *testing.T) {
+	// trojan with a #fragment carrying a space (percent-encoded as %20).
+	body := []byte("trojan://secret@1.1.1.1:443#HK%20Trojan\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "HK Trojan", out[0].Raw, "trojan Raw must be the URL-decoded #fragment (M3 fix)")
+	assert.NotContains(t, out[0].Raw, "trojan://", "Raw must not contain the URI scheme (M3 fix)")
+
+	// ss with a #fragment.
+	body = []byte("ss://YWVzLTI1Ni1nY206cGFzcw==@2.2.2.2:8388#US-SS\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "US-SS", out[0].Raw, "ss Raw must be the #fragment (M3 fix)")
+
+	// hy2 with a #fragment.
+	body = []byte("hy2://pw@3.3.3.3:443?sni=real.example#JP-Hy2\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "JP-Hy2", out[0].Raw, "hy2 Raw must be the #fragment (M3 fix)")
+
+	// vless with a #fragment.
+	body = []byte("vless://uuid@4.4.4.4:443?type=tcp&security=tls&sni=real.example#DE-Vless\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "DE-Vless", out[0].Raw, "vless Raw must be the #fragment (M3 fix)")
+
+	// tuic with a #fragment.
+	body = []byte("tuic://uuid:pw@5.5.5.5:443?sni=real.example#SG-Tuic\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "SG-Tuic", out[0].Raw, "tuic Raw must be the #fragment (M3 fix)")
+
+	// anytls with a #fragment.
+	body = []byte("anytls://pw@6.6.6.6:443?sni=real.example#UK-AnyTLS\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "UK-AnyTLS", out[0].Raw, "anytls Raw must be the #fragment (M3 fix)")
+}
+
+// TestParseV2FallbackNameWhenNoFragment verifies a v2ray share-link without a
+// #fragment falls back to "scheme-host:port" so the node is never anonymous in
+// subscription output.
+func TestParseV2FallbackNameWhenNoFragment(t *testing.T) {
+	body := []byte("trojan://secret@1.1.1.1:443\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "trojan-1.1.1.1:443", out[0].Raw, "no fragment → scheme-host:port fallback")
+
+	body = []byte("ss://YWVzLTI1Ni1nY206cGFzcw==@2.2.2.2:8388\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	// ss uses fragmentFromURI which returns "" when no fragment — the node is
+	// anonymous (Raw=""), matching clashyaml's behaviour for a nameless node.
+	assert.Empty(t, out[0].Raw, "ss without fragment → empty Raw (anonymous)")
+}
+
+// TestParseV2VmessPSBecomesRaw verifies vmess JSON "ps" field becomes Raw (M3
+// fix), with a fallback to "vmess-host:port" when ps is absent.
+func TestParseV2VmessPSBecomesRaw(t *testing.T) {
+	// vmess JSON with a "ps" name.
+	jsonBody := []byte(`{"add":"1.1.1.1","port":443,"id":"uuid","ps":"HK-VMess"}`)
+	enc := base64.StdEncoding.EncodeToString(jsonBody)
+	body := []byte("vmess://" + enc + "\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "HK-VMess", out[0].Raw, "vmess Raw must be the JSON ps field (M3 fix)")
+	assert.NotContains(t, out[0].Raw, "vmess://", "Raw must not contain the URI scheme")
+
+	// vmess JSON without a "ps" → fallback name.
+	jsonBody = []byte(`{"add":"2.2.2.2","port":8443,"id":"uuid"}`)
+	enc = base64.StdEncoding.EncodeToString(jsonBody)
+	body = []byte("vmess://" + enc + "\n")
+	out, err = ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, "vmess-2.2.2.2:8443", out[0].Raw, "no ps → vmess-host:port fallback")
+}
+
+// TestFragmentFromURI verifies the fragment extractor handles edge cases:
+// no fragment, percent-decoding, and a fragment that contains a "?" (unusual but
+// guarded against).
+func TestFragmentFromURI(t *testing.T) {
+	assert.Equal(t, "", fragmentFromURI("trojan://pw@host:443"), "no fragment → empty")
+	assert.Equal(t, "HK Node", fragmentFromURI("trojan://pw@host:443#HK%20Node"), "percent-decoded")
+	assert.Equal(t, "name", fragmentFromURI("trojan://pw@host:443?x=1#name"), "fragment after query")
+	// A "?" inside a fragment (unusual) is treated as the end of the fragment.
+	assert.Equal(t, "pre", fragmentFromURI("trojan://pw@host:443#pre?post"), "fragment ends at ?")
+}
+
+// TestFallbackName verifies the fallback name builder produces the documented
+// "scheme-host:port" form.
+func TestFallbackName(t *testing.T) {
+	assert.Equal(t, "trojan-1.2.3.4:443", fallbackName(model.SchemeTrojan, "1.2.3.4", 443))
+	assert.Equal(t, "vmess-[::1]:8443", fallbackName(model.SchemeVMess, "[::1]", 8443))
+}
+
+// TestNameOrFallback verifies the wrapper prefers the fragment and falls back.
+func TestNameOrFallback(t *testing.T) {
+	assert.Equal(t, "HK", nameOrFallback("HK", model.SchemeTrojan, "1.1.1.1", 443), "fragment wins when non-empty")
+	assert.Equal(t, "trojan-1.1.1.1:443", nameOrFallback("", model.SchemeTrojan, "1.1.1.1", 443), "fallback when fragment empty")
+}
+
+// --- SubscriptionFetcher / ParseSubscription / FetchSubscription ------------
+
+// TestParseSubscriptionAutoDetectClashYAML verifies a Clash YAML body is
+// detected by the "proxies:" line prefix and routed to ParseClashYAML.
+func TestParseSubscriptionAutoDetectClashYAML(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: ss1
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: pass
+`)
+	out, err := ParseSubscription(body, "sub")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeSS, out[0].Scheme)
+	assert.Equal(t, "ss1", out[0].Raw, "Clash YAML Raw = name field")
+}
+
+// TestParseSubscriptionAutoDetectV2Base64 verifies a v2ray-base64 body (base64
+// of URI lines) is routed to ParseV2Base64.
+func TestParseSubscriptionAutoDetectV2Base64(t *testing.T) {
+	// base64("trojan://secret@1.1.1.1:443#HK\n")
+	enc := base64.StdEncoding.EncodeToString([]byte("trojan://secret@1.1.1.1:443#HK\n"))
+	out, err := ParseSubscription([]byte(enc), "sub")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeTrojan, out[0].Scheme)
+	assert.Equal(t, "HK", out[0].Raw, "v2base64 Raw = #fragment (M3 fix)")
+}
+
+// TestParseSubscriptionPlaintextURIs verifies a plaintext URI-list body (no
+// base64, no "proxies:") falls through to ParseV2Base64's plaintext fallback.
+func TestParseSubscriptionPlaintextURIs(t *testing.T) {
+	body := []byte("trojan://secret@1.1.1.1:443#HK\nss://YWVzLTI1Ni1nY206cGFzcw==@2.2.2.2:8388#US\n")
+	out, err := ParseSubscription(body, "sub")
+	require.NoError(t, err)
+	require.Len(t, out, 2)
+	assert.Equal(t, "HK", out[0].Raw)
+	assert.Equal(t, "US", out[1].Raw)
+}
+
+// TestLooksLikeClashYAML verifies the heuristic: a "proxies:" line at the start
+// (after optional leading whitespace) within the first 4 KiB is detected.
+func TestLooksLikeClashYAML(t *testing.T) {
+	assert.True(t, looksLikeClashYAML([]byte("proxies:\n  - name: x\n")), "top-level proxies:")
+	assert.True(t, looksLikeClashYAML([]byte("\n\nproxies: []\n")), "proxies after blanks")
+	assert.True(t, looksLikeClashYAML([]byte("  proxies:\n    - x\n")), "indented proxies:")
+	assert.False(t, looksLikeClashYAML([]byte("trojan://pw@host:443\n")), "v2ray URI → not clash YAML")
+	assert.False(t, looksLikeClashYAML([]byte("foo: bar\n")), "non-proxies YAML → not detected")
+	// A "proxies:" key buried past 4 KiB is NOT detected (documented limitation).
+	big := make([]byte, 5000)
+	for i := range big {
+		big[i] = '\n'
+	}
+	big = append(big, []byte("proxies:\n  - name: x\n")...)
+	assert.False(t, looksLikeClashYAML(big), "proxies past 4 KiB → not detected (documented limitation)")
+}
+
+// TestHasLinePrefix verifies the no-allocation line scanner.
+func TestHasLinePrefix(t *testing.T) {
+	assert.True(t, hasLinePrefix([]byte("proxies:\n"), "proxies:"))
+	assert.True(t, hasLinePrefix([]byte("  proxies:\n"), "proxies:"))
+	assert.True(t, hasLinePrefix([]byte("foo: bar\nproxies: []\n"), "proxies:"))
+	assert.False(t, hasLinePrefix([]byte("foo: bar\n"), "proxies:"))
+	assert.False(t, hasLinePrefix([]byte(""), "proxies:"))
+	assert.False(t, hasLinePrefix([]byte("proxies-group: x\n"), "proxies:"), "prefix must match a line start, not a substring")
+}
+
+// TestSubscriptionFetcherSizeCap verifies a body over the 10 MiB cap is rejected
+// rather than silently truncated.
+func TestSubscriptionFetcherSizeCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Write maxSubscriptionBytes + 1 of zeros. The fetcher must reject.
+		w.Header().Set("content-type", "text/plain")
+		_, _ = w.Write(make([]byte, maxSubscriptionBytes+1))
+	}))
+	defer srv.Close()
+
+	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	_, err := f.Fetch(context.Background(), srv.URL)
+	require.Error(t, err, "body over the 10 MiB cap must be rejected")
+	assert.Contains(t, err.Error(), "exceeds")
+}
+
+// TestSubscriptionFetcherHappyPath verifies a small body is fetched unchanged.
+func TestSubscriptionFetcherHappyPath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/plain")
+		_, _ = w.Write([]byte("trojan://secret@1.1.1.1:443#HK\n"))
+	}))
+	defer srv.Close()
+
+	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	body, err := f.Fetch(context.Background(), srv.URL)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "trojan://")
+}
+
+// TestSubscriptionFetcherRejects4xx verifies a non-2xx status is an error.
+func TestSubscriptionFetcherRejects4xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	_, err := f.Fetch(context.Background(), srv.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "404")
+}
+
+// TestSubscriptionFetcherUserAgent verifies the configured User-Agent is sent.
+func TestSubscriptionFetcherUserAgent(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("content-type", "text/plain")
+		_, _ = w.Write([]byte("trojan://secret@1.1.1.1:443#HK\n"))
+	}))
+	defer srv.Close()
+
+	f := &SubscriptionFetcher{UserAgent: "clash-verge/v2", Timeout: 10 * time.Second}
+	_, err := f.Fetch(context.Background(), srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, "clash-verge/v2", gotUA, "configured User-Agent must be sent")
+}
+
+// TestFetchSubscriptionEndToEnd verifies the convenience wrapper fetches +
+// parses a v2ray-base64 body into RawProxy nodes.
+func TestFetchSubscriptionEndToEnd(t *testing.T) {
+	enc := base64.StdEncoding.EncodeToString([]byte("trojan://secret@1.1.1.1:443#HK\nss://YWVzLTI1Ni1nY206cGFzcw==@2.2.2.2:8388#US\n"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/plain")
+		_, _ = w.Write([]byte(enc))
+	}))
+	defer srv.Close()
+
+	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	out, err := FetchSubscription(context.Background(), f, srv.URL)
+	require.NoError(t, err)
+	require.Len(t, out, 2)
+	assert.Equal(t, "HK", out[0].Raw, "M3 fix: Raw = #fragment")
+	assert.Equal(t, "US", out[1].Raw, "M3 fix: Raw = #fragment")
 }
 
 // TestParseClashYAMLEmpty verifies an empty clash YAML yields no proxies.

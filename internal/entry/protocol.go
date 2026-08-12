@@ -1,3 +1,9 @@
+// This file implements the server-side entry-listener protocol parsing:
+// reading HTTP CONNECT requests, the SOCKS5 server handshake (with optional
+// RFC 1929 username/password sub-negotiation, constant-time password compare,
+// and a per-client key hook), and the default tcpForwarder that dials the
+// upstream node and bridges the client to it (including client-side SOCKS5
+// and HTTP CONNECT handshakes when the upstream itself is a SOCKS5/HTTP proxy).
 package entry
 
 import (
@@ -73,6 +79,14 @@ func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 // It writes the success reply before returning so the forwarder can begin
 // bridging. A failure leaves the connection in a state the caller should close.
 func socks5Handshake(client net.Conn, authToken string) (string, error) {
+	return socks5HandshakeWithAuth(client, authToken, nil)
+}
+
+// socks5HandshakeWithAuth is the full-form handshake that accepts a custom
+// password-check function. The function returns (matchedName, ok); when ok is
+// false the handshake fails the client. When the function is nil, the default
+// constTimeEq against authToken is used.
+func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (string, error) {
 	br := bufio.NewReader(client)
 	// Greeting: version, nmethods, methods.
 	var ver [1]byte
@@ -101,7 +115,7 @@ func socks5Handshake(client net.Conn, authToken string) (string, error) {
 		if _, err := client.Write([]byte{0x05, 0x02}); err != nil { // select user/pass
 			return "", err
 		}
-		if err := socks5ServerAuth(br, client, authToken); err != nil {
+		if err := socks5ServerAuth(br, client, authToken, authPassword); err != nil {
 			return "", err
 		}
 	} else {
@@ -169,10 +183,12 @@ func socks5Handshake(client net.Conn, authToken string) (string, error) {
 }
 
 // socks5ServerAuth performs the RFC 1929 username/password sub-negotiation on
-// the server side. The password is compared against authToken in constant time.
-// On mismatch it replies 0x01 (failure) and returns an error so the caller
-// closes the connection; the client MUST close on 0x01 per the RFC.
-func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string) error {
+// the server side. The password is compared against authToken in constant time
+// (when authPassword is nil) or delegated to authPassword (when non-nil, so
+// the service can check per-client keys). On mismatch it replies 0x01 (failure)
+// and returns an error so the caller closes the connection; the client MUST
+// close on 0x01 per the RFC.
+func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string, authPassword func(password string) (string, bool)) error {
 	// Sub-negotiation version (0x01), username length, username, password
 	// length, password.
 	var ver [1]byte
@@ -200,8 +216,14 @@ func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string) error
 	}
 	// The username is not used for auth (single shared token); it is still
 	// consumed so the request framing stays aligned. Only the password must
-	// match. Constant-time compare avoids leaking the token length / prefix.
-	if !constTimeEq([]byte(authToken), pass) {
+	// match. When a custom authPassword hook is provided (per-client keys),
+	// delegate to it; otherwise constant-time compare against authToken.
+	if authPassword != nil {
+		if _, ok := authPassword(string(pass)); !ok {
+			_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
+			return errors.New("socks: auth failed")
+		}
+	} else if !constTimeEq([]byte(authToken), pass) {
 		_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
 		return errors.New("socks: auth failed")
 	}
@@ -261,21 +283,29 @@ type drainConn struct {
 	net.Conn
 }
 
+// Read drains the bufio.Reader first so bytes buffered during the handshake
+// are not lost when the forwarder starts bridging.
 func (d *drainConn) Read(p []byte) (int, error) {
 	return d.r.Read(p)
 }
 
 // --- default forwarder -----------------------------------------------------
 
-// tcpForwarder dials the upstream node and bridges the client to the node,
-// forwarding the original target. For HTTP/HTTPS/SOCKS5 nodes it performs the
-// appropriate upstream handshake so the target is reached through the node; for
-// ss/vmess/trojan it uses proxydial for a real protocol handshake. The returned
-// counters are bytes flowing from / to the client.
+// tcpForwarder is the default Forwarder. It dials the upstream node and
+// bridges the client to it, forwarding the original target. For
+// HTTP/HTTPS/SOCKS5 nodes it performs the appropriate upstream handshake so
+// the target is reached through the node; for ss/vmess/trojan/socks4/hy2/anytls
+// it uses proxydial for a real protocol handshake. The returned counters are
+// bytes flowing from / to the client.
 type tcpForwarder struct {
 	dialer Dialer
 }
 
+// Forward dials the upstream node, prepares it to reach target, and bridges
+// client <-> node until either side closes. It returns the bytes uploaded
+// (read from the client) and downloaded (read from the node). An error from
+// dialNode or from pipe is surfaced; a pipe error does NOT roll back bytes
+// already exchanged.
 func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.Proxy, target string) (uint64, uint64, error) {
 	upstream, err := f.dialNode(ctx, node, target)
 	if err != nil {
@@ -286,9 +316,11 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 }
 
 // dialNode dials the upstream proxy and prepares it to reach target. For
-// HTTP/HTTPS it issues a CONNECT through the node; for SOCKS5 it performs a
-// client-side SOCKS5 handshake; for ss/vmess/trojan it uses the shared
-// proxydial package for a real protocol handshake addressed to target.
+// ss/vmess/trojan/socks4/hysteria2/anytls it uses the shared proxydial package
+// for a real protocol handshake addressed to target. For HTTP/HTTPS it issues a
+// CONNECT through the node; for SOCKS5 it performs a client-side SOCKS5
+// handshake. The returned net.Conn is already handshaked and addressed to
+// target so the caller can pipe bytes directly.
 func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target string) (net.Conn, error) {
 	switch node.Scheme {
 	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan, model.SchemeSocks4, model.SchemeHysteria2, model.SchemeAnyTLS:

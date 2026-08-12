@@ -14,11 +14,15 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
-// stubSource returns a fixed set of healthy nodes.
+// stubSource returns a fixed set of healthy nodes. It also implements NodeByID
+// so the rule engine can resolve a rule's Target to a specific node (used by
+// the "proxy" action with a pinned target).
 type stubSource struct {
 	mu    sync.Mutex
 	nodes []model.Proxy
 	err   error
+	byID  map[string]model.Proxy // optional: when set, NodeByID returns the entry
+	idErr error                  // when non-nil, NodeByID returns this error
 }
 
 func (s *stubSource) HealthyNodes(_ context.Context) ([]model.Proxy, error) {
@@ -28,6 +32,18 @@ func (s *stubSource) HealthyNodes(_ context.Context) ([]model.Proxy, error) {
 		return nil, s.err
 	}
 	return append([]model.Proxy(nil), s.nodes...), nil
+}
+
+func (s *stubSource) NodeByID(_ context.Context, id string) (model.Proxy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.idErr != nil {
+		return model.Proxy{}, s.idErr
+	}
+	if p, ok := s.byID[id]; ok {
+		return p, nil
+	}
+	return model.Proxy{}, ErrNoHealthy
 }
 
 // stubForwarder returns canned up/down/err per node id.

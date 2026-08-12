@@ -107,8 +107,35 @@ func newServer(t *testing.T) (*Server, store.Store, *fakeScheduler, *auth.Authen
 		WithLogBuffer(logbuf.New(logbuf.DefaultCapacity)),
 		WithMetrics(metrics.New(24)),
 		WithEntry(fakeEntry{httpOn: true, socksOn: false}),
+		// Tests run against httptest.Server URLs, which bind to 127.0.0.1. The
+		// production SSRF guard (entry.IsBlockedURL) correctly rejects loopback
+		// — so the merge tests would never exercise the fetch path. We override
+		// the guard with a permissive stub FOR TESTS ONLY; production never
+		// wires this option, and entry.IsBlockedURL stays the strict default.
+		WithSSRFCheck(func(string) error { return nil }),
 	)
 	return s, st, sched, a
+}
+
+// newServerStrictSSRF builds a server with the production SSRF guard (no
+// override). It is used by the SSRF-rejection tests to assert loopback and
+// file:// are refused — those must fail the real entry.IsBlockedURL, not a stub.
+func newServerStrictSSRF(t *testing.T) *Server {
+	t.Helper()
+	st := store.NewMemStore()
+	sched := &fakeScheduler{jobID: "job-123"}
+	cfg := &config.Config{}
+	cfg.ApplyDefaults()
+	cfg.Auth.Password = "admin"
+	a := auth.New("admin", auth.WithTTL(time.Hour))
+	s := New(st, sched, cfg, filepath.Join(t.TempDir(), "config.yaml"),
+		WithAuth(a),
+		WithEventBus(eventbus.New()),
+		WithLogBuffer(logbuf.New(logbuf.DefaultCapacity)),
+		WithMetrics(metrics.New(24)),
+		WithEntry(fakeEntry{httpOn: true, socksOn: false}),
+	)
+	return s
 }
 
 func do(s *Server, method, target string, token string, body ...[]byte) *httptest.ResponseRecorder {
@@ -451,16 +478,25 @@ func TestSubMeta(t *testing.T) {
 	w := do(s, "GET", "/api/sub/meta", "")
 	require.Equal(t, http.StatusOK, w.Code)
 	var meta struct {
-		ClashURL string           `json:"clashUrl"`
-		V2rayURL string           `json:"v2rayUrl"`
-		PlainURL string           `json:"plainUrl"`
-		Groups   []map[string]any `json:"groups"`
-		Stats    map[string]any   `json:"stats"`
+		ClashURL      string           `json:"clashUrl"`
+		V2rayURL      string           `json:"v2rayUrl"`
+		PlainURL      string           `json:"plainUrl"`
+		SurgeURL      string           `json:"surgeUrl"`
+		QuantumultURL string           `json:"quantumultUrl"`
+		LoonURL       string           `json:"loonUrl"`
+		Groups        []map[string]any `json:"groups"`
+		Stats         map[string]any   `json:"stats"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&meta))
 	assert.NotEmpty(t, meta.ClashURL)
 	assert.NotEmpty(t, meta.V2rayURL)
 	assert.NotEmpty(t, meta.PlainURL)
+	assert.NotEmpty(t, meta.SurgeURL)
+	assert.NotEmpty(t, meta.QuantumultURL)
+	assert.NotEmpty(t, meta.LoonURL)
+	assert.Contains(t, meta.SurgeURL, "format=surge")
+	assert.Contains(t, meta.QuantumultURL, "format=quantumult")
+	assert.Contains(t, meta.LoonURL, "format=loon")
 	// Groups carry real counts now (ALL = total), not placeholder zeros.
 	assert.NotEmpty(t, meta.Groups)
 	allGroup := meta.Groups[0]
@@ -568,4 +604,174 @@ func TestEventsAndLogsAndTraffic(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var tr []any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&tr))
+}
+
+// --- /api/sub/merge (subconverter core) --------------------------------------
+
+// subTestServer stands up a tiny HTTP server that returns a fixed body + content
+// type for the merge endpoint to fetch. The caller closes it via .Close().
+func subTestServer(body string, contentType string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", contentType)
+		_, _ = w.Write([]byte(body))
+	}))
+}
+
+// TestSubMergeRejectsMissingURL verifies the endpoint requires at least one
+// url= query parameter.
+func TestSubMergeRejectsMissingURL(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	w := do(s, "GET", "/api/sub/merge?format=clash", "")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "url=")
+}
+
+// TestSubMergeRejectsBadFormat verifies an unknown format is rejected.
+func TestSubMergeRejectsBadFormat(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	w := do(s, "GET", "/api/sub/merge?url=http://x.example/sub.txt&format=ini", "")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+// TestSubMergeSSRFRejectsLoopback verifies a URL whose host is 127.0.0.1 is
+// refused by the production SSRF guard (entry.IsBlockedURL) before any fetch
+// happens. This is the load-bearing security assertion: the endpoint MUST NOT
+// fetch intranet/loopback/file URLs. It runs against a server built WITHOUT the
+// test-only WithSSRFCheck override, so the real entry.IsBlockedURL is in effect.
+func TestSubMergeSSRFRejectsLoopback(t *testing.T) {
+	s := newServerStrictSSRF(t)
+	// 127.0.0.1 is always in blockedV4CIDRs (loopback /8).
+	w := do(s, "GET", "/api/sub/merge?url=http://127.0.0.1:9999/sub.txt&format=clash", "")
+	require.Equal(t, http.StatusOK, w.Code, "merge returns 200 with the local pool even when a URL is rejected")
+	// The rejection is surfaced via the x-merge-warnings header.
+	assert.NotEmpty(t, w.Header().Get("x-merge-warnings"))
+	assert.Contains(t, w.Body.String(), "proxies:")
+}
+
+// TestSubMergeSSRFRejectsFileScheme verifies file:// is rejected by the scheme
+// gate (only http/https are allowed). Runs against the strict server so the
+// real entry.IsBlockedURL is in effect.
+func TestSubMergeSSRFRejectsFileScheme(t *testing.T) {
+	s := newServerStrictSSRF(t)
+	w := do(s, "GET", "/api/sub/merge?url=file:///etc/passwd&format=clash", "")
+	// 200 OK with the local pool — the bad URL was skipped, not fatal.
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.NotEmpty(t, w.Header().Get("x-merge-warnings"))
+}
+
+// TestSubMergeV2RayWithLocal verifies a v2ray-base64 external subscription is
+// fetched, parsed, merged with the local pool's alive nodes, deduped by
+// host:port, and emitted as a Clash YAML carrying both the external and local
+// nodes. No liveness probe is run on the external nodes (they are assumed
+// pre-verified by the operator who subscribed).
+func TestSubMergeV2RayWithLocal(t *testing.T) {
+	// External v2ray subscription: two share-link URIs (trojan + ss) carrying
+	// #fragment node names. The M3 fix in v2base64.go means these fragments
+	// become the node Raw / clash name — so the merged clash YAML must contain
+	// the readable names, NOT the full URIs.
+	v2body := "trojan://secret@9.9.9.9:443#HK-Trojan\nss://YWVzLTI1Ni1nY206cGFzcw==@8.8.8.8:8388#US-SS\n"
+	srv := subTestServer(v2body, "text/plain")
+	defer srv.Close()
+
+	s, st, _, _ := newServer(t)
+	seed(t, st) // local pool: US-1 HTTP alive, CN-1 HTTP dead, US-2 SOCKS5 alive.
+
+	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=clash", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	assert.Contains(t, body, "proxies:")
+	// External nodes' readable names must be present (M3 fix).
+	assert.Contains(t, body, "HK-Trojan")
+	assert.Contains(t, body, "US-SS")
+	// Local pool's alive nodes are merged in.
+	assert.Contains(t, body, "1.1.1.1") // US-1
+	assert.Contains(t, body, "3.3.3.3") // US-2
+	// Dead local node (2.2.2.2) is filtered out by the default alive=true.
+	assert.NotContains(t, body, "2.2.2.2")
+}
+
+// TestSubMergeMultiURL verifies multiple url= parameters are all fetched and
+// their nodes are merged together.
+func TestSubMergeMultiURL(t *testing.T) {
+	srv1 := subTestServer("trojan://p1@1.1.1.1:443#N1\n", "text/plain")
+	defer srv1.Close()
+	srv2 := subTestServer("ss://YWVzLTI1Ni1nY206cGFzcw==@2.2.2.2:8388#N2\n", "text/plain")
+	defer srv2.Close()
+
+	s, _, _, _ := newServer(t)
+	w := do(s, "GET", "/api/sub/merge?url="+srv1.URL+"&url="+srv2.URL+"&format=plain", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	assert.Contains(t, body, "1.1.1.1:443")
+	assert.Contains(t, body, "2.2.2.2:8388")
+}
+
+// TestSubMergeFormatV2Ray verifies the v2ray format emits a base64 blob that
+// decodes to share-link URIs carrying the merged nodes.
+func TestSubMergeFormatV2Ray(t *testing.T) {
+	v2body := "trojan://secret@9.9.9.9:443#ExtNode\n"
+	srv := subTestServer(v2body, "text/plain")
+	defer srv.Close()
+
+	s, st, _, _ := newServer(t)
+	seed(t, st)
+	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=v2ray", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
+	dec, err := base64.StdEncoding.DecodeString(w.Body.String())
+	require.NoError(t, err)
+	// Decoded body must contain at least one share-link URI.
+	assert.Contains(t, string(dec), "://")
+}
+
+// TestSubMergeDedupPrefersEncrypted verifies the cross-protocol dedup keeps the
+// higher-priority scheme when the same host:port appears under multiple schemes.
+// ss (priority 4) must beat http (priority 0) at 1.2.3.4:8388.
+func TestSubMergeDedupPrefersEncrypted(t *testing.T) {
+	// External sub carries an ss node at 1.2.3.4:8388.
+	srv := subTestServer("ss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:8388#SS-Node\n", "text/plain")
+	defer srv.Close()
+
+	s, st, _, _ := newServer(t)
+	// Local pool has an HTTP node at the SAME host:port 1.2.3.4:8388.
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
+		{
+			ID: model.ProxyID("1.2.3.4", 8388, model.SchemeHTTP), Host: "1.2.3.4", Port: 8388,
+			Scheme: model.SchemeHTTP, Country: "US", Alive: true, Enabled: true,
+			Name: "Local-HTTP", Status: model.StatusHealthy, LastCheck: time.Now(),
+		},
+	}))
+
+	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=plain", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	// The ss:// node must survive (priority 4 beats http priority 0).
+	assert.Contains(t, body, "ss://")
+	// The local http:// node at the same host:port must be deduped OUT.
+	for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
+		if strings.Contains(line, "1.2.3.4:8388") {
+			assert.True(t, strings.HasPrefix(line, "ss://"),
+				"host:port 1.2.3.4:8388 must only appear as ss:// after dedup, got: %s", line)
+		}
+	}
+}
+
+// TestSubMergeTokenGate verifies the same subToken gate as /api/sub applies to
+// the merge endpoint.
+func TestSubMergeTokenGate(t *testing.T) {
+	st := store.NewMemStore()
+	seed(t, st)
+	cfg := &config.Config{}
+	cfg.ApplyDefaults()
+	a := auth.New("admin", auth.WithTTL(time.Hour))
+	s := New(st, &fakeScheduler{jobID: "j"}, cfg, filepath.Join(t.TempDir(), "config.yaml"),
+		WithAuth(a),
+		WithSubToken("merge-secret"),
+	)
+	// No token → 401.
+	w := do(s, "GET", "/api/sub/merge?url=http://example.com/sub.txt&format=clash", "")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	// Right token → 200 (even if the URL fails to fetch; local pool serves the sub).
+	w = do(s, "GET", "/api/sub/merge?url=http://example.com/sub.txt&format=clash&token=merge-secret", "")
+	require.Equal(t, http.StatusOK, w.Code)
 }

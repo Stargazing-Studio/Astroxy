@@ -244,6 +244,8 @@ func run(args []string) int {
 		AutoBlacklist:       cfg.AutoBlacklist,
 		AuthToken:           cfg.Entry.AuthToken,
 		AllowPrivateTargets: cfg.Entry.AllowPrivateTargets,
+		APIKeys:             toEntryAPIKeys(cfg.Entry.APIKeys),
+		Rules:               toEntryRules(cfg.Entry.Rules),
 	}, storeNodeSource{st: st},
 		entry.WithRecorder(mtr),
 		entry.WithBlacklister(storeBlacklister{st: st}),
@@ -268,7 +270,17 @@ func run(args []string) int {
 		api.WithLogBuffer(logs),
 		api.WithMetrics(mtr),
 		api.WithEntry(entrySvc),
+		api.WithKeyManager(entrySvc),
 		api.WithChecker(chk),
+		// Push live config updates (API keys + routing rules) into the entry
+		// service. A config save may add/remove per-client keys or change the
+		// routing rule set; both are hot-swapped without restarting the
+		// listener. Listener-level changes (ports/bind) still need a reload.
+		api.WithConfigSaveHook(func(updated *config.Config) error {
+			entrySvc.UpdateAPIKeys(toEntryAPIKeys(updated.Entry.APIKeys))
+			entrySvc.UpdateRules(toEntryRules(updated.Entry.Rules))
+			return nil
+		}),
 	)
 	router := chi.NewRouter()
 	router.Mount("/", srv.APIRouter())
@@ -339,6 +351,41 @@ func (s storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, error
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// NodeByID returns the node with the given id when it is healthy + enabled and
+// its scheme/transport is forwardable. A missing / disabled / unhealthy /
+// unsupported node yields entry.ErrNoHealthy so the entry layer falls back to
+// the default selection strategy rather than failing the connection. The
+// forwardable check is the same one HealthyNodes applies so a rule's Target
+// can never select a node the forwarder can't speak.
+func (s storeNodeSource) NodeByID(ctx context.Context, id string) (model.Proxy, error) {
+	p, err := s.st.Get(ctx, id)
+	if err != nil {
+		return model.Proxy{}, entry.ErrNoHealthy
+	}
+	if !p.Enabled || p.Status != model.StatusHealthy || !forwardable(p) {
+		return model.Proxy{}, entry.ErrNoHealthy
+	}
+	return p, nil
+}
+
+// toEntryAPIKeys converts the config-layer API key list to the entry-layer
+// type (the two are structurally identical; the entry package keeps its own
+// type so it doesn't depend on the config package).
+func toEntryAPIKeys(ks []config.APIKeyConfig) []entry.APIKey {
+	out := make([]entry.APIKey, len(ks))
+	for i, k := range ks {
+		out[i] = entry.APIKey{Name: k.Name, Key: k.Key}
+	}
+	return out
+}
+
+// toEntryRules converts the config-layer rule list to the entry-layer type
+// alias (entry.RuleConfig == config.RuleConfig via a type alias, so this is a
+// straight copy).
+func toEntryRules(rs []config.RuleConfig) []entry.RuleConfig {
+	return append([]entry.RuleConfig(nil), rs...)
 }
 
 // forwardable reports whether the entry forwarder can speak p's scheme /

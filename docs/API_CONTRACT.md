@@ -4,7 +4,7 @@
 
 Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 在 `/api/ws`。
 
-认证:`POST /api/auth/login` 建立会话。前端把 session token 存在 localStorage(`ep_session`)。受保护的 `/api/*` 端点(除 `/api/auth/*`、`/api/sub*`、`/api/health` 外)需要有效会话 — 接受 `Authorization: Bearer <token>` 头 **或** `session` cookie。浏览器 WebSocket 无法设头,可用 `?token=` 查询参数。缺失/无效 → 401。前端 auth-context 纯客户端会话簿记;后端每次受保护调用都须验证 token。默认密码来自 config(`auth.password`),默认 `admin`。成功返回 `{ token, expires_at }`。
+认证:`POST /api/auth/login` 建立会话。前端把 session token 存在 localStorage(`ep_session`)。受保护的 `/api/*` 端点(除 `/api/auth/*`、`/api/sub*`、`/api/health`、`/api/metrics` 外)需要有效会话 — 接受 `Authorization: Bearer <token>` 头 **或** `session` cookie。浏览器 WebSocket 无法设头,可用 `?token=` 查询参数。缺失/无效 → 401。前端 auth-context 纯客户端会话簿记;后端每次受保护调用都须验证 token。默认密码来自 config(`auth.password`),默认 `admin`。成功返回 `{ token, expires_at }`。登录失败按客户端 IP 锁定:锁定窗口内再尝试直接 `429 Too Many Requests` + `Retry-After: <seconds>` 头,响应体 `{ "error": "..." }`。
 
 所有列表端点在 UI 分页处支持分页:`?page=1&size=25`。分页列表响应:`{ items: [], total: number }`。非分页列表返回裸数组。
 
@@ -14,6 +14,7 @@ Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 
 - `POST /api/auth/login`
   - body:`{ password: string, remember: boolean }`
   - 200:`{ token: string, expires_at: string(ISO) }`;401:`{ error: string }`
+  - 429:登录限流(per-IP 锁定),`Retry-After: <seconds>` 头 + `{ error: string }`
 - `POST /api/auth/logout` — 受保护;200 `{ ok: true }`
 - `GET /api/auth/session` — 受保护;200 `{ authenticated: true, expires_at: string }`(用于 rehydrate/校验)
 
@@ -146,7 +147,7 @@ Source JSON:
   { "type": "fetch.error", "source": "string", "job_id": "string", "err": "string" }
   ```
 
-  > 事件类型在 `internal/eventbus` 共定义 8 个,但 `log` / `traffic` / `node.event` 三类目前**无生产者发布**(仅有构造器与消费者脚手架)。WS 升级用 `InsecureSkipVerify: true`(允许跨源)。有 bus 时 `streamBus` 发原始 `eventbus.Event`(`omitempty`);无 bus 时回退 `streamScheduler` 发更扁的 `{type,done,total,healthy,unhealthy,[job_id],[err]}`。
+  > 事件类型在 `internal/eventbus` 共定义 8 个,但 `log` / `traffic` / `node.event` 三类目前**无生产者发布**(仅有构造器与消费者脚手架)。WS Origin 校验由 `OriginPatterns` 从 `cfg.API.CORSOrigins` 派生(同源/缺失 Origin 放行);已移除 `InsecureSkipVerify: true`。有 bus 时 `streamBus` 发原始 `eventbus.Event`(`omitempty`);无 bus 时回退 `streamScheduler` 发更扁的 `{type,done,total,healthy,unhealthy,[job_id],[err]}`。
 
 ## 7. Diagnostics / Events / Logs
 - `GET /api/events?limit=50` → HealthEvent[]
@@ -194,9 +195,55 @@ Settings JSON(设置页整体保存该对象):
 - `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`(持久化到 config 文件;能热改的当场应用,listener/端口变更标记 needsReload)
 - `POST /api/config/reload` → `{ ok: true }`(用新配置重启 listener/scheduler)
 
+## 8a. Entry 配置(独立段,持久化在同一 YAML)
+
+`entry` 段与 `api/config` 的 Settings 对象分开管理,经 `/api/entry/keys` 端点热改(`api_keys` / `rules`);`auth_token` / `allow_private_targets` 等字段经 `PUT /api/config` 写入后热加载:
+
+```yaml
+entry:
+  http_port: 0
+  socks_port: 0
+  bind_address: "0.0.0.0"
+  allow_lan: true
+  auth_token: ""                   # 全局入口 token(空则放行无限制)
+  allow_private_targets: false     # false 时直连/转发拒私网目标(SSRF 过滤)
+  api_keys:                       # per-client API key(可多客户端,各自可吊销)
+    - name: "client-a"
+      key: "<long-random-key>"
+    - name: "client-b"
+      key: "<another-long-random-key>"
+  rules:                          # 域名路由规则(首条匹配胜出)
+    - match: "*.cn"
+      action: direct              # proxy | direct | reject
+      target: ""                  # proxy 时可 pin 节点名;direct/reject 留空
+    - match: "example.com"
+      action: proxy
+      target: "node-name-here"
+    - match: "ads-tracker.com"
+      action: reject
+      target: ""
+```
+
+字段语义:
+
+- `auth_token` — 全局入口 token;HTTP `Proxy-Authorization` 或 SOCKS5 用户名/密码匹配 `auth_token` 或任一 `api_keys[].key`(常量时间比较)。
+- `allow_private_targets` — `false`(默认)时,直连分支与转发目标二次过 `IsBlockedURL` SSRF 过滤(loopback/RFC1918/CGNAT/cloud-metadata 等均拒)。
+- `api_keys` — per-client,`name` 唯一(去空白),`key` 非空;短 key(<12)启动时告警。
+- `rules` — 域名级;`*.suffix` 匹配严格子域(不含 apex),`*` 匹配任一域名,IP 字面量永不匹配(走默认 proxy)。
+
+## 8b. Entry API Keys(per-client 管理)
+
+受 admin session 保护。当后端未注入 `KeyManager`(entry 服务未启动)时返回 `503`。
+
+- `GET /api/entry/keys` → `{ keys: [{ name: string, key: string }] }`(含 key 明文,admin only)
+- `POST /api/entry/keys` body:`{ name: string, key: string }` → 201 `{ name, key }`(upsert,同名替换);校验失败 400
+- `DELETE /api/entry/keys/:name` → 200 `{ ok: true, deleted: "<name>" }` 或 404
+
+持久化 YAML 后经 `KeyManager.UpdateAPIKeys` + `UpdateRules` 热加载,无需重启 listener。
+
 ## 9. Subscriptions / Clash
 
-后端生成三格式订阅(Clash YAML / V2ray base64 / Plain share-link),支持过滤 + token gate。Clash 分组按 country 与 tier 两维(非矩阵)+ 复合组。
+后端生成六格式订阅(Clash YAML / V2ray base64 / Plain share-link / Surge / QuantumultX / Loon),支持过滤 + token gate;另有 `/api/sub/merge` 外部订阅合并端点。Clash 分组按 country 与 tier 两维(非矩阵)+ 复合组。
 
 ### `GET /api/sub` — 订阅输出
 
@@ -206,7 +253,7 @@ Settings JSON(设置页整体保存该对象):
 
 | 参数 | 取值 | 默认 | 作用 |
 |---|---|---|---|
-| `format` | `clash` / `v2ray` / `plain` | `clash` | 输出格式 |
+| `format` | `clash` / `v2ray` / `plain` / `surge` / `quantumult` / `loon` | `clash` | 输出格式 |
 | `alive` | `true` / `false` | `true` | `false` 含死节点(清 store `Alive` 过滤) |
 | `country` | ISO 码(如 `US`) | — | `store.Filter.Country` |
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 后过滤(匹配 `model.SpeedTier`) |
@@ -220,9 +267,34 @@ Settings JSON(设置页整体保存该对象):
 - `clash` — `Content-Type: text/yaml; charset=utf-8`,`Content-Disposition: attachment; filename="astroxy.yaml"`,body = Clash YAML(`clash.Generate`)。响应头含 `subscription-userinfo: upload=N; download=N; total=N; expire=0`(聚合每节点 `UploadTotal`/`DownloadTotal`)、`profile-update-interval: 1`、`profile-title: base64("Astroxy")`。
 - `v2ray` — `Content-Type: text/plain; charset=utf-8`,`attachment; filename="astroxy.txt"`,body = base64(逐行 join 的 share-link)。同上 `subscription-userinfo` 头。
 - `plain` — `Content-Type: text/plain; charset=utf-8`,`attachment; filename="astroxy-plain.txt"`,body = 逐行 share-link(不 base64)。
+- `surge` — `Content-Type: text/plain; charset=utf-8`,`attachment; filename="astroxy-surge.conf"`,body = Surge 节配置(`sub.Surge`,支持 ss/vmess/trojan/http/https/socks5;基础节,不含 `[General]`/`[Policy]`)。
+- `quantumult` — `Content-Type: text/plain; charset=utf-8`,`attachment; filename="astroxy-quantumult.conf"`,body = QuantumultX 节配置(`sub.Quantumult`,支持 ss/vmess/trojan/http/https/socks5/anytls)。
+- `loon` — `Content-Type: text/plain; charset=utf-8`,`attachment; filename="astroxy-loon.conf"`,body = Loon 节配置(`sub.Loon`,支持 ss/vmess/trojan/http/https/socks5/hysteria2/anytls)。
 - 未知 format → 400 `unknown format %q`。
 
 Share-link 还原(`sub.URI(p)` 按 scheme):`http/https/socks5/socks4` → `scheme://[user[:pass]@]host:port#name`;`ss` → SIP003 `ss://base64(cipher:pass)@host:port?plugin=..#name`;`vmess` → `vmess://base64(json)`;`trojan/vless/tuic/hysteria2/anytls` → 各自 builder 重发完整 transport 元数据(ws/grpc/tls/sni/alpn/reality/obfs),保证往返保真。
+
+### `GET /api/sub/merge` — 外部订阅合并(公开)
+
+subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
+
+**公开路由**;`auth.sub_token` 非空时同样需 `?token=` 或 `X-Sub-Token`。
+
+查询参数:
+
+| 参数 | 取值 | 默认 | 作用 |
+|---|---|---|---|
+| `url` | string(可重复) | — | 外部订阅 URL(每个都过 SSRF 过滤) |
+| `format` | `clash` / `v2ray` / `plain` | `clash` | 合并后输出格式(不支持 surge/quantumult/loon) |
+| 其余 `alive`/`country`/`tier`/`group`/`limit`/`sort` | 同 `/api/sub` | — | 同 `/api/sub` |
+
+行为:
+
+- 抓取器 `source.SubscriptionFetcher{UserAgent, Timeout: 30s}`,单源 body 上限 10 MiB,整体超时 60s。
+- **SSRF 防御**:每个 `url` 先过 `entry.IsBlockedURL` — http/https only,拒 loopback/RFC1918/CGNAT/link-local/cloud-metadata/ULA/multicast/reserved 与非 http(s) scheme(如 `file://`)。
+- 合并:外部节点解析为 `model.Proxy`(`Alive=true`/`Enabled=true`/`Name=Raw`)+ 本地池节点,按 `host:port` 去重(保留高优先级 scheme,与 scheduler 同表)。
+- 失败 URL 不致命:抓取失败的源计入 `x-merge-warnings: <count>` 响应头,其余成功源仍合并输出。
+- 响应格式与 `/api/sub` 相同(filename/clash-yaml/base64/plain 等);未知 format → 400。
 
 ### `GET /api/sub/meta` — 订阅元数据(公开)
 
@@ -231,6 +303,9 @@ Share-link 还原(`sub.URI(p)` 按 scheme):`http/https/socks5/socks4` → `schem
   "clashUrl": "<base>/api/sub?format=clash",
   "v2rayUrl": "<base>/api/sub?format=v2ray",
   "plainUrl": "<base>/api/sub?format=plain",
+  "surgeUrl": "<base>/api/sub?format=surge",
+  "quantumultUrl": "<base>/api/sub?format=quantumult",
+  "loonUrl": "<base>/api/sub?format=loon",
   "groups": [
     { "name": "ALL", "type": "select", "count": N },
     { "name": "by-country", "type": "select", "count": N },
@@ -266,6 +341,7 @@ Share-link 还原(`sub.URI(p)` 按 scheme):`http/https/socks5/socks4` → `schem
 ## 10. System
 - `GET /api/health` → `{ ok: true, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)
 - `GET /api/version` → `{ version, build, goVersion }`(免认证)
+- `GET /api/metrics` → Prometheus 0.0.4 text exposition(免认证,供 Prometheus 抓取器无 session 拉取)。指标族:`astroxy_up` / `astroxy_nodes_total{status}` / `astroxy_nodes_alive` / `astroxy_traffic_bytes_total{direction}` / `astroxy_check_duration_seconds` / `astroxy_check_alive_ratio` / `astroxy_fetch_duration_seconds{source}` / `astroxy_forward_requests_total{outcome}` / `astroxy_active_connections` / `astroxy_sources_total{status}`
 
 ---
 
@@ -273,12 +349,12 @@ Share-link 还原(`sub.URI(p)` 按 scheme):`http/https/socks5/socks4` → `schem
 - 复用既有包:model、config、source、importer、geo、ipquality、store、checker、proxydial、clash、sub、scheduler、entry、metrics、logbuf、eventbus、auth、api、web。EXTEND,不要重写(除非确有必要)。
 - `internal/auth/` — session token store,compare config 密码,发不透明 token + 过期。内存 + 可选持久化。
 - `internal/eventbus/` — pub/sub(log/traffic/node.event/check.progress/check.done/fetch.start/fetch.done/fetch.error → WS fanout)。scheduler/checker 发布;api WS 订阅。注意:`log`/`traffic`/`node.event` 目前定义但无生产者。
-- `internal/entry/` — HTTP CONNECT + SOCKS5 listener:监听 httpPort/socksPort,策略选节点,转发,计流量 + 成败,超阈值自动黑名单。端口均 0 时"关闭"。接口化便于测试桩。
+- `internal/entry/` — HTTP CONNECT + SOCKS5 listener:监听 httpPort/socksPort,策略选节点,转发,计流量 + 成败,超阈值自动黑名单。端口均 0 时"关闭"。支持 per-client API key(`api_keys`)、域名路由规则(`rules`:proxy/direct/reject)、入口 SSRF 过滤(`IsBlockedURL` 拒私网/loopback/cloud-metadata/非 http(s))、全局 `auth_token`。接口化便于测试桩;`KeyManager` 接口供 `/api/entry/keys` 热加载。
 - `internal/metrics/` — 内存计数(每节点 upload/download/success/failure,当前速率 EWMA,traffic 时序 ring buffer)。
 - `internal/logbuf/` — 近期日志 ring buffer(/api/logs)。
 - `internal/geo/` — 多源 MMDB 联邦(出口 IP 查询)+ region 映射 + MMDBUpdater。
 - `internal/ipquality/` — 离线评分(ASN MMDB + VPN CIDR + Tor + IP2 BIN),仅测活后对出口 IP 评分。
-- `internal/proxydial/` — ss/vless/trojan/socks4/hy2/anytls/tuic 真协议握手(vmess 返回 ErrUnsupported)。
+- `internal/proxydial/` — ss/vless/trojan/socks4/hy2/anytls/tuic 真协议握手;vmess 实现完整 AEAD(v2fly v5.4.1,原生 TCP 测活,ws/grpc/h2/http 返回 `ErrUnsupported`)。
 - 源持久化:store 源配置 + 运行态(lastRefresh、nodeCount、quality、lastError)到 bbolt 或 json sidecar,CRUD 跨重启。
 - 状态映射:`model.Proxy.Alive` + checks → healthy/pending/unavailable/blacklisted/disabled。`Status` 字段存显式 blacklist/disabled。
 

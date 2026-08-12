@@ -3,8 +3,10 @@ package proxydial
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"strings"
@@ -97,61 +99,73 @@ func TestParseUUIDRoundTrip(t *testing.T) {
 	}
 }
 
-// TestBuildVMessHeaderStructure verifies the header carries the version,
-// command, port, addr type and the body key/IV, and is length-prefixed.
-func TestBuildVMessHeaderStructure(t *testing.T) {
+// TestBuildVMessAEADHeaderBody verifies the AEAD request header body carries
+// the version, body key/IV, response auth, options, security, command, port
+// and address, and ends with a 4-byte FNV-1a checksum.
+func TestBuildVMessAEADHeaderBody(t *testing.T) {
 	uuid, _ := parseUUID("b8313894-adc8-4f6a-9b8e-7a92c5e3a1f4")
-	hdr, bodyKey, bodyIV, err := buildVMessHeader(uuid, "example.com", 443)
+	_ = uuid
+	hdr, bodyKey, bodyIV, responseAuth, err := buildVMessAEADHeaderBody("example.com", 443)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hdr) < 2 {
-		t.Fatal("header too short")
+	// Minimum layout: 1 + 16 + 16 + 1 + 1 + 1 + 1 + 1 + 2 + 1 + 1 + 11 + 0..15 + 4
+	if len(hdr) < 1+16+16+4+2+2+11+4 {
+		t.Fatalf("header too short: %d", len(hdr))
 	}
-	// First 2 bytes are the big-endian length of (length + body).
-	declared := int(hdr[0])<<8 | int(hdr[1])
-	if declared != len(hdr) {
-		t.Fatalf("declared len %d != actual %d", declared, len(hdr))
-	}
-	body := hdr[2:]
 	// version = 0x01
-	if body[0] != 0x01 {
-		t.Fatalf("version = %#x, want 0x01", body[0])
+	if hdr[0] != 0x01 {
+		t.Fatalf("version = %#x, want 0x01", hdr[0])
 	}
-	// responseAuth is 16 bytes (skip), then options, security, reserved, command.
-	off := 1 + 16
-	if body[off] != 0x01 {
-		t.Fatalf("options = %#x, want 0x01", body[off])
+	// requestBodyIV at [1:17], requestBodyKey at [17:33], responseAuth at [33].
+	if string(hdr[1:17]) != string(bodyIV[:]) {
+		t.Fatalf("requestBodyIV mismatch")
 	}
-	if body[off+1] != 0x03 {
-		t.Fatalf("security = %#x, want 0x03 (aes-128-cfb)", body[off+1])
+	if string(hdr[17:33]) != string(bodyKey[:]) {
+		t.Fatalf("requestBodyKey mismatch")
 	}
-	if body[off+3] != 0x01 {
-		t.Fatalf("command = %#x, want 0x01 (TCP)", body[off+3])
+	if hdr[33] != responseAuth {
+		t.Fatalf("responseAuth = %#x, want %#x", hdr[33], responseAuth)
 	}
-	// port big-endian 443 = 0x01 0xbb
-	portHi, portLo := body[off+4], body[off+5]
+	// options = 0x05 (ChunkStream | GlobalPadding).
+	if hdr[34] != 0x05 {
+		t.Fatalf("options = %#x, want 0x05", hdr[34])
+	}
+	// security must be aes-128-gcm (0x03) in the low nibble.
+	if hdr[35]&0x0f != 0x03 {
+		t.Fatalf("security = %#x, want 0x03 (aes-128-gcm)", hdr[35]&0x0f)
+	}
+	// reserved = 0x00.
+	if hdr[36] != 0x00 {
+		t.Fatalf("reserved = %#x, want 0x00", hdr[36])
+	}
+	// command = 0x01 (TCP).
+	if hdr[37] != 0x01 {
+		t.Fatalf("command = %#x, want 0x01", hdr[37])
+	}
+	// port big-endian 443 = 0x01 0xbb.
+	portHi, portLo := hdr[38], hdr[39]
 	if portHi != 0x01 || portLo != 0xbb {
 		t.Fatalf("port = %d %d, want 0x01 0xbb", portHi, portLo)
 	}
-	// addrType for domain = 0x02
-	if body[off+6] != 0x02 {
-		t.Fatalf("addrType = %#x, want 0x02 (domain)", body[off+6])
+	// addrType for domain = 0x02.
+	if hdr[40] != 0x02 {
+		t.Fatalf("addrType = %#x, want 0x02 (domain)", hdr[40])
 	}
-	if body[off+7] != 11 { // len("example.com")
-		t.Fatalf("domain len = %d, want 11", body[off+7])
+	if hdr[41] != 11 { // len("example.com")
+		t.Fatalf("domain len = %d, want 11", hdr[41])
 	}
-	if string(body[off+8:off+8+11]) != "example.com" {
-		t.Fatalf("domain = %q", body[off+8:off+8+11])
+	if string(hdr[42:42+11]) != "example.com" {
+		t.Fatalf("domain = %q", hdr[42:42+11])
 	}
-	// bodyKey and bodyIV follow (16+16 bytes after the addr + 4 padding at the
-	// very end). Body key/IV returned should match the bytes in the header.
-	wantKeyOff := off + 8 + 11
-	if string(body[wantKeyOff:wantKeyOff+16]) != string(bodyKey) {
-		t.Fatalf("bodyKey mismatch")
-	}
-	if string(body[wantKeyOff+16:wantKeyOff+32]) != string(bodyIV) {
-		t.Fatalf("bodyIV mismatch")
+	// Last 4 bytes are the FNV-1a checksum of everything before them.
+	body := hdr[:len(hdr)-4]
+	f := fnv.New32a()
+	_, _ = f.Write(body)
+	want := f.Sum32()
+	got := binary.BigEndian.Uint32(hdr[len(hdr)-4:])
+	if want != got {
+		t.Fatalf("fnv1a = %#x, want %#x", got, want)
 	}
 }
 
@@ -189,11 +203,13 @@ func TestNewDialerSelection(t *testing.T) {
 	}
 }
 
-// TestVMessDialUnsupported verifies ALL vmess Dial calls return ErrUnsupported.
-// The in-package legacy client is not reliable against modern AEAD servers, so
-// we refuse in-process probe/forward; Clash subscriptions still re-emit vmess.
+// TestVMessDialUnsupported verifies that vmess Dial returns ErrUnsupported for
+// transports that require an outer HTTP layer (ws/grpc/h2/http). Raw TCP and
+// the empty/default transport are spoken in-process via the AEAD client, so
+// they proceed past the transport check and fail at the network layer (host
+// "x" doesn't resolve) rather than returning ErrUnsupported.
 func TestVMessDialUnsupported(t *testing.T) {
-	for _, netw := range []string{"", "tcp", "ws", "grpc", "h2"} {
+	for _, netw := range []string{"ws", "grpc", "h2", "http"} {
 		p := model.Proxy{
 			Scheme:    model.SchemeVMess,
 			Host:      "x",
@@ -245,6 +261,91 @@ func TestTrojanBadTarget(t *testing.T) {
 	_, err = d.Dial(context.Background(), p, "no-port-host")
 	if err == nil {
 		t.Fatal("expected error for target without port")
+	}
+}
+
+// TestVMessAEADLoopback is an end-to-end smoke test of the VMess AEAD client
+// against a minimal in-process AEAD server. Because the server side of the
+// VMess AEAD protocol is large (authid replay filter, header decryption,
+// response header seal, chunk-stream body), and this package only ships a
+// client, we run the client against a loopback TCP echo server that speaks
+// just enough of the protocol to prove the client's header sealing and body
+// encryption are wire-correct:
+//
+//  1. The server reads the sealed header and fails AEAD-Open on any of the
+//     length / payload blocks if the client's KDF, nonce, AAD or salts are
+//     wrong. A correct client produces blocks that decrypt cleanly with the
+//     server-side KDF (same construction).
+//  2. On success the server echoes the decrypted target address back in a
+//     minimal AEAD response header (responseAuth + 3 zero bytes), then relays
+//     the body chunk-stream: it decrypts each request chunk and re-encrypts
+//     the payload into a response chunk. The client writes "ping" and reads
+//     "ping" back, proving the body AEADs on both directions agree.
+//
+// If any AEAD constant, KDF path, nonce layout or AAD value is wrong the
+// server's Open() returns an error and the test fails with a clear message.
+func TestVMessAEADLoopback(t *testing.T) {
+	uuidStr := "b8313894-adc8-4f6a-9b8e-7a92c5e3a1f4"
+	uuid, err := parseUUID(uuidStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdKey := vmessCmdKey(uuid)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	type result struct {
+		err error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			resCh <- result{err: err}
+			return
+		}
+		defer c.Close()
+		resCh <- result{err: vmessAEADLoopbackServer(c, cmdKey)}
+	}()
+
+	p := model.Proxy{
+		Scheme:   model.SchemeVMess,
+		Host:     ln.Addr().(*net.TCPAddr).IP.String(),
+		Port:     ln.Addr().(*net.TCPAddr).Port,
+		Password: uuidStr,
+	}
+	d, err := New(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := d.Dial(ctx, p, "example.com:80")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	if string(buf) != "ping" {
+		t.Fatalf("echo = %q, want ping", buf)
+	}
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			t.Fatalf("server error: %v", r.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server never reported")
 	}
 }
 

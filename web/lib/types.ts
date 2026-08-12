@@ -241,6 +241,9 @@ export interface SubMeta {
   clashUrl: string
   v2rayUrl?: string
   plainUrl: string
+  surgeUrl?: string
+  quantumultUrl?: string
+  loonUrl?: string
   groups: SubGroup[]
   stats?: SubStats
 }

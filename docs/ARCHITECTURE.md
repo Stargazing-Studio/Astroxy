@@ -12,8 +12,8 @@
 - **IP 质量检测**:离线评分(ASN MMDB + VPN CIDR + Tor exit + IP2Location PX11 BIN),0–100 分 + 类型,仅对存活节点测活后评分。
 - **去重**:按 `host:port` 去重(非 `host:port:scheme`),保留最高优先级 scheme;清理跨协议孤儿。
 - **分组**:按国家与速度档位分组。
-- **订阅生成**:三格式(Clash YAML / V2ray base64 / Plain share-link),支持 limit/sort/country/tier/group 过滤 + token gate。
-- **入口转发**:HTTP CONNECT + SOCKS5 监听,策略选节点,计流量/成败,超阈值自动黑名单。
+- **订阅生成**:六格式(Clash YAML / V2ray base64 / Plain share-link / Surge / QuantumultX / Loon),支持 limit/sort/country/tier/group 过滤 + token gate;另有 `/api/sub/merge` 外部订阅合并端点(subconverter 风格)。
+- **入口转发**:HTTP CONNECT + SOCKS5 监听,策略选节点,计流量/成败,超阈值自动黑名单;支持 per-client API key 鉴权 + 域名路由规则(proxy/direct/reject)。
 - **前端控制台**:Next.js + shadcn/ui,深色/亮色主题,编译进单个 Go 二进制。
 
 ## 2. 技术栈
@@ -188,14 +188,14 @@ type Proxy struct {
 
 - `http` / `https` / `socks5` — `checker.realDoer`,用标准 `http.Transport`(`net/http` 原生支持 http/https/socks5h 代理 URL)。
 - 其余 — `checker.proxyDialDoer`,经 `proxydial.New(p).Dial(...)` 做真协议握手后再 tunnel HTTP GET。覆盖:`ss`、`vless`、`trojan`、`socks4`、`hysteria2`、`anytls`、`tuic`。
-- **vmess 特例** — `proxyDialDoer` 会路由到它,但 `(*vmessDialer).Dial` 直接返回 `ErrUnsupported`(旧 AES-128-CFB 不可靠),因此 vmess 节点可抓取/订阅往返但**不测活**(不会误判健康)。
+- **vmess 特例** — `proxyDialDoer` 路由到它;`(*vmessDialer).Dial` 对原生 TCP(`netw=="tcp"`/`""`)实现完整 AEAD 握手(v2fly v5.4.1),现在真正测活;`ws`/`grpc`/`h2`/`http` 传输返回 `ErrUnsupported`(不误判健康,节点仍可抓取/订阅往返)。
 
 ## 7. 真协议握手(`internal/proxydial`)
 
 | Dialer | 文件 | 真握手? | 备注 |
 |---|---|:---:|---|
 | `ssDialer` | `ss.go` | ✅ | AEAD cipher(`go-shadowsocks2/core`) |
-| `vmessDialer` | `vmess.go` | ❌ | 返回 `ErrUnsupported`(仅保留 header-builder 代码未启用) |
+| `vmessDialer` | `vmess.go` | ✅ | **AEAD 完整**(v2fly v5.4.1:authID 16B + sealed length 18B + connectionNonce 8B + sealed payload;nested HMAC-SHA256 KDF;AES-128-GCM/ChaCha20-Poly1305/none security;chunk-stream body cipher)。仅原生 TCP(`netw=="tcp"`/`""`);`ws`/`grpc`/`h2`/`http` 传输返回 `ErrUnsupported` 不测活 |
 | `vlessDialer` | `vless.go` | ✅ | utls 浏览器指纹;支持 plain TLS 与 **reality**(X25519 ECDH + HKDF-SHA256 + AES-256-GCM + HMAC-SHA512 验证);ws/grpc/h2 返回 `ErrUnsupported` |
 | `trojanDialer` | `trojan.go` | ✅ | TLS 1.2+ + `hex(SHA224(pass))` |
 | `socks4Dialer` | `socks4.go` | ✅ | SOCKS4/SOCKS4a CONNECT |
@@ -235,13 +235,13 @@ type Proxy struct {
 
 ## 11. 订阅生成(`internal/clash` + `internal/sub` + `internal/api/sub.go`)
 
-### `/api/sub` — 三格式 + 过滤 + token gate
+### `/api/sub` — 六格式 + 过滤 + token gate
 
 查询参数:
 
 | 参数 | 取值 | 默认 | 作用 |
 |---|---|---|---|
-| `format` | `clash` / `v2ray` / `plain` | `clash` | 输出格式 |
+| `format` | `clash` / `v2ray` / `plain` / `surge` / `quantumult` / `loon` | `clash` | 输出格式 |
 | `alive` | `true` / `false` | `true` | `false` 含死节点(清 store `Alive` 过滤) |
 | `country` | ISO 码 | — | `store.Filter.Country` |
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 后过滤(匹配 `SpeedTier`) |
@@ -255,8 +255,22 @@ type Proxy struct {
 - `clash` — `text/yaml`,`attachment; filename="astroxy.yaml"`,body = `clash.Generate`;带 `subscription-userinfo: upload=..; download=..; total=..; expire=0`、`profile-update-interval: 1`、`profile-title: base64("Astroxy")` 头。
 - `v2ray` — `text/plain`,`astroxy.txt`,body = `sub.V2Base64`(share-link 逐行 join 后整体 base64)。
 - `plain` — `text/plain`,`astroxy-plain.txt`,body = `sub.Plain`(share-link 逐行,不 base64)。
+- `surge` — `text/plain`,`astroxy-surge.conf`,body = `sub.Surge`(ss/vmess/trojan/http/https/socks5;基础节,不含 `[General]`/`[Policy]`)。
+- `quantumult` — `text/plain`,`astroxy-quantumult.conf`,body = `sub.Quantumult`(ss/vmess/trojan/http/https/socks5/anytls;基础节)。
+- `loon` — `text/plain`,`astroxy-loon.conf`,body = `sub.Loon`(ss/vmess/trojan/http/https/socks5/hysteria2/anytls;基础节)。
 
 `sub.URI(p)` 按 scheme 还原:`http/https/socks5/socks4` → `scheme://[user[:pass]@]host:port#name`;`ss` → SIP003 `ss://base64(cipher:pass)@host:port?plugin=..#name`;`vmess` → `vmess://base64(json)`;`trojan/vless/tuic/hysteria2/anytls` → 各自 builder 重发完整 transport 元数据(ws/grpc/tls/sni/alpn/reality/obfs)。
+
+### `/api/sub/merge` — 外部订阅合并(公开)
+
+subconverter 风格:拉取一个或多个外部订阅 + 本地池节点,合并后按指定格式输出。
+
+- 查询:`url`(可重复,每个都是外部订阅 URL)+ `format`(`clash`/`v2ray`/`plain`,默认 `clash`);其余过滤参数同 `/api/sub`。
+- 抓取器:`source.SubscriptionFetcher{UserAgent, Timeout: 30s}`,单源 body 上限 10 MiB(`io.LimitReader`),60s 整体超时。
+- **SSRF 防护**:每个 `url` 先过 `entry.IsBlockedURL` — 只允许 http/https scheme,解析主机 IP,拒绝 loopback/RFC1918/CGNAT/link-local/cloud-metadata(169.254.169.254)/ULA/multicast/reserved;非 http(s)(如 `file://`)直接拒。`WithSSRFCheck` option 仅供测试注入宽松 guard。
+- 合并:外部节点 `Alive=true`/`Enabled=true`/`Name=Raw`,与本地池节点合并;按 `host:port` 去重(保留高优先级 scheme,优先级表与 `scheduler.schemePriority` 一致)。
+- 失败 URL 不致命:抓取失败的源计入 `x-merge-warnings: <count>` 响应头,其余成功源仍照常合并输出。
+- 同 `/api/sub` 的 `sub_token` gate(非空时需 `?token=` 或 `X-Sub-Token`)。
 
 ### `/api/sub/meta` — 订阅元数据
 
@@ -265,6 +279,9 @@ type Proxy struct {
   "clashUrl": ".../api/sub?format=clash",
   "v2rayUrl": ".../api/sub?format=v2ray",
   "plainUrl": ".../api/sub?format=plain",
+  "surgeUrl": ".../api/sub?format=surge",
+  "quantumultUrl": ".../api/sub?format=quantumult",
+  "loonUrl": ".../api/sub?format=loon",
   "groups": [{"name":"ALL","type":"select","count":N}, {"name":"by-country","type":"select","count":N}, {"name":"by-tier","type":"url-test","count":N}, {"name":"country-<CC>","type":"select","count":N}, {"name":"tier-<tier>","type":"url-test","count":N}],
   "stats": {"total": N, "byCountry": {...}, "byTier": {...}, "byScheme": {...}}
 }
@@ -291,12 +308,40 @@ HTTP CONNECT + SOCKS5 监听(`entry.http_port` / `entry.socks_port`,均为 0 = �
 - **自动黑名单**:`AutoBlacklist && UnhealthyThreshold>0 && streak>=阈值` → `Blacklister.Blacklist(nodeID, err)`(main.go 的 `storeBlacklister` 置 `Status=StatusBlacklisted` 持久化)。
 - **入口 listener 从不触碰 `model.SuccessCount`**:真实转发成败只进 `metrics` store,经 `nodeDTOWithMetrics` overlay 到 DTO 的 `forwardSuccessCount`/`forwardFailureCount`;`model.SuccessCount`/`FailureCount` 仅由 checker/scheduler 探测路径递增(probe 存活)。
 
+### per-client API key(`internal/entry/service.go` + `internal/api/entry_keys.go`)
+
+- 配置:`entry.api_keys: [{name, key}]` — 多客户端,各自独立可吊销。
+- 鉴权:HTTP `Proxy-Authorization: Bearer <key>`(或 basic)与 SOCKS5 用户名/密码均匹配 `auth_token`(全局 token)或任一 `api_keys[].key`,常量时间比较(`crypto/subtle`),返回匹配名(`"token"` / key.Name / `"anon"`)用于日志。`HasAuth()` 任一非空即视为开启鉴权。
+- 管理:`GET /api/entry/keys`(列出含 key 明文)、`POST /api/entry/keys`(upsert,同名替换 → 201)、`DELETE /api/entry/keys/{name}`(200 或 404);均受 admin session 保护,持久化 YAML,经 `KeyManager.UpdateAPIKeys` + `UpdateRules` 热加载,无需重启 listener。keyManager 未注入时返回 503。
+- 校验:`config.Validate()` 要求 key name 唯一(去空白)、key 非空;`warnInsecureDefaults()` 对短 key(<12 字符)告警。
+
+### 域名路由规则(`internal/entry/rules.go`)
+
+- 配置:`entry.rules: [{match, action, target}]`。action 取值:
+  - `proxy`(默认)— 经池转发;`target` 非空时 pin 到指定节点名(命中失败按池重选)。
+  - `direct` — 本地直连;target 仍过 `IsBlockedURL` SSRF 过滤二次防御。
+  - `reject` — 直接拒绝(HTTP 403 / SOCKS5 0x02)。
+- 匹配语义(`matchDomain`,大小写不敏感):
+  - 精确:`google.com` 只匹配 `google.com`。
+  - `*.suffix`:`*.google.com` 匹配 `www.google.com` 与 `a.b.google.com` 等严格子域,**不含** apex `google.com`。
+  - `*`:匹配任一域名。
+  - **IP 字面量永不匹配**(规则是域名级,不是解析后 IP);IP target 走默认 proxy。
+- 首条匹配胜出;无匹配走默认 proxy。`ruleEngine` 在 Service mutex 下原子 swap,运行中连接不受影响。
+
+### 安全加固(commit eaec9d4)
+
+- **CORS 白名单**(`api.cors_origins`):非空(默认 `127.0.0.1:8090` / `localhost:8090`)→ 只回放这些 origin + `AllowCredentials: true`(cookie 可携带,安全的有限集合形式);空 → `*` + `AllowCredentials: false`(可跨源但不带 cookie,杜绝 `*` + credentials 的 CSRF 组合)。
+- **WS Origin 校验**:`handleWS` 用 `OriginPatterns` 从 `cfg.API.CORSOrigins` 派生,同源 Origin 与缺失 Origin 放行;**已移除** `InsecureSkipVerify: true`。
+- **入口 SSRF 过滤**(`internal/entry/targetfilter.go`):`IsBlockedURL` 只允许 http/https,解析主机 IP 后拒绝所有私有段(loopback/RFC1918/CGNAT 100.64/10/link-local 169.254/16/cloud-metadata/ULA fc00::/7/multicast ff00::/8/reserved 224/4 240/4 等);`IsPrivateIP` 导出供其他路径复用。HTTP CONNECT 与 SOCKS5 均先过此过滤再走路由解析,direct 分支二次过滤。
+- **登录限流**(`internal/auth/auth.go` + `internal/api/handlers.go`):`CheckLoginLocked(clientIP)` per-IP 锁定,预检失败直接返回 `429` + `Retry-After`;`auth.Login` 返回 `ErrLoginLocked` 时同样 `429` + `Retry-After`。Cookie `SameSite=Strict; HttpOnly; Secure(若 TLS)`。
+- **默认密码警告**(`config.warnInsecureDefaults`):密码为默认 `admin`、短密码(<4)、短 key(<12)启动时告警。
+
 ## 13. API 与 WebSocket(`internal/api`)
 
 chi v5 路由,全部经 `RequestID` / `RealIP` / `requestLogger` / `Recoverer` / CORS 中间件。
 
-- **公开路由**:`POST /api/auth/login`、`GET /api/health`、`GET /api/version`、`GET /api/sub`、`GET /api/sub/meta`。
-- **受保护路由**(经 `authMiddleware`):`/api/auth/logout`、`/api/auth/session`、`/api/stats`、`/api/nodes*`、`/api/sources*`、`/api/import*`、`/api/check*`、`/api/events`、`/api/logs`、`/api/traffic`、`/api/diagnostics/*`、`/api/config*`、`/api/groups`、`GET /api/ws`。
+- **公开路由**:`POST /api/auth/login`、`GET /api/health`、`GET /api/version`、`GET /api/metrics`、`GET /api/sub`、`GET /api/sub/meta`、`GET /api/sub/merge`。
+- **受保护路由**(经 `authMiddleware`):`/api/auth/logout`、`/api/auth/session`、`/api/stats`、`/api/nodes*`、`/api/sources*`、`/api/import*`、`/api/check*`、`/api/events`、`/api/logs`、`/api/traffic`、`/api/diagnostics/*`、`/api/config*`、`/api/groups`、`GET/POST/DELETE /api/entry/keys*`、`GET /api/ws`。
 
 `authMiddleware` 三种 token 来源(按序):`Authorization: Bearer <tok>`、`session` cookie、`?token=` 查询参数(浏览器 WebSocket 用)。
 
@@ -315,7 +360,7 @@ chi v5 路由,全部经 `RequestID` / `RealIP` / `requestLogger` / `Recoverer` /
 | `traffic` | ❌ 无生产者 | `{upload,download,ts}` | 仅有构造器,测试用 |
 | `node.event` | ❌ 无生产者 | `{nodeId,nodeName,status,message,timestamp}` | 仅有构造器,`translateEvent` 消费但无人发 |
 
-`streamBus`(有 bus 时)直接 `json.Marshal(ev)` 发原始 `eventbus.Event`(`omitempty`);无 bus 时回退 `streamScheduler` 发更扁的 `{type,done,total,healthy,unhealthy,[job_id],[err]}`。WS 升级用 `InsecureSkipVerify: true`(允许跨源)。
+`streamBus`(有 bus 时)直接 `json.Marshal(ev)` 发原始 `eventbus.Event`(`omitempty`);无 bus 时回退 `streamScheduler` 发更扁的 `{type,done,total,healthy,unhealthy,[job_id],[err]}`。WS Origin 校验由 `OriginPatterns` 从 `cfg.API.CORSOrigins` 派生(同源/缺失 Origin 放行);已移除 `InsecureSkipVerify: true`。
 
 ## 14. 前端(`web/`,Next.js App Router)
 

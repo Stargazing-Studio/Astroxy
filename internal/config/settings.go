@@ -47,6 +47,16 @@ type Settings struct {
 	// HasPassword is set on GET responses to indicate an auth password is
 	// configured (the password itself is never returned).
 	HasPassword bool `json:"hasPassword,omitempty"`
+
+	// EntryAPIKeys is the per-client entry authentication key list. The keys are
+	// surfaced to the settings page so an operator can review/rotate them. The
+	// Key field is included (these are operational secrets, not the admin login
+	// password) — the UI is expected to mask it.
+	EntryAPIKeys []APIKeyConfig `json:"entryAPIKeys,omitempty"`
+
+	// EntryRules is the domain-routing rule list. Surfaced so the UI can edit
+	// routing rules alongside the rest of the entry config.
+	EntryRules []RuleConfig `json:"entryRules,omitempty"`
 }
 
 // ToSettings converts an internal Config into the wire Settings DTO. It maps
@@ -54,29 +64,31 @@ type Settings struct {
 // check interval. hasPassword is set when a non-empty password is configured.
 func ToSettings(c *Config) Settings {
 	s := Settings{
-		SystemName:          c.SystemName,
-		LogLevel:            c.LogLevel,
-		EnableMetrics:       c.EnableMetrics,
-		HTTPPort:            c.Entry.HTTPPort,
-		SOCKSPort:           c.Entry.SOCKSPort,
-		BindAddress:         c.Entry.BindAddress,
-		AllowLan:            c.Entry.AllowLan,
-		EnableMultiPort:     c.Entry.EnableMultiPort,
-		PortRangeStart:      c.Entry.PortRangeStart,
-		PortRangeEnd:        c.Entry.PortRangeEnd,
-		Strategy:            c.Strategy,
-		MaxRetries:          c.MaxRetries,
-		RetryDelay:          c.RetryDelayMs,
-		HealthCheckTimeout:  c.Checker.TimeoutS,
-		UnhealthyThreshold:  c.UnhealthyThreshold,
-		AutoBlacklist:       c.AutoBlacklist,
-		AutoRefresh:         c.AutoRefresh,
-		RefreshInterval:     c.RefreshIntervalH,
-		RefreshOnStartup:    c.RefreshOnStartup,
-		EnableGeoIP:         c.EnableGeoIP,
-		GeoIPDatabase:       c.GeoIPDatabase,
-		PreferredRegions:    c.PreferredRegions,
-		HasPassword:         c.Auth.Password != "",
+		SystemName:         c.SystemName,
+		LogLevel:           c.LogLevel,
+		EnableMetrics:      c.EnableMetrics,
+		HTTPPort:           c.Entry.HTTPPort,
+		SOCKSPort:          c.Entry.SOCKSPort,
+		BindAddress:        c.Entry.BindAddress,
+		AllowLan:           c.Entry.AllowLan,
+		EnableMultiPort:    c.Entry.EnableMultiPort,
+		PortRangeStart:     c.Entry.PortRangeStart,
+		PortRangeEnd:       c.Entry.PortRangeEnd,
+		Strategy:           c.Strategy,
+		MaxRetries:         c.MaxRetries,
+		RetryDelay:         c.RetryDelayMs,
+		HealthCheckTimeout: c.Checker.TimeoutS,
+		UnhealthyThreshold: c.UnhealthyThreshold,
+		AutoBlacklist:      c.AutoBlacklist,
+		AutoRefresh:        c.AutoRefresh,
+		RefreshInterval:    c.RefreshIntervalH,
+		RefreshOnStartup:   c.RefreshOnStartup,
+		EnableGeoIP:        c.EnableGeoIP,
+		GeoIPDatabase:      c.GeoIPDatabase,
+		PreferredRegions:   c.PreferredRegions,
+		HasPassword:        c.Auth.Password != "",
+		EntryAPIKeys:       append([]APIKeyConfig(nil), c.Entry.APIKeys...),
+		EntryRules:         append([]RuleConfig(nil), c.Entry.Rules...),
 	}
 	// Health check interval comes from the scheduler check interval (seconds).
 	s.HealthCheckInterval = c.Scheduler.CheckIntervalS
@@ -115,8 +127,16 @@ func ApplySettings(c *Config, s Settings) bool {
 		c.Scheduler.CheckIntervalS = s.HealthCheckInterval
 	}
 
+	// Per-client entry API keys + routing rules are merged verbatim. The
+	// config-layer Validate enforces name uniqueness + non-empty keys + action
+	// enum. A nil/empty slice overwrites whatever was there, matching the
+	// "settings page is the source of truth" semantics.
+	c.Entry.APIKeys = append([]APIKeyConfig(nil), s.EntryAPIKeys...)
+	c.Entry.Rules = append([]RuleConfig(nil), s.EntryRules...)
+
 	// A reload is required when listener ports or the strategy / health-check
-	// cadence change.
+	// cadence change. Rule changes are applied live (the rule engine reads the
+	// slice each connection) so they do NOT force a reload.
 	requiresReload := s.HTTPPort != 0 || s.SOCKSPort != 0 || s.Strategy != "" || s.HealthCheckInterval > 0
 	return requiresReload
 }

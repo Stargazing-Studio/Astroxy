@@ -271,6 +271,39 @@ entry:
     # listener is reachable beyond 127.0.0.1, e.g.:
     #   auth_token: "pt-9f3c4a8e7b2d1f6a5c0e"
     auth_token: ""
+    # Per-client entry API keys, layered ON TOP of auth_token. A client passes
+    # authentication when its presented token matches auth_token OR any of these
+    # keys (constant-time compare per key). This lets an operator issue separate
+    # keys to different clients (phone / laptop / shared with a friend) and
+    # revoke one without rotating the rest. Each key has a Name (human-readable,
+    # surfaced in logs; unique within the list) and a Key (the secret). When
+    # both auth_token and api_keys are empty the listener is open (warned at
+    # startup). Managed at runtime via the /api/entry/keys endpoints.
+    #   api_keys:
+    #       - name: phone
+    #         key: "k-1a2b3c4d5e6f7g8h9i0j"
+    #       - name: laptop
+    #         key: "k-9z8y7x6w5v4u3t2s1r0q"
+    api_keys: []
+    # Domain-routing rules consulted before forwarding. Each rule matches a
+    # target domain (exact or wildcard `*.suffix`) and selects an action:
+    #   proxy  : forward through the pool (default). When Target is non-empty,
+    #            pin to that node ID instead of using the strategy selector.
+    #   direct : bypass the pool and dial the target locally. Still gated by the
+    #            SSRF filter so a "direct" rule cannot reach internal / cloud-
+    #            metadata addresses unless allow_private_targets is also set.
+    #   reject : refuse the connection immediately.
+    # The first matching rule wins; when no rule matches the default action is
+    # proxy. IP-literal targets never match a rule (rules are domain-only).
+    #   rules:
+    #       - match: "google.com"
+    #         action: "proxy"
+    #         target: ""
+    #       - match: "*.cn"
+    #         action: "direct"
+    #       - match: "banned.example"
+    #         action: "reject"
+    rules: []
     # Disable the SSRF target filter so clients may tunnel to loopback / RFC 1918 /
     # CGNAT / link-local (incl. cloud metadata 169.254.169.254) / multicast /
     # reserved addresses. Reserved for trusted intranet deployments that

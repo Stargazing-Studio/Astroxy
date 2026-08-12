@@ -1,3 +1,11 @@
+// This file implements the Prometheus 0.0.4 text exposition renderer for the
+// in-memory metrics package: PrometheusText assembles per-node + aggregate
+// counters (alive/total, traffic, check duration, per-source fetch duration,
+// forward success/failure, active connections, source status) into the
+// deterministic, sorted text format a Prometheus (or VictoriaMetrics / Grafana
+// Agent) scraper consumes. No external library is used; the format is simple
+// enough to emit by hand and keeping the dependency surface minimal is a
+// project goal.
 package metrics
 
 import (
@@ -36,14 +44,18 @@ type promFamily struct {
 // values are updated infrequently (once per check/fetch/forward) and the
 // Prometheus handler reads them together.
 
-// sourceFetch is the per-source fetch statistics.
+// sourceFetch is the per-source fetch statistics recorded by
+// RecordFetchResult and read by PrometheusText for the
+// astroxy_fetch_duration_seconds metric.
 type sourceFetch struct {
 	durationSeconds float64
 	lastError       string
 	lastAt          time.Time
 }
 
-// forwardTotals is the aggregate forward success/failure counters.
+// forwardTotals is the aggregate forward success/failure counters incremented
+// by RecordForwardSuccess/RecordForwardFailure and emitted by PrometheusText
+// as astroxy_forward_requests_total.
 type forwardTotals struct {
 	success uint64
 	failure uint64
@@ -52,8 +64,10 @@ type forwardTotals struct {
 // statsMu guards the runtime statistics below.
 type statsMu struct{ sync.Mutex }
 
-// RecordCheckResult records the outcome of a scheduler check run: the wall-clock
-// duration and the alive/total ratio. Called once at the end of each run.
+// RecordCheckResult records the outcome of a scheduler check run: the
+// wall-clock duration and the alive/total ratio. Called once at the end of
+// each run by the scheduler; the values back the astroxy_check_duration_seconds
+// and astroxy_check_alive_ratio metrics.
 func (m *Metrics) RecordCheckResult(duration time.Duration, alive, total int) {
 	m.checkMu.Lock()
 	defer m.checkMu.Unlock()
@@ -67,8 +81,11 @@ func (m *Metrics) RecordCheckResult(duration time.Duration, alive, total int) {
 	}
 }
 
-// RecordFetchResult records the per-source fetch duration. Called by the
-// scheduler after each source fetch (runFetch / RefreshSource).
+// RecordFetchResult records the per-source fetch duration (and last error, if
+// any). Called by the scheduler after each source fetch (runFetch /
+// RefreshSource); the value backs the astroxy_fetch_duration_seconds metric
+// labelled by source name. An empty source name is dropped (a misconfigured
+// source without a name has no metric label).
 func (m *Metrics) RecordFetchResult(source string, duration time.Duration, err error) {
 	if source == "" {
 		return
@@ -92,16 +109,19 @@ func (m *Metrics) RecordFetchResult(source string, duration time.Duration, err e
 	}
 }
 
-// RecordForwardSuccess increments the aggregate forward success counter. Called
-// by the entry listener when a proxied connection completes successfully.
+// RecordForwardSuccess increments the aggregate forward success counter.
+// Called by the entry listener when a proxied connection completes
+// successfully; backs the astroxy_forward_requests_total{outcome="success"}
+// counter.
 func (m *Metrics) RecordForwardSuccess() {
 	m.forwardMu.Lock()
 	m.forward.success++
 	m.forwardMu.Unlock()
 }
 
-// RecordForwardFailure increments the aggregate forward failure counter. Called
-// by the entry listener when a proxied connection fails.
+// RecordForwardFailure increments the aggregate forward failure counter.
+// Called by the entry listener when a proxied connection fails; backs the
+// astroxy_forward_requests_total{outcome="failure"} counter.
 func (m *Metrics) RecordForwardFailure() {
 	m.forwardMu.Lock()
 	m.forward.failure++
@@ -131,21 +151,8 @@ func (m *Metrics) forwardTotals() (success, failure uint64) {
 	return success, failure
 }
 
-// Snapshot returns the per-node snapshots plus aggregate counters. This is the
-// source of truth for the Prometheus exposition.
-
-// PrometheusText renders the current metrics in Prometheus 0.0.4 text exposition
-// format (https://prometheus.io/docs/instrumenting/exposition_formats/).
-//
-// No external library is used — the format is simple enough to emit by hand and
-// keeping the dependency surface minimal is a project goal. The output is
-// deterministic: metric families are emitted in alphabetical order, and samples
-// within a family are sorted by their label values (stable across scrapes).
-//
-// Node counts by status are passed in via the NodeCounts map (healthy /
-// unavailable / blacklisted / disabled / pending), since the metrics package
-// does not own the store. The caller (the API handler) computes them from
-// store.List and passes them here.
+// NodeCounts is the node-by-status breakdown passed into PrometheusText from
+// the store (the metrics package does not own the store). See PrometheusText.
 type NodeCounts struct {
 	Healthy     int
 	Unavailable int
@@ -164,6 +171,19 @@ type SourceStatus struct {
 // PrometheusText renders the full exposition. counts is the node-by-status
 // breakdown from the store; sources is the source list (nil/empty skips the
 // sources metric). activeConns is the sum of live entry connections.
+//
+// The emitted metric families (in alphabetical render order) are:
+//
+//   - astroxy_active_connections      (gauge)   live entry forwards
+//   - astroxy_check_alive_ratio       (gauge)   alive/total from last check
+//   - astroxy_check_duration_seconds  (gauge)   last check run wall-clock
+//   - astroxy_fetch_duration_seconds  (gauge)   per-source fetch duration
+//   - astroxy_forward_requests_total  (counter) forwarded success/failure
+//   - astroxy_nodes_alive             (gauge)   healthy node count
+//   - astroxy_nodes_total             (gauge)   nodes by lifecycle status
+//   - astroxy_sources_total           (gauge)   sources by status (when non-empty)
+//   - astroxy_traffic_bytes_total     (counter) cumulative bytes by direction
+//   - astroxy_up                      (gauge)   1 while the process is up
 func (m *Metrics) PrometheusText(counts NodeCounts, sources []SourceStatus, activeConns int64) string {
 	var families []promFamily
 

@@ -1,3 +1,8 @@
+// This file implements the /api/metrics endpoint: a thin handler that gathers
+// the live node/source counts from the store and hands them to the metrics
+// package's PrometheusText renderer. The endpoint is public (no auth), like
+// /api/health: scrapers carry no session cookie and the exposed data is
+// read-only counts + durations with no sensitive fields.
 package api
 
 import (
@@ -8,19 +13,14 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
-// --- Prometheus /metrics (§11) ---------------------------------------------
-//
-// /api/metrics exposes the in-memory counters in Prometheus 0.0.4 text
-// exposition format so a Prometheus (or VictoriaMetrics / Grafana Agent)
-// scraper can poll the pool for operational monitoring. The endpoint is public
-// (no auth) just like /api/health: scrapers carry no session cookie, and the
-// data exposed is read-only counts + durations with no sensitive fields.
-//
-// The metrics package formats the text; this handler is the thin glue that
-// gathers the live node/source counts from the store and hands them to
-// PrometheusText. Node counts are derived here (not cached on the Metrics
-// struct) so a scrape always reflects the current store state without the
-// metrics package needing a store reference.
+// This file implements the /api/metrics endpoint: a thin handler that gathers
+// the live node/source counts from the store and hands them to the metrics
+// package's PrometheusText renderer. The endpoint is public (no auth), like
+// /api/health: scrapers carry no session cookie and the exposed data is
+// read-only counts + durations with no sensitive fields. Node counts are
+// derived here (not cached on the Metrics struct) so a scrape always reflects
+// the current store state without the metrics package needing a store
+// reference.
 
 // handleMetrics renders the Prometheus exposition. Public (no auth).
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {

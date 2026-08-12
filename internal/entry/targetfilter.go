@@ -1,9 +1,18 @@
+// This file implements the SSRF target filter for the entry listener: every
+// CONNECT / SOCKS5 target is run through isBlockedTarget before any upstream
+// dial, so forwarding to the operator's own admin API, cloud metadata
+// endpoints, or RFC 1918 / link-local / loopback addresses is denied by
+// default. IsBlockedURL / IsPrivateIP are the exported forms used by the
+// /api/sub/merge endpoint's SSRF guard. The filter is intentionally
+// conservative: when in doubt it refuses.
 package entry
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"net/url"
+	"strings"
 )
 
 // targetFilterConfig is the per-service policy describing which targets the
@@ -172,4 +181,61 @@ func mustParseCIDRs(cidrs []string) []*net.IPNet {
 		out = append(out, n)
 	}
 	return out
+}
+
+// IsPrivateIP is the exported form of isPrivateIP for callers outside the entry
+// package (notably the /api/sub/merge endpoint's SSRF guard). It reports whether
+// ip is in a private, loopback, link-local, multicast, or otherwise reserved
+// range — the same checklist isPrivateIP applies to entry-listener targets.
+func IsPrivateIP(ip net.IP) bool { return isPrivateIP(ip) }
+
+// IsBlockedURL validates rawURL for outbound fetching (SSRF defence for the
+// subscription merge endpoint). It accepts http/https only, rejects file:// and
+// other non-HTTP schemes, parses the host, and refuses any host that resolves to
+// a private/reserved IP — including loopback (127.0.0.0/8, ::1).
+//
+// Loopback is deliberately rejected here even though a local subconverter is a
+// legitimate target: the /api/sub/merge endpoint is PUBLIC (same gate as
+// /api/sub), so anyone who can reach the API can drive it. Allowing loopback
+// fetches would let an unauthenticated remote attacker probe the operator's
+// loopback services (admin panels, cloud-metadata-via-localhost-redirects,
+// internal APIs bound to 127.0.0.1). An operator who genuinely needs to merge a
+// local subscription should run that subscription through the normal source
+// pipeline (which does its own fetching at config load, behind the authed
+// config API) rather than through the public merge endpoint.
+//
+// A hostname (not an IP literal) is resolved via the standard library resolver;
+// resolution failure is treated as blocked because we cannot prove the target is
+// safe. The DNS-rebinding caveat documented on isBlockedTarget applies here too —
+// this guards against naive SSRF and direct intranet-IP probes, not a fully
+// adversarial resolver.
+//
+// This is intentionally a pure validation function with no side effects on the
+// request context; callers pass the resulting error to the user unchanged.
+func IsBlockedURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("entry: parse url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("entry: scheme %q not allowed (http/https only)", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("entry: url has no host")
+	}
+	// IP literal: check directly. Hostname: resolve and check each record. A
+	// domain that returns a private record is refused (defensive — see the
+	// isBlockedTarget comment).
+	ips, err := defaultResolveHost(context.Background(), host)
+	if err != nil {
+		return fmt.Errorf("entry: resolve %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if isPrivateIP(ip) {
+			return fmt.Errorf("entry: host %s resolves to private/reserved IP %s", host, ip)
+		}
+	}
+	return nil
 }

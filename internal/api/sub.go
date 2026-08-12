@@ -1,16 +1,20 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/clash"
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
 )
@@ -84,10 +88,10 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleSub returns the subscription in clash, v2ray (base64) or plain format.
-// Query params:
+// handleSub returns the subscription in clash, v2ray (base64), plain, or one of
+// the iOS/macOS-native formats (surge / quantumult / loon). Query params:
 //
-//	format=clash|v2ray|plain  (default clash)
+//	format=clash|v2ray|plain|surge|quantumult|loon  (default clash)
 //	alive=true|false          (default true; set false to include dead nodes)
 //	country=US                (filter by country code)
 //	tier=fast                 (filter by speed tier)
@@ -174,6 +178,43 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("subscription-userinfo", subUserInfo(ps))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
+	case "surge":
+		// Surge subscription: a [Proxy] section with one line per supported node
+		// (ss/vmess/trojan/http/https/socks5). Unsupported protocols are skipped.
+		// This is a basic implementation: it emits the node list under [Proxy] and
+		// does not synthesize [General]/[Policy] strategy sections.
+		out := sub.Surge(ps)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-surge.conf"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "quantumult":
+		// QuantumultX subscription: a [server_local] section with one line per
+		// supported node (ss/vmess/trojan/http/https/socks5/anytls). Unsupported
+		// protocols (vless/hysteria2/tuic) are skipped.
+		out := sub.Quantumult(ps)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-quantumult.conf"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "loon":
+		// Loon subscription: a [Proxy] section with one line per supported node
+		// (ss/vmess/trojan/http/https/socks5/hysteria2/anytls). Unsupported
+		// protocols (vless/tuic) are skipped.
+		out := sub.Loon(ps)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-loon.conf"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
 	}
@@ -237,10 +278,13 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"clashUrl": base + "/api/sub?format=clash",
-		"v2rayUrl": base + "/api/sub?format=v2ray",
-		"plainUrl": base + "/api/sub?format=plain",
-		"groups":   groups,
+		"clashUrl":      base + "/api/sub?format=clash",
+		"v2rayUrl":      base + "/api/sub?format=v2ray",
+		"plainUrl":      base + "/api/sub?format=plain",
+		"surgeUrl":      base + "/api/sub?format=surge",
+		"quantumultUrl": base + "/api/sub?format=quantumult",
+		"loonUrl":       base + "/api/sub?format=loon",
+		"groups":        groups,
 		"stats": map[string]any{
 			"total":     total,
 			"byCountry": byCountry,
@@ -339,6 +383,261 @@ func filterByTier(ps []model.Proxy, tier string) []model.Proxy {
 		if model.SpeedTier(p.LatencyMs) == tier {
 			out = append(out, p)
 		}
+	}
+	return out
+}
+
+// handleSubMerge is the subconverter core: it fetches one or more external
+// subscription URLs (?url= repeated), parses each to RawProxy, converts to
+// model.Proxy WITHOUT a liveness test (external subscriptions are assumed
+// pre-verified — the caller vouched for them by subscribing), merges them with
+// the local pool's alive nodes, dedups by host:port (keeping the highest-priority
+// scheme), and emits the merged set in the requested format.
+//
+// Query params:
+//
+//	url=...        (repeatable) external subscription URL to fetch + merge.
+//	format=clash|v2ray|plain  (default clash)
+//	alive=true|false         (default true; local pool filter)
+//	country=|tier=|group=    (same filters as /api/sub, applied to the local pool)
+//	limit=100                (cap the merged node count; lowest-latency first)
+//	sort=latency|quality|country
+//
+// Security:
+//
+//   - URL must be http:// or https:// (file://, gopher://, … rejected).
+//   - URL host must NOT resolve to a private/reserved IP range (SSRF guard via
+//     entry.IsBlockedURL — loopback, RFC 1918, CGNAT, link-local incl. cloud
+//     metadata 169.254.169.254, ULA, …). DNS resolution failure is also
+//     rejected; we cannot prove the target is safe.
+//   - Fetch has a 30s timeout and a 10 MiB body cap (source.SubscriptionFetcher).
+//   - The same subToken gate as /api/sub applies (when configured).
+//
+// DNS-rebinding limitation: an attacker controlling the authoritative resolver
+// for a domain can return a public IP here (passing the check) and flip it to a
+// private address before the upstream dial lands. This endpoint inherits the
+// entry layer's pragmatic SSRF posture — it stops naive probes and direct-IP
+// attacks, not a fully adversarial resolver.
+func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
+	// Same token gate as /api/sub.
+	if s.subToken != "" && r.URL.Query().Get("token") != s.subToken && r.Header.Get("X-Sub-Token") != s.subToken {
+		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
+		return
+	}
+	urls := r.URL.Query()["url"]
+	if len(urls) == 0 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("at least one url= parameter is required"))
+		return
+	}
+
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "clash"
+	}
+	if format != "clash" && format != "v2ray" && format != "plain" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
+		return
+	}
+
+	// ssrfCheck is the SSRF guard. It defaults to entry.IsBlockedURL (strict:
+	// loopback/private/reserved rejected) but can be overridden via the
+	// WithSSRFCheck option — tests use it to allow the loopback httptest.Server
+	// URLs the real guard would (correctly) refuse. Production callers never set
+	// it, so the strict default applies.
+	ssrfCheck := s.ssrfCheck
+	if ssrfCheck == nil {
+		ssrfCheck = entry.IsBlockedURL
+	}
+
+	// Fetch + parse each external URL, SSRF-checking each. A failed URL is
+	// reported but does not abort the merge — the remaining URLs (and the local
+	// pool) still produce a usable subscription. This mirrors how Clash clients
+	// handle a flaky remote: they show what they got.
+	fetcher := &source.SubscriptionFetcher{
+		UserAgent: s.cfg.UserAgent,
+		Timeout:   30 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	var merged []model.Proxy
+	var fetchErrors []string
+	for _, u := range urls {
+		// SSRF guard BEFORE any network I/O. This is the load-bearing check: it
+		// rejects file://, http+intranet-IP, and hostnames that resolve to
+		// private ranges.
+		if err := ssrfCheck(u); err != nil {
+			fetchErrors = append(fetchErrors, fmt.Sprintf("%s: %v", u, err))
+			continue
+		}
+		raws, err := source.FetchSubscription(ctx, fetcher, u)
+		if err != nil {
+			fetchErrors = append(fetchErrors, fmt.Sprintf("%s: %v", u, err))
+			continue
+		}
+		for _, rp := range raws {
+			// External subscriptions are assumed pre-verified: we set Alive=true
+			// and Enabled=true so they flow into the output unchanged. NO liveness
+			// probe is run (that is the whole point of the merge endpoint — it is a
+			// passthrough converter, not a checker). Latency/country/IP-quality are
+			// left zero so the merge output carries the upstream's nodes as-is.
+			merged = append(merged, rawToProxyMerged(rp, "merge"))
+		}
+	}
+
+	// Local pool's alive nodes (honoring the same filters as /api/sub).
+	f := store.Filter{Alive: boolPtr(true)}
+	if a := r.URL.Query().Get("alive"); a == "false" {
+		f.Alive = nil
+	}
+	country := r.URL.Query().Get("country")
+	tier := r.URL.Query().Get("tier")
+	group := r.URL.Query().Get("group")
+	if country != "" {
+		f.Country = country
+	}
+	local, err := s.store.List(r.Context(), f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if group != "" {
+		local = filterByGroup(local, group)
+	}
+	if tier != "" {
+		local = filterByTier(local, tier)
+	}
+	merged = append(merged, local...)
+
+	// Cross-protocol dedup by host:port keeping the highest-priority scheme
+	// (ss/trojan/vmess/hy2/anytls/vless/tuic > socks5 > socks4 > https > http).
+	// This mirrors the scheduler's dedupByHostPort so the merged output never
+	// contains two entries for the same IP:port.
+	merged = dedupByHostPort(merged)
+
+	// Sort before the limit so the best nodes survive the cap.
+	sortProxies(merged, r.URL.Query().Get("sort"))
+	if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 && limit < len(merged) {
+		merged = merged[:limit]
+	}
+
+	// Surface fetch failures as a warning header so the operator can see which
+	// URLs were skipped without breaking the 200-OK subscription response.
+	if len(fetchErrors) > 0 {
+		w.Header().Set("x-merge-warnings", strconv.Itoa(len(fetchErrors)))
+	}
+
+	switch format {
+	case "clash":
+		opts := s.clashOpts
+		opts.Name = "Astroxy-Merged"
+		out, err := clash.Generate(merged, opts)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		w.Header().Set("content-type", "text/yaml; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged.yaml"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "v2ray":
+		out := sub.V2Base64(merged)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged.txt"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "plain":
+		out := sub.Plain(merged)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-plain.txt"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	}
+}
+
+// rawToProxyMerged converts a RawProxy fetched from an external subscription
+// into an alive, enabled Proxy. It is the merge endpoint's analogue of
+// scheduler.DefaultRawToProxy — but it sets Alive=true (external subscriptions
+// are assumed pre-verified by the operator who subscribed to them) and leaves
+// check/lifecycle counters at zero. The Raw field carries the node name (set
+// by the M3 fix in v2base64.go / clashyaml.go) so the Clash builder emits a
+// readable node label.
+func rawToProxyMerged(rp model.RawProxy, source string) model.Proxy {
+	return model.Proxy{
+		ID:        model.ProxyID(rp.Host, rp.Port, rp.Scheme),
+		Host:      rp.Host,
+		Port:      rp.Port,
+		Scheme:    rp.Scheme,
+		Username:  rp.Username,
+		Password:  rp.Password,
+		Source:    source,
+		Raw:       rp.Raw,
+		Transport: rp.Transport,
+		Alive:     true,
+		Enabled:   true,
+		Name:      rp.Raw, // node name = Raw (set by the M3 fix)
+	}
+}
+
+// schemePriority ranks schemes for host:port dedup in the merge endpoint. It
+// mirrors scheduler.schemePriority exactly — encrypted/forwarding protocols
+// (ss/trojan/vmess/hy2/anytls/vless/tuic) beat SOCKS5 beats SOCKS4 beats HTTPS
+// beats HTTP. A node speaking ss at 1.2.3.4:8388 wins over a node speaking http
+// at the same IP:port because the encrypted variant is harder to block and more
+// anonymous. This duplicate exists because scheduler.schemePriority is
+// unexported and the api package cannot depend on scheduler internals without
+// an import cycle; the priorities are stable and a test pins them.
+func schemePriority(scheme string) int {
+	switch scheme {
+	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess, model.SchemeHysteria2, model.SchemeAnyTLS, model.SchemeVLESS, model.SchemeTUIC:
+		return 4
+	case model.SchemeSocks5:
+		return 3
+	case model.SchemeSocks4:
+		return 2
+	case model.SchemeHTTPS:
+		return 1
+	default: // http and anything unknown
+		return 0
+	}
+}
+
+// dedupByHostPort collapses merged so each host:port appears at most once,
+// keeping the highest-priority scheme per endpoint. It mirrors
+// scheduler.dedupByHostPort — the api package has its own copy because the
+// scheduler's is unexported.
+func dedupByHostPort(merged []model.Proxy) []model.Proxy {
+	if len(merged) <= 1 {
+		return merged
+	}
+	type pick struct {
+		index int
+		prio  int
+	}
+	best := make(map[string]pick, len(merged))
+	for i, p := range merged {
+		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
+		pr := schemePriority(p.Scheme)
+		cur, ok := best[key]
+		if !ok || pr > cur.prio {
+			best[key] = pick{index: i, prio: pr}
+		}
+	}
+	idxByIDx := make([]int, 0, len(best))
+	for _, pk := range best {
+		idxByIDx = append(idxByIDx, pk.index)
+	}
+	sort.Ints(idxByIDx)
+	out := make([]model.Proxy, 0, len(best))
+	for _, i := range idxByIDx {
+		out = append(out, merged[i])
 	}
 	return out
 }

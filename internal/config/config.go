@@ -84,7 +84,31 @@ type EntryConfig struct {
 	// entry service logs an "open proxy" warning at Start so the operator notices
 	// the exposure. Set this to a strong random token whenever the listener is
 	// reachable beyond the loopback.
+	//
+	// When APIKeys is also non-empty, BOTH are accepted: a client presenting
+	// either the global AuthToken or any per-client key passes authentication.
+	// This keeps the legacy single-token deployments working while allowing
+	// per-client keys to be layered on.
 	AuthToken string `yaml:"auth_token"`
+
+	// APIKeys, when non-empty, is a set of named per-client keys accepted in
+	// ADDITION to the global AuthToken. Each key has a Name (for metrics /
+	// revocation) and a Key (the secret clients present). A client passes auth
+	// when its presented token matches AuthToken OR any of these keys (constant
+	// time compare per key). This lets an operator issue separate keys to
+	// different clients (phone / laptop / shared with a friend) and revoke one
+	// without rotating the rest. When both AuthToken and APIKeys are empty the
+	// listener is open (backward compatible).
+	APIKeys []APIKeyConfig `yaml:"api_keys"`
+
+	// Rules, when non-empty, is an ordered list of domain-routing rules
+	// consulted before forwarding. Each rule matches a target domain (exact or
+	// wildcard `*.suffix`) and selects an action: proxy (default; optionally
+	// pinned to a specific node via Target), direct (local dial, still gated by
+	// the SSRF filter), or reject (refuse the connection). The first matching
+	// rule wins; when no rule matches the default action is proxy. See
+	// internal/entry/rules.go for the matching semantics.
+	Rules []RuleConfig `yaml:"rules"`
 
 	// AllowPrivateTargets, when true, disables the SSRF target filter so the
 	// listener will tunnel to loopback / RFC 1918 / CGNAT / link-local / cloud-
@@ -92,6 +116,40 @@ type EntryConfig struct {
 	// deployments that deliberately proxy to internal services. Defaults to
 	// false (filter on); the entry service logs a warning when it is enabled.
 	AllowPrivateTargets bool `yaml:"allow_private_targets"`
+}
+
+// APIKeyConfig is a named per-client entry authentication key. The Name is a
+// human-readable label surfaced in metrics (and the management API); the Key is
+// the secret clients present. Names are unique within the list (validated).
+type APIKeyConfig struct {
+	Name string `yaml:"name" json:"name"`
+	Key  string `yaml:"key"  json:"key"`
+}
+
+// RuleConfig is a single domain-routing rule for the entry listener.
+type RuleConfig struct {
+	// Match is the domain pattern to match against the target host. Two forms:
+	//   - exact: "google.com" matches only "google.com"
+	//   - wildcard: "*.cn" matches "example.cn" and "a.b.cn" (any subdomain)
+	//   - wildcard: "*.google.com" matches "www.google.com" but NOT "google.com"
+	// The match is case-insensitive (hostnames are). An IP-literal target never
+	// matches a rule (rules are domain-only); the default action applies.
+	Match string `yaml:"match" json:"match"`
+
+	// Action is what to do when the rule matches. One of:
+	//   - "proxy"   : forward through the pool (default entry behaviour). When
+	//                 Target is non-empty, pin to that node ID instead of
+	//                 selecting via the strategy.
+	//   - "direct"  : bypass the pool and dial the target locally. The target is
+	//                 still run through the SSRF filter so a "direct" rule cannot
+	//                 be used to reach internal/metadata addresses unless
+	//                 AllowPrivateTargets is set.
+	//   - "reject"  : refuse the connection immediately.
+	Action string `yaml:"action" json:"action"`
+
+	// Target, when Action=="proxy" and non-empty, is the node ID to pin. When
+	// empty (or Action!="proxy"), the strategy selector picks the node.
+	Target string `yaml:"target" json:"target"`
 }
 
 // SourceConfig describes a single fetch source. The Type selects which source
@@ -215,6 +273,14 @@ func (c *Config) warnInsecureDefaults() {
 	}
 	if len(strings.TrimSpace(c.Auth.Password)) > 0 && len(strings.TrimSpace(c.Auth.Password)) < 4 {
 		warnf("auth.password is shorter than 4 characters — consider a longer password to resist guessing")
+	}
+	// Warn when an entry API key is shorter than 12 chars: a short per-client key
+	// is brute-forceable through the entry listener itself (the rate limiter is
+	// on the admin login, not the proxy auth path).
+	for _, k := range c.Entry.APIKeys {
+		if len(k.Key) > 0 && len(k.Key) < 12 {
+			warnf("entry.api_keys[%q].key is only %d characters — consider >= 12 to resist guessing", k.Name, len(k.Key))
+		}
 	}
 }
 
@@ -451,6 +517,36 @@ func (c *Config) Validate() error {
 	if c.Entry.EnableMultiPort {
 		if c.Entry.PortRangeStart > c.Entry.PortRangeEnd {
 			return fmt.Errorf("entry.port_range_start > port_range_end")
+		}
+	}
+	// Per-client entry API keys: names must be non-empty + unique so they can be
+	// surfaced in metrics and revoked by name. Keys must be non-empty so an
+	// accidentally blank entry does not silently accept any blank password.
+	seenKeyNames := make(map[string]bool)
+	for i, k := range c.Entry.APIKeys {
+		if strings.TrimSpace(k.Name) == "" {
+			return fmt.Errorf("entry.api_keys[%d].name is required", i)
+		}
+		if k.Key == "" {
+			return fmt.Errorf("entry.api_keys[%d].key is required", i)
+		}
+		name := strings.TrimSpace(k.Name)
+		if seenKeyNames[name] {
+			return fmt.Errorf("entry.api_keys[%d].name %q is duplicated", i, name)
+		}
+		seenKeyNames[name] = true
+	}
+	// Domain-routing rules: validate the action enum + match syntax. A bad rule
+	// would otherwise silently fall through to the default (proxy) action,
+	// hiding an operator typo.
+	for i, rl := range c.Entry.Rules {
+		switch rl.Action {
+		case "", "proxy", "direct", "reject":
+		default:
+			return fmt.Errorf("entry.rules[%d].action %q is not supported (use proxy|direct|reject)", i, rl.Action)
+		}
+		if strings.TrimSpace(rl.Match) == "" {
+			return fmt.Errorf("entry.rules[%d].match is required", i)
 		}
 	}
 	switch c.LogLevel {

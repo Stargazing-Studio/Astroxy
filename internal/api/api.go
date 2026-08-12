@@ -29,6 +29,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/checker"
 	"github.com/Stargazing-Studio/Astroxy/internal/clash"
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
@@ -46,10 +47,22 @@ type Scheduler interface {
 	Unsubscribe(ch chan scheduler.Event)
 }
 
-// Entry is the subset of the entry service the API needs (for /api/health).
+// Entry is the subset of the entry service the API needs. The health endpoint
+// only reads Disabled/Active; the per-client key management endpoints use
+// UpdateAPIKeys + UpdateRules (already part of the concrete *entry.Service and
+// surfaced here via KeyManager for a narrow interface).
 type Entry interface {
 	Disabled() bool
 	Active() (http, socks bool)
+}
+
+// KeyManager is the optional entry-side surface the /api/entry/keys endpoints
+// use to hot-swap per-client API keys + routing rules. The concrete
+// *entry.Service implements it; when the entry service is nil (tests) the
+// endpoints return 503.
+type KeyManager interface {
+	UpdateAPIKeys(keys []entry.APIKey)
+	UpdateRules(rules []entry.RuleConfig)
 }
 
 // Server is the HTTP API server.
@@ -62,15 +75,17 @@ type Server struct {
 	cfgMu     sync.RWMutex
 	onSave    func(*config.Config) error
 
-	auth     *auth.Authenticator
-	subToken string // when set, /api/sub requires ?token= matching this
-	bus      *eventbus.Bus
-	logs     *logbuf.Buffer
-	metrics  *metrics.Metrics
-	entry    Entry
-	checker  *checker.Checker
-	events   *eventRing
-	clock    func() time.Time
+	auth       *auth.Authenticator
+	subToken   string             // when set, /api/sub requires ?token= matching this
+	ssrfCheck  func(string) error // override for tests; nil → entry.IsBlockedURL
+	bus        *eventbus.Bus
+	logs       *logbuf.Buffer
+	metrics    *metrics.Metrics
+	entry      Entry
+	keyManager KeyManager // optional; when nil, /api/entry/keys returns 503
+	checker    *checker.Checker
+	events     *eventRing
+	clock      func() time.Time
 }
 
 // Option configures a Server.
@@ -86,6 +101,14 @@ func WithAuth(a *auth.Authenticator) Option { return func(s *Server) { s.auth = 
 // (default) keeps /api/sub public (Clash clients have no session).
 func WithSubToken(t string) Option { return func(s *Server) { s.subToken = t } }
 
+// WithSSRFCheck overrides the SSRF guard used by /api/sub/merge. Production
+// callers must NOT set it — the default (entry.IsBlockedURL) is the strict
+// guard that rejects loopback, RFC 1918, CGNAT, link-local incl. cloud metadata,
+// ULA, and non-http(s) schemes. Tests set it to a no-op (or a guard that
+// allows loopback) so the fetch+parse+merge+dedup pipeline can be exercised
+// against an httptest.Server, which by definition binds to 127.0.0.1.
+func WithSSRFCheck(f func(string) error) Option { return func(s *Server) { s.ssrfCheck = f } }
+
 // WithEventBus sets the event bus streamed over /api/ws.
 func WithEventBus(b *eventbus.Bus) Option { return func(s *Server) { s.bus = b } }
 
@@ -97,6 +120,12 @@ func WithMetrics(m *metrics.Metrics) Option { return func(s *Server) { s.metrics
 
 // WithEntry sets the entry listener service for /api/health status.
 func WithEntry(e Entry) Option { return func(s *Server) { s.entry = e } }
+
+// WithKeyManager wires the entry-side hot-swap surface used by the
+// /api/entry/keys endpoints. The concrete *entry.Service implements both Entry
+// and KeyManager; pass the same pointer to WithEntry + WithKeyManager. When not
+// set (or set to nil), the key-management endpoints return 503.
+func WithKeyManager(km KeyManager) Option { return func(s *Server) { s.keyManager = km } }
 
 // WithChecker sets the proxy checker used by /api/nodes/:id/probe and the bulk
 // probe action to run live single-node / multi-node probes on demand.
@@ -174,6 +203,7 @@ func (s *Server) mountAPI(r chi.Router) {
 		// Subscription endpoints are public (Clash clients have no session).
 		r.Get("/sub", s.handleSub)
 		r.Get("/sub/meta", s.handleSubMeta)
+		r.Get("/sub/merge", s.handleSubMerge)
 
 		// Everything else requires auth.
 		r.Group(func(r chi.Router) {
@@ -223,6 +253,14 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Post("/config/reload", s.handleConfigReload)
 
 			r.Get("/groups", s.handleGroups)
+
+			// Per-client entry API keys (CRUD). The handlers mutate s.cfg.Entry.APIKeys
+			// under cfgMu, persist via the same YAML path used by PUT /config, then
+			// hot-swap the live key set via the KeyManager hook so new connections
+			// see the change without a listener restart.
+			r.Get("/entry/keys", s.handleEntryKeysList)
+			r.Post("/entry/keys", s.handleEntryKeyCreate)
+			r.Delete("/entry/keys/{name}", s.handleEntryKeyDelete)
 
 			r.Get("/ws", s.handleWS)
 		})

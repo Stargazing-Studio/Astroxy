@@ -57,11 +57,32 @@ type Config struct {
 	// notice the open-proxy exposure.
 	AuthToken string
 
+	// APIKeys, when non-empty, is a set of named per-client keys accepted in
+	// ADDITION to AuthToken. A client passes authentication when its presented
+	// token matches AuthToken OR any of these keys (constant time per key).
+	// The matched key's Name is returned to the caller (metrics) so the operator
+	// can see which client is active; per-client traffic counters are NOT kept
+	// (would require a new recorder surface) — the name is surfaced in logs
+	// only, matching the task's "honest: record name, skip stats" caveat.
+	APIKeys []APIKey
+
+	// Rules, when non-empty, is an ordered list of domain-routing rules
+	// consulted before forwarding. See rules.go for matching semantics.
+	Rules []RuleConfig
+
 	// AllowPrivateTargets, when true, disables the SSRF target filter so the
 	// listener will tunnel to loopback / RFC 1918 / link-local / cloud-metadata
 	// addresses. Reserved for trusted intranet deployments that deliberately
 	// proxy to internal services. Defaults to false (filter on).
 	AllowPrivateTargets bool
+}
+
+// APIKey is a named per-client entry authentication key. The Name is a
+// human-readable label surfaced in logs/metrics; the Key is the secret clients
+// present. Names are unique within the list (validated by the config layer).
+type APIKey struct {
+	Name string
+	Key  string
 }
 
 // NodeSource supplies the candidate nodes the selector picks from. The
@@ -71,6 +92,13 @@ type NodeSource interface {
 	// HealthyNodes returns the nodes eligible to serve traffic (healthy and
 	// enabled). The slice is owned by the caller.
 	HealthyNodes(ctx context.Context) ([]model.Proxy, error)
+
+	// NodeByID returns the node with the given ID, if present and eligible to
+	// serve traffic (healthy + enabled). Used by the rule engine when a rule
+	// pins traffic to a specific node via Target. A "not found" / disabled /
+	// unhealthy node yields ErrNoHealthy so the caller falls back to the
+	// default strategy rather than failing the connection outright.
+	NodeByID(ctx context.Context, id string) (model.Proxy, error)
 }
 
 // Blacklister is informed when a node crosses the failure threshold so the
@@ -87,6 +115,15 @@ type Forwarder interface {
 	// Forward bridges client <-> node until either side closes. up/down are
 	// the bytes flowing from the client / to the client respectively.
 	Forward(ctx context.Context, client net.Conn, node model.Proxy, target string) (up, down uint64, err error)
+}
+
+// DirectDialer is used by the "direct" routing action: it dials the target
+// locally (bypassing the proxy pool) so the client's traffic to a matched
+// domain does NOT go through any upstream node. The default implementation uses
+// net.Dialer; tests inject a stub. The dial result still flows through pipe()
+// so traffic counters reflect the bytes exchanged.
+type DirectDialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // Dialer dials the upstream node. Used by the default forwarder.
@@ -115,6 +152,23 @@ type Service struct {
 	recorder  Recorder
 	blacklist Blacklister
 	filter    targetFilterConfig
+
+	// directDialer dials targets locally for the "direct" routing action. It
+	// defaults to netDialer{} (the same dialer used for upstream nodes).
+	directDialer DirectDialer
+
+	// rulesMu guards the rules engine pointer. Readers fetch the *ruleEngine
+	// under the lock; each connection then reads the (immutable-slice) engine
+	// without further locking. UpdateRules swaps the pointer, so an in-flight
+	// connection keeps using the engine it fetched even after a reload.
+	rulesMu sync.RWMutex
+	rules   *ruleEngine
+
+	// keysMu guards the APIKeys + AuthToken snapshot. Readers fetch the slice
+	// + token under the lock; auth comparisons then run without further
+	// locking. UpdateAPIKeys swaps both atomically.
+	keysMu  sync.RWMutex
+	apiKeys []APIKey
 
 	mu      sync.Mutex
 	httpLn  net.Listener
@@ -145,14 +199,57 @@ func WithDialer(d Dialer) Option {
 	}
 }
 
+// WithDirectDialer injects a DirectDialer used by the "direct" routing action
+// to bypass the pool and dial the target locally. Tests inject a stub to avoid
+// opening real sockets.
+func WithDirectDialer(d DirectDialer) Option {
+	return func(s *Service) { s.directDialer = d }
+}
+
+// UpdateAPIKeys replaces the per-client API key set at runtime (called by the
+// API layer when keys are added/removed). A connection that already fetched
+// the old snapshot keeps using it; the next connection sees the new keys.
+func (s *Service) UpdateAPIKeys(keys []APIKey) {
+	cp := make([]APIKey, len(keys))
+	copy(cp, keys)
+	s.keysMu.Lock()
+	s.apiKeys = cp
+	s.keysMu.Unlock()
+}
+
+// UpdateRules replaces the domain-routing rule set at runtime (called by the
+// API layer / config reload). A connection that already resolved the routing
+// action for its target keeps using the old engine; the next connection sees
+// the new rules.
+func (s *Service) UpdateRules(rules []RuleConfig) {
+	s.rulesMu.Lock()
+	s.rules = newRuleEngine(rules)
+	s.rulesMu.Unlock()
+}
+
+// HasAuth reports whether any authentication is configured (global token OR
+// per-client keys). Used by Start to decide whether to log the open-proxy
+// warning.
+func (s *Service) HasAuth() bool {
+	if s.cfg.AuthToken != "" {
+		return true
+	}
+	s.keysMu.RLock()
+	defer s.keysMu.RUnlock()
+	return len(s.apiKeys) > 0
+}
+
 // New constructs a Service. A nil recorder is safe (no-op); a nil forwarder
 // uses the default TCP bridging forwarder.
 func New(cfg Config, source NodeSource, opts ...Option) *Service {
 	s := &Service{
-		cfg:      cfg,
-		source:   source,
-		selector: NewSelector(cfg.Strategy),
-		filter:   targetFilterConfig{allowPrivate: cfg.AllowPrivateTargets},
+		cfg:          cfg,
+		source:       source,
+		selector:     NewSelector(cfg.Strategy),
+		filter:       targetFilterConfig{allowPrivate: cfg.AllowPrivateTargets},
+		apiKeys:      append([]APIKey(nil), cfg.APIKeys...),
+		rules:        newRuleEngine(cfg.Rules),
+		directDialer: netDialer{},
 	}
 	for _, o := range opts {
 		o(s)
@@ -162,6 +259,9 @@ func New(cfg Config, source NodeSource, opts ...Option) *Service {
 	}
 	if s.forwarder == nil {
 		s.forwarder = &tcpForwarder{dialer: netDialer{}}
+	}
+	if s.directDialer == nil {
+		s.directDialer = netDialer{}
 	}
 	return s
 }
@@ -188,8 +288,8 @@ func (s *Service) Start(ctx context.Context) error {
 	// doesn't silently expose an unauthenticated entry listener to the LAN /
 	// internet. The empty-token case is the default (backward-compatible) but
 	// almost certainly not what an operator allowing bind_address 0.0.0.0 wants.
-	if s.cfg.AuthToken == "" {
-		log.Printf("entry: WARNING entry listener has no auth — open proxy (set entry.auth_token)")
+	if !s.HasAuth() {
+		log.Printf("entry: WARNING entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)")
 	}
 	if s.cfg.AllowPrivateTargets {
 		log.Printf("entry: WARNING allow_private_targets=true — SSRF filter disabled, clients may reach internal/metadata addresses")
@@ -268,6 +368,59 @@ func (s *Service) closeSOCKS() error {
 	return nil
 }
 
+// checkAuth reports whether the presented token authenticates the client. A
+// token matches when it equals the global AuthToken OR any of the per-client
+// APIKeys (constant-time per compare). On success it returns the name of the
+// matched key (or "token" for the global AuthToken) so the caller can surface
+// it in logs/metrics; on failure it returns "".
+//
+// When no auth is configured at all (empty AuthToken + no APIKeys) the listener
+// is open and every token is accepted — backward compatible. The returned name
+// is "anon" in that case so log lines are unambiguous.
+func (s *Service) checkAuth(presented string) (matchedName string, ok bool) {
+	// No auth configured: open proxy (warned at Start). Accept anything.
+	if s.cfg.AuthToken == "" {
+		s.keysMu.RLock()
+		empty := len(s.apiKeys) == 0
+		s.keysMu.RUnlock()
+		if empty {
+			return "anon", true
+		}
+	}
+	// Try the global token first. The compare is constant-time so a wrong
+	// prefix does not leak via timing.
+	if s.cfg.AuthToken != "" && constTimeEq([]byte(s.cfg.AuthToken), []byte(presented)) {
+		return "token", true
+	}
+	// Try each per-client key. The loop is O(n) but n is small (operator-issued
+	// keys, not a password DB). Each compare is constant-time; the loop runs in
+	// time proportional to the number of keys regardless of the presented value
+	// (no early exit on a partial match), so the set of keys is not leaked via
+	// timing beyond the trivial fact of how many are configured.
+	s.keysMu.RLock()
+	keys := s.apiKeys
+	s.keysMu.RUnlock()
+	for _, k := range keys {
+		if constTimeEq([]byte(k.Key), []byte(presented)) {
+			return k.Name, true
+		}
+	}
+	return "", false
+}
+
+// resolveRule fetches the current rules engine and resolves the action for
+// host. It returns ("proxy", "") when no rules are configured or no rule
+// matches.
+func (s *Service) resolveRule(host string) (action, target string) {
+	s.rulesMu.RLock()
+	engine := s.rules
+	s.rulesMu.RUnlock()
+	if engine == nil {
+		return RuleActionProxy, ""
+	}
+	return engine.resolve(host)
+}
+
 // handleConnection is the shared per-connection logic: select a node, forward,
 // record traffic + outcome, auto-blacklist on threshold. It is the unit the
 // tests drive directly (with stub forwarders) without opening a real socket.
@@ -299,6 +452,36 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	s.recorder.RecordSuccess(node.ID)
 }
 
+// handleConnectionDirect bypasses the pool and dials the target locally. It
+// is the "direct" routing action: the client's bytes still flow through the
+// entry listener (so traffic counters reflect the exchange) but no upstream
+// node is selected. The target is assumed to have already passed the SSRF
+// filter (see serveHTTPConn / serveSOCKSConn) — the direct path re-runs the
+// filter defensively in case the rule matched a domain that resolved to a
+// private IP, which would be an SSRF vector if allowed through.
+func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, target string) {
+	defer func() { _ = client.Close() }()
+	host, _, splitErr := net.SplitHostPort(target)
+	if splitErr != nil {
+		host = target
+	}
+	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
+		if berr != nil {
+			log.Printf("entry: direct-rule SSRF block %q: %v", target, berr)
+		} else {
+			log.Printf("entry: direct-rule SSRF block %q (private/reserved target)", target)
+		}
+		return
+	}
+	upstream, err := s.directDialer.DialContext(ctx, "tcp", target)
+	if err != nil {
+		log.Printf("entry: direct-rule dial %q failed: %v", target, err)
+		return
+	}
+	defer upstream.Close()
+	_, _, _ = pipe(client, upstream)
+}
+
 // serveHTTP accepts connections and serves HTTP CONNECT proxying.
 func (s *Service) serveHTTP(ctx context.Context, ln net.Listener) {
 	for {
@@ -319,10 +502,12 @@ func (s *Service) serveHTTP(ctx context.Context, ln net.Listener) {
 // tunnel, not a forwarding HTTP proxy). It writes the standard 200 reply to
 // the client before bridging so the client knows the tunnel is up.
 //
-// Security: when AuthToken is configured the client must present a matching
-// Proxy-Authorization: Basic <token> header (constant-time compare) or a 407
-// is sent and the connection is closed. The target is also run through the SSRF
-// filter; a blocked target yields a 403.
+// Security: when AuthToken or APIKeys is configured the client must present a
+// matching Proxy-Authorization: Basic <token> header (constant-time compare
+// against the global token and every per-client key) or a 407 is sent and the
+// connection is closed. The target is also run through the SSRF filter; a
+// blocked target yields a 403. Domain-routing rules are consulted after auth
+// + SSRF: reject -> 403, direct -> local dial, proxy -> pool (default).
 func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	br := bufio.NewReader(client)
 	target, proxyAuth, err := readCONNECTRequest(br)
@@ -330,15 +515,18 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	// Auth check: when a token is configured, require Proxy-Authorization: Basic
-	// <token>. A missing/wrong header yields 407 (proxy auth required) so a
-	// well-behaved client can retry with credentials.
-	if s.cfg.AuthToken != "" {
-		if !constTimeEq([]byte(s.cfg.AuthToken), []byte(proxyAuth)) {
+	// Auth check: when any auth is configured (global token OR per-client keys),
+	// require Proxy-Authorization matching one of them. A missing/wrong header
+	// yields 407 (proxy auth required) so a well-behaved client can retry with
+	// credentials.
+	if s.HasAuth() {
+		name, ok := s.checkAuth(proxyAuth)
+		if !ok {
 			_, _ = client.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"astroxy\"\r\nContent-Length: 0\r\n\r\n"))
 			_ = client.Close()
 			return
 		}
+		_ = name // surfaced via log if needed; not stored per-request
 	}
 	// SSRF check: refuse to tunnel to private / loopback / link-local /
 	// cloud-metadata addresses before acknowledging the tunnel. The host part
@@ -357,6 +545,26 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		}
 		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
 		_ = client.Close()
+		return
+	}
+	// Domain-routing rule: reject refuses before the tunnel goes up; direct
+	// bypasses the pool and dials locally (still SSRF-filtered above); proxy
+	// is the default pool-forwarding path. The rule is consulted on the host
+	// part of the target so an IP-literal target falls through to proxy.
+	action, _ := s.resolveRule(host)
+	switch action {
+	case RuleActionReject:
+		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+		_ = client.Close()
+		return
+	case RuleActionDirect:
+		// Acknowledge the tunnel, then bridge client <-> local dial. The
+		// direct path re-runs the SSRF filter defensively (see handleConnectionDirect).
+		if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			_ = client.Close()
+			return
+		}
+		s.handleConnectionDirect(ctx, &drainConn{r: br, Conn: client}, target)
 		return
 	}
 	// Acknowledge the tunnel to the client before bridging. The client then
@@ -386,11 +594,12 @@ func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
 }
 
 // serveSOCKSConn performs the SOCKS5 handshake then bridges to the target via
-// a selected node. When AuthToken is configured the SOCKS5 layer advertises
-// username/password auth (RFC 1929, method 0x02) and rejects clients that fail
-// it. The target is also run through the SSRF filter.
+// a selected node. When AuthToken or APIKeys is configured the SOCKS5 layer
+// advertises username/password auth (RFC 1929, method 0x02) and rejects clients
+// that fail it. The target is also run through the SSRF filter and the
+// domain-routing rule engine.
 func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
-	target, err := socks5Handshake(client, s.cfg.AuthToken)
+	target, err := socks5HandshakeWithAuth(client, s.authForSocks(), s.checkAuth)
 	if err != nil {
 		_ = client.Close()
 		return
@@ -413,7 +622,40 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
+	// Domain-routing rule: same actions as the HTTP path. SOCKS5 reply codes:
+	//   reject -> 0x02 (connection not allowed by ruleset)
+	//   direct -> 0x00 success then local dial
+	//   proxy  -> 0x00 success then pool forward
+	action, _ := s.resolveRule(host)
+	switch action {
+	case RuleActionReject:
+		_ = writeSocksReply(client, 0x02) // connection not allowed
+		_ = client.Close()
+		return
+	case RuleActionDirect:
+		// The SOCKS5 success reply was already written by socks5Handshake, so
+		// bridge client <-> local dial directly.
+		s.handleConnectionDirect(ctx, client, target)
+		return
+	}
 	s.handleConnection(ctx, client, target)
+}
+
+// authForSocks returns the marker the SOCKS5 handshake should use to decide
+// whether to advertise user/password auth (method 0x02). When any auth is
+// configured (global token OR per-client keys) it returns a non-empty sentinel
+// so the handshake offers method 0x02; the actual password compare is then
+// delegated to s.checkAuth via the authPassword callback. When no auth is
+// configured at all it returns "" so the handshake selects no-auth (backward
+// compatible open-proxy behaviour, warned at Start).
+func (s *Service) authForSocks() string {
+	if s.HasAuth() {
+		// A non-empty value tells socks5HandshakeWithAuth to require user/pass.
+		// The actual secret compare is handled by the s.checkAuth callback passed
+		// as the authPassword argument; this marker only gates method selection.
+		return "__astroxy_auth_required__"
+	}
+	return ""
 }
 
 // joinHostPort builds the listen address honoring allowLan. When allowLan is

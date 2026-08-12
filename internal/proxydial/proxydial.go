@@ -8,11 +8,13 @@
 //   - ss:        shadowsocks AEAD cipher + framing, via
 //     github.com/shadowsocks/go-shadowsocks2 (Apache-2.0). This is the only
 //     external crypto dependency; the rest are in-package or stdlib.
-//   - vmess:     legacy (non-AEAD) AES-128-CFB header parsing exists, but the
-//     in-process client is NOT reliable against modern AEAD servers, so Dial
-//     returns ErrUnsupported for ALL vmess variants. Nodes still import and
-//     re-emit into Clash subscriptions (Clash/Mihomo speaks vmess); they are
-//     just not probed/forwarded in-process here.
+//   - vmess:     VMess AEAD client over raw TCP (v2fly v2ray-core v5.4.1+
+//     wire layout). Legacy AES-128-CFB headers are NOT used: every public v2fly
+//     server built since 2022 enforces AEAD, so a legacy-only client would
+//     falsely mark healthy nodes dead. ws/grpc/h2/http transports return
+//     ErrUnsupported (they layer an outer HTTP/2 framing this package does not
+//     replicate; nodes still import and re-emit into Clash subscriptions). See
+//     vmess.go for the full wire layout.
 //   - vless:     raw UUID auth + optional XTLS vision flow, in-package. TLS is
 //     forged with utls (github.com/refraction-networking/utls, BSD-3) so the
 //     ClientHello matches a real-browser fingerprint (chrome/firefox/safari/…)

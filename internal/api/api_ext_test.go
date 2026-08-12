@@ -500,6 +500,87 @@ func TestHandleSubUnknownFormat400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
+// TestSubSurge verifies the Surge format emits a [Proxy] section header and
+// per-node lines in the Surge "Name = type,host,port,..." form. The seeded
+// HTTP/SOCKS5 nodes are supported by Surge, so they must appear; unsupported
+// protocols are silently skipped.
+func TestSubSurge(t *testing.T) {
+	s := newServerNoAuth(t)
+	seedByCountryLatency(t, s.store)
+	w := do(s, "GET", "/api/sub?format=surge", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
+	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	body := w.Body.String()
+	assert.True(t, strings.HasPrefix(body, "[Proxy]\n"), "Surge body must start with [Proxy] header")
+	// Each non-empty node line uses the Surge "Name = type,..." form.
+	for _, l := range nonEmptyLines(strings.TrimPrefix(body, "[Proxy]\n")) {
+		assert.Contains(t, l, " = ", "Surge node line must be Name = type,...: %s", l)
+	}
+	// The three seeded HTTP nodes are supported by Surge and must appear.
+	require.GreaterOrEqual(t, len(nonEmptyLines(strings.TrimPrefix(body, "[Proxy]\n"))), 1)
+}
+
+// TestSubQuantumult verifies the QuantumultX format emits a [server_local]
+// section header and per-node lines ending with ", tag=Name".
+func TestSubQuantumult(t *testing.T) {
+	s := newServerNoAuth(t)
+	seedByCountryLatency(t, s.store)
+	w := do(s, "GET", "/api/sub?format=quantumult", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
+	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	body := w.Body.String()
+	assert.True(t, strings.HasPrefix(body, "[server_local]\n"),
+		"QuantumultX body must start with [server_local] header")
+	for _, l := range nonEmptyLines(strings.TrimPrefix(body, "[server_local]\n")) {
+		assert.Contains(t, l, ", tag=", "QuanX node line must end with tag=Name: %s", l)
+	}
+}
+
+// TestSubLoon verifies the Loon format emits a [Proxy] section header and
+// per-node lines in the Loon "Name = type,..." form.
+func TestSubLoon(t *testing.T) {
+	s := newServerNoAuth(t)
+	seedByCountryLatency(t, s.store)
+	w := do(s, "GET", "/api/sub?format=loon", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
+	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	body := w.Body.String()
+	assert.True(t, strings.HasPrefix(body, "[Proxy]\n"), "Loon body must start with [Proxy] header")
+	for _, l := range nonEmptyLines(strings.TrimPrefix(body, "[Proxy]\n")) {
+		assert.Contains(t, l, " = ", "Loon node line must be Name = type,...: %s", l)
+	}
+}
+
+// TestSubSurgeMultiProtocol verifies that when multiple protocols are seeded,
+// only the protocols Surge supports are emitted and the others are skipped.
+func TestSubSurgeMultiProtocol(t *testing.T) {
+	s := newServerNoAuth(t)
+	seedMultiProtocol(t, s.store)
+	w := do(s, "GET", "/api/sub?format=surge&alive=false", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	assert.True(t, strings.HasPrefix(body, "[Proxy]\n"))
+	lines := nonEmptyLines(strings.TrimPrefix(body, "[Proxy]\n"))
+	// Surge supports http, https, socks5, ss, vmess, trojan (6 of 11 seeded).
+	require.Len(t, lines, 6)
+	for _, l := range lines {
+		// Each Surge line must be Name = type,...
+		assert.Contains(t, l, " = ", "line: %s", l)
+	}
+	// Spot-check the ss line carries the encrypt-method field.
+	var ssFound bool
+	for _, l := range lines {
+		if strings.Contains(l, " = ss,") {
+			ssFound = true
+			assert.Contains(t, l, "encrypt-method=")
+		}
+	}
+	assert.True(t, ssFound, "ss node missing from Surge output")
+}
+
 func TestHandleGroupsByRegion(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seedByCountryLatency(t, st)
