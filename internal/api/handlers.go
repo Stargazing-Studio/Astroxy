@@ -110,6 +110,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
+		"mode":     s.currentMode(),
 		"version":  version,
 		"uptime_s": int(s.nowT().Sub(startTime).Seconds()),
 		"listener": map[string]any{"http": httpOK, "socks": socksOK},
@@ -129,6 +130,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 
 // statsDTO matches the v2 contract stats shape.
 type statsDTO struct {
+	Mode                 string         `json:"mode"`
 	TotalNodes           int            `json:"totalNodes"`
 	HealthyNodes         int            `json:"healthyNodes"`
 	PendingNodes         int            `json:"pendingNodes"`
@@ -154,6 +156,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats := statsDTO{
+		Mode:       s.currentMode(),
 		ByStatus:   map[string]int{},
 		ByProtocol: map[string]int{},
 		ByRegion:   map[string]int{},

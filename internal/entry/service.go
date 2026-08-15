@@ -227,6 +227,27 @@ func (s *Service) UpdateRules(rules []RuleConfig) {
 	s.rulesMu.Unlock()
 }
 
+// ValidateAPIKey reports whether the given key matches any configured per-client
+// API key. The comparison is constant-time per key. Returns the matched key's
+// name and true on success; "" and false otherwise. When no API keys are
+// configured the result is always false (the X-API-Key path is opt-in). This is
+// the read-side counterpart to UpdateAPIKeys, used by the API auth middleware to
+// authenticate distributor clients presenting an X-API-Key header.
+func (s *Service) ValidateAPIKey(presented string) (matchedName string, ok bool) {
+	if presented == "" {
+		return "", false
+	}
+	s.keysMu.RLock()
+	keys := s.apiKeys
+	s.keysMu.RUnlock()
+	for _, k := range keys {
+		if constTimeEq([]byte(k.Key), []byte(presented)) {
+			return k.Name, true
+		}
+	}
+	return "", false
+}
+
 // HasAuth reports whether any authentication is configured (global token OR
 // per-client keys). Used by Start to decide whether to log the open-proxy
 // warning.

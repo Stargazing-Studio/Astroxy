@@ -26,7 +26,7 @@ import {
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
-import { Settings as SettingsType, LogLevelSetting, Strategy, GeoIPDatabase } from '@/lib/types'
+import { Settings as SettingsType, LogLevelSetting, Strategy, GeoIPDatabase, APIKeyConfig } from '@/lib/types'
 import { useI18n } from '@/lib/i18n'
 import {
   Settings,
@@ -44,6 +44,12 @@ import {
   Loader2,
   X,
   AlertCircle,
+  Key,
+  Plus,
+  Trash2,
+  Eye,
+  EyeOff,
+  Send,
 } from 'lucide-react'
 
 interface SettingsSectionProps {
@@ -141,6 +147,7 @@ const initialSettings = {
   systemName: 'Astroxy',
   logLevel: 'info',
   enableMetrics: true,
+  mode: 'proxy',
   httpPort: '8080',
   socksPort: '1080',
   bindAddress: '127.0.0.1',
@@ -172,6 +179,7 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
     systemName: cfg.systemName ?? initialSettings.systemName,
     logLevel: (cfg.logLevel as FormSettings['logLevel']) ?? initialSettings.logLevel,
     enableMetrics: cfg.enableMetrics ?? initialSettings.enableMetrics,
+    mode: (cfg.mode as FormSettings['mode']) || initialSettings.mode,
     httpPort: String(num(cfg.httpPort, 8080)),
     socksPort: String(num(cfg.socksPort, 1080)),
     bindAddress: cfg.bindAddress ?? initialSettings.bindAddress,
@@ -201,6 +209,7 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     systemName: s.systemName,
     logLevel: s.logLevel as LogLevelSetting,
     enableMetrics: s.enableMetrics,
+    mode: s.mode,
     httpPort: parseInt(s.httpPort) || 0,
     socksPort: parseInt(s.socksPort) || 0,
     bindAddress: s.bindAddress,
@@ -236,6 +245,14 @@ export default function SettingsPage() {
   const [requiresReload, setRequiresReload] = useState(false)
   const [isReloading, setIsReloading] = useState(false)
 
+  // API Keys (entry keys) — loaded separately via /api/entry/keys.
+  const [apiKeys, setApiKeys] = useState<APIKeyConfig[]>([])
+  const [apiKeysLoading, setApiKeysLoading] = useState(true)
+  const [newKeyName, setNewKeyName] = useState('')
+  const [newKeyKey, setNewKeyKey] = useState('')
+  const [addingKey, setAddingKey] = useState(false)
+  const [revealedKeys, setRevealedKeys] = useState<Set<string>>(new Set())
+
   // Settings state
   const [settings, setSettings] = useState(initialSettings)
   // The baseline loaded from the backend — used to compute "changed" fields.
@@ -268,6 +285,79 @@ export default function SettingsPage() {
       mounted = false
     }
   }, [])
+
+  // Load entry API keys on mount.
+  useEffect(() => {
+    let mounted = true
+    api.entryKeys
+      .list()
+      .then((res) => {
+        if (!mounted) return
+        setApiKeys(res.keys ?? [])
+      })
+      .catch(() => {
+        // Entry keys endpoint may be unavailable in some deployments.
+      })
+      .finally(() => {
+        if (mounted) setApiKeysLoading(false)
+      })
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  const handleAddKey = async () => {
+    const name = newKeyName.trim()
+    const key = newKeyKey.trim()
+    if (!name || !key) return
+    setAddingKey(true)
+    try {
+      const created = await api.entryKeys.create({ name, key })
+      setApiKeys((prev) => [...prev.filter((k) => k.name !== name), created])
+      setNewKeyName('')
+      setNewKeyKey('')
+      toast.success(t('settings.apiKeyAddedTitle'), {
+        description: t('settings.apiKeyAddedDesc'),
+      })
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : t('settings.apiKeyAddFailed')
+      toast.error(t('settings.apiKeyAddFailed'), { description: msg })
+    } finally {
+      setAddingKey(false)
+    }
+  }
+
+  const handleDeleteKey = async (name: string) => {
+    try {
+      await api.entryKeys.remove(name)
+      setApiKeys((prev) => prev.filter((k) => k.name !== name))
+      setRevealedKeys((prev) => {
+        const next = new Set(prev)
+        next.delete(name)
+        return next
+      })
+      toast.success(t('settings.apiKeyDeletedTitle'), {
+        description: t('settings.apiKeyDeletedDesc'),
+      })
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : t('settings.apiKeyDeleteFailed')
+      toast.error(t('settings.apiKeyDeleteFailed'), { description: msg })
+    }
+  }
+
+  const toggleKeyReveal = (name: string) => {
+    setRevealedKeys((prev) => {
+      const next = new Set(prev)
+      if (next.has(name)) {
+        next.delete(name)
+      } else {
+        next.add(name)
+      }
+      return next
+    })
+  }
+
+  const isDistributor = settings.mode === 'distributor'
 
   // Helper to update settings and track changes relative to baseline.
   const updateSetting = useCallback(<K extends keyof typeof initialSettings>(
@@ -542,6 +632,64 @@ export default function SettingsPage() {
             </div>
           </div>
         )}
+
+        {/* Run Mode */}
+        <SettingsSection
+          icon={Send}
+          title={t('settings.secModeTitle')}
+          description={t('settings.secModeDesc')}
+          onReset={() => resetSection(['mode'])}
+        >
+          <SettingRow
+            label={t('settings.mode')}
+            description={
+              settings.mode === 'distributor'
+                ? t('settings.modeDistributorDesc')
+                : t('settings.modeProxyDesc')
+            }
+          >
+            <Select value={settings.mode} onValueChange={(v) => updateSetting('mode', v)}>
+              <SelectTrigger className={cn("w-[200px]", changedFields.has('mode') && "border-primary")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="proxy">{t('settings.modeProxy')}</SelectItem>
+                <SelectItem value="distributor">{t('settings.modeDistributor')}</SelectItem>
+              </SelectContent>
+            </Select>
+          </SettingRow>
+          {/* Mode description cards */}
+          <div className="grid grid-cols-1 gap-3 pt-2 sm:grid-cols-2">
+            <div
+              className={cn(
+                "rounded-xl border p-4 transition-colors",
+                settings.mode === 'proxy'
+                  ? "border-primary/40 bg-primary/5"
+                  : "border-border"
+              )}
+            >
+              <div className="flex items-center gap-2">
+                <Network className="h-4 w-4 text-muted-foreground" />
+                <span className="text-sm font-medium text-foreground">{t('settings.modeProxy')}</span>
+              </div>
+              <p className="mt-1.5 text-xs text-muted-foreground">{t('settings.modeProxyDesc')}</p>
+            </div>
+            <div
+              className={cn(
+                "rounded-xl border p-4 transition-colors",
+                settings.mode === 'distributor'
+                  ? "border-primary/40 bg-primary/5"
+                  : "border-border"
+              )}
+            >
+              <div className="flex items-center gap-2">
+                <Send className="h-4 w-4 text-muted-foreground" />
+                <span className="text-sm font-medium text-foreground">{t('settings.modeDistributor')}</span>
+              </div>
+              <p className="mt-1.5 text-xs text-muted-foreground">{t('settings.modeDistributorDesc')}</p>
+            </div>
+          </div>
+        </SettingsSection>
 
         {/* General */}
         <SettingsSection
@@ -913,6 +1061,127 @@ export default function SettingsPage() {
             </>
           )}
         </SettingsSection>
+
+        {/* API Keys — more prominent in distributor mode */}
+        <div className={cn(
+          "rounded-2xl border bg-card transition-colors",
+          isDistributor ? "border-primary/40 ring-1 ring-primary/20" : "border-border"
+        )}>
+          <div className="flex items-start justify-between border-b border-border p-5">
+            <div className="flex items-start gap-4">
+              <div className={cn(
+                "flex h-10 w-10 items-center justify-center rounded-lg",
+                isDistributor ? "bg-primary/10" : "bg-muted"
+              )}>
+                <Key className={cn("h-5 w-5", isDistributor ? "text-primary" : "text-muted-foreground")} />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-foreground">{t('settings.secApiKeysTitle')}</h3>
+                  {isDistributor && (
+                    <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                      {t('settings.modeDistributor')}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.secApiKeysDesc')}</p>
+              </div>
+            </div>
+          </div>
+          <div className="p-5">
+            <p className="mb-4 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Info className="h-3 w-3" />
+              {t('settings.apiKeysHint')}
+            </p>
+
+            {/* Add new key form */}
+            <div className="flex items-end gap-2 border-b border-border pb-4">
+              <div className="flex-1 space-y-1">
+                <label className="text-xs font-medium text-foreground">{t('settings.apiKeyName')}</label>
+                <Input
+                  value={newKeyName}
+                  onChange={(e) => setNewKeyName(e.target.value)}
+                  placeholder={t('settings.apiKeyNamePlaceholder')}
+                  className="h-9"
+                />
+              </div>
+              <div className="flex-1 space-y-1">
+                <label className="text-xs font-medium text-foreground">{t('settings.apiKeyKey')}</label>
+                <Input
+                  value={newKeyKey}
+                  onChange={(e) => setNewKeyKey(e.target.value)}
+                  placeholder={t('settings.apiKeyKeyPlaceholder')}
+                  className="h-9 font-mono"
+                />
+              </div>
+              <Button
+                onClick={handleAddKey}
+                disabled={addingKey || !newKeyName.trim() || !newKeyKey.trim()}
+                size="sm"
+                className="gap-2"
+              >
+                {addingKey ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Plus className="h-4 w-4" />
+                )}
+                {t('settings.addApiKey')}
+              </Button>
+            </div>
+
+            {/* Existing keys list */}
+            {apiKeysLoading ? (
+              <div className="flex items-center justify-center py-8">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : apiKeys.length === 0 ? (
+              <div className="py-8 text-center">
+                <p className="text-sm font-medium text-muted-foreground">{t('settings.apiKeyEmpty')}</p>
+                <p className="mt-1 text-xs text-muted-foreground">{t('settings.apiKeyEmptyDesc')}</p>
+              </div>
+            ) : (
+              <div className="divide-y divide-border">
+                {apiKeys.map((k) => (
+                  <div key={k.name} className="flex items-center gap-3 py-3">
+                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted shrink-0">
+                      <Key className="h-4 w-4 text-muted-foreground" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-medium text-foreground truncate">{k.name}</p>
+                      <p className="text-xs text-muted-foreground font-mono truncate">
+                        {revealedKeys.has(k.name) ? k.key : '•'.repeat(Math.min(k.key.length, 24)) || t('settings.apiKeyMasked')}
+                      </p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 shrink-0"
+                      onClick={() => toggleKeyReveal(k.name)}
+                    >
+                      {revealedKeys.has(k.name) ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 shrink-0 text-destructive hover:text-destructive"
+                      onClick={() => {
+                        if (confirm(t('settings.apiKeyDeleteConfirm'))) {
+                          handleDeleteKey(k.name)
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Unsaved changes dialog */}

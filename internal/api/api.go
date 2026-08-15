@@ -63,6 +63,11 @@ type Entry interface {
 type KeyManager interface {
 	UpdateAPIKeys(keys []entry.APIKey)
 	UpdateRules(rules []entry.RuleConfig)
+	// ValidateAPIKey checks whether the given key matches any configured
+	// per-client API key (constant-time compare). Returns the matched key's
+	// name and true on success. Used by the auth middleware to authenticate
+	// distributor clients presenting an X-API-Key header.
+	ValidateAPIKey(presented string) (matchedName string, ok bool)
 }
 
 // Server is the HTTP API server.
@@ -259,6 +264,15 @@ func (s *Server) mountAPI(r chi.Router) {
 
 			r.Get("/groups", s.handleGroups)
 
+			// Node distribution API (distributor mode core). Protected by
+			// authMiddleware like every other route in this group; in addition
+			// the X-API-Key header is accepted (see authMiddleware) so
+			// distributor clients with a per-client entry key can authenticate
+			// without a session token.
+			r.Get("/distribute", s.handleDistribute)
+			r.Post("/distribute/refresh", s.handleDistributeRefresh)
+			r.Get("/distribute/stats", s.handleDistributeStats)
+
 			// Per-client entry API keys (CRUD). The handlers mutate s.cfg.Entry.APIKeys
 			// under cfgMu, persist via the same YAML path used by PUT /config, then
 			// hot-swap the live key set via the KeyManager hook so new connections
@@ -330,13 +344,26 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 
 // --- auth middleware -------------------------------------------------------
 
-// authMiddleware validates the bearer token or session cookie on every
-// protected route. When no authenticator is configured (dev), all requests
-// pass. The token may be supplied via the Authorization: Bearer header, the
-// session cookie, or (for WebSocket, which cannot set custom headers in the
-// browser) a ?token= query parameter.
+// authMiddleware validates the bearer token, session cookie, ?token= query, or
+// X-API-Key header on every protected route. When no authenticator is configured
+// (dev), all requests pass. The token may be supplied via the Authorization:
+// Bearer header, the session cookie, or (for WebSocket, which cannot set custom
+// headers in the browser) a ?token= query parameter. Additionally, the X-API-Key
+// header is accepted when it matches any per-client entry API key (via the
+// KeyManager); this lets distributor clients authenticate with a per-client key
+// instead of a session token.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// X-API-Key: when the KeyManager is wired and the header matches a
+		// configured per-client entry key, the request is authenticated. This
+		// runs before the session/bearer check so a distributor client with no
+		// session token can still reach the protected /api/distribute endpoints.
+		if apiKey := r.Header.Get("X-API-Key"); apiKey != "" && s.keyManager != nil {
+			if _, ok := s.keyManager.ValidateAPIKey(apiKey); ok {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		if s.auth == nil {
 			next.ServeHTTP(w, r)
 			return
@@ -454,4 +481,16 @@ func (s *Server) listenerActive() bool {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return s.cfg.Entry.HTTPPort > 0 || s.cfg.Entry.SOCKSPort > 0
+}
+
+// currentMode returns the configured runtime mode, defaulting to "proxy" when
+// unset so the health/stats responses always carry a stable value.
+func (s *Server) currentMode() string {
+	s.cfgMu.RLock()
+	mode := s.cfg.Mode
+	s.cfgMu.RUnlock()
+	if mode == "" {
+		return "proxy"
+	}
+	return mode
 }

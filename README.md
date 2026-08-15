@@ -1,6 +1,6 @@
 # Astroxy
 
-一个 Go 代理池系统:周期性抓取免费代理,经 **三阶段测活**(TCP 可达性 → 多目标连通性探测 → 速度测量)、**出口 IP 地理定位** 与 **离线 IP 质量评分** 后入库,按国家/速度档位分组,生成 **六格式订阅**(Clash / V2ray / Plain / Surge / QuantumultX / Loon),支持外部订阅合并,并内置 Next.js + shadcn 管理 UI(编译进单个 Go 二进制)。
+一个 Go 代理池系统:支持 **代理模式(proxy)** 与 **分发模式(distributor)** 两种运行模式。代理模式下作为完整正向代理转发所有流量;分发模式下仅下发节点供客户端使用。周期性抓取免费代理,经 **三阶段测活**(TCP 可达性 → 多目标连通性探测 → 速度测量)、**出口 IP 地理定位** 与 **离线 IP 质量评分** 后入库,按国家/速度档位分组,生成 **六格式订阅**(Clash / V2ray / Plain / Surge / QuantumultX / Loon),支持外部订阅合并,并内置 Next.js + shadcn 管理 UI(编译进单个 Go 二进制)。
 
 - 后端:`github.com/Stargazing-Studio/Astroxy`(Go 1.26,chi v5,bbolt,quic-go,utls)
 - 前端:Next.js 16 App Router + React 19 + shadcn/ui(静态导出后由 Go `//go:embed` 嵌入)
@@ -30,6 +30,20 @@
 
 首次启动默认密码 `admin`(`config.auth.password`)。浏览器打开
 `http://127.0.0.1:8080/` 登录。
+
+### 运行模式切换
+
+`configs/config.yaml` 顶层 `mode` 字段控制运行模式:
+
+```yaml
+mode: proxy        # 代理模式(默认):启动入口监听器,转发所有流量
+mode: distributor  # 分发模式:不启动入口监听器,API 下发节点供客户端使用
+```
+
+- **代理模式**(`proxy`,默认):入口监听器(HTTP CONNECT + SOCKS5)活跃,客户端流量经策略选节点转发,自动黑名单失败节点。API 可管理代理池、触发检查、刷新源。
+- **分发模式**(`distributor`):无入口监听器,实例仅作为节点分发服务。客户端通过 `GET /api/distribute` 获取节点自行使用,`POST /api/distribute/refresh` 刷新指定节点,`GET /api/distribute/stats` 查看分发统计。分发端点支持 X-API-Key 认证(见 `entry.api_keys` 配置)。
+
+> 切换模式需修改 `mode` 字段并重启实例,运行中无法热切换。`GET /api/health` 与 `GET /api/stats` 响应中的 `mode` 字段标识当前模式。详见 [docs/SDK.md](docs/SDK.md)。
 
 ```powershell
 .\start.ps1 -BuildOnly              # 仅构建,不运行
@@ -106,7 +120,9 @@ docker compose down              # 停止
 
 ## 架构概览
 
-数据流:`source → checker(三阶段测活 + 出口 IP geo + IP 质量评分) → store(bbolt) → api(REST + WS) → sub(六格式订阅 + 订阅合并) / entry(转发 + per-client key + 域名路由)`。
+Astroxy 支持两种运行模式(由 `config.mode` 决定):**代理模式**(完整正向代理,入口监听器活跃,转发流量)与**分发模式**(仅节点分发,无入口监听器,客户端通过 `GET /api/distribute` 等端点获取节点)。两种模式共享节点抓取、测活、订阅等核心能力;分发模式跳过入口监听器启动,暴露分发专用 API。
+
+数据流:`source → checker(三阶段测活 + 出口 IP geo + IP 质量评分) → store(bbolt) → api(REST + WS) → sub(六格式订阅 + 订阅合并) / entry(转发 + per-client key + 域名路由)`。分发模式下 `entry` 不启动。
 
 ```mermaid
 flowchart LR
@@ -126,7 +142,7 @@ flowchart LR
   ENTRY -->|失败计数| BL[auto-blacklist<br/>超阈值置 blacklisted]
 ```
 
-详细见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。API 契约见 [docs/API_CONTRACT.md](docs/API_CONTRACT.md)。
+详细见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。API 契约见 [docs/API_CONTRACT.md](docs/API_CONTRACT.md)。API 调用指南与模式说明见 [docs/SDK.md](docs/SDK.md)。
 
 ## 认证与 WebSocket
 
@@ -139,6 +155,7 @@ CORS 由 `api.cors_origins` 控制:非空白名单(默认 `127.0.0.1:8090` / `lo
 ## 功能亮点
 
 - **三阶段测活** — TCP 可达性闸门 → 多目标连通性探测(primary + fallbacks,首个成功即活)→ 速度测量(只填 `SpeedKBps`,不杀节点)。
+- **双运行模式** — `mode: proxy`(默认)作为完整正向代理,入口监听器转发流量并自动黑名单失败节点;`mode: distributor` 跳过入口监听器,仅通过 `GET /api/distribute`、`POST /api/distribute/refresh`、`GET /api/distribute/stats` 下发节点供客户端使用。分发端点支持 X-API-Key 认证,无需 session 登录。
 - **出口 IP 地理定位 + 离线 IP 质量评分** — 国家从代理出口 IP 取,不依赖在线 API;质量分(0-100 + 类型)由 ASN MMDB + VPN CIDR + Tor + IP2 离线评分。
 - **VMess AEAD 真测活** — `proxydial/vmess.go` 按 v2fly v5.4.1 实现 AEAD 头(authID 16B + sealed length 18B + connectionNonce 8B + sealed payload)+ AES-128-GCM/ChaCha20-Poly1305/none + chunk-stream body。原生 TCP 的 vmess 节点现在真正测活;`ws`/`grpc`/`h2`/`http` 传输仍返回 `ErrUnsupported` 不误判。
 - **六格式订阅** — Clash YAML / V2ray base64 / Plain share-link / Surge `/api/sub?format=surge`(astroxy-surge.conf)/ QuantumultX `?format=quantumult`(astroxy-quantumult.conf)/ Loon `?format=loon`(astroxy-loon.conf);`/api/sub/meta` 返回全部六个 URL。

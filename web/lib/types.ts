@@ -134,10 +134,22 @@ export type Strategy =
   | 'weighted'
 export type GeoIPDatabase = 'maxmind' | 'ipinfo' | 'ip2location'
 
+export interface APIKeyConfig {
+  name: string
+  key: string
+}
+
+export interface RuleConfig {
+  match: string
+  action: 'proxy' | 'direct' | 'reject'
+  target?: string
+}
+
 export interface Settings {
   systemName: string
   logLevel: LogLevelSetting
   enableMetrics: boolean
+  mode: string
   httpPort: number
   socksPort: number
   bindAddress: string
@@ -158,6 +170,36 @@ export interface Settings {
   enableGeoIP: boolean
   geoIPDatabase: GeoIPDatabase
   preferredRegions: string
+  entryAPIKeys?: APIKeyConfig[]
+  entryRules?: RuleConfig[]
+}
+
+// Distribute mode — node distribution via API
+export type RunMode = 'proxy' | 'distributor'
+
+export interface DistributeParams {
+  count?: number
+  strategy?: string
+  country?: string
+  tier?: string
+  format?: string
+}
+
+export interface DistributeResult {
+  nodes: ProxyNode[]
+  total: number
+}
+
+export interface DistributeRefreshResult {
+  nodes: ProxyNode[]
+  refreshed: number
+}
+
+export interface DistributeStats {
+  totalAvailable: number
+  byCountry: Record<string, number>
+  byTier: Record<string, number>
+  byProtocol: Record<string, number>
 }
 
 // Paginated list response (contract: lists that paginate use { items, total }).

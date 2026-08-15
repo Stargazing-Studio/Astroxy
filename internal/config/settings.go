@@ -23,6 +23,7 @@ type Settings struct {
 	SystemName          string `json:"systemName"`
 	LogLevel            string `json:"logLevel"`
 	EnableMetrics       bool   `json:"enableMetrics"`
+	Mode                string `json:"mode"`
 	HTTPPort            int    `json:"httpPort"`
 	SOCKSPort           int    `json:"socksPort"`
 	BindAddress         string `json:"bindAddress"`
@@ -67,6 +68,7 @@ func ToSettings(c *Config) Settings {
 		SystemName:         c.SystemName,
 		LogLevel:           c.LogLevel,
 		EnableMetrics:      c.EnableMetrics,
+		Mode:               c.Mode,
 		HTTPPort:           c.Entry.HTTPPort,
 		SOCKSPort:          c.Entry.SOCKSPort,
 		BindAddress:        c.Entry.BindAddress,
@@ -104,6 +106,7 @@ func ApplySettings(c *Config, s Settings) bool {
 	c.SystemName = s.SystemName
 	c.LogLevel = s.LogLevel
 	c.EnableMetrics = s.EnableMetrics
+	c.Mode = s.Mode
 	c.Entry.HTTPPort = s.HTTPPort
 	c.Entry.SOCKSPort = s.SOCKSPort
 	c.Entry.BindAddress = s.BindAddress

@@ -6,8 +6,13 @@
 
 import {
   ActiveCheck,
+  APIKeyConfig,
   CountryTierGroup,
   DashboardStats,
+  DistributeParams,
+  DistributeRefreshResult,
+  DistributeResult,
+  DistributeStats,
   ErrorDistribution,
   HealthEvent,
   ImportParseResult,
@@ -362,6 +367,38 @@ export const config = {
 }
 
 // ---------------------------------------------------------------------------
+// 8b. Entry API Keys (per-client key management)
+// ---------------------------------------------------------------------------
+export interface EntryKeyInput {
+  name: string
+  key: string
+}
+
+export const entryKeys = {
+  list: (signal?: AbortSignal) =>
+    request<{ keys: APIKeyConfig[] }>('entry/keys', { signal }),
+  create: (body: EntryKeyInput) =>
+    request<APIKeyConfig>('entry/keys', { method: 'POST', body }),
+  remove: (name: string) =>
+    request<void>(`entry/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+}
+
+// ---------------------------------------------------------------------------
+// 8c. Distribute (distributor mode — node distribution via API)
+// ---------------------------------------------------------------------------
+export const distribute = {
+  get: (params: DistributeParams = {}, signal?: AbortSignal) =>
+    request<DistributeResult>('distribute', { query: params as RequestOptions['query'], signal }),
+  refresh: (ids: string[]) =>
+    request<DistributeRefreshResult>('distribute/refresh', {
+      method: 'POST',
+      body: { ids },
+    }),
+  stats: (signal?: AbortSignal) =>
+    request<DistributeStats>('distribute/stats', { signal }),
+}
+
+// ---------------------------------------------------------------------------
 // 9. Groups / Subscriptions
 // ---------------------------------------------------------------------------
 export const groups = {
@@ -551,6 +588,8 @@ export const api = {
   traffic,
   diagnostics,
   config,
+  entryKeys,
+  distribute,
   groups,
   sub,
   system,

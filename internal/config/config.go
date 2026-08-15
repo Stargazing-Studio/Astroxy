@@ -35,6 +35,11 @@ type Config struct {
 	IPQuality IPQualityConfig `yaml:"ip_quality"`
 	UserAgent string          `yaml:"user_agent"`
 
+	// Mode selects the runtime mode: "proxy" (full forward proxy with an entry
+	// listener) or "distributor" (node distribution only; no entry listener).
+	// Defaults to "proxy" for backward compatibility.
+	Mode string `yaml:"mode"`
+
 	// --- v2 API contract fields (API_CONTRACT.md §8) ---------------------
 
 	Auth               AuthConfig  `yaml:"auth"`
@@ -255,6 +260,7 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	r.AutoBlacklist = true
 	r.EnableMetrics = true
 	r.RefreshOnStartup = true
+	r.Mode = "proxy"
 	return value.Decode(r)
 }
 
@@ -472,6 +478,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Entry.BindAddress == "" {
 		c.Entry.BindAddress = "0.0.0.0"
 	}
+	if c.Mode == "" {
+		c.Mode = "proxy"
+	}
 }
 
 // Validate checks the config for internal consistency. It is called after
@@ -576,6 +585,11 @@ func (c *Config) Validate() error {
 	// via main.go), so only warn on non-blank short passwords.
 	if pw := strings.TrimSpace(c.Auth.Password); pw != "" && len(pw) < 4 && pw != DefaultPassword {
 		warnf("auth.password is only %d characters — consider >= 4 to resist guessing", len(pw))
+	}
+	switch c.Mode {
+	case "", "proxy", "distributor":
+	default:
+		return fmt.Errorf("mode %q is not supported (use proxy|distributor)", c.Mode)
 	}
 	return nil
 }

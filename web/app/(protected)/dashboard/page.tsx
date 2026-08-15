@@ -18,6 +18,7 @@ import {
   DashboardStats,
   HealthEvent,
   RegionGroup,
+  Settings,
   Source,
   TrafficData,
   WSTrafficEvent,
@@ -34,6 +35,8 @@ import {
   AlertTriangle,
   X,
   RefreshCw,
+  Send,
+  Globe,
 } from 'lucide-react'
 
 // System health banner component
@@ -131,6 +134,7 @@ export default function DashboardPage() {
   const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [], { pollMs: 15000 })
   const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [], { pollMs: 30000 })
   const regionsFetch = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [], { pollMs: 30000 })
+  const configFetch = useFetch<Settings>(() => api.config.get(), [], { pollMs: 60000 })
 
   // Live traffic via WebSocket.
   const [liveTraffic, setLiveTraffic] = useState<{ upload?: number; download?: number }>({})
@@ -141,7 +145,8 @@ export default function DashboardPage() {
     trafficFetch.refresh()
     sourcesFetch.refresh()
     regionsFetch.refresh()
-  }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch])
+    configFetch.refresh()
+  }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch, configFetch])
 
   useEffect(() => {
     const ws = getWSClient()
@@ -155,15 +160,37 @@ export default function DashboardPage() {
   const uploadSpeed = liveTraffic.upload ?? stats?.currentUploadSpeed ?? 0
   const downloadSpeed = liveTraffic.download ?? stats?.currentDownloadSpeed ?? 0
 
+  const isDistributor = configFetch.data?.mode === 'distributor'
+
   return (
     <AppShell title={t('dashboard.title')} subtitle={t('dashboard.subtitle')}>
       <div className="space-y-6">
         {/* System health banner */}
         <SystemHealthBanner events={eventsFetch.data} />
 
-        {/* Header with last updated */}
+        {/* Header with mode badge + last updated */}
         <div className="flex items-center justify-between">
-          <div />
+          <div className="flex items-center gap-3">
+            {configFetch.data?.mode && (
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium",
+                  isDistributor
+                    ? "border-primary/30 bg-primary/10 text-primary"
+                    : "border-status-healthy/30 bg-status-healthy/10 text-status-healthy"
+                )}
+              >
+                {isDistributor ? (
+                  <Send className="h-3 w-3" />
+                ) : (
+                  <Globe className="h-3 w-3" />
+                )}
+                {isDistributor
+                  ? t('dashboard.modeBadgeDistributor')
+                  : t('dashboard.modeBadgeProxy')}
+              </span>
+            )}
+          </div>
           <LastUpdated onRefresh={refreshAll} />
         </div>
 

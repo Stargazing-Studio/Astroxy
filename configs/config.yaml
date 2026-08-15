@@ -1,3 +1,10 @@
+# Runtime mode:
+#   proxy       — full forward proxy: the entry listener (HTTP CONNECT + SOCKS5)
+#                 is started and all traffic is forwarded through the pool. The
+#                 API can refresh the proxy pool.
+#   distributor — node distribution only: no entry listener is started; the API
+#                 serves nodes for clients to use directly.
+mode: proxy
 sources:
     - name: proxyscrape-http
       type: listparser

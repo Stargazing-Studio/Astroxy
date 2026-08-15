@@ -107,7 +107,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	fmt.Printf("Astroxy %s — %d sources, api=%s\n", version, len(cfg.Sources), cfg.API.Addr)
+	fmt.Printf("Astroxy %s — mode=%s, %d sources, api=%s\n", version, cfg.Mode, len(cfg.Sources), cfg.API.Addr)
 
 	// Store.
 	st, err := store.NewBoltStore(cfg.Store.Path)
@@ -312,8 +312,13 @@ func run(args []string) int {
 		}
 	}()
 
-	// Start the entry listeners (no-op when disabled).
+	// Start the entry listeners (no-op when disabled). In distributor mode the
+	// entry listener is never started — the instance only distributes nodes.
 	go func() {
+		if cfg.Mode == "distributor" {
+			log.Printf("entry: skipped (distributor mode)")
+			return
+		}
 		if err := entrySvc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("entry: %v", err)
 		}
