@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oschwald/geoip2-golang"
@@ -290,41 +291,61 @@ func (r *mmdbResolver) Close() error {
 //
 // The set of underlying resolvers can be swapped at runtime via Replace to
 // support hot-reloading refreshed MMDB files without restarting the process.
+// The active list is stored in an atomic pointer so Country readers never hold
+// a lock while calling the underlying resolvers. Old lists are closed after a
+// grace period (deferredCloseDelay) so any in-flight Country call that loaded
+// the old pointer finishes before its resolvers are closed.
 type multiResolver struct {
-	mu   sync.RWMutex
-	list []Resolver
+	list atomic.Pointer[[]Resolver]
 }
+
+// deferredCloseDelay is how long Replace waits before closing the superseded
+// resolver list. It must exceed the worst-case Country call duration so an
+// in-flight reader that loaded the old pointer is never closed mid-call. 30s
+// is generous: MMDB lookups are sub-millisecond; the gap only needs to cover
+// slow disk I/O or a briefly stalled goroutine. It is a var so tests can
+// shorten it.
+var deferredCloseDelay = 30 * time.Second
 
 // NewMultiResolver builds a federating resolver over the given resolvers (first
 // = highest priority). Resolvers with a Close method are closed on Replace /
 // Close.
 func NewMultiResolver(resolvers ...Resolver) *multiResolver {
-	return &multiResolver{list: resolvers}
+	m := &multiResolver{}
+	m.list.Store(&resolvers)
+	return m
 }
 
 // Replace atomically swaps the underlying resolvers, closing the old ones that
-// implement io.Closer. It is safe to call while Country lookups are in flight.
+// implement io.Closer after a grace period. It is safe to call while Country
+// lookups are in flight: Country loads the list pointer atomically, so a reader
+// that already has the old list keeps using it undisturbed; the old list is
+// closed only after deferredCloseDelay.
 func (m *multiResolver) Replace(resolvers []Resolver) {
-	m.mu.Lock()
-	old := m.list
-	m.list = resolvers
-	m.mu.Unlock()
-	closeAll(old)
+	old := m.list.Swap(&resolvers)
+	if old == nil {
+		return
+	}
+	deferCloseList(*old)
 }
 
 // SourceCount returns the number of federated sources currently active.
 func (m *multiResolver) SourceCount() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return len(m.list)
+	p := m.list.Load()
+	if p == nil {
+		return 0
+	}
+	return len(*p)
 }
 
 // Country returns the first source's valid result; later sources see the IP
 // only when earlier ones returned an error or a non-country code.
 func (m *multiResolver) Country(ctx context.Context, ip string) (string, string, error) {
-	m.mu.RLock()
-	list := m.list
-	m.mu.RUnlock()
+	p := m.list.Load()
+	if p == nil {
+		return "", "", fmt.Errorf("no geo source configured")
+	}
+	list := *p
 	var firstErr error
 	for _, r := range list {
 		code, name, err := r.Country(ctx, ip)
@@ -341,13 +362,26 @@ func (m *multiResolver) Country(ctx context.Context, ip string) (string, string,
 	return "", "", firstErr
 }
 
-// Close releases all underlying resolvers that implement io.Closer.
+// Close releases all underlying resolvers that implement io.Closer. It swaps in
+// a nil list so any concurrent Country call that already loaded the old list
+// keeps running; the old list is closed immediately since Close is only called
+// at shutdown.
 func (m *multiResolver) Close() error {
-	m.mu.Lock()
-	list := m.list
-	m.list = nil
-	m.mu.Unlock()
-	return closeAll(list)
+	old := m.list.Swap(nil)
+	if old == nil {
+		return nil
+	}
+	return closeAll(*old)
+}
+
+// deferCloseList spawns a goroutine that closes every resolver in list after
+// deferredCloseDelay. This gives in-flight Country calls that loaded the old
+// list pointer time to finish before their resolvers' file handles are closed.
+func deferCloseList(list []Resolver) {
+	go func() {
+		time.Sleep(deferredCloseDelay)
+		_ = closeAll(list)
+	}()
 }
 
 // closeAll closes every resolver in the slice that implements io.Closer,

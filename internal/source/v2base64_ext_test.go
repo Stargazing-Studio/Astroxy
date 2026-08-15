@@ -900,9 +900,9 @@ func TestParseClashYAMLNoProxiesKey(t *testing.T) {
 	assert.Empty(t, out)
 }
 
-// TestParseClashYAMLTrojan verifies trojan parsing from clash YAML. Trojan does
-// not carry a Transport in the source parser (it has no transport metadata beyond
-// the base TLS fields, which the Clash builder reconstructs from Host/sni).
+// TestParseClashYAMLTrojan verifies trojan parsing from clash YAML. Trojan now
+// carries a Transport (sni/skip-cert-verify/alpn + optional network/ws-opts/grpc-opts)
+// so the Clash builder can re-emit the transport faithfully.
 func TestParseClashYAMLTrojan(t *testing.T) {
 	body := []byte(`
 proxies:
@@ -920,7 +920,10 @@ proxies:
 	require.Len(t, out, 1)
 	assert.Equal(t, model.SchemeTrojan, out[0].Scheme)
 	assert.Equal(t, "tjpass", out[0].Password)
-	// Trojan has no Transport in the source parser.
+	require.NotNil(t, out[0].Transport, "trojan must carry a Transport for sni/skip-cert/alpn")
+	assert.Equal(t, "real.example", out[0].Transport.SNI)
+	assert.True(t, out[0].Transport.SkipCert)
+	assert.Equal(t, []string{"h2"}, out[0].Transport.ALPN)
 }
 
 // TestParseClashYAMLVlessWithWS verifies vless with ws-opts is parsed.
@@ -944,6 +947,89 @@ proxies:
 	require.NoError(t, err)
 	require.Len(t, out, 1)
 	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "ws", out[0].Transport.Network)
+	assert.Equal(t, "/ray", out[0].Transport.WSPath)
+	assert.Equal(t, "ws.example", out[0].Transport.WSHeaders["Host"])
+}
+
+// TestParseClashYAMLTrojanWS verifies trojan with ws-opts and network is parsed
+// into the Transport so the Clash builder can re-emit it.
+func TestParseClashYAMLTrojanWS(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: tjws
+    type: trojan
+    server: tj.example
+    port: 443
+    password: tjpass
+    network: ws
+    sni: real.example
+    skip-cert-verify: true
+    alpn: [h2]
+    ws-opts:
+      path: /ray
+      headers:
+        Host: ws.example
+`)
+	out, err := ParseClashYAML(body, "clash")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeTrojan, out[0].Scheme)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "ws", out[0].Transport.Network)
+	assert.Equal(t, "real.example", out[0].Transport.SNI)
+	assert.True(t, out[0].Transport.SkipCert)
+	assert.Equal(t, []string{"h2"}, out[0].Transport.ALPN)
+	assert.Equal(t, "/ray", out[0].Transport.WSPath)
+	assert.Equal(t, "ws.example", out[0].Transport.WSHeaders["Host"])
+}
+
+// TestClashYAMLRoundTripTrojan verifies a trojan node with transport metadata
+// round-trips through Generate → ParseClashYAML with sni/alpn/skip-cert intact.
+func TestClashYAMLRoundTripTrojan(t *testing.T) {
+	body := []byte(`
+proxies:
+  - name: tjnode
+    type: trojan
+    server: tj.example
+    port: 443
+    password: tjpass
+    sni: real.example
+    skip-cert-verify: true
+    alpn: [h2]
+`)
+	raws, err := ParseClashYAML(body, "clash")
+	require.NoError(t, err)
+	require.Len(t, raws, 1)
+
+	p := rawToProxy(raws[0])
+	yaml, err := clash.Generate([]model.Proxy{p}, clash.Options{})
+	require.NoError(t, err)
+
+	reOut, err := ParseClashYAML(yaml, "clash")
+	require.NoError(t, err)
+	require.Len(t, reOut, 1)
+	assert.Equal(t, model.SchemeTrojan, reOut[0].Scheme)
+	assert.Equal(t, "tjpass", reOut[0].Password)
+	require.NotNil(t, reOut[0].Transport)
+	assert.Equal(t, "real.example", reOut[0].Transport.SNI)
+	assert.True(t, reOut[0].Transport.SkipCert)
+	assert.Equal(t, []string{"h2"}, reOut[0].Transport.ALPN)
+}
+
+// TestParseV2TrojanWithTransport verifies a trojan URI with query params
+// (sni/insecure/alpn/type/path/host) populates the Transport.
+func TestParseV2TrojanWithTransport(t *testing.T) {
+	body := []byte("trojan://secret@example.com:443/?sni=real.example&allowInsecure=1&alpn=h2&type=ws&path=/ray&host=ws.example#node\n")
+	out, err := ParseV2Base64(body, "v2")
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, model.SchemeTrojan, out[0].Scheme)
+	assert.Equal(t, "secret", out[0].Password)
+	require.NotNil(t, out[0].Transport)
+	assert.Equal(t, "real.example", out[0].Transport.SNI)
+	assert.True(t, out[0].Transport.SkipCert)
+	assert.Equal(t, []string{"h2"}, out[0].Transport.ALPN)
 	assert.Equal(t, "ws", out[0].Transport.Network)
 	assert.Equal(t, "/ray", out[0].Transport.WSPath)
 	assert.Equal(t, "ws.example", out[0].Transport.WSHeaders["Host"])

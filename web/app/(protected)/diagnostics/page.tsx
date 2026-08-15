@@ -153,33 +153,33 @@ export default function DiagnosticsPage() {
 
   // Load diagnostics data once on mount.
   const loadAll = useCallback(async () => {
-    try {
-      const [n, ev, tr, ed, ld, lg] = await Promise.all([
-        api.diagnostics.problematic(100),
-        api.events.list(20),
-        api.traffic.list(24),
-        api.diagnostics.errorDistribution(),
-        api.diagnostics.latencyDistribution(),
-        api.logs.list({ limit: 100 }),
-      ])
-      setNodes(n || [])
-      setEvents(ev || [])
-      setTrafficData(tr || [])
-      setErrorDist(ed || [])
-      setLatencyDist(ld || [])
-      const logItems: LogEntry[] = (lg && 'items' in lg ? lg.items : []) || []
-      setEventLog(
-        logItems.map((l, i) => ({
-          id: i + 1,
-          time: l.time,
-          level: l.level,
-          message: l.message,
-          timestamp: new Date(l.time.length <= 8 ? Date.now() : l.time),
-        })),
-      )
-    } catch {
-      // ignore — keep empty states
-    }
+    const results = await Promise.allSettled([
+      api.diagnostics.problematic(100),
+      api.events.list(20),
+      api.traffic.list(24),
+      api.diagnostics.errorDistribution(),
+      api.diagnostics.latencyDistribution(),
+      api.logs.list({ limit: 100 }),
+    ])
+    const [n, ev, tr, ed, ld, lg] = results.map((r) =>
+      r.status === 'fulfilled' ? r.value : undefined,
+    )
+    setNodes(n || [])
+    setEvents(ev || [])
+    setTrafficData(tr || [])
+    setErrorDist(ed || [])
+    setLatencyDist(ld || [])
+    const logItems: LogEntry[] = (lg && 'items' in lg ? lg.items : []) || []
+    setEventLog(
+      logItems.map((l, i) => ({
+        id: i + 1,
+        time: l.time,
+        level: l.level,
+        message: l.message,
+        timestamp: new Date(l.time.length <= 8 ? Date.now() : l.time),
+      })),
+    )
+    nextLogId.current = logItems.length + 1
   }, [])
 
   useEffect(() => {
@@ -427,6 +427,10 @@ export default function DiagnosticsPage() {
   useEffect(() => {
     let active = true
     const check = async () => {
+      // Skip polling when the tab is hidden — the TopBar already polls
+      // /api/health every 15s, so we only need our own poll when the user
+      // is actually looking at this page.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       try {
         await api.system.health()
         if (active) setIsConnected(true)
@@ -436,9 +440,19 @@ export default function DiagnosticsPage() {
     }
     check()
     const id = setInterval(check, 15000)
+    // Resume immediately when the tab becomes visible again.
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') check()
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisible)
+    }
     return () => {
       active = false
       clearInterval(id)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible)
+      }
     }
   }, [])
 

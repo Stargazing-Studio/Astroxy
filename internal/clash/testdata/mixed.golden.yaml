@@ -71,55 +71,21 @@ proxy-groups:
     - name: tier-ultrafast
       type: url-test
       proxies:
-        - de-vmess
         - http-us-1.1.1.1:8080
-        - https-fr-7.7.7.7:443
-        - jp-node|chacha20-ietf-poly1305
-        - socks5-us-3.3.3.3:1080
-        - trojan-gb-6.6.6.6:443
-      url: http://www.gstatic.com/generate_204
-      interval: 300
-    - name: tier-fast
-      type: url-test
-      proxies:
-        - de-vmess
-        - http-us-1.1.1.1:8080
-        - https-fr-7.7.7.7:443
-        - jp-node|chacha20-ietf-poly1305
-        - socks5-us-3.3.3.3:1080
-        - trojan-gb-6.6.6.6:443
       url: http://www.gstatic.com/generate_204
       interval: 300
     - name: tier-medium
       type: url-test
       proxies:
-        - de-vmess
-        - http-us-1.1.1.1:8080
-        - https-fr-7.7.7.7:443
-        - jp-node|chacha20-ietf-poly1305
         - socks5-us-3.3.3.3:1080
-        - trojan-gb-6.6.6.6:443
-      url: http://www.gstatic.com/generate_204
-      interval: 300
-    - name: tier-slow
-      type: url-test
-      proxies:
-        - de-vmess
-        - http-us-1.1.1.1:8080
-        - https-fr-7.7.7.7:443
-        - jp-node|chacha20-ietf-poly1305
-        - socks5-us-3.3.3.3:1080
-        - trojan-gb-6.6.6.6:443
       url: http://www.gstatic.com/generate_204
       interval: 300
     - name: tier-auto
       type: url-test
       proxies:
         - de-vmess
-        - http-us-1.1.1.1:8080
         - https-fr-7.7.7.7:443
         - jp-node|chacha20-ietf-poly1305
-        - socks5-us-3.3.3.3:1080
         - trojan-gb-6.6.6.6:443
       url: http://www.gstatic.com/generate_204
       interval: 300
@@ -135,7 +101,5 @@ proxy-groups:
       type: select
       proxies:
         - tier-ultrafast
-        - tier-fast
         - tier-medium
-        - tier-slow
         - tier-auto

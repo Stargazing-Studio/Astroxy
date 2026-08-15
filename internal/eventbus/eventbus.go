@@ -81,18 +81,22 @@ func New() *Bus { return &Bus{subs: make(map[chan Event]struct{})} }
 // Timestamp is set to now when unset. A full subscriber buffer causes the event
 // to be dropped (best-effort) and the dropped counter incremented.
 func (b *Bus) Publish(evt Event) {
-	if b.closed.Load() {
-		return
-	}
 	if evt.Type == "" {
 		return
 	}
 	if evt.Timestamp.IsZero() {
 		evt.Timestamp = time.Now()
 	}
-	b.published.Add(1)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	// Re-check closed inside the RLock. Close needs the write lock to close
+	// channels, so while we hold the RLock no channel in b.subs can be closed
+	// underneath us. The pre-lock check alone left a window where Close could
+	// run between the check and RLock acquisition.
+	if b.closed.Load() {
+		return
+	}
+	b.published.Add(1)
 	for ch := range b.subs {
 		select {
 		case ch <- evt:

@@ -101,9 +101,9 @@ func clashProxyToRaw(p map[string]any) (model.RawProxy, bool) {
 		}
 	}
 	// Capture the full transport so the Clash builder can re-emit it faithfully.
-	// Only ss/vmess/vless/hy2/anytls carry transport metadata the builder can't
-	// reconstruct from the base fields; for other schemes the builder emits the
-	// standard fields.
+	// Only ss/vmess/vless/trojan/hy2/anytls/tuic carry transport metadata the
+	// builder can't reconstruct from the base fields; for other schemes the
+	// builder emits the standard fields.
 	switch scheme {
 	case model.SchemeSS:
 		rp.Transport = ssTransport(p)
@@ -111,6 +111,8 @@ func clashProxyToRaw(p map[string]any) (model.RawProxy, bool) {
 		rp.Transport = vmessTransport(p)
 	case model.SchemeVLESS:
 		rp.Transport = vlessTransport(p)
+	case model.SchemeTrojan:
+		rp.Transport = trojanTransport(p)
 	case model.SchemeHysteria2:
 		rp.Transport = hy2Transport(p)
 	case model.SchemeAnyTLS:
@@ -259,6 +261,37 @@ func anytlsTransport(p map[string]any) *model.Transport {
 func tuicTransport(p map[string]any) *model.Transport {
 	t := &model.Transport{}
 	applyTLSBase(t, p)
+	return t
+}
+
+// trojanTransport reads the trojan fields from a Clash proxy map: the shared TLS
+// base (sni/skip-cert-verify/alpn) plus the optional network/ws-opts/grpc-opts
+// that trojan (trojan-go / trojan over websocket / grpc) can carry. The password
+// is captured at the top level by clashProxyToRaw, so it is NOT read here.
+func trojanTransport(p map[string]any) *model.Transport {
+	t := &model.Transport{}
+	applyTLSBase(t, p)
+	if v, ok := p["network"].(string); ok {
+		t.Network = v
+	}
+	if ws, ok := p["ws-opts"].(map[string]any); ok {
+		if v, ok := ws["path"].(string); ok {
+			t.WSPath = v
+		}
+		if h, ok := ws["headers"].(map[string]any); ok {
+			t.WSHeaders = make(map[string]string, len(h))
+			for k, v := range h {
+				if s, ok := v.(string); ok {
+					t.WSHeaders[k] = s
+				}
+			}
+		}
+	}
+	if grpc, ok := p["grpc-opts"].(map[string]any); ok {
+		if v, ok := grpc["grpc-service-name"].(string); ok {
+			t.GRPCService = v
+		}
+	}
 	return t
 }
 

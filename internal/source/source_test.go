@@ -266,6 +266,8 @@ func TestParseV2Trojan(t *testing.T) {
 	assert.Equal(t, 443, out[0].Port)
 	assert.Equal(t, model.SchemeTrojan, out[0].Scheme)
 	assert.Equal(t, "secret", out[0].Password)
+	// trojan now always carries a Transport (even if empty) for sni/alpn/ws/grpc.
+	require.NotNil(t, out[0].Transport)
 }
 
 func TestParseV2Vmess(t *testing.T) {

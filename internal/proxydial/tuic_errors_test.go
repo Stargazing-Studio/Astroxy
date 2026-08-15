@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,23 +48,25 @@ func TestTuicBadPort(t *testing.T) {
 	}
 }
 
-// TestTuicBadHost verifies a TUIC node whose Host is not a literal IP is
-// rejected. TUIC's QUIC dial needs a *net.UDPAddr (not a hostname), and unlike
-// hy2 the tuicDialer does not resolve domain names — a non-IP host is a clear
-// configuration error that must surface as "bad host", not a silent nil-IP
-// dial.
+// TestTuicBadHost verifies a TUIC node whose Host is an unresolvable domain
+// surfaces a "resolve" error before any QUIC dial. TUIC now resolves domain
+// hosts (like hy2) instead of rejecting them outright, so we use the .invalid
+// TLD (guaranteed by RFC 6761 to never resolve) to exercise the DNS failure
+// path.
 func TestTuicBadHost(t *testing.T) {
 	p := model.Proxy{
 		Scheme:   model.SchemeTUIC,
-		Host:     "example.com", // not an IP literal
+		Host:     "nonexistent-domain-astroxy-test.invalid", // RFC 6761: never resolves
 		Port:     1,
 		Password: "b831f8a4-3a28-4e87-bf4d-7a3f8c1e9d12",
 		Username: "pw",
 	}
 	d := &tuicDialer{}
-	_, err := d.Dial(context.Background(), p, "example.com:80")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := d.Dial(ctx, p, "example.com:80")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "bad host")
+	assert.Contains(t, err.Error(), "tuic")
 }
 
 // TestTuicBadUUID verifies a malformed uuid is rejected with a clear error

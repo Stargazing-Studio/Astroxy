@@ -186,7 +186,12 @@ func (s *Server) APIRouter() http.Handler { return s.Router() }
 // mountAPI wires middleware and the /api routes onto r.
 func (s *Server) mountAPI(r chi.Router) {
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	// NOTE: middleware.RealIP is intentionally NOT used. It blindly trusts the
+	// X-Forwarded-For header, which allows an attacker to forge arbitrary client
+	// IPs and bypass the per-IP login rate limiter (each request gets a fresh
+	// fake IP). Instead, ClientIPFromRequest reads the raw TCP RemoteAddr that
+	// only the kernel can set, making the rate-limit key unspoofable from the
+	// application layer.
 	r.Use(s.requestLogger)
 	r.Use(middleware.Recoverer)
 	r.Use(s.corsMiddleware())

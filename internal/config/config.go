@@ -240,6 +240,24 @@ type IPQualityConfig struct {
 	RefreshInterval string   `yaml:"refresh_interval"`
 }
 
+// UnmarshalYAML seeds the three "default true" boolean fields before decoding
+// the YAML into the config. yaml.v3's node decoding only overwrites fields that
+// are present in the document, so an explicit "false" in the YAML survives
+// while an omitted field keeps its seeded default. This is the only way to have
+// a true default for a bool without a *bool pointer (which would ripple through
+// the Settings DTO, entry/scheduler configs, and every test).
+func (c *Config) UnmarshalYAML(value *yaml.Node) error {
+	// Aliased type so value.Decode does not recurse back into this method.
+	type raw Config
+	r := (*raw)(c)
+	// Seed the default-true booleans; absent-in-YAML fields keep these values
+	// while an explicit "false" overwrites them.
+	r.AutoBlacklist = true
+	r.EnableMetrics = true
+	r.RefreshOnStartup = true
+	return value.Decode(r)
+}
+
 // Load reads and parses the YAML file at path, then applies defaults and
 // validates the result. It returns an error if the file cannot be read, parsed
 // or fails validation. After loading, it emits a prominent warning when the
@@ -434,10 +452,11 @@ func (c *Config) ApplyDefaults() {
 	if c.UnhealthyThreshold <= 0 {
 		c.UnhealthyThreshold = 3
 	}
-	// AutoBlacklist defaults to true; only flips when explicitly set false.
-	if !c.AutoBlacklist {
-		c.AutoBlacklist = true
-	}
+	// AutoBlacklist / EnableMetrics / RefreshOnStartup default to true, but they
+	// are seeded in UnmarshalYAML before the YAML is decoded so an explicit
+	// "false" in the file survives. Do NOT force them here — that would clobber
+	// an operator's explicit false on the ApplySettings-then-ApplyDefaults path
+	// used by PUT /api/config.
 	if c.RefreshIntervalH <= 0 {
 		c.RefreshIntervalH = 6
 	}
@@ -452,15 +471,6 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Entry.BindAddress == "" {
 		c.Entry.BindAddress = "0.0.0.0"
-	}
-	// EnableMetrics defaults to true; EnableGeoIP/AutoRefresh default to false.
-	// RefreshOnStartup defaults to true: a restarted instance re-acquires its
-	// proxy set and re-probes liveness on boot rather than serving stale state.
-	if !c.EnableMetrics {
-		c.EnableMetrics = true
-	}
-	if !c.RefreshOnStartup {
-		c.RefreshOnStartup = true
 	}
 }
 

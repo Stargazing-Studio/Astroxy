@@ -201,7 +201,7 @@ scheduler:
 store:
     path: data/astroxy.db
 api:
-    addr: 127.0.0.1:8090
+    addr: 0.0.0.0:8090
     # CORS origin allowlist for credentialed (cookie/session) cross-site
     # requests. When non-empty, only these origins receive
     # Access-Control-Allow-Credentials: true + a reflected Allow-Origin. When

@@ -160,10 +160,14 @@ type anytlsConn struct {
 	readBuf  []byte // buffered cmdPSH data for our stream
 	readErr  error  // sticky error / io.EOF once stream ended
 	deadline time.Time
+
+	writeMu sync.Mutex // guards all writes to raw (tls.Conn is not concurrent-write safe)
 }
 
 // writeFrame writes a single session frame. Control frames are written with a
-// short write deadline; data frames inherit the conn deadline.
+// short write deadline; data frames inherit the conn deadline. All writes are
+// serialized via writeMu because tls.Conn does not support concurrent writes
+// (a cmdHeartResponse from the Read goroutine can race with a cmdPSH from Write).
 func (c *anytlsConn) writeFrame(cmd byte, sid uint32, data []byte) error {
 	hdr := [7]byte{cmd, 0, 0, 0, 0, 0, 0}
 	binary.BigEndian.PutUint32(hdr[1:5], sid)
@@ -171,6 +175,8 @@ func (c *anytlsConn) writeFrame(cmd byte, sid uint32, data []byte) error {
 	c.mu.Lock()
 	dl := c.deadline
 	c.mu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if !dl.IsZero() {
 		_ = c.raw.SetWriteDeadline(dl)
 	} else {
@@ -211,14 +217,34 @@ func (c *anytlsConn) awaitConnect(ctx context.Context) error {
 		_ = c.raw.SetReadDeadline(time.Now().Add(15 * time.Second))
 	}
 	defer c.raw.SetReadDeadline(time.Time{})
+
+	// Watch ctx.Done(): when the context is cancelled, set a short read deadline
+	// to unblock any in-flight read. Without this, a cancelled context would
+	// block until the original deadline expires.
+	ctxDone := make(chan struct{})
+	defer close(ctxDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.raw.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		case <-ctxDone:
+		}
+	}()
+
 	for {
 		cmd, sid, length, err := c.readHeader()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
 		data := make([]byte, length)
 		if length > 0 {
 			if _, err := io.ReadFull(c.raw, data); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return err
 			}
 		}
@@ -247,7 +273,7 @@ func (c *anytlsConn) awaitConnect(ctx context.Context) error {
 		case anytlsCmdAlert:
 			return fmt.Errorf("alert: %s", string(data))
 		case anytlsCmdHeartRequest:
-			// Best-effort keepalive reply.
+			// Best-effort keepalive reply. Safe under writeMu.
 			_ = c.writeFrame(anytlsCmdHeartResponse, sid, nil)
 		case anytlsCmdWaste, anytlsCmdSettings, anytlsCmdServerSettings,
 			anytlsCmdUpdatePaddingScheme, anytlsCmdHeartResponse, anytlsCmdSYN:

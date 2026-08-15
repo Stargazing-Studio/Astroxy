@@ -105,7 +105,7 @@ func TestParseUUIDRoundTrip(t *testing.T) {
 func TestBuildVMessAEADHeaderBody(t *testing.T) {
 	uuid, _ := parseUUID("b8313894-adc8-4f6a-9b8e-7a92c5e3a1f4")
 	_ = uuid
-	hdr, bodyKey, bodyIV, responseAuth, err := buildVMessAEADHeaderBody("example.com", 443)
+	hdr, bodyKey, bodyIV, responseAuth, err := buildVMessAEADHeaderBody("example.com", 443, byte(securityAES128GCM))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +166,24 @@ func TestBuildVMessAEADHeaderBody(t *testing.T) {
 	got := binary.BigEndian.Uint32(hdr[len(hdr)-4:])
 	if want != got {
 		t.Fatalf("fnv1a = %#x, want %#x", got, want)
+	}
+
+	// Verify the security byte is propagated for every cipher variant.
+	for _, tc := range []struct {
+		name     string
+		security byte
+	}{
+		{"aes-128-gcm", byte(securityAES128GCM)},
+		{"chacha20-poly1305", byte(securityChaCha20Poly1305)},
+		{"none", byte(securityNone)},
+	} {
+		h, _, _, _, err := buildVMessAEADHeaderBody("example.com", 443, tc.security)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := h[35] & 0x0f; got != tc.security {
+			t.Fatalf("%s: security = %#x, want %#x", tc.name, got, tc.security)
+		}
 	}
 }
 

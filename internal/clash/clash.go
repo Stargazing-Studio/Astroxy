@@ -134,8 +134,9 @@ func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 
 	cfg := clashConfig{}
 	type entry struct {
-		n  node
-		cc string
+		n   node
+		cc  string
+		lat int
 	}
 	entries := make([]entry, 0, len(proxies))
 	for i := range proxies {
@@ -151,21 +152,34 @@ func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 		if c == "" {
 			c = "unknown"
 		}
-		entries = append(entries, entry{n, c})
+		entries = append(entries, entry{n, c, p.LatencyMs})
+	}
+	// Deduplicate node names so the YAML proxies section has no duplicate keys.
+	// Subscriptions often reuse labels, so collisions are common. When a name
+	// is already taken, append "-2", "-3", etc. until unique.
+	seen := map[string]bool{}
+	for i := range entries {
+		base := entries[i].n.Name
+		name := base
+		for seq := 2; seen[name]; seq++ {
+			name = fmt.Sprintf("%s-%d", base, seq)
+		}
+		entries[i].n.Name = name
+		seen[name] = true
 	}
 	// Stable ordering of proxies by name keeps the output deterministic.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].n.Name < entries[j].n.Name })
 	names := make([]string, 0, len(entries))
+	countries := make([]string, 0, len(entries))
+	latencies := make([]int, 0, len(entries))
 	for _, e := range entries {
 		cfg.Proxies = append(cfg.Proxies, e.n)
 		names = append(names, e.n.Name)
-	}
-	countries := make([]string, 0, len(entries))
-	for _, e := range entries {
 		countries = append(countries, e.cc)
+		latencies = append(latencies, e.lat)
 	}
 
-	cfg.Groups = buildGroups(cfg.Proxies, names, countries, opts)
+	cfg.Groups = buildGroups(cfg.Proxies, names, countries, latencies, opts)
 
 	// Marshal then re-decode to guarantee the output is parseable by yaml.v3
 	// (this catches any structural mistake early). We return the marshalled
@@ -209,10 +223,10 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 		n.Type = "socks5"
 		n.Username = p.Username
 		n.Password = p.Password
+	// Clash/Mihomo does not support SOCKS4 as a proxy type. Skip these nodes
+	// so the generated YAML never emits an invalid type key.
 	case model.SchemeSocks4:
-		n.Type = "socks4"
-		n.Username = p.Username
-		n.Password = p.Password
+		return node{}, false
 	case model.SchemeSS:
 		n.Type = "ss"
 		n.Cipher = ssCipher(p)
@@ -232,7 +246,7 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 		n.Type = "trojan"
 		n.Password = p.Password
 		n.SNI = p.Host
-		applyTLSBaseNode(&n, p)
+		applyTrojan(&n, p)
 	case model.SchemeHysteria2:
 		n.Type = "hysteria2"
 		n.Password = p.Password
@@ -261,11 +275,12 @@ func buildNode(p model.Proxy, idx int) (node, bool) {
 	return n, true
 }
 
-// applyTLSBaseNode copies the shared TLS transport fields (sni, skip-cert-verify,
-// alpn) from a proxy's Transport onto a Clash node. hy2/anytls use the `sni`
-// key; trojan historically uses `servername`, so for trojan we set SNI
-// (servername) and let an explicit Transport.SNI override the Host default.
-func applyTLSBaseNode(n *node, p model.Proxy) {
+// applyTrojan re-emits the trojan transport: sni, skip-cert-verify, alpn, and
+// the optional network/ws-opts/grpc-opts that trojan can carry (trojan-go /
+// trojan over websocket / grpc). The `servername` key (SNI field) is used for
+// the SNI; when Transport.SNI is set it overrides the Host default. The password
+// and server/port are set by buildNode.
+func applyTrojan(n *node, p model.Proxy) {
 	t := p.Transport
 	if t == nil {
 		return
@@ -276,6 +291,18 @@ func applyTLSBaseNode(n *node, p model.Proxy) {
 	n.SkipCertVerify = t.SkipCert
 	if len(t.ALPN) > 0 {
 		n.ALPN = t.ALPN
+	}
+	if t.Network != "" {
+		n.Network = t.Network
+	}
+	switch t.Network {
+	case "ws":
+		n.WSOpts = &wsOpts{Path: t.WSPath, Headers: t.WSHeaders}
+		if t.WSPath == "" && len(t.WSHeaders) == 0 {
+			n.WSOpts.Path = "/"
+		}
+	case "grpc":
+		n.GRPCOpts = &grpcOpts{ServiceName: t.GRPCService}
 	}
 }
 
@@ -356,8 +383,7 @@ func applyVLESS(n *node, p model.Proxy) {
 	if t.Flow != "" {
 		n.Flow = t.Flow
 	}
-	// vless uses the `sni` key (like hy2/anytls/tuic), not trojan's `servername`,
-	// so set SNIClash directly rather than via applyTLSBaseNode.
+	// vless uses the `sni` key (like hy2/anytls/tuic), not trojan's `servername`.
 	if t.SNI != "" {
 		n.SNIClash = t.SNI
 	}
@@ -497,9 +523,11 @@ func applyVMess(n *node, p model.Proxy) {
 
 // buildGroups assembles the proxy-groups: one select group per country, one
 // url-test group per speed tier, plus the ALL / by-country / by-tier composites.
-// countries[i] is the country code of proxies[i] (kept parallel so the groups
-// don't have to parse it back out of the node name).
-func buildGroups(proxies []node, allNames []string, countries []string, opts Options) []group {
+// countries[i] is the country code of proxies[i] and latencies[i] its measured
+// latency (kept parallel so the groups don't have to parse it back out of the
+// node name). Each tier group only contains nodes whose latency falls into that
+// tier, so a url-test group selects among peers of comparable speed.
+func buildGroups(proxies []node, allNames []string, countries []string, latencies []int, opts Options) []group {
 	byCountry := map[string][]string{}
 	for i, n := range proxies {
 		c := "unknown"
@@ -508,11 +536,17 @@ func buildGroups(proxies []node, allNames []string, countries []string, opts Opt
 		}
 		byCountry[c] = append(byCountry[c], n.Name)
 	}
-	// The url-test groups sort proxies by measured latency at runtime, so we
-	// populate every tier group with the full set; Clash keeps the fastest.
+	// Partition nodes into speed tiers by measured latency. Each tier group
+	// only contains the nodes that belong to that tier, so a url-test group
+	// selects among peers of comparable speed rather than across all nodes.
 	byTier := map[string][]string{}
-	for _, t := range []string{model.TierUltraFast, model.TierFast, model.TierMedium, model.TierSlow, model.TierAuto} {
-		byTier[t] = append(byTier[t], allNames...)
+	for i, name := range allNames {
+		lat := 0
+		if i < len(latencies) {
+			lat = latencies[i]
+		}
+		tier := model.SpeedTier(lat)
+		byTier[tier] = append(byTier[tier], name)
 	}
 
 	var groups []group

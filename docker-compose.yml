@@ -18,13 +18,20 @@ services:
     image: astroxy:latest
     container_name: astroxy
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       # API + embedded SPA
       - "8090:8090"
-      # Entry listener (HTTP CONNECT). Override in config to disable.
-      - "8081:8081"
-      # Entry listener (SOCKS5).
-      - "1080:1080"
+      # Entry listener (HTTP CONNECT). Bound to loopback by default so an
+      # empty auth_token does not expose an open proxy to the network.
+      # Operators who need remote access should change "127.0.0.1:" to "0.0.0.0:"
+      # AND set entry.auth_token / entry.api_keys in configs/config.yaml.
+      - "127.0.0.1:8081:8081"
+      # Entry listener (SOCKS5). Same loopback default as HTTP above.
+      - "127.0.0.1:1080:1080"
     volumes:
       # Persist the bbolt store + downloaded MMDB / IP-quality databases.
       - ./data:/app/data

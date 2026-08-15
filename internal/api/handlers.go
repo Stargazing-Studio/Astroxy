@@ -13,6 +13,11 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
+// maxRequestBody caps the size of a JSON request body accepted by decodeJSON.
+// 1 MiB is generous for all legitimate API payloads (login, node CRUD, config
+// PUT) while preventing memory-exhaustion attacks against public endpoints.
+const maxRequestBody = 1 << 20 // 1 MiB
+
 // --- Auth (§1) -------------------------------------------------------------
 
 // loginBody is the POST /api/auth/login body.
@@ -197,10 +202,13 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
-// decodeJSON decodes a JSON request body into v.
+// decodeJSON decodes a JSON request body into v. The body is capped at
+// maxRequestBody (1 MiB) to prevent memory-exhaustion attacks on public
+// endpoints like /api/auth/login.
 func decodeJSON(r *http.Request, v any) error {
 	if r.Body == nil {
 		return errors.New("empty body")
 	}
+	r.Body = http.MaxBytesReader(nil, r.Body, maxRequestBody)
 	return json.NewDecoder(r.Body).Decode(v)
 }

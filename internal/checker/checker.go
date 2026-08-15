@@ -425,13 +425,16 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	p.LatestError = ""
 	if reachedIdx >= 0 {
 		measureCtx, measureCancel := context.WithTimeout(ctx, c.measureTimeout())
+		measureStart := time.Now()
 		n, mErr := measurer.Measure(measureCtx, p, c.probeTargets()[reachedIdx], c.dlBytes, c.measureTimeout())
+		measureElapsed := time.Since(measureStart)
 		measureCancel()
 		if mErr == nil && n > 0 {
-			secs := float64(p.LatencyMs) / 1000.0
-			if secs > 0 {
-				p.SpeedKBps = float64(n) / 1024.0 / secs
+			secs := measureElapsed.Seconds()
+			if secs <= 0 {
+				secs = 0.001
 			}
+			p.SpeedKBps = float64(n) / 1024.0 / secs
 		}
 		// mErr != nil → speed unknown, node stays alive. Don't overwrite
 		// LatestError: the probe succeeded, so the node is healthy.

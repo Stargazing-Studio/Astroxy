@@ -172,6 +172,23 @@ func TestV2Defaults(t *testing.T) {
 	assert.Equal(t, "0.0.0.0", cfg.Entry.BindAddress)
 }
 
+// TestBooleanDefaultsExplicitFalse verifies that the three "default true"
+// booleans (auto_blacklist, enable_metrics, refresh_on_startup) respect an
+// explicit "false" in the YAML. Previously ApplyDefaults forced them to true
+// unconditionally, clobbering an operator's explicit opt-out.
+func TestBooleanDefaultsExplicitFalse(t *testing.T) {
+	yaml := "sources: []\n" +
+		"auto_blacklist: false\n" +
+		"enable_metrics: false\n" +
+		"refresh_on_startup: false\n"
+	p := writeConfig(t, yaml)
+	cfg, err := Load(p)
+	require.NoError(t, err)
+	assert.False(t, cfg.AutoBlacklist, "explicit auto_blacklist:false must survive")
+	assert.False(t, cfg.EnableMetrics, "explicit enable_metrics:false must survive")
+	assert.False(t, cfg.RefreshOnStartup, "explicit refresh_on_startup:false must survive")
+}
+
 // TestValidateV2 covers the v2 validation rules.
 func TestValidateV2(t *testing.T) {
 	cases := []struct {

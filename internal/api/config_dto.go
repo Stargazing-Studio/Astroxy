@@ -1,6 +1,7 @@
 package api
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -91,22 +92,30 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// readBody drains r.Body and returns its bytes.
+// readBody drains r.Body and returns its bytes, capped at maxRequestBody
+// (1 MiB) to prevent memory-exhaustion attacks.
 func readBody(r *http.Request) []byte {
 	if r.Body == nil {
 		return nil
 	}
 	defer r.Body.Close()
+	limited := io.LimitReader(r.Body, maxRequestBody+1)
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 4096)
 	for {
-		n, err := r.Body.Read(tmp)
+		n, err := limited.Read(tmp)
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
 		}
 		if err != nil {
 			break
 		}
+	}
+	if len(buf) > maxRequestBody {
+		// Truncate to the limit; callers that need strict enforcement should
+		// check the returned length. The LimitReader already stopped reading
+		// past maxRequestBody+1, so this is at most maxRequestBody+1 bytes.
+		buf = buf[:maxRequestBody]
 	}
 	return buf
 }

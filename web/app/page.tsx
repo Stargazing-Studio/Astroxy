@@ -8,13 +8,9 @@ import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Zap, Eye, EyeOff, Loader2, Server, CheckCircle2, AlertCircle } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
-import { getSession, setSession, clearSession } from '@/lib/session'
+import { clearSession, REMEMBER_KEY } from '@/lib/session'
+import { useAuth } from '@/lib/auth-context'
 import { useI18n } from '@/lib/i18n'
-
-const REMEMBER_KEY = 'ep_remember'
-
-const SESSION_DURATION = 30 * 60 * 1000 // 30 minutes
-const REMEMBER_DURATION = 7 * 24 * 60 * 60 * 1000 // 7 days
 
 interface ValidationError {
   field: string
@@ -24,6 +20,7 @@ interface ValidationError {
 export default function LoginPage() {
   const router = useRouter()
   const { t } = useI18n()
+  const { login } = useAuth()
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [rememberMe, setRememberMe] = useState(false)
@@ -39,18 +36,15 @@ export default function LoginPage() {
       setRememberMe(true)
     }
 
-    const stored = getSession()
-    if (stored && stored.expiry > Date.now()) {
-      // Revalidate against the backend before redirecting.
-      api.auth
-        .session()
-        .then((s) => {
-          if (s?.authenticated) router.push('/dashboard')
-        })
-        .catch(() => {
-          clearSession()
-        })
-    }
+    // Revalidate against the backend before redirecting.
+    api.auth
+      .session()
+      .then((s) => {
+        if (s?.authenticated) router.push('/dashboard')
+      })
+      .catch(() => {
+        clearSession()
+      })
   }, [router])
 
   const validateForm = (): boolean => {
@@ -58,7 +52,7 @@ export default function LoginPage() {
 
     if (!password.trim()) {
       newErrors.push({ field: 'password', message: t('login.passwordRequired') })
-    } else if (password.length < 1) {
+    } else if (password.length < 4) {
       newErrors.push({ field: 'password', message: t('login.passwordTooShort') })
     }
 
@@ -83,17 +77,12 @@ export default function LoginPage() {
     setLoginState('idle')
 
     try {
-      const res = await api.auth.login(password, rememberMe)
-      const remoteExpiry = new Date(res.expires_at).getTime()
-      const expiry = Number.isFinite(remoteExpiry)
-        ? remoteExpiry
-        : Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
-
-      setSession({ token: res.token, expiry, remembered: rememberMe })
+      const result = await login(password, rememberMe)
+      if (!result.success) {
+        throw new Error(result.error || t('login.invalidPassword'))
+      }
 
       setLoginState('success')
-      // Brief success flash then route.
-      await new Promise((resolve) => setTimeout(resolve, 600))
       router.push('/dashboard')
     } catch (err) {
       const msg =

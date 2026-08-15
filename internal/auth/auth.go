@@ -357,19 +357,17 @@ func newToken() string {
 }
 
 // ClientIPFromRequest extracts the client IP for rate-limiting purposes. It
-// prefers the chi RealIP middleware's interpretation (RemoteAddr already
-// rewritten) and falls back to the X-Forwarded-For header's first hop for
-// reverse-proxy deployments that did not rewrite RemoteAddr. The result is
-// truncated to host:port form's host part.
+// uses the raw TCP connection address from r.RemoteAddr, which is set by the
+// kernel and cannot be spoofed by the client. The X-Forwarded-For header is
+// intentionally NOT consulted: without a configurable trusted-proxy allowlist,
+// trusting XFF would let an attacker forge arbitrary IPs and bypass the per-IP
+// login rate limiter.
 func ClientIPFromRequest(r *http.Request) string {
 	return clientIPFromRequest(r)
 }
 
-// clientIPFromRequest extracts the client IP for rate-limiting purposes. It
-// prefers the chi RealIP middleware's interpretation (RemoteAddr already
-// rewritten) and falls back to the X-Forwarded-For header's first hop for
-// reverse-proxy deployments that did not rewrite RemoteAddr. The result is
-// truncated to host:port form's host part.
+// clientIPFromRequest strips the port from r.RemoteAddr and returns the host
+// part. It does NOT consult X-Forwarded-For; see ClientIPFromRequest for why.
 func clientIPFromRequest(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -392,17 +390,6 @@ func clientIPFromRequest(r *http.Request) string {
 			}
 		} else {
 			host = host[:i]
-		}
-	}
-	if host == "" {
-		// Fall back to X-Forwarded-For's first hop (realip middleware usually
-		// already set RemoteAddr, so this only fires for unproxied local dev).
-		xff := r.Header.Get("X-Forwarded-For")
-		if xff != "" {
-			if i := strings.IndexByte(xff, ','); i >= 0 {
-				xff = xff[:i]
-			}
-			host = strings.TrimSpace(xff)
 		}
 	}
 	return host

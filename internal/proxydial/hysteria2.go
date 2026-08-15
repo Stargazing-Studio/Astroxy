@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -131,11 +132,12 @@ func (d *hysteria2Dialer) Dial(ctx context.Context, p model.Proxy, target string
 	// back to a plain connection (and will fail auth against an obfs server,
 	// surfacing a clean error rather than a false-alive).
 	if p.Transport != nil && p.Transport.Obfs == hy2ObfsSalamander && len(p.Transport.ObfsPassword) >= smPSKMinLen {
-		pktConn, err = wrapSalamander(pktConn, []byte(p.Transport.ObfsPassword))
-		if err != nil {
+		wrapped, werr := wrapSalamander(pktConn, []byte(p.Transport.ObfsPassword))
+		if werr != nil {
 			_ = pktConn.Close()
-			return nil, fmt.Errorf("hysteria2: salamander: %w", err)
+			return nil, fmt.Errorf("hysteria2: salamander: %w", werr)
 		}
+		pktConn = wrapped
 	}
 
 	tlsCfg := &tls.Config{
@@ -226,6 +228,7 @@ func (d *hysteria2Dialer) Dial(ctx context.Context, p model.Proxy, target string
 		stream:  stream,
 		qconn:   qconn,
 		tr:      tr,
+		rt:      rt,
 		pktConn: pktConn,
 	}, nil
 }
@@ -245,10 +248,11 @@ func hy2NewAuthRequest(ctx context.Context, password string) (*http.Request, err
 }
 
 // hy2RandPad returns n random alphanumeric bytes where n is in [min, max].
+// Two random bytes are used so the range can exceed 256 values.
 func hy2RandPad(min, max int) []byte {
-	var b [1]byte
+	var b [2]byte
 	_, _ = rand.Read(b[:])
-	n := min + int(b[0])%(max-min+1)
+	n := min + int(binary.BigEndian.Uint16(b[:]))%(max-min+1)
 	out := make([]byte, n)
 	_, _ = rand.Read(out)
 	for i := range out {
@@ -350,6 +354,7 @@ type hysteria2Conn struct {
 	stream  *quic.Stream
 	qconn   *quic.Conn
 	tr      *quic.Transport
+	rt      *http3.Transport
 	pktConn net.PacketConn
 }
 
@@ -360,6 +365,7 @@ func (c *hysteria2Conn) Close() error {
 	_ = c.stream.Close()
 	_ = c.qconn.CloseWithError(0, "")
 	_ = c.tr.Close()
+	_ = c.rt.Close()
 	return c.pktConn.Close()
 }
 
@@ -416,9 +422,10 @@ func wrapSalamander(conn net.PacketConn, psk []byte) (net.PacketConn, error) {
 }
 
 // salamanderBufferSize is the max on-wire packet size the wrapper handles.
-// QUIC packets are at most ~1500 bytes (MTU); the salamander salt adds 8, so 2k
-// is comfortably above the largest possible packet.
-const salamanderBufferSize = 2048
+// QUIC packets are at most ~1500 bytes on standard MTU. Use 4096 to cover
+// jumbo-frame networks (MTU up to 9000) without exceeding typical OS UDP send
+// buffer limits (65535 caused wsasendto errors on Windows).
+const salamanderBufferSize = 4096
 
 // salamanderKey derives the per-packet key: blake2b.Sum256(PSK || salt).
 // It constructs a fresh stack-local input buffer each call so concurrent

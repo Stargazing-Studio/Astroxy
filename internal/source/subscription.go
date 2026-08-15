@@ -2,18 +2,20 @@
 // blobs (v2ray base64 or Clash YAML) plus ParseSubscription, which
 // auto-detects the format. It is used by the /api/sub/merge endpoint to import
 // a remote subscription on demand. The SSRF guard (entry.IsBlockedURL) is
-// applied by the caller before this fetcher is invoked — this file is the dumb
-// HTTP fetch + parse pipe, not the policy gate.
+// applied by the caller before this fetcher is invoked AND re-applied on every
+// redirect the client follows, so a 302 to an internal address is blocked.
 package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
@@ -31,11 +33,13 @@ const maxSubscriptionBytes int64 = 10 * 1024 * 1024
 //     misconfigured upstream cannot exhaust the process's memory.
 //   - It applies a hard fetch timeout so a hanging source cannot stall the
 //     /api/sub/merge request.
+//   - Its CheckRedirect re-runs entry.IsBlockedURL on every redirect target,
+//     blocking 302-to-intranet SSRF bypasses.
 //
 // The resulting body is then parsed by ParseV2Base64 or ParseClashYAML via
-// ParseSubscription, which auto-detects the format. The SSRF guard
+// ParseSubscription, which auto-detects the format. The initial SSRF guard
 // (entry.IsBlockedURL) is applied by the caller before this Fetcher is
-// invoked — this type is the dumb HTTP pipe, not the policy gate.
+// invoked; this type extends the guard to each redirect hop.
 type SubscriptionFetcher struct {
 	// Client is the http.Client used for the fetch. When nil, a default
 	// client with a 30s timeout is used.
@@ -53,7 +57,18 @@ type SubscriptionFetcher struct {
 func (f *SubscriptionFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
 	client := f.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if err := entry.IsBlockedURL(req.URL.String()); err != nil {
+					return err
+				}
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				return nil
+			},
+		}
 	}
 	if f.Timeout > 0 {
 		client.Timeout = f.Timeout
@@ -171,8 +186,10 @@ func hasLinePrefix(body []byte, prefix string) bool {
 // FetchSubscription fetches a single subscription URL via fetcher and parses it
 // with ParseSubscription. It is a thin convenience so the api package does not
 // have to import the parsing heuristics directly. The caller MUST have already
-// validated the URL with entry.IsBlockedURL (SSRF guard) — this function does
-// NOT re-check, it is a pure fetch+parse pipe.
+// validated the initial URL with entry.IsBlockedURL (SSRF guard). Redirect
+// targets are re-validated by SubscriptionFetcher's CheckRedirect — but other
+// Fetcher implementations do not, so callers passing a custom fetcher remain
+// responsible for redirect safety.
 func FetchSubscription(ctx context.Context, fetcher Fetcher, url string) ([]model.RawProxy, error) {
 	body, err := fetcher.Fetch(ctx, url)
 	if err != nil {

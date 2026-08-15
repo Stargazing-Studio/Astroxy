@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import { Input } from '@/components/ui/input'
@@ -45,6 +45,14 @@ export function TopBar({ title, subtitle }: TopBarProps) {
   const [sessionExpiry, setSessionExpiry] = useState<Date | null>(null)
   const [searchValue, setSearchValue] = useState('')
 
+  // Hold the latest t in a ref so the health-poll effect can depend on [] and
+  // not tear down + restart the interval every time the locale changes (which
+  // rebuilds t).
+  const tRef = useRef(t)
+  useEffect(() => {
+    tRef.current = t
+  }, [t])
+
   useEffect(() => {
     const checkSession = () => {
       const session = getSession()
@@ -67,7 +75,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
         if (!prev) {
           prev = true
           setIsConnected(true)
-          toast.success(t('topbar.connConnected'), { description: t('topbar.connRestoredDesc') })
+          toast.success(tRef.current('topbar.connConnected'), { description: tRef.current('topbar.connRestoredDesc') })
         } else {
           setIsConnected(true)
         }
@@ -75,7 +83,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
         if (prev) {
           prev = false
           setIsConnected(false)
-          toast.error(t('topbar.connDisconnected'), { description: t('topbar.connLostDesc') })
+          toast.error(tRef.current('topbar.connDisconnected'), { description: tRef.current('topbar.connLostDesc') })
         } else {
           setIsConnected(false)
         }
@@ -84,7 +92,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     check()
     const id = setInterval(check, 15000)
     return () => clearInterval(id)
-  }, [t])
+  }, [])
 
   const handleRefresh = () => {
     setIsRefreshing(true)

@@ -30,6 +30,8 @@ type Buffer struct {
 	mu       sync.Mutex
 	entries  []Entry
 	capacity int
+	head     int // index of the oldest entry
+	count    int // number of entries currently stored
 	nextID   atomic.Int64
 }
 
@@ -39,7 +41,7 @@ func New(capacity int) *Buffer {
 	if capacity <= 0 {
 		capacity = DefaultCapacity
 	}
-	return &Buffer{capacity: capacity, entries: make([]Entry, 0, capacity)}
+	return &Buffer{capacity: capacity, entries: make([]Entry, capacity)}
 }
 
 // Append adds a log entry and returns its assigned id. The timestamp defaults
@@ -59,11 +61,15 @@ func (b *Buffer) Append(level, message string, ts ...time.Time) Entry {
 		Message: message,
 	}
 	b.mu.Lock()
-	if len(b.entries) >= b.capacity {
-		// Ring: drop the oldest.
-		b.entries = b.entries[1:]
+	// Write into the next slot. When full, overwrite the oldest and advance head.
+	writeIdx := (b.head + b.count) % b.capacity
+	if b.count == b.capacity {
+		b.entries[writeIdx] = e
+		b.head = (b.head + 1) % b.capacity
+	} else {
+		b.entries[writeIdx] = e
+		b.count++
 	}
-	b.entries = append(b.entries, e)
 	b.mu.Unlock()
 	return e
 }
@@ -82,10 +88,10 @@ func (b *Buffer) List(limit int, level string, search string) []Entry {
 		limit = 100
 	}
 	b.mu.Lock()
-	// Iterate newest-first.
+	// Iterate newest-first: the newest entry is at (head + count - 1) % capacity.
 	out := make([]Entry, 0, limit)
-	for i := len(b.entries) - 1; i >= 0 && len(out) < limit; i-- {
-		e := b.entries[i]
+	for i := b.count - 1; i >= 0 && len(out) < limit; i-- {
+		e := b.entries[(b.head+i)%b.capacity]
 		if level != "" && e.Level != level {
 			continue
 		}
@@ -102,5 +108,5 @@ func (b *Buffer) List(limit int, level string, search string) []Entry {
 func (b *Buffer) Len() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.entries)
+	return b.count
 }

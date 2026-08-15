@@ -38,9 +38,11 @@ package ipquality
 
 import (
 	"context"
+	"io"
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/oschwald/geoip2-golang"
 )
@@ -66,6 +68,13 @@ type Quality struct {
 // Evaluator combines an ASN MMDB reader + CIDR/IP list sets to score an IP. A
 // nil Evaluator (or one with no sources loaded) returns a zero-value Quality so
 // the checker degrades gracefully when IP-quality DBs are unavailable.
+//
+// The ASN and IP2 readers are swapped atomically via SetASN / SetIP2. The old
+// reader is closed after a grace period (deferredCloseDelay) so any Evaluate
+// call that already loaded the old pointer finishes before its file handle is
+// released. The RWMutex guards the enabled flag and the pointer swaps; Evaluate
+// holds the RLock for the full duration of a lookup so a setter cannot swap a
+// reader out from under an in-flight query.
 type Evaluator struct {
 	mu      sync.RWMutex
 	asn     *geoip2.Reader // may be nil; ASN MMDB
@@ -74,6 +83,11 @@ type Evaluator struct {
 	ip2     *Reader        // may be nil; IP2Location/IP2Proxy BIN (PX11 LITE)
 	enabled bool           // false until at least one source loaded
 }
+
+// deferredCloseDelay is how long SetASN / SetIP2 wait before closing the old
+// reader. It covers any Evaluate call that loaded the old pointer before the
+// swap. It is a var so tests can shorten it.
+var deferredCloseDelay = 30 * time.Second
 
 // New returns an empty Evaluator. Sources are loaded via SetASN / SetVPN / SetTor
 // by the updaters; until then Evaluate returns {Score:0, Type:Unknown}.
@@ -88,7 +102,9 @@ func (e *Evaluator) Enabled() bool {
 	return e.enabled
 }
 
-// SetASN atomically swaps the ASN MMDB reader. Passing nil clears it.
+// SetASN atomically swaps the ASN MMDB reader. Passing nil clears it. The old
+// reader is closed after a grace period so any in-flight Evaluate call that
+// loaded the old pointer finishes first.
 func (e *Evaluator) SetASN(r *geoip2.Reader) {
 	e.mu.Lock()
 	old := e.asn
@@ -96,7 +112,7 @@ func (e *Evaluator) SetASN(r *geoip2.Reader) {
 	e.recomputeEnabled()
 	e.mu.Unlock()
 	if old != nil {
-		_ = old.Close()
+		deferClose(old)
 	}
 }
 
@@ -117,7 +133,8 @@ func (e *Evaluator) SetTor(s *prefixSet) {
 }
 
 // SetIP2 atomically swaps the IP2Location/IP2Proxy BIN reader. Passing nil
-// clears it. The reader is owned by the evaluator (closed on swap).
+// clears it. The reader is owned by the evaluator (closed on swap after a
+// grace period).
 func (e *Evaluator) SetIP2(r *Reader) {
 	e.mu.Lock()
 	old := e.ip2
@@ -125,7 +142,7 @@ func (e *Evaluator) SetIP2(r *Reader) {
 	e.recomputeEnabled()
 	e.mu.Unlock()
 	if old != nil {
-		_ = old.Close()
+		deferClose(old)
 	}
 }
 
@@ -259,4 +276,14 @@ var datacenterKeywords = []string{
 	"m247", "choopa", "constant", "gcore", "selectel", "scaleway",
 	"online s.a.s", "iliad", "colocation", "colocating", "vps", "dedicated",
 	"as-choopa", "datacamp", "udch", "mexico datacenter", "host",
+}
+
+// deferClose spawns a goroutine that closes c after deferredCloseDelay. This
+// gives in-flight Evaluate calls that loaded the old reader time to finish
+// before its file handle is released.
+func deferClose(c io.Closer) {
+	go func() {
+		time.Sleep(deferredCloseDelay)
+		_ = c.Close()
+	}()
 }

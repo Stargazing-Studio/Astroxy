@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -18,6 +19,10 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
 )
+
+// maxMergeURLs caps the number of external subscription URLs the merge endpoint
+// will fetch in a single request, bounding amplification and fetch time.
+const maxMergeURLs = 10
 
 // handleGroups returns the country×tier matrix, or by=region|tier aggregates.
 func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +108,7 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	// ?token=<subToken> (or the X-Sub-Token header). This lets an operator share
 	// a subscription URL without exposing the full pool anonymously. When unset
 	// the endpoint stays public (Clash clients have no session).
-	if s.subToken != "" && r.URL.Query().Get("token") != s.subToken && r.Header.Get("X-Sub-Token") != s.subToken {
+	if s.subToken != "" && !subTokenMatches(r, s.subToken) {
 		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
 		return
 	}
@@ -420,13 +425,17 @@ func filterByTier(ps []model.Proxy, tier string) []model.Proxy {
 // attacks, not a fully adversarial resolver.
 func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// Same token gate as /api/sub.
-	if s.subToken != "" && r.URL.Query().Get("token") != s.subToken && r.Header.Get("X-Sub-Token") != s.subToken {
+	if s.subToken != "" && !subTokenMatches(r, s.subToken) {
 		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
 		return
 	}
 	urls := r.URL.Query()["url"]
 	if len(urls) == 0 {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("at least one url= parameter is required"))
+		return
+	}
+	if len(urls) > maxMergeURLs {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("too many url= parameters (max %d)", maxMergeURLs))
 		return
 	}
 
@@ -640,4 +649,18 @@ func dedupByHostPort(merged []model.Proxy) []model.Proxy {
 		out = append(out, merged[i])
 	}
 	return out
+}
+
+// subTokenMatches reports whether the request carries the configured subscription
+// token via the ?token= query parameter or the X-Sub-Token header. The comparison
+// is constant-time to avoid leaking the token through timing side-channels.
+func subTokenMatches(r *http.Request, expected string) bool {
+	got := r.URL.Query().Get("token")
+	if got == "" {
+		got = r.Header.Get("X-Sub-Token")
+	}
+	if len(got) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }

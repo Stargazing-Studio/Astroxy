@@ -110,8 +110,24 @@ func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 	}
 	cmdKey := vmessCmdKey(uuid)
 
+	// Select body security from the transport cipher. This must match what we
+	// write into the request header and what we use for the body AEAD.
+	security := securityAES128GCM
+	if t := p.Transport; t != nil {
+		switch strings.ToLower(t.Cipher) {
+		case "auto", "aes-128-gcm", "":
+			security = securityAES128GCM
+		case "chacha20-poly1305", "chacha20-ietf-poly1305":
+			security = securityChaCha20Poly1305
+		case "none":
+			security = securityNone
+		default:
+			security = securityAES128GCM
+		}
+	}
+
 	// Build the request header body.
-	headerBuf, requestBodyKey, requestBodyIV, responseAuth, err := buildVMessAEADHeaderBody(host, port)
+	headerBuf, requestBodyKey, requestBodyIV, responseAuth, err := buildVMessAEADHeaderBody(host, port, byte(security))
 	if err != nil {
 		return nil, err
 	}
@@ -144,21 +160,6 @@ func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 	responseBodyIV := sha256.Sum256(requestBodyIV[:])
 
 	// Wrap the raw conn with the chunk-stream body cipher.
-	// Read security from transport (default aes-128-gcm).
-	security := securityAES128GCM
-	if t := p.Transport; t != nil {
-		switch strings.ToLower(t.Cipher) {
-		case "auto", "aes-128-gcm", "":
-			security = securityAES128GCM
-		case "chacha20-poly1305", "chacha20-ietf-poly1305":
-			security = securityChaCha20Poly1305
-		case "none":
-			security = securityNone
-		default:
-			security = securityAES128GCM
-		}
-	}
-
 	body := newVMessBodyConn(raw, requestBodyKey[:], requestBodyIV[:], responseBodyKey[:16], responseBodyIV[:16], security)
 	return body, nil
 }
@@ -294,7 +295,7 @@ func sealVMessAEADHeader(cmdKey [16]byte, header []byte) []byte {
 //
 // Returns the header bytes, the random requestBodyKey/IV used to derive the body
 // AEADs, and the random responseAuth byte the server must echo back.
-func buildVMessAEADHeaderBody(host string, port int) (hdr []byte, requestBodyKey, requestBodyIV [16]byte, responseAuth byte, err error) {
+func buildVMessAEADHeaderBody(host string, port int, security byte) (hdr []byte, requestBodyKey, requestBodyIV [16]byte, responseAuth byte, err error) {
 	// Random material: requestBodyKey, requestBodyIV, responseAuth.
 	_, _ = io.ReadFull(rand.Reader, requestBodyKey[:])
 	_, _ = io.ReadFull(rand.Reader, requestBodyIV[:])
@@ -306,8 +307,6 @@ func buildVMessAEADHeaderBody(host string, port int) (hdr []byte, requestBodyKey
 	var padLenByte [1]byte
 	_, _ = io.ReadFull(rand.Reader, padLenByte[:])
 	paddingLen := int(padLenByte[0] % 16)
-
-	security := byte(securityAES128GCM)
 
 	var b []byte
 	b = append(b, 0x01) // version
@@ -456,11 +455,21 @@ type vmessBodyConn struct {
 	rBuf []byte
 }
 
+// generateChacha20Poly1305Key derives the 32-byte key used by the
+// chacha20-poly1305 body AEAD, matching v2fly's GenerateChacha20Poly1305Key:
+// md5(key) concatenated with the raw key. Despite its 32-byte width, this is NOT
+// sha256(key) — the v2ray MD5+key construction is the wire-correct one.
+func generateChacha20Poly1305Key(key []byte) []byte {
+	md5sum := md5.Sum(key)
+	return append(md5sum[:], key...)
+}
+
 // newVMessBodyConn wraps c with the VMess AEAD chunk-stream body cipher keyed by
 // reqKey/reqIV (request direction) and respKey/respIV (response direction). The
 // security selects the AEAD construction (AES-128-GCM, ChaCha20-Poly1305, or
-// none). For chacha20-poly1305 the key is first transformed via sha256 (the
-// v2fly GenerateChacha20Poly1305Key convention).
+// none). For chacha20-poly1305 the key is first transformed via
+// GenerateChacha20Poly1305Key, which is md5(key) concatenated with the raw key
+// (the v2fly convention — NOT sha256).
 func newVMessBodyConn(c net.Conn, reqKey, reqIV, respKey, respIV []byte, security int) *vmessBodyConn {
 	bc := &vmessBodyConn{
 		Conn:     c,
@@ -471,7 +480,7 @@ func newVMessBodyConn(c net.Conn, reqKey, reqIV, respKey, respIV []byte, securit
 		rIV:      append([]byte(nil), respIV...),
 	}
 	// Build the body AEADs once. For chacha20-poly1305, the key must be
-	// transformed via GenerateChacha20Poly1305Key (sha256(key)[:32]).
+	// transformed via GenerateChacha20Poly1305Key: md5(key) + key (32 bytes).
 	switch security {
 	case securityAES128GCM:
 		wb, _ := aes.NewCipher(bc.wKey)
@@ -479,10 +488,10 @@ func newVMessBodyConn(c net.Conn, reqKey, reqIV, respKey, respIV []byte, securit
 		rb, _ := aes.NewCipher(bc.rKey)
 		bc.rAEAD, _ = cipher.NewGCM(rb)
 	case securityChaCha20Poly1305:
-		wk := sha256.Sum256(bc.wKey)
-		bc.wAEAD, _ = chacha20poly1305.New(wk[:])
-		rk := sha256.Sum256(bc.rKey)
-		bc.rAEAD, _ = chacha20poly1305.New(rk[:])
+		wk := generateChacha20Poly1305Key(bc.wKey)
+		bc.wAEAD, _ = chacha20poly1305.New(wk)
+		rk := generateChacha20Poly1305Key(bc.rKey)
+		bc.rAEAD, _ = chacha20poly1305.New(rk)
 	case securityNone:
 		// No body encryption; chunks are still length-framed but with no tag.
 		// We implement this as plain length-prefixed frames with no AEAD.
@@ -585,6 +594,10 @@ func (c *vmessBodyConn) fillReadBuffer() error {
 			return err
 		}
 		l := int(binary.BigEndian.Uint16(lb[:]))
+		if l == 0 {
+			// Empty chunk: the server's end-of-stream marker.
+			return io.EOF
+		}
 		buf := make([]byte, l)
 		if _, err := io.ReadFull(c.Conn, buf); err != nil {
 			return err

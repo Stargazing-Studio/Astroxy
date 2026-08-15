@@ -127,7 +127,7 @@ function NodesPageInner() {
   const regionsFetch = useFetch<string[]>(() => api.nodes.regions(), [], { pollMs: 30000 })
   const regionOptions = useMemo(() => {
     const r = regionsFetch.data || []
-    return DEFAULT_REGIONS.includes('All') ? ['All', ...r] : r
+    return ['All', ...r]
   }, [regionsFetch.data])
 
   // Build the query params the backend expects.
@@ -247,7 +247,7 @@ function NodesPageInner() {
   }
 
   const hasActiveFilters =
-    searchQuery ||
+    debouncedSearch ||
     selectedProtocol !== 'All' ||
     selectedRegion !== 'All' ||
     selectedStatus !== 'all'

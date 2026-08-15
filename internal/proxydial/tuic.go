@@ -71,9 +71,20 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	}
 	password := p.Username
 
-	serverAddr := &net.UDPAddr{IP: net.ParseIP(p.Host), Port: p.Port}
-	if serverAddr.IP == nil {
-		return nil, fmt.Errorf("tuic: bad host %q", p.Host)
+	// p.Host may be a domain name (common for TUIC nodes) or a literal IP.
+	// quic.Transport.Dial needs a *net.UDPAddr, so resolve domains first.
+	var serverAddr *net.UDPAddr
+	if ip := net.ParseIP(p.Host); ip != nil {
+		serverAddr = &net.UDPAddr{IP: ip, Port: p.Port}
+	} else {
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, p.Host)
+		if err != nil {
+			return nil, fmt.Errorf("tuic: resolve %s: %w", p.Host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("tuic: no addresses for %s", p.Host)
+		}
+		serverAddr = &net.UDPAddr{IP: ips[0].IP, Port: p.Port, Zone: ips[0].Zone}
 	}
 
 	sni := p.Host

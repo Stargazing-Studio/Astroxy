@@ -180,16 +180,34 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
   useEffect(() => {
     const ws = getWSClient()
     let animInterval: ReturnType<typeof setInterval> | null = null
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+    const REFRESH_TIMEOUT_MS = 5 * 60 * 1000
     const startAnim = () => {
       setIsRefreshing(true)
       setRefreshProgress(0)
       animInterval = setInterval(() => {
         setRefreshProgress((prev) => (prev >= 90 ? prev : prev + Math.random() * 20))
       }, 200)
+      // Safety net: if fetch.done/error never arrives (e.g. WS drop, backend
+      // crash mid-refresh), clear the refreshing state after a timeout so the
+      // card doesn't freeze forever.
+      if (fallbackTimer) clearTimeout(fallbackTimer)
+      fallbackTimer = setTimeout(() => {
+        if (animInterval) clearInterval(animInterval)
+        animInterval = null
+        setRefreshProgress(100)
+        onChangedRef.current?.()
+        setTimeout(() => {
+          setIsRefreshing(false)
+          setRefreshProgress(0)
+        }, 500)
+      }, REFRESH_TIMEOUT_MS)
     }
     const stopAnim = () => {
       if (animInterval) clearInterval(animInterval)
       animInterval = null
+      if (fallbackTimer) clearTimeout(fallbackTimer)
+      fallbackTimer = null
       setRefreshProgress(100)
       onChangedRef.current?.()
       setTimeout(() => {
@@ -221,12 +239,13 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
     })
     return () => {
       if (animInterval) clearInterval(animInterval)
+      if (fallbackTimer) clearTimeout(fallbackTimer)
       off()
     }
   }, [source.name])
 
   const handleOpenUrl = () => {
-    window.open(source.url, '_blank')
+    window.open(source.url, '_blank', 'noopener,noreferrer')
   }
 
   const handleDelete = async () => {

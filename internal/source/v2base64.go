@@ -218,9 +218,12 @@ func decodeSSUserinfo(ui string) (method, password string) {
 	return ui, ""
 }
 
-// parseTrojan parses trojan://password@host:port URI. The port is optional and
-// defaults to 443 (the conventional trojan port), matching hy2/vless/anytls/tuic
-// which all default to 443 when the authority omits a port.
+// parseTrojan parses trojan://password@host:port?params#name URI. The port is
+// optional and defaults to 443 (the conventional trojan port), matching hy2/vless/anytls/tuic
+// which all default to 443 when the authority omits a port. The query string
+// carries sni/insecure/alpn and the trojan-go transport knobs (type=ws/grpc,
+// path, host, serviceName) so the node round-trips into Clash YAML with its
+// transport intact.
 func parseTrojan(uri string) (model.RawProxy, bool) {
 	u, err := url.Parse(uri)
 	if err != nil || u.Host == "" {
@@ -230,12 +233,41 @@ func parseTrojan(uri string) (model.RawProxy, bool) {
 	if host == "" {
 		return model.RawProxy{}, false
 	}
+	t := &model.Transport{}
+	q := u.Query()
+	if v := q.Get("sni"); v != "" {
+		t.SNI = v
+	} else if v := q.Get("peer"); v != "" {
+		t.SNI = v
+	}
+	if v := q.Get("allowInsecure"); v == "1" || v == "true" {
+		t.SkipCert = true
+	}
+	if v := q.Get("type"); v != "" {
+		t.Network = v
+	}
+	if v := q.Get("path"); v != "" {
+		t.WSPath = v
+	}
+	if v := q.Get("host"); v != "" {
+		if t.WSHeaders == nil {
+			t.WSHeaders = map[string]string{}
+		}
+		t.WSHeaders["Host"] = v
+	}
+	if v := q.Get("serviceName"); v != "" {
+		t.GRPCService = v
+	}
+	if v := q.Get("alpn"); v != "" {
+		t.ALPN = strings.Split(v, ",")
+	}
 	return model.RawProxy{
-		Host:     host,
-		Port:     port,
-		Scheme:   model.SchemeTrojan,
-		Password: u.User.Username(),
-		Raw:      nameOrFallback(u.Fragment, model.SchemeTrojan, host, port),
+		Host:      host,
+		Port:      port,
+		Scheme:    model.SchemeTrojan,
+		Password:  u.User.Username(),
+		Raw:       nameOrFallback(u.Fragment, model.SchemeTrojan, host, port),
+		Transport: t,
 	}, true
 }
 

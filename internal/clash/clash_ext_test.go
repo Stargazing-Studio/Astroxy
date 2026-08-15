@@ -221,7 +221,7 @@ func TestSSCipherTransportEmptyFallsToRaw(t *testing.T) {
 // TestBuildGroupsEmpty verifies an empty proxy list yields only the ALL group
 // (empty) and no tier/country groups.
 func TestBuildGroupsEmpty(t *testing.T) {
-	groups := buildGroups(nil, nil, nil, Options{})
+	groups := buildGroups(nil, nil, nil, nil, Options{})
 	// ALL is always emitted; by-country/by-tier are omitted when empty.
 	require.Len(t, groups, 1)
 	assert.Equal(t, "ALL", groups[0].Name)
@@ -234,7 +234,7 @@ func TestBuildGroupsOnlyAll(t *testing.T) {
 	proxies := []node{{Name: "n1", Type: "http", Server: "1.1.1.1", Port: 80}}
 	names := []string{"n1"}
 	countries := []string{""}
-	groups := buildGroups(proxies, names, countries, Options{URLTestURL: "http://t/204", URLTestIntervalS: 60})
+	groups := buildGroups(proxies, names, countries, nil, Options{URLTestURL: "http://t/204", URLTestIntervalS: 60})
 	gNames := groupNames(clashConfig{Groups: groups})
 	assert.Contains(t, gNames, "ALL")
 	assert.Contains(t, gNames, "by-country") // "unknown" country group triggers by-country
@@ -586,7 +586,7 @@ func TestBuildGroupsMultipleCountries(t *testing.T) {
 	}
 	names := []string{"n1", "n2", "n3"}
 	countries := []string{"JP", "DE", "US"}
-	groups := buildGroups(proxies, names, countries, Options{URLTestURL: "http://t/204", URLTestIntervalS: 60})
+	groups := buildGroups(proxies, names, countries, nil, Options{URLTestURL: "http://t/204", URLTestIntervalS: 60})
 	gNames := groupNames(clashConfig{Groups: groups})
 	// Country groups must be sorted alphabetically.
 	assert.Contains(t, gNames, "country-DE")
@@ -637,4 +637,119 @@ func TestGenerateNoNameNoHeader(t *testing.T) {
 	out, err := Generate(ps, Options{})
 	require.NoError(t, err)
 	assert.False(t, strings.HasPrefix(string(out), "#"))
+}
+
+// --- SOCKS4 skipped (Clash does not support socks4) -------------------------
+
+// TestSocks4Skipped verifies SOCKS4 nodes are silently dropped because Clash
+// does not support the socks4 proxy type.
+func TestSocks4Skipped(t *testing.T) {
+	ps := []model.Proxy{
+		{Host: "1.1.1.1", Port: 1080, Scheme: model.SchemeSocks4, Alive: true, Raw: "s4"},
+		{Host: "2.2.2.2", Port: 80, Scheme: model.SchemeHTTP, Alive: true, Raw: "http1"},
+	}
+	out, err := Generate(ps, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	assert.Equal(t, "http1", c.Proxies[0].Name)
+}
+
+// --- Node name dedup --------------------------------------------------------
+
+// TestNodeNameDedup verifies duplicate node names are disambiguated with a
+// numeric suffix so the YAML proxies section has no duplicate keys.
+func TestNodeNameDedup(t *testing.T) {
+	ps := []model.Proxy{
+		{Host: "1.1.1.1", Port: 80, Scheme: model.SchemeHTTP, Alive: true, Raw: "dup"},
+		{Host: "2.2.2.2", Port: 80, Scheme: model.SchemeHTTP, Alive: true, Raw: "dup"},
+		{Host: "3.3.3.3", Port: 80, Scheme: model.SchemeHTTP, Alive: true, Raw: "dup"},
+	}
+	out, err := Generate(ps, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 3)
+	names := map[string]bool{}
+	for _, n := range c.Proxies {
+		assert.False(t, names[n.Name], "duplicate name: %s", n.Name)
+		names[n.Name] = true
+	}
+	assert.True(t, names["dup"])
+	assert.True(t, names["dup-2"])
+	assert.True(t, names["dup-3"])
+}
+
+// --- Trojan transport round-trip --------------------------------------------
+
+// TestTrojanTransportWS verifies trojan with a websocket transport emits
+// network/ws-opts/sni/skip-cert-verify/alpn.
+func TestTrojanTransportWS(t *testing.T) {
+	p := model.Proxy{
+		Host: "tj.example", Port: 443, Scheme: model.SchemeTrojan, Alive: true,
+		Password: "tjpass", Raw: "tjws",
+		Transport: &model.Transport{
+			Network:   "ws",
+			SNI:       "real.example",
+			SkipCert:  true,
+			ALPN:      []string{"h2"},
+			WSPath:    "/ray",
+			WSHeaders: map[string]string{"Host": "ws.example"},
+		},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "trojan", n.Type)
+	assert.Equal(t, "tjpass", n.Password)
+	assert.Equal(t, "ws", n.Network)
+	assert.Equal(t, "real.example", n.SNI)
+	assert.True(t, n.SkipCertVerify)
+	assert.Equal(t, []string{"h2"}, n.ALPN)
+	require.NotNil(t, n.WSOpts)
+	assert.Equal(t, "/ray", n.WSOpts.Path)
+	assert.Equal(t, "ws.example", n.WSOpts.Headers["Host"])
+}
+
+// TestTrojanTransportGRPC verifies trojan with a grpc transport emits grpc-opts.
+func TestTrojanTransportGRPC(t *testing.T) {
+	p := model.Proxy{
+		Host: "tj.example", Port: 443, Scheme: model.SchemeTrojan, Alive: true,
+		Password: "tjpass", Raw: "tjgrpc",
+		Transport: &model.Transport{
+			Network:     "grpc",
+			SNI:         "real.example",
+			GRPCService: "GunService",
+		},
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	c := decodeConfig(t, out)
+	require.Len(t, c.Proxies, 1)
+	n := c.Proxies[0]
+	assert.Equal(t, "grpc", n.Network)
+	require.NotNil(t, n.GRPCOpts)
+	assert.Equal(t, "GunService", n.GRPCOpts.ServiceName)
+	assert.Nil(t, n.WSOpts)
+}
+
+// TestTrojanNilTransportServername verifies trojan with nil Transport still
+// emits the servername key (defaulting to Host).
+func TestTrojanNilTransportServername(t *testing.T) {
+	p := model.Proxy{
+		Host: "tj.example", Port: 443, Scheme: model.SchemeTrojan, Alive: true,
+		Password: "tjpass", Raw: "tjnode", Transport: nil,
+	}
+	out, err := Generate([]model.Proxy{p}, Options{})
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, yaml.Unmarshal(out, &m))
+	proxies, ok := m["proxies"].([]any)
+	require.True(t, ok)
+	require.Len(t, proxies, 1)
+	pm, ok := proxies[0].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, pm, "servername")
+	assert.Equal(t, "tj.example", pm["servername"])
 }

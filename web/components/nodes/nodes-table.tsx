@@ -101,10 +101,14 @@ export function NodesTable({
     const host = node.host || node.name
     const port = node.port || 443
     const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
-    await navigator.clipboard.writeText(uri)
-    toast.success(t('nodesTable.uriCopied'), {
-      description: t('nodesTable.uriCopiedDesc', { name: node.name }),
-    })
+    try {
+      await navigator.clipboard.writeText(uri)
+      toast.success(t('nodesTable.uriCopied'), {
+        description: t('nodesTable.uriCopiedDesc', { name: node.name }),
+      })
+    } catch {
+      toast.error(t('nodesTable.uriCopyFailed', { name: node.name }))
+    }
   }
 
   const handleProbe = async (nodeId: string, nodeName: string) => {

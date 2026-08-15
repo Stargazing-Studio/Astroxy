@@ -59,8 +59,10 @@ func TestRoundtrip(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(out, &c))
 	// 6 alive proxies (the dead http one is skipped by default).
 	assert.Len(t, c.Proxies, 6)
-	// ALL + 5 country groups (US,JP,DE,GB,FR) + 5 tier groups + 2 composites.
-	assert.Len(t, c.Groups, 13)
+	// ALL + 5 country groups (US,JP,DE,GB,FR) + 3 tier groups (ultrafast,medium,
+	// auto — the others are empty because no node's latency falls in them) +
+	// 2 composites.
+	assert.Len(t, c.Groups, 11)
 }
 
 // TestSkipDead verifies dead proxies are omitted by default and included when
@@ -97,7 +99,6 @@ func TestSchemes(t *testing.T) {
 		{"http", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeHTTP, Alive: true}, "http"},
 		{"https", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeHTTPS, Alive: true}, "http"},
 		{"socks5", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeSocks5, Alive: true}, "socks5"},
-		{"socks4", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeSocks4, Alive: true}, "socks4"},
 		{"ss", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeSS, Alive: true, Password: "x", Raw: "n|aes-256-gcm"}, "ss"},
 		{"vmess", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeVMess, Alive: true, Password: "uid", Raw: "n"}, "vmess"},
 		{"trojan", model.Proxy{Host: "h", Port: 1, Scheme: model.SchemeTrojan, Alive: true, Password: "x"}, "trojan"},

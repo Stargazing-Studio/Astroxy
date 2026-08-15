@@ -7,7 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
 import { QualityBadge } from '@/components/quality-badge'
 import { ProxyNode, HealthEvent } from '@/lib/types'
-import { formatBytes, formatRelativeTime } from '@/lib/format'
+import { formatBytes } from '@/lib/format'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { api, ApiError } from '@/lib/api'
 import { useFetch } from '@/hooks/use-fetch'
@@ -88,8 +88,12 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
     const host = node.host || node.name
     const port = node.port || 443
     const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
-    await navigator.clipboard.writeText(uri)
-    toast.success(t('nodeDrawer.uriCopied'))
+    try {
+      await navigator.clipboard.writeText(uri)
+      toast.success(t('nodeDrawer.uriCopied'))
+    } catch {
+      toast.error(t('nodeDrawer.uriCopyFailed'))
+    }
   }
 
   const handleAction = async (action: ActionType) => {
