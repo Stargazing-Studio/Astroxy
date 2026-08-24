@@ -489,6 +489,65 @@ func TestConfigGetPut(t *testing.T) {
 	assert.True(t, resp.OK)
 }
 
+// TestConfigPutRequiresReloadOnPortChange verifies the B1 fix: requiresReload
+// is true only when a listener-level field (mode/ports/bind/lan/multi-port/
+// port range) actually changes relative to the prior config, not on every
+// save. Before the fix, ApplySettings returned true on every PUT because the
+// UI always sends Mode + non-zero ports, so the UI nagged "reload required"
+// even for a pure systemName/logLevel edit.
+func TestConfigPutRequiresReloadOnPortChange(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+
+	// First PUT establishes a baseline (defaults from ApplyDefaults give
+	// Mode=proxy, HTTPPort=0). Send a full body with non-zero ports.
+	base := `{"systemName":"Astroxy","logLevel":"info","mode":"proxy","httpPort":8080,"socksPort":1080,"bindAddress":"0.0.0.0","allowLan":false,"enableMultiPort":false,"portRangeStart":0,"portRangeEnd":0,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
+	w := do(s, "PUT", "/api/config", tok, []byte(base))
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp struct {
+		OK             bool `json:"ok"`
+		RequiresReload bool `json:"requiresReload"`
+	}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.True(t, resp.RequiresReload, "first save with ports changed from 0 should require reload")
+
+	// Second PUT changes ONLY systemName — ports/mode identical. A pure
+	// non-listener edit must NOT require a reload.
+	noChange := `{"systemName":"Astroxy-Renamed","logLevel":"info","mode":"proxy","httpPort":8080,"socksPort":1080,"bindAddress":"0.0.0.0","allowLan":false,"enableMultiPort":false,"portRangeStart":0,"portRangeEnd":0,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
+	w = do(s, "PUT", "/api/config", tok, []byte(noChange))
+	require.Equal(t, http.StatusOK, w.Code)
+	resp = struct {
+		OK             bool `json:"ok"`
+		RequiresReload bool `json:"requiresReload"`
+	}{}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.True(t, resp.OK)
+	assert.False(t, resp.RequiresReload, "a pure systemName change must NOT force a reload")
+
+	// Third PUT changes the HTTP port — must require a reload.
+	portChange := `{"systemName":"Astroxy-Renamed","logLevel":"info","mode":"proxy","httpPort":9090,"socksPort":1080,"bindAddress":"0.0.0.0","allowLan":false,"enableMultiPort":false,"portRangeStart":0,"portRangeEnd":0,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
+	w = do(s, "PUT", "/api/config", tok, []byte(portChange))
+	require.Equal(t, http.StatusOK, w.Code)
+	resp = struct {
+		OK             bool `json:"ok"`
+		RequiresReload bool `json:"requiresReload"`
+	}{}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.True(t, resp.RequiresReload, "a port change must require a reload")
+
+	// Fourth PUT changes the mode proxy->distributor with ports unchanged —
+	// mode switches the entry listener on/off, so it must require a reload.
+	modeChange := `{"systemName":"Astroxy-Renamed","logLevel":"info","mode":"distributor","httpPort":9090,"socksPort":1080,"bindAddress":"0.0.0.0","allowLan":false,"enableMultiPort":false,"portRangeStart":0,"portRangeEnd":0,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
+	w = do(s, "PUT", "/api/config", tok, []byte(modeChange))
+	require.Equal(t, http.StatusOK, w.Code)
+	resp = struct {
+		OK             bool `json:"ok"`
+		RequiresReload bool `json:"requiresReload"`
+	}{}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.True(t, resp.RequiresReload, "a mode change must require a reload")
+}
+
 // --- groups + sub -----------------------------------------------------------
 
 func TestGroupsByCountry(t *testing.T) {

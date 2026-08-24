@@ -37,7 +37,8 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePutConfig persists the wire Settings to the config file and applies
-// them live where possible. requiresReload signals listener/port changes.
+// them live where possible. requiresReload signals listener/port/mode changes
+// that cannot be hot-swapped.
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	settings, err := config.ParseSettingsJSON(readBody(r))
 	if err != nil {
@@ -45,8 +46,15 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cfgMu.Lock()
+	// Snapshot the prior Config (by value) so requiresReload can be computed
+	// as a real diff against the old listener-level fields, rather than the
+	// "field is non-zero" heuristic ApplySettings returns (which is true on
+	// every save because the UI always sends Mode + non-zero ports). Only a
+	// genuine change to mode/ports forces a reload prompt; everything else is
+	// hot-swapped by the save hook.
+	prior := *s.cfg
 	cfg := *s.cfg
-	requiresReload := config.ApplySettings(&cfg, settings)
+	_ = config.ApplySettings(&cfg, settings) // bool discarded; diff computed below
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		s.cfgMu.Unlock()
@@ -64,6 +72,18 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	// requiresReload: only when the listener-level fields the save hook cannot
+	// hot-swap (mode, entry ports) actually changed relative to the prior
+	// config. BindAddress/AllowLan/EnableMultiPort/PortRange also bind the
+	// listener, so a change there forces a reload too.
+	requiresReload := cfg.Mode != prior.Mode ||
+		cfg.Entry.HTTPPort != prior.Entry.HTTPPort ||
+		cfg.Entry.SOCKSPort != prior.Entry.SOCKSPort ||
+		cfg.Entry.BindAddress != prior.Entry.BindAddress ||
+		cfg.Entry.AllowLan != prior.Entry.AllowLan ||
+		cfg.Entry.EnableMultiPort != prior.Entry.EnableMultiPort ||
+		cfg.Entry.PortRangeStart != prior.Entry.PortRangeStart ||
+		cfg.Entry.PortRangeEnd != prior.Entry.PortRangeEnd
 	*s.cfg = cfg
 	onSave := s.onSave
 	s.cfgMu.Unlock()

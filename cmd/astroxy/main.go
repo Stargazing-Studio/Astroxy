@@ -354,6 +354,15 @@ func run(args []string) int {
 				appLog.Errorf("config save: source rebuild failed: %v", err)
 				logs.Append("error", "source rebuild failed: "+err.Error())
 			}
+			// Hot-swap the log level too: log_level is a live field (see logx),
+			// so a PUT /api/config that changes it takes effect immediately
+			// instead of waiting for a restart. ParseLevel maps the config
+			// string to a Level; an empty/unparseable value is a no-op (the
+			// running logger keeps its current level) rather than a hard error,
+			// since the persisted YAML already passed config.Validate.
+			if lvl, ok := logx.ParseLevel(updated.LogLevel); ok == nil {
+				appLog.SetLevel(lvl)
+			}
 			return nil
 		}),
 	)
