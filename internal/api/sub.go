@@ -104,11 +104,18 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 //	limit=100                 (cap the node count; lowest-latency first)
 //	sort=latency|quality|country  (ordering before the limit is applied)
 func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
-	// Optional token gate. When subToken is configured, the request must carry
-	// ?token=<subToken> (or the X-Sub-Token header). This lets an operator share
-	// a subscription URL without exposing the full pool anonymously. When unset
-	// the endpoint stays public (Clash clients have no session).
-	if s.subToken != "" && !subTokenMatches(r, s.subToken) {
+	// Token gate (fail-closed). When subToken is configured, the request must
+	// carry ?token=<subToken> (or the X-Sub-Token header). When subToken is
+	// NOT configured the endpoint refuses to serve — a public, unauthenticated
+	// subscription would leak the full node pool to anyone who can reach the
+	// API. Operators who want the public behavior must explicitly set a token
+	// and distribute it (or a subscription URL embedding it). This matches the
+	// /api/sub/merge gate below.
+	if s.subToken == "" {
+		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token not configured"))
+		return
+	}
+	if !subTokenMatches(r, s.subToken) {
 		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
 		return
 	}
@@ -516,7 +523,11 @@ func isKnownFormat(f string) bool { return knownFormats[f] }
 //     metadata 169.254.169.254, ULA, …). DNS resolution failure is also
 //     rejected; we cannot prove the target is safe.
 //   - Fetch has a 30s timeout and a 10 MiB body cap (source.SubscriptionFetcher).
-//   - The same subToken gate as /api/sub applies (when configured).
+//   - The same subToken gate as /api/sub applies. Unlike the legacy /api/sub
+//     path, /api/sub/merge requires subToken unconditionally: the merge
+//     endpoint actively fetches attacker-supplied URLs, so an unconfigured
+//     token would expose an unauthenticated SSRF-adjacent surface. When
+//     subToken is unset the endpoint returns 401 regardless of the request.
 //
 // DNS-rebinding limitation: an attacker controlling the authoritative resolver
 // for a domain can return a public IP here (passing the check) and flip it to a
@@ -524,8 +535,15 @@ func isKnownFormat(f string) bool { return knownFormats[f] }
 // entry layer's pragmatic SSRF posture — it stops naive probes and direct-IP
 // attacks, not a fully adversarial resolver.
 func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
-	// Same token gate as /api/sub.
-	if s.subToken != "" && !subTokenMatches(r, s.subToken) {
+	// Token gate (fail-closed). /api/sub/merge requires subToken
+	// unconditionally: it fetches attacker-supplied URLs, so it must never
+	// be reachable without an authenticated subscription token. When subToken
+	// is unset, refuse rather than serving anonymously.
+	if s.subToken == "" {
+		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token not configured"))
+		return
+	}
+	if !subTokenMatches(r, s.subToken) {
 		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
 		return
 	}

@@ -31,7 +31,7 @@ import { useI18n } from '@/lib/i18n'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { clearSession, getSession } from '@/lib/session'
+import { getSession } from '@/lib/session'
 import { useAuth } from '@/lib/auth-context'
 
 interface TopBarProps {
@@ -42,7 +42,7 @@ interface TopBarProps {
 export function TopBar({ title, subtitle }: TopBarProps) {
   const router = useRouter()
   const { t, locale } = useI18n()
-  const { username, role } = useAuth()
+  const { username, role, logout } = useAuth()
   const [isConnected, setIsConnected] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date())
@@ -63,7 +63,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
         ? t('topbar.roleOperator')
         : role === 'viewer'
           ? t('topbar.roleViewer')
-          : t('topbar.admin')
+          : t('topbar.roleUnknown')
   const initials = (username || '?').slice(0, 2).toUpperCase()
 
   // Hold the latest t in a ref so the health-poll effect can depend on [] and
@@ -130,15 +130,14 @@ export function TopBar({ title, subtitle }: TopBarProps) {
 
   const handleLogout = async () => {
     try {
-      await api.auth.logout()
+      await logout()
     } catch {
       // best-effort
     }
-    clearSession()
     toast.success(t('topbar.logoutSuccess'), {
       description: t('topbar.logoutSuccessDesc'),
     })
-    router.push('/')
+    router.replace('/')
   }
 
   const formatTimeRemaining = () => {

@@ -89,6 +89,7 @@ export const en: Record<string, unknown> = {
     },
     roleOperator: 'Operator',
     roleViewer: 'Viewer',
+    roleUnknown: 'Unknown role',
   },
   time: {
     now: 'Just now',

@@ -695,9 +695,11 @@ export class WSClient {
     // Exponential backoff with ±50% jitter (full jitter over [base/2, base)) to
     // avoid the thundering-herd reconnect storm when many tabs reconnect after
     // a shared backend blip. The base (this.reconnectDelay) keeps doubling so
-    // the average delay still grows exponentially across attempts.
-    this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay)
+    // the average delay still grows exponentially across attempts. Jitter is
+    // computed from the CURRENT base BEFORE doubling so the first reconnect
+    // after a 1000ms drop lands in ~0.5-1.0s (not 1-2s).
     const jitter = this.reconnectDelay * (0.5 + Math.random() * 0.5)
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       this.connect()
@@ -774,7 +776,27 @@ export class WSClient {
 // Singleton WS client for app-wide use.
 let _wsClient: WSClient | null = null
 export function getWSClient(): WSClient {
-  if (!_wsClient) _wsClient = new WSClient()
+  if (!_wsClient) {
+    const ws = new WSClient()
+    // Wire the auth-stale hook once on the singleton: when the WS handshake
+    // fails because the backend rejected the token (close before onopen with
+    // a token present), clear the session and bounce to /session-expired — the
+    // same end-state the REST 401 path (handle401) drives. This is the
+    // belt-and-braces fallback for the WS socket specifically; REST remains
+    // authoritative. Wiring here (rather than at each consumer) is correct
+    // because getWSClient is a lazy singleton, so the hook attaches exactly
+    // once for the lifetime of the tab.
+    ws.onAuthStale = () => {
+      clearSession()
+      if (typeof window !== 'undefined') {
+        const p = window.location.pathname
+        if (p !== '/' && p !== '/session-expired' && p !== '/unauthorized') {
+          window.location.assign('/session-expired')
+        }
+      }
+    }
+    _wsClient = ws
+  }
   return _wsClient
 }
 

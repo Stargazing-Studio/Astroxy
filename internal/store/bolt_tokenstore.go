@@ -207,3 +207,48 @@ func (s *BoltTokenStore) DeleteSession(token string) error {
 func (s *BoltTokenStore) DeleteAllSessions() error {
 	return s.DeleteAll() // same bucket
 }
+
+// DeleteSessionsByUsername removes every persisted session whose bound username
+// matches. It iterates the session bucket, unmarshals each record, and deletes
+// the ones whose Username equals the given value. Used by
+// auth.InvalidateUserSessions to revoke a single user's persisted sessions
+// (e.g. after a password change) without affecting other users. Safe to call
+// with an unknown username (a no-op). A nil db yields ErrTokenStoreUnsupported,
+// matching the other methods.
+func (s *BoltTokenStore) DeleteSessionsByUsername(username string) error {
+	if s.db == nil {
+		return ErrTokenStoreUnsupported
+	}
+	if username == "" {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(sessionBucket)
+		if b == nil {
+			return ErrTokenStoreUnsupported
+		}
+		var toDelete [][]byte
+		if err := b.ForEach(func(k, v []byte) error {
+			var rec sessionRecord
+			if err := json.Unmarshal(v, &rec); err != nil {
+				// Skip malformed records rather than failing the whole sweep;
+				// a corrupt record is already unreadable and will be ignored
+				// by LookupSession, so leaving it in place is safe.
+				return nil
+			}
+			if rec.Username == username {
+				// Copy k because b.ForEach reuses the slice across iterations.
+				toDelete = append(toDelete, append([]byte(nil), k...))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, k := range toDelete {
+			if err := b.Delete(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

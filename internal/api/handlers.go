@@ -119,10 +119,25 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
 			return
 		}
-		// User not found: fall through to the legacy path so a typo'd
-		// username against a deployment that has not set up RBAC users
-		// still authenticates against the bootstrap password. This keeps
-		// the login UX forgiving during the RBAC rollout.
+		// User not found. Older builds fell through to the legacy bootstrap
+		// path here, but that leaks username existence: a typo'd username
+		// gets a different error (or even succeeds against the bootstrap
+		// password) than a wrong password for a real user, letting an
+		// attacker enumerate accounts. Treat an unknown-but-supplied
+		// username the same as a wrong password — record a bad-password
+		// failure against the IP limiter and return ErrInvalidPassword —
+		// so the response is indistinguishable from the wrong-password
+		// branch above. The legacy bootstrap path is only reached when the
+		// caller did NOT supply a username (body.Username == ""), which
+		// preserves the RBAC-rollout UX for password-only deployments.
+		if s.store != nil {
+			s.recordLoginFailure(ip, username, "bad-password")
+			if s.logs != nil {
+				s.logs.AppendWith("audit", "POST /api/auth/login -> 401 (login:unknown-user)", username, ip, s.nowT())
+			}
+			writeError(w, http.StatusUnauthorized, auth.ErrInvalidPassword)
+			return
+		}
 	}
 
 	tok, exp, err := s.auth.Login(body.Password, body.Remember, ip)
@@ -251,6 +266,16 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, errors.New("user store not configured"))
 		return
 	}
+	// Per-user lock around the backup-code verify-then-revoke. Without this,
+	// two concurrent requests submitting the same one-time backup code could
+	// both pass VerifyBackupCode before either persists the revoked slice,
+	// spending the same code twice (TOCTOU). The lock is per-username so
+	// unrelated users are not serialized. We re-read the user under the lock
+	// so the verify + revoke + SaveUser sequence is atomic against a
+	// concurrent second request for the same user.
+	userLock := s.userLock(username)
+	userLock.Lock()
+	defer userLock.Unlock()
 	u, err := s.store.GetUserByUsername(r.Context(), username)
 	if err != nil {
 		if s.logs != nil {
@@ -276,7 +301,25 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
 			return
 		}
-		// Revoke the used backup code.
+		// Revoke the used backup code. We re-read the user under the per-user
+		// lock before revoking so a concurrent request that also matched the
+		// same code sees the now-revoked slice and fails VerifyBackupCode.
+		fresh, ferr := s.store.GetUserByUsername(r.Context(), username)
+		if ferr == nil {
+			u = fresh
+			idx = store.VerifyBackupCode(u.BackupCodes, code)
+		}
+		if idx < 0 {
+			// The code was already consumed by a concurrent request between
+			// our first verify and our re-read. Treat it as a bad code so the
+			// caller cannot spend the same one-time code twice.
+			s.recordLoginFailure(ip, username, "bad-2fa-code")
+			if s.logs != nil {
+				s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (backup code already used)", username, ip, s.nowT())
+			}
+			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
+			return
+		}
 		u.BackupCodes = append(u.BackupCodes[:idx], u.BackupCodes[idx+1:]...)
 		if err := s.store.SaveUser(r.Context(), u); err != nil {
 			writeError(w, http.StatusInternalServerError, err)

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,4 +265,81 @@ func Test2FACodeRateLimit(t *testing.T) {
 	s.Router().ServeHTTP(w3, r2)
 	require.Equal(t, http.StatusOK, w3.Code,
 		"different IP must not be locked; 2FA should succeed; body: %s", w3.Body.String())
+}
+
+// Test2FABackupCodeTOCTOUConcurrent is the regression guard for F2: the backup-
+// code revoke step in handleLogin2FA is now guarded by a per-user mutex with
+// a re-read under the lock (handlers.go userLock). Before the fix, two
+// concurrent requests submitting the SAME one-time backup code could both
+// pass VerifyBackupCode before either persisted the revoked slice, spending
+// the single-use code twice (a classic verify-then-revoke TOCTOU). With the
+// per-user lock + re-read, exactly one of the two concurrent requests must
+// succeed (200 + session) and the other must fail (401, "backup code already
+// used"); the BackupCodes slice must shrink by exactly one (not zero, not
+// two).
+//
+// The test fires the two requests in parallel goroutines, each with its own
+// challenge token (challenges are not shareable: ConsumeChallenge deletes
+// them), both submitting the same backup-code plaintext. The per-IP lockout
+// is not a factor here because both requests come from the same test IP and
+// only the winning request records a "bad-2fa-code" failure (the loser
+// records one too, but that's at most 2 failures — under the
+// maxAuthFailuresBeforeLock=5 threshold).
+func Test2FABackupCodeTOCTOUConcurrent(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	_, plain := seed2FAUser(t, s, st)
+
+	// Two challenges for the same user. handleLogin2FA consumes the challenge
+	// on a successful verify, so each concurrent request needs its own.
+	mkChallenge := func() string {
+		w := do(s, "POST", "/api/auth/login", "", []byte(`{"username":"2fa-user","password":"pw"}`))
+		require.Equal(t, http.StatusOK, w.Code, "login body: %s", w.Body.String())
+		var resp struct {
+			ChallengeToken string `json:"challenge_token"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		require.NotEmpty(t, resp.ChallengeToken)
+		return resp.ChallengeToken
+	}
+	ch1 := mkChallenge()
+	ch2 := mkChallenge()
+
+	// Before use, exactly one backup code is present.
+	u, err := st.GetUserByUsername(context.Background(), "2fa-user")
+	require.NoError(t, err)
+	require.Len(t, u.BackupCodes, 1, "seeded with one backup code")
+
+	// Fire two concurrent 2FA submits with the SAME backup code.
+	var wg sync.WaitGroup
+	var r1, r2 *httptest.ResponseRecorder
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r1 = do(s, "POST", "/api/auth/login/2fa", "",
+			[]byte(`{"challenge_token":"`+ch1+`","code":"`+plain[0]+`"}`))
+	}()
+	go func() {
+		defer wg.Done()
+		r2 = do(s, "POST", "/api/auth/login/2fa", "",
+			[]byte(`{"challenge_token":"`+ch2+`","code":"`+plain[0]+`"}`))
+	}()
+	wg.Wait()
+	require.NotNil(t, r1)
+	require.NotNil(t, r2)
+
+	// Exactly one must succeed (200), the other must fail (401). Order is not
+	// deterministic; sort the codes to assert the invariant.
+	codes := []int{r1.Code, r2.Code}
+	sort.Ints(codes)
+	assert.Equal(t, []int{http.StatusOK, http.StatusUnauthorized}, codes,
+		"exactly one concurrent request must succeed; got %d and %d (bodies: %q / %q)",
+		r1.Code, r2.Code, r1.Body.String(), r2.Body.String())
+
+	// The used backup code must have been revoked exactly once: the slice is
+	// now empty. Before the fix it could be empty AND both succeed, or the
+	// slice could survive (zero revokes) if both lost the race in the wrong
+	// order — either way the invariant "exactly one revoke" was broken.
+	u, err = st.GetUserByUsername(context.Background(), "2fa-user")
+	require.NoError(t, err)
+	assert.Empty(t, u.BackupCodes, "the single backup code must be revoked exactly once")
 }

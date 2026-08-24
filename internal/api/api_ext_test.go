@@ -20,13 +20,17 @@ import (
 
 // newServerNoAuth builds a Server with a mem store + fake scheduler and NO auth
 // (sub routes are public), so sub tests don't need login. Useful for sub/sort
-// tests that only exercise the public /api/sub* endpoints.
+// tests that only exercise the /api/sub* endpoints. A shared subToken is wired
+// because /api/sub and /api/sub/merge are fail-closed without one.
+const extTestSubToken = "ext-test-sub-token"
+
 func newServerNoAuth(t *testing.T) *Server {
 	t.Helper()
 	st := store.NewMemStore()
 	cfg := &config.Config{}
 	cfg.ApplyDefaults()
-	return New(st, &fakeScheduler{jobID: "job-1"}, cfg, filepath.Join(t.TempDir(), "config.yaml"))
+	return New(st, &fakeScheduler{jobID: "job-1"}, cfg, filepath.Join(t.TempDir(), "config.yaml"),
+		WithSubToken(extTestSubToken))
 }
 
 // seedMultiProtocol fills the store with one alive node per protocol so
@@ -260,7 +264,7 @@ func TestSourceStatusBranches(t *testing.T) {
 func TestSubSortQuality(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=plain&sort=quality", "")
+	w := do(s, "GET", "/api/sub?format=plain&sort=quality&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	lines := nonEmptyLines(w.Body.String())
 	require.Len(t, lines, 3)
@@ -273,7 +277,7 @@ func TestSubSortQuality(t *testing.T) {
 func TestSubSortCountry(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=plain&sort=country", "")
+	w := do(s, "GET", "/api/sub?format=plain&sort=country&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	lines := nonEmptyLines(w.Body.String())
 	require.Len(t, lines, 3)
@@ -288,22 +292,22 @@ func TestSubLimitBounds(t *testing.T) {
 	seedByCountryLatency(t, s.store)
 
 	// limit=0 → no cap, all 3 returned.
-	w := do(s, "GET", "/api/sub?format=plain&limit=0", "")
+	w := do(s, "GET", "/api/sub?format=plain&limit=0&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 3)
 
 	// limit negative → treated as no cap.
-	w = do(s, "GET", "/api/sub?format=plain&limit=-5", "")
+	w = do(s, "GET", "/api/sub?format=plain&limit=-5&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 3)
 
 	// limit non-numeric → treated as no cap.
-	w = do(s, "GET", "/api/sub?format=plain&limit=abc", "")
+	w = do(s, "GET", "/api/sub?format=plain&limit=abc&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 3)
 
 	// limit > len → returns all.
-	w = do(s, "GET", "/api/sub?format=plain&limit=100", "")
+	w = do(s, "GET", "/api/sub?format=plain&limit=100&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 3)
 }
@@ -311,7 +315,7 @@ func TestSubLimitBounds(t *testing.T) {
 func TestSubLimitCapsCount(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=plain&limit=2", "")
+	w := do(s, "GET", "/api/sub?format=plain&limit=2&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 2)
 }
@@ -341,7 +345,7 @@ func TestSubTokenGateEdgeCases(t *testing.T) {
 func TestSubV2RayProfileTitleBase64(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=v2ray", "")
+	w := do(s, "GET", "/api/sub?format=v2ray&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	title := w.Header().Get("profile-title")
 	require.NotEmpty(t, title)
@@ -466,11 +470,11 @@ func TestHandleSubCountryTierGroupCombo(t *testing.T) {
 	seedByCountryLatency(t, s.store)
 	// country=US + tier=fast: the US node has latency 100 (<200 = ultrafast),
 	// so tier=fast returns 0 US nodes.
-	w := do(s, "GET", "/api/sub?format=plain&country=US&tier=fast", "")
+	w := do(s, "GET", "/api/sub?format=plain&country=US&tier=fast&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Empty(t, nonEmptyLines(w.Body.String()))
 	// country=US + tier=ultrafast → 1.
-	w = do(s, "GET", "/api/sub?format=plain&country=US&tier=ultrafast", "")
+	w = do(s, "GET", "/api/sub?format=plain&country=US&tier=ultrafast&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 1)
 }
@@ -485,11 +489,11 @@ func TestHandleSubAliveFalseIncludesDead(t *testing.T) {
 			Alive: false, Enabled: true, LastCheck: now, LatencyMs: 0, Country: "US", Status: model.StatusUnavailable},
 	}))
 	// Default (alive=true) → only the alive one.
-	w := do(s, "GET", "/api/sub?format=plain", "")
+	w := do(s, "GET", "/api/sub?format=plain&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 1)
 	// alive=false → both.
-	w = do(s, "GET", "/api/sub?format=plain&alive=false", "")
+	w = do(s, "GET", "/api/sub?format=plain&alive=false&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Len(t, nonEmptyLines(w.Body.String()), 2)
 }
@@ -497,7 +501,7 @@ func TestHandleSubAliveFalseIncludesDead(t *testing.T) {
 func TestHandleSubUnknownFormat400(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=xml", "")
+	w := do(s, "GET", "/api/sub?format=xml&token="+extTestSubToken, "")
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
@@ -508,7 +512,7 @@ func TestHandleSubUnknownFormat400(t *testing.T) {
 func TestSubSurge(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=surge", "")
+	w := do(s, "GET", "/api/sub?format=surge&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
 	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
@@ -527,7 +531,7 @@ func TestSubSurge(t *testing.T) {
 func TestSubQuantumult(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=quantumult", "")
+	w := do(s, "GET", "/api/sub?format=quantumult&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
 	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
@@ -544,7 +548,7 @@ func TestSubQuantumult(t *testing.T) {
 func TestSubLoon(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedByCountryLatency(t, s.store)
-	w := do(s, "GET", "/api/sub?format=loon", "")
+	w := do(s, "GET", "/api/sub?format=loon&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
 	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
@@ -560,7 +564,7 @@ func TestSubLoon(t *testing.T) {
 func TestSubSurgeMultiProtocol(t *testing.T) {
 	s := newServerNoAuth(t)
 	seedMultiProtocol(t, s.store)
-	w := do(s, "GET", "/api/sub?format=surge&alive=false", "")
+	w := do(s, "GET", "/api/sub?format=surge&alive=false&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
 	assert.True(t, strings.HasPrefix(body, "[Proxy]\n"))

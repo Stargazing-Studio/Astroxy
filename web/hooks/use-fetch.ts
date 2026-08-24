@@ -101,6 +101,7 @@ export function useFetch<T>(
       .then((result) => {
         if (!mountedRef.current) return
         setData(result)
+        setError(null)
         pollErrRef.current = 0
       })
       .catch((err) => {

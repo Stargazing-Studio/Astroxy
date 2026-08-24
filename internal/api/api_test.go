@@ -101,6 +101,11 @@ func seed(t *testing.T, s store.Store) {
 
 // newServer builds a fully wired Server with a mem store + fake scheduler.
 // Auth is enabled with password "admin" so protected routes require a token.
+// A shared testSubToken is wired via WithSubToken so /api/sub and /api/sub/merge
+// are reachable by tests (both are fail-closed when subToken is unset). Tests
+// that want a different token (e.g. TestSubTokenGate) build their own Server.
+const testSubToken = "test-sub-token"
+
 func newServer(t *testing.T) (*Server, store.Store, *fakeScheduler, *auth.Authenticator) {
 	t.Helper()
 	st := store.NewMemStore()
@@ -115,6 +120,11 @@ func newServer(t *testing.T) (*Server, store.Store, *fakeScheduler, *auth.Authen
 		WithLogBuffer(logbuf.New(logbuf.DefaultCapacity)),
 		WithMetrics(metrics.New(24)),
 		WithEntry(fakeEntry{httpOn: true, socksOn: false}),
+		// /api/sub and /api/sub/merge are fail-closed when subToken is unset,
+		// so tests that hit /api/sub* must set a token. testSubToken is the
+		// shared value used by the non-gate sub tests; gate tests set their
+		// own WithSubToken.
+		WithSubToken(testSubToken),
 		// Tests run against httptest.Server URLs, which bind to 127.0.0.1. The
 		// production SSRF guard (entry.IsBlockedURL) correctly rejects loopback
 		// — so the merge tests would never exercise the fetch path. We override
@@ -142,6 +152,9 @@ func newServerStrictSSRF(t *testing.T) *Server {
 		WithLogBuffer(logbuf.New(logbuf.DefaultCapacity)),
 		WithMetrics(metrics.New(24)),
 		WithEntry(fakeEntry{httpOn: true, socksOn: false}),
+		// /api/sub/merge is fail-closed without a subToken; the SSRF tests
+		// hit /api/sub/merge, so set the shared test token.
+		WithSubToken(testSubToken),
 	)
 	return s
 }
@@ -564,8 +577,8 @@ func TestGroupsByCountry(t *testing.T) {
 func TestSubClash(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seed(t, st)
-	// /api/sub is public — no token.
-	w := do(s, "GET", "/api/sub?format=clash", "")
+	// /api/sub requires a token (fail-closed); newServer sets testSubToken.
+	w := do(s, "GET", "/api/sub?format=clash&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
 	assert.Contains(t, body, "proxies:")
@@ -575,7 +588,7 @@ func TestSubClash(t *testing.T) {
 func TestSubMeta(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seed(t, st)
-	w := do(s, "GET", "/api/sub/meta", "")
+	w := do(s, "GET", "/api/sub/meta?token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	var meta struct {
 		ClashURL      string           `json:"clashUrl"`
@@ -613,7 +626,7 @@ func TestSubMeta(t *testing.T) {
 func TestSubV2Ray(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seed(t, st)
-	w := do(s, "GET", "/api/sub?format=v2ray", "")
+	w := do(s, "GET", "/api/sub?format=v2ray&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	// Content-Type + the Clash traffic header are set.
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
@@ -631,7 +644,7 @@ func TestSubV2Ray(t *testing.T) {
 func TestSubPlainHasCredentials(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seed(t, st)
-	w := do(s, "GET", "/api/sub?format=plain", "")
+	w := do(s, "GET", "/api/sub?format=plain&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
 	// Each non-comment line is a full share-link URI (scheme://...), not a bare
@@ -651,14 +664,16 @@ func TestSubLimitAndSort(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seed(t, st)
 	// Fetch plain with a tiny limit; the body must have at most that many lines.
-	w := do(s, "GET", "/api/sub?format=plain&limit=2&sort=latency", "")
+	w := do(s, "GET", "/api/sub?format=plain&limit=2&sort=latency&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
 	assert.LessOrEqual(t, len(lines), 2)
 }
 
 // TestSubTokenGate verifies that when WithSubToken is set, /api/sub requires the
-// token (via ?token= or X-Sub-Token header) and rejects anonymous calls.
+// token (via ?token= or X-Sub-Token header) and rejects anonymous calls. As of
+// the fail-closed change, /api/sub also returns 401 when subToken is unset
+// (verified by TestSubFailClosedNoToken below).
 func TestSubTokenGate(t *testing.T) {
 	st := store.NewMemStore()
 	seed(t, st)
@@ -684,6 +699,36 @@ func TestSubTokenGate(t *testing.T) {
 	rr := httptest.NewRecorder()
 	s.APIRouter().ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
+}
+
+// TestSubFailClosedNoToken verifies that /api/sub refuses requests when subToken
+// is unset (the fail-closed default). An unconfigured deployment must NOT expose
+// the full node pool anonymously.
+func TestSubFailClosedNoToken(t *testing.T) {
+	st := store.NewMemStore()
+	seed(t, st)
+	cfg := &config.Config{}
+	cfg.ApplyDefaults()
+	// No WithSubToken.
+	s := New(st, &fakeScheduler{jobID: "j"}, cfg, filepath.Join(t.TempDir(), "config.yaml"))
+	w := do(s, "GET", "/api/sub?format=clash", "")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Contains(t, w.Body.String(), "not configured")
+}
+
+// TestSubMergeFailClosedNoToken verifies that /api/sub/merge refuses requests
+// when subToken is unset (the fail-closed default). The merge endpoint fetches
+// attacker-supplied URLs, so it must never be reachable without a token.
+func TestSubMergeFailClosedNoToken(t *testing.T) {
+	st := store.NewMemStore()
+	seed(t, st)
+	cfg := &config.Config{}
+	cfg.ApplyDefaults()
+	// No WithSubToken.
+	s := New(st, &fakeScheduler{jobID: "j"}, cfg, filepath.Join(t.TempDir(), "config.yaml"))
+	w := do(s, "GET", "/api/sub/merge?url=http://example.com/sub.txt&format=clash", "")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Contains(t, w.Body.String(), "not configured")
 }
 
 // --- events / logs / traffic ------------------------------------------------
@@ -721,7 +766,10 @@ func subTestServer(body string, contentType string) *httptest.Server {
 // url= query parameter.
 func TestSubMergeRejectsMissingURL(t *testing.T) {
 	s, _, _, _ := newServer(t)
-	w := do(s, "GET", "/api/sub/merge?format=clash", "")
+	// subToken is configured by newServer; without it /api/sub/merge is
+	// fail-closed. We include the token here so we reach the missing-url
+	// validation (the gate is tested separately in TestSubMergeTokenGate).
+	w := do(s, "GET", "/api/sub/merge?format=clash&token="+testSubToken, "")
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "url=")
 }
@@ -729,7 +777,7 @@ func TestSubMergeRejectsMissingURL(t *testing.T) {
 // TestSubMergeRejectsBadFormat verifies an unknown format is rejected.
 func TestSubMergeRejectsBadFormat(t *testing.T) {
 	s, _, _, _ := newServer(t)
-	w := do(s, "GET", "/api/sub/merge?url=http://x.example/sub.txt&format=ini", "")
+	w := do(s, "GET", "/api/sub/merge?url=http://x.example/sub.txt&format=ini&token="+testSubToken, "")
 	require.Equal(t, http.StatusBadRequest, w.Code)
 }
 
@@ -741,7 +789,7 @@ func TestSubMergeRejectsBadFormat(t *testing.T) {
 func TestSubMergeSSRFRejectsLoopback(t *testing.T) {
 	s := newServerStrictSSRF(t)
 	// 127.0.0.1 is always in blockedV4CIDRs (loopback /8).
-	w := do(s, "GET", "/api/sub/merge?url=http://127.0.0.1:9999/sub.txt&format=clash", "")
+	w := do(s, "GET", "/api/sub/merge?url=http://127.0.0.1:9999/sub.txt&format=clash&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code, "merge returns 200 with the local pool even when a URL is rejected")
 	// The rejection is surfaced via the x-merge-warnings header.
 	assert.NotEmpty(t, w.Header().Get("x-merge-warnings"))
@@ -753,7 +801,7 @@ func TestSubMergeSSRFRejectsLoopback(t *testing.T) {
 // real entry.IsBlockedURL is in effect.
 func TestSubMergeSSRFRejectsFileScheme(t *testing.T) {
 	s := newServerStrictSSRF(t)
-	w := do(s, "GET", "/api/sub/merge?url=file:///etc/passwd&format=clash", "")
+	w := do(s, "GET", "/api/sub/merge?url=file:///etc/passwd&format=clash&token="+testSubToken, "")
 	// 200 OK with the local pool — the bad URL was skipped, not fatal.
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.NotEmpty(t, w.Header().Get("x-merge-warnings"))
@@ -776,7 +824,7 @@ func TestSubMergeV2RayWithLocal(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	seed(t, st) // local pool: US-1 HTTP alive, CN-1 HTTP dead, US-2 SOCKS5 alive.
 
-	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=clash", "")
+	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=clash&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
 	assert.Contains(t, body, "proxies:")
@@ -799,7 +847,7 @@ func TestSubMergeMultiURL(t *testing.T) {
 	defer srv2.Close()
 
 	s, _, _, _ := newServer(t)
-	w := do(s, "GET", "/api/sub/merge?url="+srv1.URL+"&url="+srv2.URL+"&format=plain", "")
+	w := do(s, "GET", "/api/sub/merge?url="+srv1.URL+"&url="+srv2.URL+"&format=plain&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
 	assert.Contains(t, body, "1.1.1.1:443")
@@ -815,7 +863,7 @@ func TestSubMergeFormatV2Ray(t *testing.T) {
 
 	s, st, _, _ := newServer(t)
 	seed(t, st)
-	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=v2ray", "")
+	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=v2ray&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
 	dec, err := base64.StdEncoding.DecodeString(w.Body.String())
@@ -842,7 +890,7 @@ func TestSubMergeDedupPrefersEncrypted(t *testing.T) {
 		},
 	}))
 
-	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=plain", "")
+	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=plain&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
 	// The ss:// node must survive (priority 4 beats http priority 0).

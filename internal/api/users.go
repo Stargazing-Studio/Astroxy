@@ -249,10 +249,11 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleChangePassword sets a new password for a user (admin reset). The new
-// password is bcrypt-hashed. Existing sessions for the user are NOT invalidated
-// here — the auth store keys sessions by token, not by user, so targeted
-// revocation is not available without a user→tokens index; rotating the
-// bootstrap-admin password via SetPassword still drops all sessions.
+// password is bcrypt-hashed. After persisting the new hash, the user's
+// outstanding sessions are revoked via InvalidateUserSessions so the user must
+// re-authenticate with the new password; other users' sessions are untouched.
+// This closes the window where a compromised session survives a password
+// rotation.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	u, err := s.getUser(r)
 	if err != nil {
@@ -274,9 +275,19 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.PasswordHash = hash
+	u.PasswordChangedAt = s.nowT()
 	if err := s.store.SaveUser(r.Context(), u); err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
+	}
+	// Revoke the user's outstanding sessions so the password change takes
+	// effect immediately for any live token (including persisted sessions
+	// across a restart). Other users are unaffected.
+	if s.auth != nil {
+		s.auth.InvalidateUserSessions(u.Username)
+	}
+	if s.logs != nil {
+		s.logs.AppendWith("audit", "POST /api/users/{id}/password -> sessions revoked", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -356,7 +367,11 @@ func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
 
 // handleDisable2FA clears a user's 2FA state (secret, enabled flag, and any
 // remaining backup codes). Used when a user loses their authenticator and an
-// admin re-enrolls them, or when 2FA is no longer wanted.
+// admin re-enrolls them, or when 2FA is no longer wanted. After persisting,
+// the user's outstanding sessions are revoked via InvalidateUserSessions so any
+// session minted under the 2FA-enabled identity is dropped and the user must
+// re-authenticate (now without 2FA). This closes the window where a session
+// minted while 2FA was enabled survives a 2FA disablement.
 func (s *Server) handleDisable2FA(w http.ResponseWriter, r *http.Request) {
 	u, err := s.getUser(r)
 	if err != nil {
@@ -369,6 +384,14 @@ func (s *Server) handleDisable2FA(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SaveUser(r.Context(), u); err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
+	}
+	// Revoke the user's outstanding sessions so any token minted while 2FA
+	// was enabled is dropped; the user must re-authenticate without 2FA.
+	if s.auth != nil {
+		s.auth.InvalidateUserSessions(u.Username)
+	}
+	if s.logs != nil {
+		s.logs.AppendWith("audit", "POST /api/users/{id}/2fa/disable -> sessions revoked", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

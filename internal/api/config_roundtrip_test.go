@@ -58,3 +58,46 @@ func TestConfigImportInvalidYAMLRejected(t *testing.T) {
 	w := do(s, "POST", "/api/config/import", tok, []byte("\tbad: : yaml: : ["))
 	assert.Equal(t, http.StatusBadRequest, w.Code, "malformed YAML rejected; body: %s", w.Body.String())
 }
+
+// TestConfigImportRejectsRedactedSecrets is the regression guard for F8: an
+// export produced WITHOUT ?include_secrets writes the literal placeholder
+// "<redacted>" into every secret field (auth.password, auth.sub_token,
+// entry.auth_token, entry.api_keys[].key). Re-importing that file verbatim
+// would persist "<redacted>" as the real credential, silently breaking auth
+// (the bootstrap password becomes the literal string "<redacted>") and — worse
+// — leaving the operator believing their secrets were restored when they were
+// actually clobbered. The import handler MUST refuse such a file with 400 and
+// enumerate which fields were placeholders, so the operator re-fills the
+// secrets before trying again. The live config must be untouched.
+func TestConfigImportRejectsRedactedSecrets(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+
+	// Capture the live (pre-import) redacted export so we can diff afterwards.
+	before := do(s, "GET", "/api/config/export", tok)
+	require.Equal(t, http.StatusOK, before.Code)
+	liveBefore := before.Body.String()
+
+	// A redacted export carries every secret as "<redacted>".
+	redacted := do(s, "GET", "/api/config/export", tok)
+	require.Equal(t, http.StatusOK, redacted.Code)
+	require.Contains(t, redacted.Body.String(), "password: <redacted>")
+
+	// Importing the redacted file must be refused with 400, not 200.
+	w := do(s, "POST", "/api/config/import", tok, []byte(redacted.Body.String()))
+	require.Equal(t, http.StatusBadRequest, w.Code, "redacted import must be rejected; body: %s", w.Body.String())
+	body := w.Body.String()
+	assert.Contains(t, body, "import refused")
+	// The error message names the placeholder; writeError JSON-encodes the
+	// message, so "<redacted>" arrives as the escaped form <redacted>.
+	// Match on the stable substring "redacted" rather than the angle brackets.
+	assert.Contains(t, body, "redacted")
+	// At least the password field must be named in the rejection.
+	assert.Contains(t, body, "auth.password")
+
+	// The live config must be unchanged: a fresh export must match the pre-import
+	// snapshot byte-for-byte (proving the refused import did not persist).
+	after := do(s, "GET", "/api/config/export", tok)
+	require.Equal(t, http.StatusOK, after.Code)
+	assert.Equal(t, liveBefore, after.Body.String(), "live config must be untouched after a refused import")
+}

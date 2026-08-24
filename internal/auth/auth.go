@@ -94,6 +94,11 @@ type SessionStore interface {
 	LookupSession(token string) (SessionInfo, bool)
 	DeleteSession(token string) error
 	DeleteAllSessions() error
+	// DeleteSessionsByUsername removes every persisted session whose bound
+	// username matches. Used by InvalidateUserSessions to revoke a single
+	// user's sessions across restarts (e.g. after a password change) without
+	// touching other users' sessions. Safe to call with an unknown username.
+	DeleteSessionsByUsername(username string) error
 }
 
 // Role string constants carried in SessionInfo. They mirror store.Role values
@@ -485,17 +490,49 @@ func (a *Authenticator) SessionFor(token string) (SessionInfo, bool) {
 
 // InvalidateSession revokes a single session token (used by /api/auth/logout
 // and by admin force-logout). Safe to call with an unknown token.
+//
+// The in-memory delete and the persisted delete are performed while holding
+// a.mu for the full duration. This closes a race where, between the in-memory
+// delete and the persisted delete, a concurrent SessionFor could re-warm the
+// token into the in-memory map from the persisted store (see SessionFor's
+// fallback path), resurrecting a session the caller just asked to revoke.
+// Holding a.mu across both deletes makes the revocation atomic with respect
+// to SessionFor's re-warm path (which also takes a.mu).
 func (a *Authenticator) InvalidateSession(token string) {
 	token = strings.TrimSpace(token)
 	a.mu.Lock()
 	delete(a.tokens, token)
 	sessions := a.sessions
 	persist := a.persist
-	a.mu.Unlock()
 	if sessions != nil {
 		_ = sessions.DeleteSession(token)
 	} else if persist != nil {
 		_ = persist.Delete(token)
+	}
+	a.mu.Unlock()
+}
+
+// InvalidateUserSessions revokes every session whose bound username matches the
+// given user, both in-memory and in the persisted SessionStore. Used after a
+// password change (handleChangePassword) and after 2FA disablement
+// (handleDisable2FA) so the user's outstanding sessions — including those that
+// only exist in the persisted store, e.g. across a restart — are dropped and
+// the user must re-authenticate with the new password / without 2FA. Other
+// users' sessions are untouched. Safe to call with an unknown username.
+func (a *Authenticator) InvalidateUserSessions(username string) {
+	if username == "" {
+		return
+	}
+	a.mu.Lock()
+	for tok, info := range a.tokens {
+		if info.Username == username {
+			delete(a.tokens, tok)
+		}
+	}
+	sessions := a.sessions
+	a.mu.Unlock()
+	if sessions != nil {
+		_ = sessions.DeleteSessionsByUsername(username)
 	}
 }
 

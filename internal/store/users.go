@@ -60,6 +60,12 @@ type User struct {
 	TotpEnabled  bool      `json:"totp_enabled"`
 	BackupCodes  []string  `json:"backup_codes,omitempty"` // bcrypt hashes
 	CreatedAt    time.Time `json:"created_at"`
+	// PasswordChangedAt records when the password was last changed. Session
+	// issuance stamps this onto the session so a later password change can
+	// revoke outstanding sessions for that user (InvalidateUserSessions) without
+	// touching other users' sessions. Zero means "never changed / legacy record";
+	// sessions carrying a zero stamp are not revoked by a password change.
+	PasswordChangedAt time.Time `json:"password_changed_at,omitempty"`
 	// Disabled suspends a user without deleting them; a disabled user cannot
 	// log in and their outstanding sessions are not honored (the login path
 	// rejects them before issuing a token).

@@ -121,6 +121,16 @@ type Server struct {
 	// remove an admin).
 	userManageMu sync.Mutex
 
+	// twoFALocks holds a per-username mutex for the 2FA backup-code revoke
+	// step (handleLogin2FA). The backup-code check-then-revoke is a TOCTOU:
+	// without per-user serialization two concurrent requests submitting the
+	// same one-time code could both pass VerifyBackupCode before either
+	// revokes it, spending the same code twice. A sync.Map gives us lock-free
+	// read on the common path and a fresh mutex per username, so contention
+	// only affects two requests for the SAME user. Mutexes are never cleaned
+	// up; the set of usernames is bounded by the user store.
+	twoFALocks sync.Map
+
 	// sourceMgr live-reloads the in-memory source set after a Sources CRUD
 	// operation so the scheduler's next FetchAll sees the change without a
 	// restart. Optional; when nil (tests) CRUD still persists the record.
@@ -147,8 +157,13 @@ func WithClashOptions(o clash.Options) Option { return func(s *Server) { s.clash
 // WithAuth sets the session authenticator (required for protected routes).
 func WithAuth(a *auth.Authenticator) Option { return func(s *Server) { s.auth = a } }
 
-// WithSubToken gates /api/sub behind a ?token= query that must match. Empty
-// (default) keeps /api/sub public (Clash clients have no session).
+// WithSubToken gates /api/sub (and /api/sub/merge) behind a ?token= query (or
+// X-Sub-Token header) that must match. As of the fail-closed change, /api/sub
+// and /api/sub/merge REFUSE requests when subToken is unset, so an operator who
+// wants the public/anonymous subscription behavior must explicitly set a token
+// and distribute it (or a subscription URL embedding it). This stops an
+// unconfigured deployment from leaking the full node pool to anyone who can
+// reach the API.
 func WithSubToken(t string) Option { return func(s *Server) { s.subToken = t } }
 
 // WithSSRFCheck overrides the SSRF guard used by /api/sub/merge. Production
@@ -391,14 +406,17 @@ func (s *Server) mountAPI(r chi.Router) {
 			// distributor clients with a per-client entry key can authenticate
 			// without a session token.
 			//
-			// The /distribute and /distribute/stats read surfaces are the paths
-			// most exposed to abusive polling (a client scraping nodes in a
-			// tight loop), so they get a per-IP token-bucket limiter. The
-			// /distribute/refresh operations endpoint stays unthrottled: it is
-			// auth-gated and is an operator action, not a scrape target.
+			// All three /distribute surfaces are rate-limited per IP via a
+			// token bucket. The reads (/distribute, /distribute/stats) are the
+			// paths most exposed to abusive polling (a client scraping nodes
+			// in a tight loop). /distribute/refresh is an operator-only
+			// mutation, but it triggers a full source re-fetch which is
+			// expensive on the backend, so an unthrottled loop could be used
+			// to amplify load; wrapping it in the same limiter bounds that
+			// abuse without affecting a normal operator cadence.
 			r.With(s.rateLimitMiddleware(s.distributeLimiter)).Get("/distribute", s.handleDistribute)
 			r.With(s.rateLimitMiddleware(s.distributeLimiter)).Get("/distribute/stats", s.handleDistributeStats)
-			r.Post("/distribute/refresh", s.handleDistributeRefresh)
+			r.With(s.rateLimitMiddleware(s.distributeLimiter)).Post("/distribute/refresh", s.handleDistributeRefresh)
 
 			// Per-client entry API keys (CRUD). The handlers mutate s.cfg.Entry.APIKeys
 			// under cfgMu, persist via the same YAML path used by PUT /config, then
@@ -857,6 +875,15 @@ func (s *Server) nowT() time.Time {
 		return s.clock()
 	}
 	return time.Now()
+}
+
+// userLock returns the per-username mutex used to serialize the 2FA backup-code
+// revoke step (handleLogin2FA). The sync.Map gives a fresh mutex per username
+// on first use; subsequent calls for the same user reuse it. The mutex is never
+// removed from the map, which is bounded by the user store.
+func (s *Server) userLock(username string) *sync.Mutex {
+	v, _ := s.twoFALocks.LoadOrStore(username, &sync.Mutex{})
+	return v.(*sync.Mutex)
 }
 
 // listenerActive reports whether the entry listener is running (for stats /api

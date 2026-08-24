@@ -83,7 +83,7 @@ function roleVariant(role: string): 'default' | 'secondary' | 'outline' {
 
 export default function UsersPage() {
   const { t, locale } = useI18n()
-  const { username: currentUser, isAdmin } = useAuth()
+  const { username: currentUser, role, isAdmin } = useAuth()
   const router = useRouter()
   const usersFetch = useFetch(() => api.users.list(), [], { pollMs: 30000 })
   const users = useMemo(() => usersFetch.data?.items ?? [], [usersFetch.data])
@@ -329,12 +329,26 @@ export default function UsersPage() {
   // rehydrate completes, so we only redirect once identity is known and is
   // definitely not admin.
   useEffect(() => {
-    if (currentUser !== '' && !isAdmin) {
+    if (currentUser !== '' && role !== '' && !isAdmin) {
       router.replace('/dashboard')
     }
-  }, [currentUser, isAdmin, router])
+  }, [currentUser, role, isAdmin, router])
 
-  if (currentUser !== '' && !isAdmin) {
+  // Still rehydrating identity: a viewer/operator must never see the admin UI
+  // (even briefly) before the redirect fires. currentUser/role are "" until
+  // /auth/session resolves; show a skeleton instead of the admin page.
+  if (currentUser === '' || role === '') {
+    return (
+      <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
+        <div className="space-y-6 animate-pulse">
+          <div className="h-24 rounded-2xl bg-muted/40" />
+          <div className="h-64 rounded-2xl bg-muted/40" />
+        </div>
+      </AppShell>
+    )
+  }
+
+  if (!isAdmin) {
     return (
       <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
         <div className="flex flex-col items-center justify-center py-24 text-center">

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -188,6 +189,33 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	imported.ApplyDefaults()
 	if err := imported.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	// Reject imports whose secret fields are the literal "<redacted>"
+	// placeholder used by handleConfigExport. A round-trip (export without
+	// include_secrets, then import) would otherwise persist "<redacted>" as
+	// the real password/sub_token/auth_token/api_key, silently breaking
+	// auth. Operators who import a redacted file must re-fill the secrets
+	// first. We check Auth.Password, Auth.SubToken, Entry.AuthToken, and
+	// each Entry.APIKeys[].Key.
+	const placeholder = "<redacted>"
+	var redacted []string
+	if imported.Auth.Password == placeholder {
+		redacted = append(redacted, "auth.password")
+	}
+	if imported.Auth.SubToken == placeholder {
+		redacted = append(redacted, "auth.sub_token")
+	}
+	if imported.Entry.AuthToken == placeholder {
+		redacted = append(redacted, "entry.auth_token")
+	}
+	for i := range imported.Entry.APIKeys {
+		if imported.Entry.APIKeys[i].Key == placeholder {
+			redacted = append(redacted, fmt.Sprintf("entry.api_keys[%d].key", i))
+		}
+	}
+	if len(redacted) > 0 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("import refused: secret fields are the export placeholder %q: %s", placeholder, strings.Join(redacted, ", ")))
 		return
 	}
 

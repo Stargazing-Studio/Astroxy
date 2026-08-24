@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -298,12 +299,23 @@ func writeSocksReply(client net.Conn, code byte) error {
 	return err
 }
 
+// http2xxRe is the strict fallback for isHTTP2xx: an anchored HTTP status line
+// carrying a 2xx code, e.g. "HTTP/1.1 200 OK" or "HTTP/2 204". The primary
+// parse path in isHTTP2xx splits on spaces and strconv.Atoi-parses field 2; this
+// regex only runs when that parse fails (a borderline-but-valid reply that
+// Fields did not split cleanly). It rejects non-HTTP garbage that happens to
+// contain " 2" — which the legacy strings.Contains fallback accepted, leaking
+// bytes by tunnelling through a non-tunnel response.
+var http2xxRe = regexp.MustCompile(`^HTTP/\d(?:\.\d)? 2\d\d `)
+
 // isHTTP2xx reports whether line is an HTTP status line carrying a 2xx status
 // code. It splits the status line on spaces and parses field 2 ("HTTP/1.1 200
 // OK" → "200"); a code in [200,300) is accepted. When the line is not shaped
 // like an HTTP status line or the code field is not an integer, it falls back
-// to a substring (" 2") check so a borderline-but-valid reply still tunnels —
-// strict parsing is an improvement, not a regression.
+// to a strict anchored regex (^HTTP/\d(?:\.\d)? 2\d\d ) instead of a loose
+// substring (" 2") check, so a non-HTTP line containing " 2" (e.g. an HTML
+// error page) no longer tunnels — strict parsing is an improvement, not a
+// regression.
 func isHTTP2xx(line string) bool {
 	fields := strings.Fields(line)
 	if len(fields) >= 2 {
@@ -311,7 +323,7 @@ func isHTTP2xx(line string) bool {
 			return code >= 200 && code < 300
 		}
 	}
-	return strings.Contains(line, " 2")
+	return http2xxRe.MatchString(line)
 }
 
 // --- bufConn / drainConn ---------------------------------------------------
@@ -421,9 +433,12 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 	case model.SchemeHTTP, model.SchemeHTTPS:
 		// Issue CONNECT through the HTTP proxy. When the node carries
 		// credentials, send Proxy-Authorization (RFC 7235) so authenticating
-		// upstreams accept the tunnel instead of replying 407.
+		// upstreams accept the tunnel instead of replying 407. A password-only
+		// node (valid RFC 7235 userinfo ":password") is covered too: the gate is
+		// on either field being set, and the creds construction below already
+		// yields ":password" when username is empty.
 		req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
-		if node.Username != "" {
+		if node.Username != "" || node.Password != "" {
 			creds := node.Username + ":" + node.Password
 			req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(creds)) + "\r\n"
 		}
@@ -470,9 +485,13 @@ func readHTTPConnectReply(r io.Reader) error {
 }
 
 // socks5ClientHandshake performs the client side of a SOCKS5 CONNECT to target
-// (host:port) over the upstream connection. When username is non-empty it
-// offers no-auth + RFC 1929 user/pass methods and performs the sub-negotiation
-// when the server selects user/pass; otherwise it uses the no-auth-only path.
+// (host:port) over the upstream connection. When username OR password is
+// non-empty it offers no-auth + RFC 1929 user/pass methods and performs the
+// sub-negotiation when the server selects user/pass; otherwise it uses the
+// no-auth-only path. A password-only node (username == "") is accepted in the
+// sub-negotiation: RFC 1929 permits a zero-length username (ULen=0), and some
+// SOCKS5 servers treat the password as a shared token and ignore the username
+// field, so ULen=0 is emitted and no username bytes are appended.
 func socks5ClientHandshake(upstream net.Conn, target, username, password string) error {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
@@ -507,10 +526,13 @@ func socks5ClientHandshake(upstream net.Conn, target, username, password string)
 	case 0x00:
 		// no-auth selected (server may pick this even when we offered 0x02)
 	case 0x02:
-		// RFC 1929 username/password sub-negotiation.
-		if username == "" {
-			return errors.New("socks5: server requested auth but no credentials")
-		}
+		// RFC 1929 username/password sub-negotiation. A password-only node
+		// (username == "") is valid: the greeting above offered 0x02 whenever
+		// either field was set, and RFC 1929 permits a zero-length username
+		// (ULen=0). Some SOCKS5 servers treat the password as a shared token
+		// and ignore the username field, so we do NOT bail on an empty
+		// username here — byte(len(username)) emits 0 and the append below
+		// appends nothing, producing the correct ULen=0 framing.
 		if len(username) > 255 || len(password) > 255 {
 			return errors.New("socks5: credential too long")
 		}

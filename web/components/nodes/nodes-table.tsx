@@ -98,9 +98,17 @@ export function NodesTable({
   }
 
   const handleCopyUri = async (node: ProxyNode) => {
-    const host = node.host || node.name
-    const port = node.port || 443
-    const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
+    // Prefer the server-built canonical share-link (ss/vmess/trojan/vless/…
+    // with credentials + transport intact) so the copied URI round-trips back
+    // into a v2ray client. Fall back to a plain scheme://host:port for the
+    // HTTP-family schemes when the backend did not build one. Matches the
+    // sibling node-drawer.tsx copy handler so both components agree.
+    let uri = node.uri
+    if (!uri) {
+      const host = node.host || node.name
+      const port = node.port || 443
+      uri = `${node.protocol.toLowerCase()}://${host}:${port}`
+    }
     try {
       await navigator.clipboard.writeText(uri)
       toast.success(t('nodesTable.uriCopied'), {

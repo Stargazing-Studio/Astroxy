@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { KPICard } from '@/components/dashboard/kpi-card'
 import { TrafficChart } from '@/components/dashboard/traffic-chart'
@@ -98,17 +98,25 @@ function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
   const { t, locale } = useI18n()
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
+  // Hold the refresh timer so we can clear it on unmount — the 800ms setState
+  // must not fire after the component has gone.
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     setLastUpdate(new Date())
+    return () => {
+      if (refreshTimer.current) clearTimeout(refreshTimer.current)
+    }
   }, [])
 
   const handleRefresh = () => {
     setIsRefreshing(true)
     onRefresh()
-    setTimeout(() => {
+    if (refreshTimer.current) clearTimeout(refreshTimer.current)
+    refreshTimer.current = setTimeout(() => {
       setLastUpdate(new Date())
       setIsRefreshing(false)
+      refreshTimer.current = null
     }, 800)
   }
 

@@ -90,6 +90,7 @@ export const zhCN: Record<string, unknown> = {
     },
     roleOperator: '操作员',
     roleViewer: '访客',
+    roleUnknown: '未知角色',
   },
   time: {
     now: '刚刚',
