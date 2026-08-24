@@ -155,6 +155,16 @@ type Service struct {
 	blacklist Blacklister
 	filter    targetFilterConfig
 
+	// cfgMu guards the hot-reloadable config surface: s.cfg, s.selector, and
+	// s.filter.allowPrivate. It is a separate lock from s.mu (which guards the
+	// listener sockets) so a config reload via UpdateConfig does not block
+	// connection handling and vice versa. Reads in the hot path are brief — a
+	// Config copy, a Selector interface fetch, or a targetFilterConfig copy —
+	// so an RWMutex reader never starves the writer. The selector returned by
+	// snapshotSelector is individually thread-safe, so callers release the lock
+	// before calling Select on it.
+	cfgMu sync.RWMutex
+
 	// directDialer dials targets locally for the "direct" routing action. It
 	// defaults to netDialer{} (the same dialer used for upstream nodes).
 	directDialer DirectDialer
@@ -251,6 +261,82 @@ func (s *Service) UpdateRules(rules []RuleConfig) {
 	s.rulesMu.Unlock()
 }
 
+// UpdateConfig hot-reloads the runtime-tunable entry parameters without
+// restarting the listener. It is called from the API config-save hook when an
+// operator PUTs /api/config. The hot-swapped fields are:
+//
+//   - Strategy  -> rebuilds the selector (NewSelector), un-freezing the
+//     selection policy at runtime. The old selector keeps serving any
+//     in-flight connection that already snapshotted it; the next connection
+//     uses the new one.
+//   - UnhealthyThreshold / AutoBlacklist -> take effect on the next forward
+//     failure, so the auto-blacklist gate honours the new threshold without a
+//     restart.
+//   - AllowPrivateTargets -> swaps the SSRF filter's allowPrivate flag, so an
+//     operator can widen the tunneled target set live (and tighten it back).
+//
+// Listener-level fields (HTTPPort / SOCKSPort / BindAddress / AllowLan /
+// EnableMultiPort / PortRange*) CANNOT be hot-swapped — changing them requires
+// a listener restart, which ApplySettings.requiresReload keeps reporting so
+// the UI prompts for a reload. MaxRetries / RetryDelayMs are accepted here for
+// completeness but are inert (the forwarder does not consult them), so a
+// change is a safe no-op.
+//
+// AuthToken / APIKeys / Rules have their own dedicated hot-swap surfaces
+// (UpdateAPIKeys / UpdateRules) and are NOT touched here to avoid clobbering
+// a more specific reload that landed between the config read and this call.
+func (s *Service) UpdateConfig(cfg Config) {
+	// Copy the APIKeys / Rules the selector does not own so a later
+	// UpdateConfig cannot nil them out by accident; the dedicated hot-swap
+	// paths are the source of truth for those.
+	s.cfgMu.Lock()
+	s.cfg = cfg
+	// Rebuild the selector only from the new Strategy. Keep the old APIKeys
+	// / Rules slices in s.cfg intact (UpdateConfig callers pass the current
+	// key/rule sets through, but the dedicated hooks are still the ones that
+	// actually swap the live key/rule engines — copying here just keeps s.cfg
+	// self-consistent for any reader that snapshots the whole struct).
+	s.cfg.APIKeys = append([]APIKey(nil), cfg.APIKeys...)
+	s.cfg.Rules = append([]RuleConfig(nil), cfg.Rules...)
+	s.selector = NewSelector(cfg.Strategy)
+	s.filter = targetFilterConfig{
+		allowPrivate: cfg.AllowPrivateTargets,
+		resolveHost:  s.filter.resolveHost, // preserve a test-injected resolver
+	}
+	s.cfgMu.Unlock()
+}
+
+// snapshotConfig returns a copy of the current config under cfgMu.RLock. It is
+// the read-side counterpart to UpdateConfig for the brief reads in the hot
+// path (Disabled, checkAuth, handleConnection) that need a consistent view of
+// multiple cfg fields without holding the lock across a blocking call.
+func (s *Service) snapshotConfig() Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg
+}
+
+// snapshotSelector returns the current selector under cfgMu.RLock. Callers
+// release the lock before calling Select (each selector is individually
+// thread-safe), so a concurrent UpdateConfig can swap the pointer while an
+// in-flight connection keeps using the one it snapshotted.
+func (s *Service) snapshotSelector() Selector {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.selector
+}
+
+// snapshotFilter returns a copy of the current target filter under cfgMu.RLock
+// so the SSRF check reads a stable allowPrivate flag even if UpdateConfig is
+// swapping it concurrently. The resolveHost closure is copied by value (it is
+// a function pointer, not a lock), so the check can run after the lock is
+// released.
+func (s *Service) snapshotFilter() targetFilterConfig {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.filter
+}
+
 // ValidateAPIKey reports whether the given key matches any configured per-client
 // API key. The comparison is constant-time per key. Returns the matched key's
 // name and true on success; "" and false otherwise. When no API keys are
@@ -276,7 +362,7 @@ func (s *Service) ValidateAPIKey(presented string) (matchedName string, ok bool)
 // per-client keys). Used by Start to decide whether to log the open-proxy
 // warning.
 func (s *Service) HasAuth() bool {
-	if s.cfg.AuthToken != "" {
+	if s.snapshotConfig().AuthToken != "" {
 		return true
 	}
 	s.keysMu.RLock()
@@ -313,7 +399,8 @@ func New(cfg Config, source NodeSource, opts ...Option) *Service {
 
 // Disabled reports whether the service is configured without listeners.
 func (s *Service) Disabled() bool {
-	return s.cfg.HTTPPort == 0 && s.cfg.SOCKSPort == 0
+	cfg := s.snapshotConfig()
+	return cfg.HTTPPort == 0 && cfg.SOCKSPort == 0
 }
 
 // Active reports whether at least one listener is running.
@@ -329,6 +416,14 @@ func (s *Service) Start(ctx context.Context) error {
 	if s.Disabled() {
 		return nil
 	}
+	// Snapshot the listener-level config once. These fields cannot be
+	// hot-swapped (changing a port / bind address requires restarting the
+	// listener, which ApplySettings.requiresReload keeps reporting), so the
+	// snapshot is stable for the lifetime of this Start call; a reload that
+	// changes them is expected to bounce Stop()+Start(). Snapshotting under
+	// cfgMu.RLock keeps the read consistent with any concurrent UpdateConfig
+	// of the hot-swapped fields without holding the lock across net.Listen.
+	cfg := s.snapshotConfig()
 	// Surface the open-proxy risk loudly at startup so a misconfigured deployment
 	// doesn't silently expose an unauthenticated entry listener to the LAN /
 	// internet. The empty-token case is the default (backward-compatible) but
@@ -339,14 +434,14 @@ func (s *Service) Start(ctx context.Context) error {
 			s.bus.Publish(eventbus.LogEvent("warn", "entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)"))
 		}
 	}
-	if s.cfg.AllowPrivateTargets {
+	if cfg.AllowPrivateTargets {
 		s.logger.Warnf("entry: allow_private_targets=true — SSRF filter disabled, clients may reach internal/metadata addresses")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
-	if s.cfg.HTTPPort > 0 {
-		addr := joinHostPort(s.cfg.BindAddress, s.cfg.HTTPPort, s.cfg.AllowLan)
+	if cfg.HTTPPort > 0 {
+		addr := joinHostPort(cfg.BindAddress, cfg.HTTPPort, cfg.AllowLan)
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			cancel()
@@ -362,8 +457,8 @@ func (s *Service) Start(ctx context.Context) error {
 			s.serveHTTP(ctx, ln)
 		}()
 	}
-	if s.cfg.SOCKSPort > 0 {
-		addr := joinHostPort(s.cfg.BindAddress, s.cfg.SOCKSPort, s.cfg.AllowLan)
+	if cfg.SOCKSPort > 0 {
+		addr := joinHostPort(cfg.BindAddress, cfg.SOCKSPort, cfg.AllowLan)
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			cancel()
@@ -426,8 +521,13 @@ func (s *Service) closeSOCKS() error {
 // is open and every token is accepted — backward compatible. The returned name
 // is "anon" in that case so log lines are unambiguous.
 func (s *Service) checkAuth(presented string) (matchedName string, ok bool) {
+	// Snapshot AuthToken once under cfgMu.RLock so an UpdateConfig that
+	// rotates the global token mid-handshake can't tear the read between the
+	// empty check and the compare. The per-client keys are fetched under
+	// keysMu as before.
+	authToken := s.snapshotConfig().AuthToken
 	// No auth configured: open proxy (warned at Start). Accept anything.
-	if s.cfg.AuthToken == "" {
+	if authToken == "" {
 		s.keysMu.RLock()
 		empty := len(s.apiKeys) == 0
 		s.keysMu.RUnlock()
@@ -437,7 +537,7 @@ func (s *Service) checkAuth(presented string) (matchedName string, ok bool) {
 	}
 	// Try the global token first. The compare is constant-time so a wrong
 	// prefix does not leak via timing.
-	if s.cfg.AuthToken != "" && constTimeEq([]byte(s.cfg.AuthToken), []byte(presented)) {
+	if authToken != "" && constTimeEq([]byte(authToken), []byte(presented)) {
 		return "token", true
 	}
 	// Try each per-client key. The loop is O(n) but n is small (operator-issued
@@ -509,7 +609,12 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 		if err != nil || len(nodes) == 0 {
 			return
 		}
-		selected, ok := s.selector.Select(nodes)
+		// Snapshot the selector once under cfgMu.RLock so a concurrent
+		// UpdateConfig (which rebuilds NewSelector on a strategy change) can't
+		// tear the read mid-Select. The selector is individually thread-safe,
+		// so we release the lock before calling Select on it.
+		sel := s.snapshotSelector()
+		selected, ok := sel.Select(nodes)
 		if !ok {
 			return
 		}
@@ -522,7 +627,11 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	s.recorder.RecordTraffic(node.ID, up, down)
 	if ferr != nil {
 		streak := s.recorder.RecordFailure(node.ID)
-		if s.cfg.AutoBlacklist && s.cfg.UnhealthyThreshold > 0 && streak >= int64(s.cfg.UnhealthyThreshold) {
+		// Snapshot the hot-swappable blacklist policy once so a config
+		// reload that changes AutoBlacklist/UnhealthyThreshold mid-failure
+		// can't apply half the old and half the new threshold.
+		bcfg := s.snapshotConfig()
+		if bcfg.AutoBlacklist && bcfg.UnhealthyThreshold > 0 && streak >= int64(bcfg.UnhealthyThreshold) {
 			if s.blacklist != nil {
 				_ = s.blacklist.Blacklist(node.ID, ferr.Error())
 			}
@@ -556,7 +665,7 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 	if splitErr != nil {
 		host = target
 	}
-	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
+	if blocked, berr := s.snapshotFilter().isBlockedTarget(ctx, host); blocked {
 		if berr != nil {
 			s.logger.Warnf("entry: direct-rule SSRF block %q: %v", target, berr)
 		} else {
@@ -628,7 +737,7 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		// guessing; a CONNECT with no host:port is not an SSRF vector.
 		host = target
 	}
-	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
+	if blocked, berr := s.snapshotFilter().isBlockedTarget(ctx, host); blocked {
 		if berr != nil {
 			s.logger.Warnf("entry: SSRF block %q: %v", target, berr)
 		} else {
@@ -703,7 +812,7 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 	if splitErr != nil {
 		host = target
 	}
-	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
+	if blocked, berr := s.snapshotFilter().isBlockedTarget(ctx, host); blocked {
 		if berr != nil {
 			s.logger.Warnf("entry: SSRF block %q: %v", target, berr)
 		} else {

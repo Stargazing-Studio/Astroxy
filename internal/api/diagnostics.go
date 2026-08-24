@@ -77,7 +77,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleLogs returns the ring-buffered log entries.
+// handleLogs returns the ring-buffered log entries. `total` is the count of
+// entries matching the level + search filters across the WHOLE buffer (not just
+// the capped page returned in `items`), so the UI's pagination total stays
+// stable as limit changes and reflects how many matching entries exist in
+// total rather than how many fit on the current page.
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r, 100, 1000)
 	level := r.URL.Query().Get("level")
@@ -87,7 +91,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entries := s.logs.List(limit, level, search)
-	writeJSON(w, http.StatusOK, map[string]any{"items": entries, "total": len(entries)})
+	total := s.logs.Count(level, search)
+	writeJSON(w, http.StatusOK, map[string]any{"items": entries, "total": total})
 }
 
 // trafficBucketDTO matches the /api/traffic sample shape.

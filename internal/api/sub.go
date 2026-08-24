@@ -122,6 +122,27 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	if country != "" {
 		f.Country = country
 	}
+	// Extra dimensions surfaced for the subscription endpoint so a client can
+	// pull a protocol/quality/source slice without post-filtering. protocol
+	// maps to the model scheme via the same helper /api/nodes uses; status /
+	// source / enabled / anonymity pass straight through to store.Filter.
+	if proto := r.URL.Query().Get("protocol"); proto != "" {
+		f.Scheme = schemeFromProtocol(proto)
+	}
+	if status := r.URL.Query().Get("status"); status != "" {
+		f.Status = status
+	}
+	if src := r.URL.Query().Get("source"); src != "" {
+		f.Source = src
+	}
+	if e := r.URL.Query().Get("enabled"); e != "" {
+		if b, err := parseBool(e); err == nil {
+			f.Enabled = &b
+		}
+	}
+	if anon := r.URL.Query().Get("anonymity"); anon != "" {
+		f.Anonymity = anon
+	}
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
 		format = "clash"
@@ -289,7 +310,15 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 		"surgeUrl":      base + "/api/sub?format=surge",
 		"quantumultUrl": base + "/api/sub?format=quantumult",
 		"loonUrl":       base + "/api/sub?format=loon",
-		"groups":        groups,
+		// subToken is echoed back so the logged-in Subscriptions page can build
+		// copy-ready URLs that already carry ?token=... without the operator having
+		// to type it. It is only returned when a sub token is configured AND the
+		// request is authenticated (the route is behind the auth middleware, so
+		// reaching this handler already proves the caller is the admin). The
+		// token is never returned to anonymous /api/sub callers — they must
+		// already present it to get past the gate above.
+		"subToken": s.subToken,
+		"groups":   groups,
 		"stats": map[string]any{
 			"total":     total,
 			"byCountry": byCountry,
@@ -392,6 +421,23 @@ func filterByTier(ps []model.Proxy, tier string) []model.Proxy {
 	return out
 }
 
+// knownFormats is the allowlist of subscription formats every sub/distribute
+// endpoint accepts. It is the single source of truth so /api/sub,
+// /api/sub/merge, and /api/distribute never disagree on what is renderable.
+var knownFormats = map[string]bool{
+	"clash":     true,
+	"v2ray":     true,
+	"plain":     true,
+	"surge":     true,
+	"quantumult": true,
+	"loon":      true,
+}
+
+// isKnownFormat reports whether f is a renderable subscription format. Empty
+// is NOT known (callers default clash before calling, but the guard makes the
+// intent explicit for gate checks).
+func isKnownFormat(f string) bool { return knownFormats[f] }
+
 // handleSubMerge is the subconverter core: it fetches one or more external
 // subscription URLs (?url= repeated), parses each to RawProxy, converts to
 // model.Proxy WITHOUT a liveness test (external subscriptions are assumed
@@ -402,7 +448,7 @@ func filterByTier(ps []model.Proxy, tier string) []model.Proxy {
 // Query params:
 //
 //	url=...        (repeatable) external subscription URL to fetch + merge.
-//	format=clash|v2ray|plain  (default clash)
+//	format=clash|v2ray|plain|surge|quantumult|loon  (default clash)
 //	alive=true|false         (default true; local pool filter)
 //	country=|tier=|group=    (same filters as /api/sub, applied to the local pool)
 //	limit=100                (cap the merged node count; lowest-latency first)
@@ -443,7 +489,11 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	if format == "" {
 		format = "clash"
 	}
-	if format != "clash" && format != "v2ray" && format != "plain" {
+	// The merge endpoint accepts the same six formats as /api/sub. Any other
+	// value (e.g. "ini", "xml") is rejected with 400 so a bad request fails fast
+	// rather than silently falling back to clash. isKnownFormat is the shared
+	// allowlist so adding a future format only touches one place.
+	if !isKnownFormat(format) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
 		return
 	}
@@ -566,6 +616,33 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
 		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-plain.txt"`)
 		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "surge":
+		out := sub.Surge(merged)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-surge.conf"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "quantumult":
+		out := sub.Quantumult(merged)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-quantumult.conf"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "loon":
+		out := sub.Loon(merged)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-loon.conf"`)
+		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	}

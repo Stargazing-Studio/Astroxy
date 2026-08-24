@@ -42,6 +42,17 @@ type Filter struct {
 	Region string
 	// Search is a case-insensitive substring match across host/name/source/country.
 	Search string
+	// Source filters by the node's originating source name (model.Proxy.Source).
+	// Empty means any source.
+	Source string
+	// Enabled filters by the node's Enabled flag (model.Proxy.Enabled). nil
+	// means any; a pointer is used so "disabled" (false) is distinct from
+	// "omitted" (nil) — otherwise filtering for disabled nodes would be
+	// impossible.
+	Enabled *bool
+	// Anonymity filters by the node's anonymity label (model.Proxy.Anonymity).
+	// Empty means any.
+	Anonymity string
 }
 
 // Source is a fetch source record persisted alongside its runtime state so the
@@ -251,6 +262,15 @@ func matches(p model.Proxy, f Filter) bool {
 		return false
 	}
 	if f.Region != "" && p.Region != f.Region {
+		return false
+	}
+	if f.Source != "" && p.Source != f.Source {
+		return false
+	}
+	if f.Enabled != nil && p.Enabled != *f.Enabled {
+		return false
+	}
+	if f.Anonymity != "" && p.Anonymity != f.Anonymity {
 		return false
 	}
 	if f.Search != "" {

@@ -51,6 +51,12 @@ type Settings struct {
 	// operator's YAML-set TTL.
 	NodeTTL int `json:"nodeTTL,omitempty"`
 
+	// ReaperInterval is how often the reaper scans for expired nodes, in
+	// seconds. It round-trips the same way as NodeTTL: ApplySettings only
+	// overwrites the config when the field is > 0, so a UI save that omits it
+	// keeps the operator's YAML-set interval.
+	ReaperInterval int `json:"reaperInterval,omitempty"`
+
 	// HasPassword is set on GET responses to indicate an auth password is
 	// configured (the password itself is never returned).
 	HasPassword bool `json:"hasPassword,omitempty"`
@@ -102,6 +108,9 @@ func ToSettings(c *Config) Settings {
 	s.HealthCheckInterval = c.Scheduler.CheckIntervalS
 	// Node TTL is surfaced so the UI can show/change it. 0 means disabled.
 	s.NodeTTL = c.Scheduler.NodeTTLS
+	// Reaper interval is surfaced alongside NodeTTL so the UI can tune how
+	// often expired nodes are swept.
+	s.ReaperInterval = c.Scheduler.ReaperIntervalS
 	return s
 }
 
@@ -146,6 +155,11 @@ func ApplySettings(c *Config, s Settings) bool {
 	if s.NodeTTL > 0 {
 		c.Scheduler.NodeTTLS = s.NodeTTL
 	}
+	// Reaper interval: same "> 0 to overwrite" semantics as NodeTTL so an
+	// omitted field on a partial save cannot zero out the reaper cadence.
+	if s.ReaperInterval > 0 {
+		c.Scheduler.ReaperIntervalS = s.ReaperInterval
+	}
 
 	// Per-client entry API keys + routing rules are managed via the dedicated
 	// /api/entry/keys + /api/config endpoints (API_CONTRACT.md §8a/§8b) and MUST
@@ -157,12 +171,15 @@ func ApplySettings(c *Config, s Settings) bool {
 	// untouched keeps "settings page is the source of truth" true only for the
 	// fields the page actually owns.
 
-	// A reload is required when the run mode, listener ports, or the strategy /
-	// health-check cadence change. Mode changes switch between proxy (full
-	// entry listener) and distributor (no listener), so they force a reload.
-	// Rule changes are applied live (the rule engine reads the slice each
-	// connection) so they do NOT force a reload.
-	requiresReload := s.Mode != "" || s.HTTPPort != 0 || s.SOCKSPort != 0 || s.Strategy != "" || s.HealthCheckInterval > 0
+	// A reload is required only when the run mode or the listener ports change:
+	// those are the only fields that cannot be hot-swapped. Strategy is now
+	// hot-swapped by entry.UpdateConfig (the selector is rebuilt), and the
+	// scheduler check/fetch/reaper intervals + NodeTTL are hot-swapped by
+	// scheduler.UpdateConfig, so neither forces a listener restart. Mode
+	// changes switch between proxy (full entry listener) and distributor (no
+	// listener), so they force a reload. Rule changes are applied live (the
+	// rule engine reads the slice each connection) so they do NOT force a reload.
+	requiresReload := s.Mode != "" || s.HTTPPort != 0 || s.SOCKSPort != 0
 	return requiresReload
 }
 

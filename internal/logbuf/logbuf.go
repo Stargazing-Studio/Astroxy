@@ -127,3 +127,34 @@ func (b *Buffer) Len() int {
 	defer b.mu.Unlock()
 	return b.count
 }
+
+// Count returns the number of entries matching the level + search filters,
+// without materializing the entries themselves. It is the filtered analogue
+// of Len and the pagination-total counterpart to List: callers that page
+// through List(limit, …) use Count(…) to know how many matching entries exist
+// in total so the UI can render "page X of Y". level/search use the same
+// semantics as List (case-insensitive; "all"/"" = no level filter).
+func (b *Buffer) Count(level string, search string) int {
+	level = strings.ToLower(strings.TrimSpace(level))
+	search = strings.ToLower(search)
+	if level == "all" {
+		level = ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if level == "" && search == "" {
+		return b.count
+	}
+	n := 0
+	for i := 0; i < b.count; i++ {
+		e := b.entries[(b.head+i)%b.capacity]
+		if level != "" && e.Level != level {
+			continue
+		}
+		if search != "" && !strings.Contains(strings.ToLower(e.Message), search) {
+			continue
+		}
+		n++
+	}
+	return n
+}

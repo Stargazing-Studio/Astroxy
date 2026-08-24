@@ -12,15 +12,20 @@ import {
   Zap,
   Rss,
   LayoutGrid,
+  Share2,
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 
+// Distribute is intentionally NOT mode-gated: in distributor mode it is the
+// primary outlet (no entry listener), and in proxy mode operators can still
+// hand selected nodes to clients via API. So it is always shown.
 const navigation = [
   { key: 'nav.dashboard', href: '/dashboard', icon: LayoutDashboard },
   { key: 'nav.nodes', href: '/nodes', icon: Network },
   { key: 'nav.sources', href: '/sources', icon: FolderInput },
   { key: 'nav.groups', href: '/groups', icon: LayoutGrid },
   { key: 'nav.subscriptions', href: '/subscriptions', icon: Rss },
+  { key: 'nav.distribute', href: '/distribute', icon: Share2 },
   { key: 'nav.diagnostics', href: '/diagnostics', icon: Activity },
   { key: 'nav.settings', href: '/settings', icon: Settings },
 ]

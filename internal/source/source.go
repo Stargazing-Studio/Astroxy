@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
@@ -67,28 +68,63 @@ type Source interface {
 	Fetch(ctx context.Context) ([]model.RawProxy, error)
 }
 
-// Manager builds and holds the registered sources from a config.
+// Manager builds and holds the registered sources from a config. It is safe
+// for concurrent use: Sources()/FetchSource()/SourceName() read under an
+// RLock, and Rebuild swaps the slice + map atomically under a write lock so a
+// source added/edited/removed via the API is visible to the next FetchAll
+// without a process restart.
 type Manager struct {
+	mu      sync.RWMutex
 	sources []Source
 	byID    map[string]Source
 }
 
 // NewManager constructs enabled sources from cfg using fetch as the HTTP
-// backend. Disabled sources are skipped.
+// backend. Disabled sources are skipped. It is equivalent to constructing an
+// empty Manager and calling Rebuild once, but returns an error up front so a
+// bad config fails fast at startup instead of producing an empty pool.
 func NewManager(cfg *config.Config, fetch Fetcher) (*Manager, error) {
 	m := &Manager{byID: map[string]Source{}}
+	if err := m.rebuildLocked(cfg, fetch); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// Rebuild reconstructs the enabled source set from cfg using fetch as the HTTP
+// backend. It builds into a temporary slice/map first; only on full success
+// does it atomically swap the live set under the write lock, so a single bad
+// source entry (unknown type, etc.) cannot wipe the currently-serving set —
+// the existing sources keep serving until the operator fixes the entry and
+// retries. This is the live-reload path: the Sources admin page calls it after
+// persisting a create/update/delete so the scheduler's next FetchAll sees the
+// new source set without a restart.
+func (m *Manager) Rebuild(cfg *config.Config, fetch Fetcher) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rebuildLocked(cfg, fetch)
+}
+
+// rebuildLocked is the shared build loop used by both NewManager (initial
+// construction, no prior set to preserve) and Rebuild (hot swap). Callers must
+// hold m.mu (write). On error the live sources/byID are left untouched.
+func (m *Manager) rebuildLocked(cfg *config.Config, fetch Fetcher) error {
+	sources := make([]Source, 0, len(cfg.Sources))
+	byID := make(map[string]Source, len(cfg.Sources))
 	for _, sc := range cfg.Sources {
 		if !sc.Enabled {
 			continue
 		}
 		s, err := build(sc, fetch, cfg.UserAgent)
 		if err != nil {
-			return nil, fmt.Errorf("source %q: %w", sc.Name, err)
+			return fmt.Errorf("source %q: %w", sc.Name, err)
 		}
-		m.sources = append(m.sources, s)
-		m.byID[store.SourceID(sc.Name, sc.URL)] = s
+		sources = append(sources, s)
+		byID[store.SourceID(sc.Name, sc.URL)] = s
 	}
-	return m, nil
+	m.sources = sources
+	m.byID = byID
+	return nil
 }
 
 // build constructs a single source from its config entry.
@@ -111,14 +147,26 @@ func build(sc config.SourceConfig, fetch Fetcher, userAgent string) (Source, err
 	}
 }
 
-// Sources returns the registered enabled sources.
-func (m *Manager) Sources() []Source { return m.sources }
+// Sources returns a copy of the registered enabled sources. The copy is taken
+// under the read lock so a concurrent Rebuild cannot race with the caller's
+// iteration — callers (multiFetcher.FetchAll, the scheduler) receive a stable
+// snapshot even as another goroutine rebuilds the set from an API edit.
+func (m *Manager) Sources() []Source {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Source, len(m.sources))
+	copy(out, m.sources)
+	return out
+}
 
 // FetchSource fetches a single source by its stable id (store.SourceID). It
 // returns an error matching store.ErrSourceNotFound semantics when no enabled
 // source matches, so the scheduler's RefreshSource can attribute failures.
+// The byID lookup is under the read lock so it sees the most recent Rebuild.
 func (m *Manager) FetchSource(ctx context.Context, id string) ([]model.RawProxy, error) {
+	m.mu.RLock()
 	s, ok := m.byID[id]
+	m.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("source %s: %w", id, store.ErrSourceNotFound)
 	}
@@ -127,9 +175,13 @@ func (m *Manager) FetchSource(ctx context.Context, id string) ([]model.RawProxy,
 
 // SourceName returns the name of the source with the given id, or "" when not
 // found. Used by the scheduler to attribute fetched nodes to their source.
+// The byID lookup is under the read lock so it sees the most recent Rebuild.
 func (m *Manager) SourceName(id string) string {
-	if s, ok := m.byID[id]; ok {
-		return s.Name()
+	m.mu.RLock()
+	s, ok := m.byID[id]
+	m.mu.RUnlock()
+	if !ok {
+		return ""
 	}
-	return ""
+	return s.Name()
 }

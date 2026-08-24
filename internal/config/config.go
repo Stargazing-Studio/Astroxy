@@ -246,6 +246,13 @@ type APIConfig struct {
 	// /api/traffic hourly series is unaffected — it is read directly from the
 	// metrics ring and does not depend on the event publisher).
 	TrafficSampleIntervalS int `yaml:"traffic_sample_interval_s"`
+	// EventRingCapacity bounds the in-memory ring buffer that backs /api/events
+	// (and the replayed prefix of /api/ws). Older events are evicted once the
+	// ring fills, so this caps memory regardless of how long the process runs.
+	// Default 200 (set by ApplyDefaults); a non-positive value falls back to the
+	// same default inside newEventRing, so 0 is safe. Raise it when you need a
+	// longer historical window for debugging; lower it under memory pressure.
+	EventRingCapacity int `yaml:"event_ring_capacity"`
 }
 
 // GeoConfig configures GeoIP resolution. MMDBPath is optional; when absent the
@@ -464,6 +471,13 @@ func (c *Config) ApplyDefaults() {
 		// if we special-cased it. We keep it simple: seed 10, treat 0 as "use
 		// default" elsewhere.
 		c.API.TrafficSampleIntervalS = 10
+	}
+	// EventRingCapacity defaults to 200; a non-positive value is handled by
+	// newEventRing (which falls back to 200) so seeding 0 here is safe and means
+	// "use the package default". Only seed when truly unset (== 0) so an
+	// operator who sets a custom capacity keeps it.
+	if c.API.EventRingCapacity == 0 {
+		c.API.EventRingCapacity = 200
 	}
 	if c.Geo.OnlineURL == "" {
 		c.Geo.OnlineURL = "http://ip-api.com/json/%s"

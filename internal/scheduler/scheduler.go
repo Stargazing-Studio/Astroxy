@@ -135,6 +135,12 @@ type Scheduler struct {
 	cfg     Config
 	clock   Clock
 
+	// mu guards s.cfg (hot-reload via UpdateConfig) and the activeJob/stopped
+	// bookkeeping. It is a plain Mutex (not RWMutex): every access is either a
+	// brief read (fetchInterval/checkInterval/reaperInterval on a loop tick, the
+	// NodeTTL snapshot at the top of saveFetched) or a brief write
+	// (UpdateConfig, TriggerCheck/runCheck activeJob). None of these are held
+	// across a blocking operation, so a writer is never starved by a reader.
 	mu        sync.Mutex
 	activeJob string // job id of an in-flight check, "" when idle
 	stopped   bool
@@ -272,6 +278,62 @@ func New(fetcher Fetcher, chk Checker, store Store, cfg Config, opts ...Option) 
 	return s
 }
 
+// UpdateConfig atomically replaces the scheduler's config under s.mu. It is
+// the hot-reload entry point called from the API's config-save hook: changing
+// FetchInterval/CheckInterval/ReaperInterval/NodeTTL/RefreshOnStartup via PUT
+// /api/config lands here without a process restart. The three loops detect the
+// interval change on their next tick and Stop()+rebuild their tickers via
+// s.clock.NewTicker (reaper → 0 exits its loop), so the new cadence takes
+// effect within one tick of the change rather than waiting until a restart.
+//
+// NodeTTL takes effect on the next fetch (saveFetched snapshots it under s.mu
+// at the top of each run). RefreshOnStartup only affects the startup kick in
+// Start, so updating it post-start is a no-op until the next Start; that is
+// fine — RefreshOnStartup is a boot-time policy, not a tunable.
+func (s *Scheduler) UpdateConfig(cfg Config) {
+	s.mu.Lock()
+	s.cfg = cfg
+	s.mu.Unlock()
+}
+
+// currentInterval returns one of the loop intervals (fetch/check/reaper) under
+// s.mu. Centralizing the lock keeps the per-tick "did the interval change?"
+// reads in the loops uniform and trivially correct under concurrent
+// UpdateConfig calls.
+func (s *Scheduler) currentInterval(kind intervalKind) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch kind {
+	case intervalFetch:
+		return s.cfg.FetchInterval
+	case intervalCheck:
+		return s.cfg.CheckInterval
+	case intervalReaper:
+		return s.cfg.ReaperInterval
+	default:
+		return 0
+	}
+}
+
+// snapshotNodeTTL returns a copy of the current NodeTTL under s.mu so saveFetched
+// reads a stable value for the whole RMW instead of re-reading s.cfg (which
+// UpdateConfig could swap mid-save, stamping half the batch with the old TTL
+// and half with the new). The value is read once at the top of saveFetched.
+func (s *Scheduler) snapshotNodeTTL() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.NodeTTL
+}
+
+// intervalKind labels the three loop intervals for currentInterval.
+type intervalKind uint8
+
+const (
+	intervalFetch intervalKind = iota
+	intervalCheck
+	intervalReaper
+)
+
 // DefaultRawToProxy converts a RawProxy to an unchecked Proxy: alive=false, no
 // country/latency, with a stable ID and the source name recorded.
 func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
@@ -372,6 +434,11 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	if len(fresh) == 0 {
 		return nil
 	}
+	// Snapshot NodeTTL once under s.mu so a concurrent UpdateConfig cannot
+	// stamp half the batch with the old TTL and half with the new. The value
+	// is a Duration (a value type), so reading it here is enough — saveFetched
+	// never re-reads s.cfg.NodeTTL below.
+	nodeTTL := s.snapshotNodeTTL()
 	// Serialize against concurrent refreshes so the cross-protocol collision
 	// on a shared host:port is resolved against a consistent store snapshot,
 	// not one each concurrent caller raced to read.
@@ -454,8 +521,8 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 			// an expiry when NodeTTL is configured so the reaper can age it
 			// out later. Manual nodes never expire (DefaultRawToProxy leaves
 			// ExpiresAt zero and we respect that here).
-			if s.cfg.NodeTTL > 0 && f.Source != "manual" {
-				f.ExpiresAt = s.clock.Now().Add(s.cfg.NodeTTL)
+			if nodeTTL > 0 && f.Source != "manual" {
+				f.ExpiresAt = s.clock.Now().Add(nodeTTL)
 			}
 			continue
 		}
@@ -500,8 +567,8 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 		// stays alive. Manual nodes keep a zero ExpiresAt (never expire) and a
 		// zero NodeTTL disables the whole mechanism — in both cases we preserve
 		// whatever ExpiresAt the stored record already had.
-		if s.cfg.NodeTTL > 0 && f.Source != "manual" {
-			f.ExpiresAt = s.clock.Now().Add(s.cfg.NodeTTL)
+		if nodeTTL > 0 && f.Source != "manual" {
+			f.ExpiresAt = s.clock.Now().Add(nodeTTL)
 		} else {
 			f.ExpiresAt = old.ExpiresAt
 		}
@@ -626,16 +693,26 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.rootCtxMu.Lock()
 	s.rootCtx = ctx
 	s.rootCtxMu.Unlock()
-	fetchTick := s.clock.NewTicker(s.cfg.FetchInterval)
+	// Snapshot the initial config under s.mu so the tickers Start builds match
+	// the value the loops will read via currentInterval on their first
+	// change-check. A concurrent UpdateConfig at boot is not expected, but
+	// reading under the lock keeps Start race-free under -race.
+	s.mu.Lock()
+	fetchInterval := s.cfg.FetchInterval
+	checkInterval := s.cfg.CheckInterval
+	reaperInterval := s.cfg.ReaperInterval
+	refreshOnStartup := s.cfg.RefreshOnStartup
+	s.mu.Unlock()
+	fetchTick := s.clock.NewTicker(fetchInterval)
 	defer fetchTick.Stop()
-	checkTick := s.clock.NewTicker(s.cfg.CheckInterval)
+	checkTick := s.clock.NewTicker(checkInterval)
 	defer checkTick.Stop()
 
 	// reaperTick drives reaperLoop. Only allocate when a reaper interval is
 	// configured; a zero ReaperInterval disables the reaper entirely (tests).
 	var reaperTick Ticker
-	if s.cfg.ReaperInterval > 0 {
-		reaperTick = s.clock.NewTicker(s.cfg.ReaperInterval)
+	if reaperInterval > 0 {
+		reaperTick = s.clock.NewTicker(reaperInterval)
 		defer reaperTick.Stop()
 	}
 
@@ -648,7 +725,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	//    suspiciously fast. This is the production default.
 	//  - !RefreshOnStartup (tests): both kick immediately + concurrently, so the
 	//    loops are testable without waiting for a fetch.
-	if s.cfg.RefreshOnStartup {
+	if refreshOnStartup {
 		go func() {
 			_ = s.runFetch(ctx)
 			if ps, err := s.store.List(ctx, allFilter()); err == nil && len(ps) > 0 {
@@ -672,26 +749,43 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// fetchLoop fires a fetch on every tick until ctx is cancelled.
+// fetchLoop fires a fetch on every tick until ctx is cancelled. It detects a
+// FetchInterval change (hot-reload via UpdateConfig) on each tick: when the
+// current interval differs from the one the ticker was built with, it Stop()s
+// the old ticker and replaces it with one at the new interval, so a settings
+// change takes effect within one tick instead of waiting for a restart.
 func (s *Scheduler) fetchLoop(ctx context.Context, tk Ticker) {
+	cur := s.currentInterval(intervalFetch)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tk.C():
 			_ = s.runFetch(ctx)
+			if next := s.currentInterval(intervalFetch); next != cur && next > 0 {
+				tk.Stop()
+				tk = s.clock.NewTicker(next)
+				cur = next
+			}
 		}
 	}
 }
 
-// checkLoop fires a check on every tick until ctx is cancelled.
+// checkLoop fires a check on every tick until ctx is cancelled. It hot-swaps
+// its ticker the same way fetchLoop does when CheckInterval changes.
 func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
+	cur := s.currentInterval(intervalCheck)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tk.C():
 			_ = s.runCheck(ctx)
+			if next := s.currentInterval(intervalCheck); next != cur && next > 0 {
+				tk.Stop()
+				tk = s.clock.NewTicker(next)
+				cur = next
+			}
 		}
 	}
 }
@@ -702,7 +796,12 @@ func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
 // saveFetched never refreshes its ExpiresAt) ages out here instead of lingering
 // as a dead record forever. Manual nodes never get an ExpiresAt, so they are
 // immune. A nil/zero-interval ticker means Start never launched this loop.
+//
+// Hot-reload: a ReaperInterval change is detected on each tick. Setting the
+// interval to 0 (disable the reaper) makes the loop exit; a positive change
+// swaps in a fresh ticker at the new interval.
 func (s *Scheduler) reaperLoop(ctx context.Context, tk Ticker) {
+	cur := s.currentInterval(intervalReaper)
 	for {
 		select {
 		case <-ctx.Done():
@@ -712,11 +811,22 @@ func (s *Scheduler) reaperLoop(ctx context.Context, tk Ticker) {
 			if err != nil {
 				s.logger.Errorf("reaper: delete stale failed: %v", err)
 				s.publishLog("error", "reaper: delete stale failed: "+err.Error())
-				continue
-			}
-			if removed > 0 {
+			} else if removed > 0 {
 				s.logger.Infof("reaper: removed %d expired nodes", removed)
 				s.publishLog("info", fmt.Sprintf("reaper: removed %d expired nodes", removed))
+			}
+			// Re-read the configured reaper interval. A change to 0 disables
+			// the reaper: exit the loop (the goroutine returns and its ticker
+			// is never read again). A positive change swaps the ticker.
+			next := s.currentInterval(intervalReaper)
+			if next == 0 {
+				tk.Stop()
+				return
+			}
+			if next != cur {
+				tk.Stop()
+				tk = s.clock.NewTicker(next)
+				cur = next
 			}
 		}
 	}

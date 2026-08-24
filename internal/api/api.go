@@ -35,6 +35,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -77,6 +78,18 @@ type KeyManager interface {
 	ValidateAPIKey(presented string) (matchedName string, ok bool)
 }
 
+// SourceRebuilder is the subset of *source.Manager the Sources CRUD handlers
+// use to live-reload the in-memory source set after a create/update/delete.
+// Defining it as a local interface (rather than importing *source.Manager
+// directly) keeps the test stub trivial — a fake can record the calls without
+// building real source adapters. The concrete *source.Manager satisfies it.
+type SourceRebuilder interface {
+	// Rebuild reconstructs the enabled source set from cfg using fetch as the
+	// HTTP backend. On error the live set is left untouched so a bad config
+	// entry cannot wipe the currently-serving sources.
+	Rebuild(cfg *config.Config, fetch source.Fetcher) error
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	store     store.Store
@@ -98,6 +111,12 @@ type Server struct {
 	checker    *checker.Checker
 	events     *eventRing
 	clock      func() time.Time
+
+	// sourceMgr live-reloads the in-memory source set after a Sources CRUD
+	// operation so the scheduler's next FetchAll sees the change without a
+	// restart. Optional; when nil (tests) CRUD still persists the record.
+	sourceMgr   SourceRebuilder
+	sourceFetch source.Fetcher // shared HTTP backend for Rebuild; nil → no rebuild
 
 	// draining is set true during graceful shutdown so /api/health reports
 	// ready=false and an external load balancer can route traffic away
@@ -152,6 +171,21 @@ func WithKeyManager(km KeyManager) Option { return func(s *Server) { s.keyManage
 // WithChecker sets the proxy checker used by /api/nodes/:id/probe and the bulk
 // probe action to run live single-node / multi-node probes on demand.
 func WithChecker(c *checker.Checker) Option { return func(s *Server) { s.checker = c } }
+
+// WithSourceManager wires the live source manager the Sources CRUD handlers
+// rebuild after a create/update/delete. When set, an API edit to a source is
+// reflected in the scheduler's next FetchAll without a process restart — the
+// manager and the scheduler share the same *source.Manager instance. Optional;
+// when nil, CRUD still persists the record but the in-memory set only refreshes
+// on next startup.
+func WithSourceManager(m SourceRebuilder) Option { return func(s *Server) { s.sourceMgr = m } }
+
+// WithSourceFetcher sets the shared HTTP backend passed to the source manager's
+// Rebuild after a Sources CRUD operation. It must be the same *source.HTTPFetcher
+// main constructs and passes to the manager so the rebuilt sources use the same
+// User-Agent / client as the originals. Optional; when nil, Rebuild is skipped
+// even if a manager is wired (the CRUD still persists).
+func WithSourceFetcher(f source.Fetcher) Option { return func(s *Server) { s.sourceFetch = f } }
 
 // WithConfigSaveHook registers a callback invoked after a successful config
 // PUT. It lets main apply the new config to the running app.
@@ -220,7 +254,13 @@ func New(st store.Store, sched Scheduler, cfg *config.Config, cfgPath string, op
 		s.logs = logbuf.New(logbuf.DefaultCapacity)
 	}
 	if s.events == nil {
-		s.events = newEventRing(200)
+		// EventRingCapacity bounds the /api/events ring; default 200 via config
+		// ApplyDefaults. A non-positive value is handled by newEventRing, which
+		// falls back to the same default, so a missing/zero field is safe.
+		s.cfgMu.RLock()
+		cap := s.cfg.API.EventRingCapacity
+		s.cfgMu.RUnlock()
+		s.events = newEventRing(cap)
 	}
 	if s.bus != nil {
 		s.events.subscribe(s.bus)

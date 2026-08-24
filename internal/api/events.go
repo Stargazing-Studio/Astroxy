@@ -130,6 +130,28 @@ func translateEvent(ev eventbus.Event) (eventRecord, bool) {
 			Message:   msg,
 			Timestamp: ev.Timestamp,
 		}, true
+	case eventbus.EventFetchError:
+		// A fetch.error is published when the aggregate FetchAll itself fails
+		// (all sources errored / no fetcher), as opposed to EventFetchDone with
+		// a per-source ev.Err. Surface it as a pool-level error so the dashboard
+		// events feed reflects the outage. Source is preserved when set so the
+		// operator can attribute it; the message comes from ev.Err (or ev.Message
+		// when the publisher already formatted one).
+		msg := ev.Message
+		if msg == "" {
+			if ev.Err != "" {
+				msg = "fetch failed: " + ev.Err
+			} else {
+				msg = "fetch failed"
+			}
+		}
+		return eventRecord{
+			Type:      "error",
+			Source:    ev.Source,
+			NodeName:  ev.Source,
+			Message:   msg,
+			Timestamp: ev.Timestamp,
+		}, true
 	}
 	return eventRecord{}, false
 }

@@ -32,10 +32,15 @@ import {
   Layers,
   Gauge,
   Shuffle,
+  Smartphone,
+  Apple,
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 
-type FormatKey = 'clash' | 'v2ray' | 'plain'
+// All six subscription formats the backend renders. clash/v2ray/plain are the
+// classic cross-platform formats; surge/quantumult/loon are the iOS/macOS-native
+// formats (docs/API_CONTRACT.md §9).
+type FormatKey = 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon'
 
 export default function SubscriptionsPage() {
   const [copied, setCopied] = useState<string | null>(null)
@@ -50,6 +55,12 @@ export default function SubscriptionsPage() {
   const [sort, setSort] = useState<string>('latency')
   const [token, setToken] = useState<string>('')
 
+  // copy copies text to the clipboard. When a subToken is available from the
+  // authenticated /api/sub/meta response (backend echoes it back to the logged-in
+  // operator), the copy auto-appends ?token=<subToken> so the URL works without
+  // the operator manually pasting a token into the builder. The operator can
+  // still override the token via the builder input (which sets the explicit
+  // `token` param).
   const copy = async (text: string, key: string) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -74,6 +85,12 @@ export default function SubscriptionsPage() {
   const clashUrl = meta.data?.clashUrl ?? '/api/sub?format=clash'
   const v2rayUrl = meta.data?.v2rayUrl ?? '/api/sub?format=v2ray'
   const plainUrl = meta.data?.plainUrl ?? '/api/sub?format=plain'
+  const surgeUrl = meta.data?.surgeUrl ?? '/api/sub?format=surge'
+  const quantumultUrl = meta.data?.quantumultUrl ?? '/api/sub?format=quantumult'
+  const loonUrl = meta.data?.loonUrl ?? '/api/sub?format=loon'
+  // subToken is echoed back by the authenticated /api/sub/meta endpoint so the
+  // logged-in operator can build copy-ready URLs without hunting for the token.
+  const subToken = meta.data?.subToken ?? ''
 
   // Derive a base URL (path + origin) from the clash URL so builder params are
   // appended to the real host even when meta hasn't loaded yet.
@@ -87,7 +104,10 @@ export default function SubscriptionsPage() {
   }, [clashUrl])
 
   // Build a query string from the URL builder state. "any"/empty values are
-  // omitted so the default subscription URL (no params) still works.
+  // omitted so the default subscription URL (no params) still works. When the
+  // operator has not entered an explicit token but a subToken is available from
+  // meta, we inject it so every built URL is immediately usable without a
+  // manual paste. The explicit token input still wins when present.
   const builderQuery = useMemo(() => {
     const params = new URLSearchParams()
     if (country && country !== 'any') params.set('country', country)
@@ -95,8 +115,9 @@ export default function SubscriptionsPage() {
     if (limit && /^\d+$/.test(limit)) params.set('limit', limit)
     if (sort && sort !== 'latency') params.set('sort', sort)
     if (token) params.set('token', token)
+    else if (subToken) params.set('token', subToken)
     return params
-  }, [country, tier, limit, sort, token])
+  }, [country, tier, limit, sort, token, subToken])
 
   const buildUrl = (format: FormatKey) => {
     const q = new URLSearchParams(builderQuery)
@@ -109,6 +130,9 @@ export default function SubscriptionsPage() {
   const builtClash = buildUrl('clash')
   const builtV2ray = buildUrl('v2ray')
   const builtPlain = buildUrl('plain')
+  const builtSurge = buildUrl('surge')
+  const builtQuantumult = buildUrl('quantumult')
+  const builtLoon = buildUrl('loon')
 
   // Country options from stats.byCountry (keys), sorted by count desc.
   const countryOptions = useMemo(() => {
@@ -247,6 +271,78 @@ export default function SubscriptionsPage() {
               <Skeleton className="h-10 w-full" />
             ) : (
               renderUrlRow('v2ray', builtV2ray, 'astroxy-v2ray.txt')
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Surge subscription (iOS/macOS) */}
+        <Card className="rounded-2xl border-border bg-card">
+          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-chart-4/10">
+              <Apple className="h-5 w-5 text-chart-4" />
+            </div>
+            <div>
+              <CardTitle className="text-sm font-semibold text-foreground">
+                {t('subscriptions.surgeTitle')}
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                {t('subscriptions.surgeDesc')}
+              </p>
+            </div>
+          </CardHeader>
+          <CardContent className="p-5">
+            {meta.loading && !meta.data ? (
+              <Skeleton className="h-10 w-full" />
+            ) : (
+              renderUrlRow('surge', builtSurge, 'astroxy-surge.conf')
+            )}
+          </CardContent>
+        </Card>
+
+        {/* QuantumultX subscription (iOS/macOS) */}
+        <Card className="rounded-2xl border-border bg-card">
+          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-chart-5/10">
+              <Smartphone className="h-5 w-5 text-chart-5" />
+            </div>
+            <div>
+              <CardTitle className="text-sm font-semibold text-foreground">
+                {t('subscriptions.quantumultTitle')}
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                {t('subscriptions.quantumultDesc')}
+              </p>
+            </div>
+          </CardHeader>
+          <CardContent className="p-5">
+            {meta.loading && !meta.data ? (
+              <Skeleton className="h-10 w-full" />
+            ) : (
+              renderUrlRow('quantumult', builtQuantumult, 'astroxy-quantumult.conf')
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Loon subscription (iOS/macOS) */}
+        <Card className="rounded-2xl border-border bg-card">
+          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
+              <Smartphone className="h-5 w-5 text-primary" />
+            </div>
+            <div>
+              <CardTitle className="text-sm font-semibold text-foreground">
+                {t('subscriptions.loonTitle')}
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                {t('subscriptions.loonDesc')}
+              </p>
+            </div>
+          </CardHeader>
+          <CardContent className="p-5">
+            {meta.loading && !meta.data ? (
+              <Skeleton className="h-10 w-full" />
+            ) : (
+              renderUrlRow('loon', builtLoon, 'astroxy-loon.conf')
             )}
           </CardContent>
         </Card>

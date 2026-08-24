@@ -412,9 +412,11 @@ export const groups = {
 
 export const sub = {
   meta: (signal?: AbortSignal) => request<SubMeta>('sub/meta', { signal }),
-  // Returns text (clash YAML, v2ray base64, or plain uri list).
+  // Returns text (clash YAML, v2ray base64, plain uri list, or iOS conf).
+  // The format union mirrors the six subscription formats the backend
+  // renders (docs/API_CONTRACT.md §9).
   download: (params: {
-    format: 'clash' | 'v2ray' | 'plain'
+    format: 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon'
     group?: string
     country?: string
     tier?: string

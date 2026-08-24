@@ -288,6 +288,10 @@ export interface SubMeta {
   loonUrl?: string
   groups: SubGroup[]
   stats?: SubStats
+  // subToken is echoed back to authenticated operators so they can build
+  // copy-ready subscription URLs with ?token= without looking up the token.
+  // Absent for anonymous callers (they must already present the token).
+  subToken?: string
 }
 
 // System
@@ -296,6 +300,11 @@ export interface SystemHealth {
   version?: string
   uptime_s?: number
   listener?: { http: boolean; socks: boolean }
+  // Dual-mode indicators returned by /api/health. All optional so the type
+  // stays backward-compatible with older backends that only sent ok/version.
+  mode?: 'proxy' | 'distributor'
+  ready?: boolean
+  draining?: boolean
 }
 
 export interface VersionInfo {

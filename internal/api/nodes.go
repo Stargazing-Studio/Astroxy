@@ -37,12 +37,14 @@ func (s *Server) nodeDTO(p model.Proxy) nodeDTO {
 func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := store.Filter{
-		Country: q.Get("country"),
-		Scheme:  schemeFromProtocol(q.Get("protocol")),
-		Region:  q.Get("region"),
-		Status:  q.Get("status"),
-		Tier:    q.Get("tier"),
-		Search:  q.Get("search"),
+		Country:   q.Get("country"),
+		Scheme:    schemeFromProtocol(q.Get("protocol")),
+		Region:    q.Get("region"),
+		Status:    q.Get("status"),
+		Tier:      q.Get("tier"),
+		Search:    q.Get("search"),
+		Source:    q.Get("source"),
+		Anonymity: q.Get("anonymity"),
 	}
 	if a := q.Get("alive"); a != "" {
 		b, err := parseBool(a)
@@ -51,6 +53,14 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.Alive = &b
+	}
+	if e := q.Get("enabled"); e != "" {
+		b, err := parseBool(e)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, errors.New("invalid enabled"))
+			return
+		}
+		f.Enabled = &b
 	}
 	ps, err := s.store.List(r.Context(), f)
 	if err != nil {

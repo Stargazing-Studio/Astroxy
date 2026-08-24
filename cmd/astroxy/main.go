@@ -44,15 +44,18 @@ import (
 var version = "0.2.0-dev"
 
 // multiFetcher aggregates RawProxy results from every enabled source. It is the
-// scheduler.Fetcher adapter over the source manager.
+// scheduler.Fetcher adapter over the source manager. It deliberately holds a
+// *source.Manager (not a snapshot slice) so each FetchAll reads the live source
+// set — a Manager.Rebuild triggered by an API source edit is reflected on the
+// very next fetch without restarting the process.
 type multiFetcher struct {
-	sources []source.Source
-	logger  *logx.Logger
+	mgr    *source.Manager
+	logger *logx.Logger
 }
 
 func (m *multiFetcher) FetchAll(ctx context.Context) ([]model.RawProxy, error) {
 	var all []model.RawProxy
-	for _, s := range m.sources {
+	for _, s := range m.mgr.Sources() {
 		raws, err := s.Fetch(ctx)
 		if err != nil {
 			m.logger.Warnf("source %s: %v", s.Name(), err)
@@ -205,7 +208,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "source manager: %v\n", err)
 		return 1
 	}
-	mf := &multiFetcher{sources: mgr.Sources(), logger: appLog}
+	mf := &multiFetcher{mgr: mgr, logger: appLog}
 
 	// Seed configured sources into the store so the Sources admin page and
 	// per-source refresh (RefreshSource) can resolve them by id. Idempotent:
@@ -295,13 +298,62 @@ func run(args []string) int {
 		api.WithKeyManager(entrySvc),
 		api.WithChecker(chk),
 		api.WithDistributeRateLimit(cfg.API.DistributeRate, cfg.API.DistributeBurst),
-		// Push live config updates (API keys + routing rules) into the entry
-		// service. A config save may add/remove per-client keys or change the
-		// routing rule set; both are hot-swapped without restarting the
-		// listener. Listener-level changes (ports/bind) still need a reload.
+		// Share the live source.Manager + HTTP fetcher with the API so a Sources
+		// admin-page create/update/delete can hot-rebuild the in-memory source set
+		// (s.sourceMgr.Rebuild) and the scheduler's next FetchAll sees the change
+		// without a restart. The same *source.Manager pointer is held by the
+		// multiFetcher, so the API and scheduler observe one live set.
+		api.WithSourceManager(mgr),
+		api.WithSourceFetcher(fetcher),
+		// Push live config updates into the running services. Three hot-swap
+		// paths converge here on every PUT /api/config:
+		//   - entry API keys + routing rules: swapped via the dedicated engines.
+		//   - scheduler cadence (fetch/check/reaper intervals, NodeTTL) + entry
+		//     runtime policy (selector strategy, blacklist threshold, SSRF
+		//     filter): swapped via UpdateConfig, taking effect on the next tick /
+		//     next connection without a listener restart.
+		//   - the in-memory source set: rebuilt so a config save that toggles a
+		//     source's Enabled flag or edits its URL is reflected by the next
+		//     FetchAll.
+		// Listener-level fields (ports / bind / mode) cannot be hot-swapped;
+		// ApplySettings.requiresReload still reports those so the UI prompts for
+		// a restart. The config file + s.cfg are already persisted+swapped by the
+		// time onSave runs, so a Rebuild failure here is logged but NOT fatal —
+		// the persisted YAML is the source of truth and the next restart re-reads
+		// it; failing the whole save would surface a 500 for an otherwise-good
+		// commit and confuse the operator.
 		api.WithConfigSaveHook(func(updated *config.Config) error {
 			entrySvc.UpdateAPIKeys(toEntryAPIKeys(updated.Entry.APIKeys))
 			entrySvc.UpdateRules(toEntryRules(updated.Entry.Rules))
+			sched.UpdateConfig(scheduler.Config{
+				FetchInterval:    updated.FetchInterval(),
+				CheckInterval:    updated.CheckInterval(),
+				RefreshOnStartup: updated.RefreshOnStartup,
+				NodeTTL:          time.Duration(updated.Scheduler.NodeTTLS) * time.Second,
+				ReaperInterval:   time.Duration(updated.Scheduler.ReaperIntervalS) * time.Second,
+			})
+			entrySvc.UpdateConfig(entry.Config{
+				BindAddress:         updated.Entry.BindAddress,
+				HTTPPort:            updated.Entry.HTTPPort,
+				SOCKSPort:           updated.Entry.SOCKSPort,
+				AllowLan:            updated.Entry.AllowLan,
+				EnableMultiPort:     updated.Entry.EnableMultiPort,
+				PortRangeStart:      updated.Entry.PortRangeStart,
+				PortRangeEnd:        updated.Entry.PortRangeEnd,
+				Strategy:            updated.Strategy,
+				MaxRetries:          updated.MaxRetries,
+				RetryDelayMs:        updated.RetryDelayMs,
+				UnhealthyThreshold:  updated.UnhealthyThreshold,
+				AutoBlacklist:       updated.AutoBlacklist,
+				AuthToken:           updated.Entry.AuthToken,
+				AllowPrivateTargets: updated.Entry.AllowPrivateTargets,
+				APIKeys:             toEntryAPIKeys(updated.Entry.APIKeys),
+				Rules:               toEntryRules(updated.Entry.Rules),
+			})
+			if err := mgr.Rebuild(updated, fetcher); err != nil {
+				appLog.Errorf("config save: source rebuild failed: %v", err)
+				logs.Append("error", "source rebuild failed: "+err.Error())
+			}
 			return nil
 		}),
 	)

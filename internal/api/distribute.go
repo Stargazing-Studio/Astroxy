@@ -93,19 +93,28 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 		format = "json"
 	}
 	switch format {
-	case "json", "clash", "v2ray", "plain":
+	case "json", "clash", "v2ray", "plain", "surge", "quantumult", "loon":
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
 		return
 	}
 
 	// Fetch healthy + enabled nodes. The store's Alive filter handles the
-	// alive flag; Enabled is checked here since the store does not have an
-	// enabled filter field (it filters by Status, which overlaps but is not
-	// identical — a healthy node that is disabled has Status "disabled").
-	f := store.Filter{Alive: boolPtr(true)}
+	// alive flag; Enabled is pushed into the store.Filter (new) so the engine
+	// prunes disabled nodes before the candidate loop, and we keep the
+	// explicit Status != blacklisted/disabled guard as a defence-in-depth
+	// check (a healthy node that is disabled has Status "disabled" but may
+	// also carry Enabled=true if the two got out of sync — the store filter
+	// is the fast path, the loop is the correctness backstop).
+	f := store.Filter{Alive: boolPtr(true), Enabled: boolPtr(true)}
 	if country := q.Get("country"); country != "" {
 		f.Country = country
+	}
+	if anon := q.Get("anonymity"); anon != "" {
+		f.Anonymity = anon
+	}
+	if src := q.Get("source"); src != "" {
+		f.Source = src
 	}
 	ps, err := s.store.List(r.Context(), f)
 	if err != nil {
@@ -138,6 +147,12 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		candidates = append(candidates, p)
+	}
+	// group narrows the candidate set to a generated group label (the same
+	// country-XX / tier-XX / protocol-XX labels /api/sub uses), applied after
+	// the candidate loop so it composes with the tier/forwardability filters.
+	if group := q.Get("group"); group != "" {
+		candidates = filterByGroup(candidates, group)
 	}
 	totalAvailable := len(candidates)
 
@@ -312,9 +327,11 @@ func dedupSelectedByID(selected []model.Proxy) []model.Proxy {
 	return out
 }
 
-// writeSubscriptionFormat emits the given nodes in clash/v2ray/plain format,
-// mirroring /api/sub's output but for a distribute-selected subset. name is used
-// for the Clash profile name and download filename.
+// writeSubscriptionFormat emits the given nodes in one of the six subscription
+// formats, mirroring /api/sub's output but for a distribute-selected subset.
+// name is used for the Clash profile name and download filename. An unknown
+// format falls back to 400 so the distribute allowlist (validated upstream in
+// handleDistribute) and this writer stay consistent.
 func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.Proxy, format, name string) {
 	switch format {
 	case "clash":
@@ -347,5 +364,34 @@ func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.
 		w.Header().Set("subscription-userinfo", subUserInfo(ps))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
+	case "surge":
+		out := sub.Surge(ps)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-surge.conf"`, strings.ToLower(name)))
+		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8(name))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "quantumult":
+		out := sub.Quantumult(ps)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-quantumult.conf"`, strings.ToLower(name)))
+		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8(name))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	case "loon":
+		out := sub.Loon(ps)
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-loon.conf"`, strings.ToLower(name)))
+		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		w.Header().Set("profile-update-interval", "1")
+		w.Header().Set("profile-title", base64UTF8(name))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
 	}
 }

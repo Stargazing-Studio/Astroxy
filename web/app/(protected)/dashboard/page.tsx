@@ -16,6 +16,7 @@ import { useFetch } from '@/hooks/use-fetch'
 import { getWSClient } from '@/lib/api'
 import {
   DashboardStats,
+  DistributeStats,
   HealthEvent,
   RegionGroup,
   Settings,
@@ -37,6 +38,8 @@ import {
   RefreshCw,
   Send,
   Globe,
+  Share2,
+  Layers,
 } from 'lucide-react'
 
 // System health banner component
@@ -135,6 +138,11 @@ export default function DashboardPage() {
   const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [], { pollMs: 30000 })
   const regionsFetch = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [], { pollMs: 30000 })
   const configFetch = useFetch<Settings>(() => api.config.get(), [], { pollMs: 60000 })
+  // Distribute stats are only meaningful in distributor mode, but the fetch is
+  // cheap and always enabled so the dashboard flips seamlessly when the
+  // operator switches mode without a reload. In proxy mode this data is
+  // simply not rendered.
+  const distributeStatsFetch = useFetch<DistributeStats>(() => api.distribute.stats(), [], { pollMs: 30000 })
 
   // Live traffic via WebSocket.
   const [liveTraffic, setLiveTraffic] = useState<{ upload?: number; download?: number }>({})
@@ -146,7 +154,8 @@ export default function DashboardPage() {
     sourcesFetch.refresh()
     regionsFetch.refresh()
     configFetch.refresh()
-  }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch, configFetch])
+    distributeStatsFetch.refresh()
+  }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch, configFetch, distributeStatsFetch])
 
   useEffect(() => {
     const ws = getWSClient()
@@ -233,39 +242,75 @@ export default function DashboardPage() {
             />
           </div>
           <div className="animate-stagger-in stagger-5">
-            <KPICard
-              title={t('dashboard.kpi.upload')}
-              value={formatSpeed(uploadSpeed)}
-              subtitle={formatBytes(stats?.totalUpload ?? 0)}
-              icon={ArrowUpRight}
-              variant="default"
-              href="/diagnostics"
-            />
+            {isDistributor ? (
+              <KPICard
+                title={t('dashboard.kpi.available')}
+                value={distributeStatsFetch.data?.totalAvailable ?? (distributeStatsFetch.loading ? '…' : 0)}
+                icon={Share2}
+                variant="info"
+                href="/distribute"
+              />
+            ) : (
+              <KPICard
+                title={t('dashboard.kpi.upload')}
+                value={formatSpeed(uploadSpeed)}
+                subtitle={formatBytes(stats?.totalUpload ?? 0)}
+                icon={ArrowUpRight}
+                variant="default"
+                href="/diagnostics"
+              />
+            )}
           </div>
           <div className="animate-stagger-in stagger-6">
-            <KPICard
-              title={t('dashboard.kpi.download')}
-              value={formatSpeed(downloadSpeed)}
-              subtitle={formatBytes(stats?.totalDownload ?? 0)}
-              icon={ArrowDownRight}
-              variant="default"
-              href="/diagnostics"
-            />
+            {isDistributor ? (
+              <KPICard
+                title={t('dashboard.kpi.sources')}
+                value={sourcesFetch.data?.length ?? (sourcesFetch.loading ? '…' : 0)}
+                icon={Layers}
+                variant="default"
+                href="/sources"
+              />
+            ) : (
+              <KPICard
+                title={t('dashboard.kpi.download')}
+                value={formatSpeed(downloadSpeed)}
+                subtitle={formatBytes(stats?.totalDownload ?? 0)}
+                icon={ArrowDownRight}
+                variant="default"
+                href="/diagnostics"
+              />
+            )}
           </div>
         </div>
 
         {/* Main content - 2 rows layout */}
         <div className="space-y-6">
-          {/* Row 1: Traffic Chart + Quick Actions */}
+          {/* Row 1: Traffic Chart (proxy mode) / distributor notice (distributor mode) + Quick Actions */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
-            <div className="lg:col-span-3 animate-stagger-in stagger-2">
-              <TrafficChart
-                data={trafficFetch.data}
-                loading={trafficFetch.loading}
-                liveUpload={liveTraffic.upload}
-                liveDownload={liveTraffic.download}
-              />
-            </div>
+            {isDistributor ? (
+              <div className="lg:col-span-3 animate-stagger-in stagger-2">
+                <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-border bg-card p-8 text-center">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
+                    <Share2 className="h-6 w-6 text-primary" />
+                  </div>
+                  <p className="mt-4 text-sm font-medium text-foreground">
+                    {t('dashboard.distributorNoticeTitle')}
+                  </p>
+                  <p className="mt-1 max-w-md text-xs text-muted-foreground">
+                    {t('dashboard.distributorNoticeDesc')}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="lg:col-span-3 animate-stagger-in stagger-2">
+                <TrafficChart
+                  data={trafficFetch.data}
+                  loading={trafficFetch.loading}
+                  liveUpload={liveTraffic.upload}
+                  liveDownload={liveTraffic.download}
+                />
+              </div>
+            )}
             <div className="lg:col-span-2 animate-stagger-in stagger-3">
               <QuickActions />
             </div>

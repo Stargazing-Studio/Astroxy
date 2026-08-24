@@ -16,6 +16,19 @@ package sub
 //
 // Only protocols each client understands are emitted; unsupported schemes are
 // silently skipped (the same behavior as the v2ray/clash generators).
+//
+// Transport fidelity notes (Surge 4 / Loon / QuantumultX):
+//   - ALPN: emitted for Surge (tls-alpn=) and Loon (alpn=) in the vmess/trojan
+//     TLS branches. QuantumultX's server_local syntax has no ALPN field, so
+//     ALPN is dropped for QuanX (documented limitation — the format cannot
+//     express it).
+//   - gRPC: emitted for Surge (grpc=true,grpc-service-name=) and Loon
+//     (transport=grpc,grpc-service-name=) in the vmess/trojan branches.
+//     QuantumultX has no gRPC transport syntax, so gRPC nodes fall back to their
+//     base line for QuanX (documented limitation).
+//   - socks5 over TLS: only Loon supports it (over-tls follows t.TLS, with
+//     tls-name=t.SNI). Surge and QuantumultX socks5 have no over-TLS syntax, so
+//     socks5 is emitted bare for those two clients (documented limitation).
 
 import (
 	"fmt"
@@ -71,6 +84,9 @@ func surgeNode(p model.Proxy) (string, bool) {
 		if t := p.Transport; t != nil {
 			if t.TLS {
 				parts = append(parts, "tls=tlssecure")
+				if len(t.ALPN) > 0 {
+					parts = append(parts, "tls-alpn="+strings.Join(t.ALPN, ","))
+				}
 			}
 			if t.SNI != "" {
 				parts = append(parts, "sni="+t.SNI)
@@ -78,13 +94,22 @@ func surgeNode(p model.Proxy) (string, bool) {
 			if t.SkipCert {
 				parts = append(parts, "skip-cert-verify=true")
 			}
-			if t.Network == "ws" {
+			switch t.Network {
+			case "ws":
 				parts = append(parts, "ws=true")
 				if t.WSPath != "" {
 					parts = append(parts, "ws-path="+t.WSPath)
 				}
 				if h, ok := t.WSHeaders["Host"]; ok && h != "" {
 					parts = append(parts, "ws-headers=Host:"+h)
+				}
+			case "grpc":
+				// Surge 4 vmess supports gRPC transport. grpc-service-name is
+				// the gRPC service path (e.g. "v2ray-tls"); empty falls back to
+				// the canonical GunServiceName so we still emit a valid line.
+				parts = append(parts, "grpc=true")
+				if t.GRPCService != "" {
+					parts = append(parts, "grpc-service-name="+t.GRPCService)
 				}
 			}
 		}
@@ -95,11 +120,22 @@ func surgeNode(p model.Proxy) (string, bool) {
 		parts = append(parts, name+" = trojan", host, port,
 			"password="+surgeQuote(p.Password))
 		if t := p.Transport; t != nil {
+			if t.TLS && len(t.ALPN) > 0 {
+				parts = append(parts, "tls-alpn="+strings.Join(t.ALPN, ","))
+			}
 			if t.SNI != "" {
 				parts = append(parts, "sni="+t.SNI)
 			}
 			if t.SkipCert {
 				parts = append(parts, "skip-cert-verify=true")
+			}
+			if t.Network == "grpc" {
+				// Surge 4 trojan supports gRPC transport. When TLS is not set we
+				// still emit tls=tlssecure because gRPC trojan implies TLS.
+				parts = append(parts, "tls=tlssecure", "grpc=true")
+				if t.GRPCService != "" {
+					parts = append(parts, "grpc-service-name="+t.GRPCService)
+				}
 			}
 		}
 		return strings.Join(parts, ","), true
@@ -343,7 +379,12 @@ func loonNode(p model.Proxy) (string, bool) {
 			if t.SNI != "" {
 				parts = append(parts, "tls-name="+t.SNI)
 			}
-			if t.Network == "ws" {
+			// ALPN is a TLS extension, so only emit it when TLS is on.
+			if t.TLS && len(t.ALPN) > 0 {
+				parts = append(parts, "alpn="+strings.Join(t.ALPN, ","))
+			}
+			switch t.Network {
+			case "ws":
 				parts = append(parts, "transport=ws")
 				if t.WSPath != "" {
 					parts = append(parts, "path="+t.WSPath)
@@ -351,7 +392,13 @@ func loonNode(p model.Proxy) (string, bool) {
 				if h, ok := t.WSHeaders["Host"]; ok && h != "" {
 					parts = append(parts, "host="+h)
 				}
-			} else {
+			case "grpc":
+				// Loon vmess supports gRPC transport.
+				parts = append(parts, "transport=grpc")
+				if t.GRPCService != "" {
+					parts = append(parts, "grpc-service-name="+t.GRPCService)
+				}
+			default:
 				parts = append(parts, "transport=tcp")
 			}
 			if t.SkipCert {
@@ -369,6 +416,17 @@ func loonNode(p model.Proxy) (string, bool) {
 			if t.SNI != "" {
 				parts = append(parts, "tls-name="+t.SNI)
 			}
+			// Trojan is always over TLS, so ALPN is relevant whenever present.
+			if len(t.ALPN) > 0 {
+				parts = append(parts, "alpn="+strings.Join(t.ALPN, ","))
+			}
+			if t.Network == "grpc" {
+				// Loon trojan supports gRPC transport.
+				parts = append(parts, "transport=grpc")
+				if t.GRPCService != "" {
+					parts = append(parts, "grpc-service-name="+t.GRPCService)
+				}
+			}
 			if t.SkipCert {
 				parts = append(parts, "skip-cert-verify=true")
 			}
@@ -382,6 +440,9 @@ func loonNode(p model.Proxy) (string, bool) {
 		return loonAuthLine(name, "https", p), true
 	case model.SchemeSocks5:
 		// socks5,hostname,port,username,"password",over-tls=...,tls-name=...
+		// Loon socks5 supports over-TLS: over-tls follows t.TLS and tls-name
+		// follows t.SNI when TLS is on. Surge/QuanX socks5 have no over-TLS
+		// syntax (see surgeSocks5Line / quanxNode) — those stay bare.
 		var parts []string
 		parts = append(parts, "socks5", host, port)
 		if p.Username != "" {
@@ -390,8 +451,12 @@ func loonNode(p model.Proxy) (string, bool) {
 		if p.Password != "" {
 			parts = append(parts, `"`+loonEscape(p.Password)+`"`)
 		}
-		parts = append(parts, "over-tls=false")
-		if t := p.Transport; t != nil && t.SNI != "" {
+		overTLS := "false"
+		if t := p.Transport; t != nil && t.TLS {
+			overTLS = "true"
+		}
+		parts = append(parts, "over-tls="+overTLS)
+		if t := p.Transport; t != nil && t.TLS && t.SNI != "" {
 			parts = append(parts, "tls-name="+t.SNI)
 		}
 		return name + " = " + strings.Join(parts, ","), true

@@ -192,7 +192,7 @@ Settings JSON(设置页整体保存该对象):
 }
 ```
 - `GET /api/config` → Settings(从不返回 `auth.password`;用 `hasPassword: true` 标记)
-- `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`(持久化到 config 文件;能热改的当场应用,listener/端口变更标记 needsReload)
+- `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`(持久化到 config 文件;能热改的当场应用,listener/端口变更标记 needsReload)。`requiresReload` 仅在 **mode 切换(proxy↔distributor)** 或 **listener 端口变更(httpPort/socksPort)** 时为 `true` —— 这两类必须重启 listener 才能生效;其余字段(strategy、healthCheckInterval、healthCheckTimeout、maxRetries、retryDelay、unhealthyThreshold、autoBlacklist、nodeTTL、reaperInterval、refreshInterval 等)经 `entry.UpdateConfig` / `scheduler.UpdateConfig` / `source.Manager.Rebuild` 热加载,无需重启。
 - `POST /api/config/reload` → `{ ok: true }`(用新配置重启 listener/scheduler)
 - `logLevel` 现已生效:启动时由 `internal/logx` 解析为 debug/info/warn/error 分级 logger,作用于 main、scheduler、entry 的运行时日志(过滤 debug/info/warn/error);`PUT /api/config` 改 `logLevel` 持久化成功,但**当前需重启进程**才能让新级别作用于 logger(列为本轮已知限制,P2 计划接 onSave 热更新)。
 
@@ -273,6 +273,11 @@ entry:
 - `loon` — `Content-Type: text/plain; charset=utf-8`,`attachment; filename="astroxy-loon.conf"`,body = Loon 节配置(`sub.Loon`,支持 ss/vmess/trojan/http/https/socks5/hysteria2/anytls)。
 - 未知 format → 400 `unknown format %q`。
 
+> **iOS 传输保真**:`surge` / `quantumult` / `loon` 渲染器(`internal/sub/proprietary.go`)按各客户端语法补齐传输字段,但受格式语法限制存在以下已知差异:
+> - **ALPN**:Surge(`tls-alpn=`)与 Loon(`alpn=`)在 vmess/trojan 的 TLS 分支补齐;QuantumultX 的 `server_local` 语法无 ALPN 字段,故 QuanX 丢弃 ALPN(格式限制,无法表达)。
+> - **gRPC**:Surge(`grpc=true`+`grpc-service-name=`)与 Loon(`transport=grpc`+`grpc-service-name=`)在 vmess/trojan 分支补齐;QuantumultX 无 gRPC 传输语法,gRPC 节回退为该协议的基础行(格式限制)。
+> - **socks5 over TLS**:仅 Loon 支持(`over-tls` 跟随 `t.TLS`、`tls-name=t.SNI`);Surge 与 QuantumultX 的 socks5 无 over-TLS 语法,故保持裸 socks5(格式限制)。
+
 Share-link 还原(`sub.URI(p)` 按 scheme):`http/https/socks5/socks4` → `scheme://[user[:pass]@]host:port#name`;`ss` → SIP003 `ss://base64(cipher:pass)@host:port?plugin=..#name`;`vmess` → `vmess://base64(json)`;`trojan/vless/tuic/hysteria2/anytls` → 各自 builder 重发完整 transport 元数据(ws/grpc/tls/sni/alpn/reality/obfs),保证往返保真。
 
 ### `GET /api/sub/merge` — 外部订阅合并(公开)
@@ -286,7 +291,7 @@ subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 | 参数 | 取值 | 默认 | 作用 |
 |---|---|---|---|
 | `url` | string(可重复) | — | 外部订阅 URL(每个都过 SSRF 过滤) |
-| `format` | `clash` / `v2ray` / `plain` | `clash` | 合并后输出格式(不支持 surge/quantumult/loon) |
+| `format` | `clash` / `v2ray` / `plain` / `surge` / `quantumult` / `loon` | `clash` | 合并后输出格式 |
 | 其余 `alive`/`country`/`tier`/`group`/`limit`/`sort` | 同 `/api/sub` | — | 同 `/api/sub` |
 
 行为:
@@ -338,6 +343,76 @@ subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 ### `GET /api/groups` — 受保护
 
 `[{ country, countryCode, tier, count }]`(country×tier 矩阵)+ `[{ region, count, healthy }]`(区域)。用 `?by=country|tier|region` 切换。
+
+## 9a. Distribute(分发)
+
+distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API 把选中节点交给客户端)。`/api/distribute` 与 `/api/distribute/stats` 受保护,`authMiddleware` 接受 `Authorization: Bearer`、`session` cookie、`?token=` **以及** `X-API-Key`(per-client entry key,供分发客户端免会话鉴权)。两个读面 `/distribute` + `/distribute/stats` 是被高频轮询的抓取面,故套 per-IP token-bucket 限流;`/distribute/refresh` 是运维操作,不受限流。
+
+### `GET /api/distribute` — 选中节点并按格式输出
+
+查询参数:
+
+| 参数 | 取值 | 默认 | 作用 |
+|---|---|---|---|
+| `count` | int(1–500) | `1` | 选取节点数;`>500` 自动截到 500,`<=0`/非数字 → 400 |
+| `strategy` | `round-robin` / `random` / `least-latency` / `least-connections` / `weighted` | `round-robin` | 节点选择策略 |
+| `format` | `json` / `clash` / `v2ray` / `plain` / `surge` / `quantumult` / `loon` | `json` | 输出格式;未知 → 400 |
+| `country` | ISO 码(如 `US`) | — | `store.Filter.Country` |
+| `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 后过滤(匹配 `model.SpeedTier(p.LatencyMs)`) |
+| `anonymity` | `transparent`/`anonymous`/`elite`/`unknown` | — | `store.Filter.Anonymity` |
+| `source` | string | — | `store.Filter.Source`(按源名) |
+| `group` | `country-US` / `tier-fast` / `protocol-vmess` | — | 候选集生成后再按生成组标签过滤(与 `/api/sub` 同标签空间) |
+
+候选集构造:`store.Filter{Alive:true, Enabled:true}` 经 store 过滤后,候选循环再剪除 `!Enabled` / `Status == blacklisted|disabled` / `!proxydial.Forwardable(p)`(vless/hy2/anytls/tuic 等无法被标准客户端转发的协议)以及 tier 不匹配的节点 —— 保证每个分发的节点都能被标准 v2ray/clash 客户端直接消费。`totalAvailable` 为候选集大小(选完去重前的池规模)。选择器按请求新建(round-robin 状态是 per-call 的),选完按 `ID` 去重(避免小池上 round-robin 重复返回同一节点)。
+
+响应格式:
+
+- `format=json` → `application/json`:
+  ```json
+  { "nodes": Node[], "total": number }
+  ```
+  `nodes` 为选中并去重后的节点列表(`nodeDTO` shape 同 §3 Node),`total` 为候选集大小(`totalAvailable`,非选中数)。
+- `format=clash|v2ray|plain|surge|quantumult|loon` → 同 `/api/sub` 的订阅输出(content-disposition 附件,文件名 `astroxy-distributed.<ext>`,带 `subscription-userinfo` / `profile-title` 头),body 仅含选中节点子集(非全池)。各格式语法与限制同 §9(含 iOS 传输保真说明)。
+
+**限流**:`/api/distribute` 与 `/api/distribute/stats` 共用一个 per-IP token-bucket,由 `api.distribute_rate`(默认 5 req/s)与 `api.distribute_burst`(默认 10)构造。`distribute_rate <= 0` 关闭限流;`ApplyDefaults` 将 0 视为「未设置」并补 5.0,故显式关闭需写负值或调整 UI。
+
+### `POST /api/distribute/refresh` — 重测选中节点
+
+运维操作,不受限流。body:
+
+```json
+{ "ids": ["node-id1", "node-id2"] }
+```
+
+- `ids` 为空 → 400 `ids is required`;`len(ids) > 500` → 400 `too many ids (max 500)`。
+- 逐个 `store.Get` 取节点,not-found 静默跳过;全部 not-found 时返回 `{ "nodes": [], "refreshed": 0 }`。
+- 当 `checker` 已接线时,对取到的节点经 `checker.Check` 重新探测;无 checker(测试/开发)时回传最后已知状态。
+- 探测后更新 `LastCheck` / `Status`(由 `deriveProbeStatus` 派生)、`LastSuccessAt|LastFailureAt`、`SuccessCount|FailureCount`,并 `store.Save` 持久化。
+- 200 响应:
+  ```json
+  { "nodes": Node[], "refreshed": number }
+  ```
+  `nodes` 为重测并持久化后的节点列表,`refreshed` 为成功持久化的计数。
+
+### `GET /api/distribute/stats` — 可用池统计
+
+查询参数:无(统计全可用池)。候选过滤与 `/api/distribute` 一致:`store.Filter{Alive:true}` 后循环剪除 `!Enabled` / `Status == blacklisted|disabled` / `!proxydial.Forwardable`,故 `totalAvailable` 与 `/api/distribute` 的 `total` 对齐 —— 二者口径一致,stats 的计数即分发可选池的真实规模。
+
+200 响应:
+
+```json
+{
+  "totalAvailable": number,
+  "byCountry": { "US": N, "unknown": N },
+  "byTier": { "ultrafast": N, "fast": N, "medium": N, "slow": N, "auto": N },
+  "byProtocol": { "HTTP": N, "SOCKS5": N, "VMess": N, "Trojan": N }
+}
+```
+
+- `byCountry` 的 key 是 `p.Country`,空值归为 `"unknown"`。
+- `byTier` 的 key 由 `model.SpeedTier(p.LatencyMs)` 派生(同 §2 `byTier`)。
+- `byProtocol` 的 key 是 `protocolLabel(scheme)` 大写化标签(同 §2 `byProtocol`);Forwardable 过滤后仅含可转发协议。
+- 本轮 stats **不加 source/group 维度**(保持统计轻量),后续可扩展。
 
 ## 10. System
 - `GET /api/health` → `{ ok: true, ready: bool, draining: bool, mode, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)。`ready` 在优雅关闭排空阶段为 false,供外部 LB 在进程停止前摘除流量;`draining` 显式镜像该标志;`mode` 为 `proxy` / `distributor`。
