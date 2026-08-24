@@ -19,10 +19,24 @@ import {
 } from '@/lib/session'
 import { useI18n } from '@/lib/i18n'
 
+// login() result. When the account has 2FA enabled, the backend responds with
+// a challenge instead of a token; the caller must then prompt for a 6-digit
+// code and call login2FA(challengeToken, code) to complete the login.
+//   - success: full login completed.
+//   - requires2FA: backend issued a challenge token; UI collects a code.
+//   - failure: backend rejected (wrong password, account disabled, …).
+type LoginResult =
+  | { success: true }
+  | { requires2FA: true; challengeToken: string }
+  | { success: false; error?: string }
+
 interface AuthContextType {
   isAuthenticated: boolean
   isLoading: boolean
-  login: (password: string, rememberMe: boolean) => Promise<{ success: boolean; error?: string }>
+  login: (username: string, password: string, rememberMe: boolean) => Promise<LoginResult>
+  // Completes a 2FA challenge returned by login(). `code` is a 6-digit TOTP or
+  // a one-time backup code. On failure returns a localized error.
+  login2FA: (challengeToken: string, code: string, rememberMe: boolean) => Promise<{ success: boolean; error?: string }>
   logout: () => Promise<void>
   sessionExpiry: Date | null
   /** Authenticated username from the backend session ("" until rehydrated). */
@@ -142,29 +156,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(interval)
   }, [isAuthenticated, router])
 
+  // settleIdentity re-resolves username/role from /api/auth/session and is
+  // shared by both the immediate-success login path and login2FA, so admin-only
+  // UI (Users nav, backup buttons) appears without waiting for the next poll.
+  // Failing here is non-fatal: checkSession will fill it in on the next mount.
+  const settleIdentity = useCallback(async () => {
+    try {
+      const sess = await api.auth.session()
+      if (sess?.username) setUsername(sess.username)
+      if (sess?.role) setRole(sess.role)
+    } catch {
+      /* identity re-resolve is best-effort */
+    }
+  }, [])
+
+  // storeSessionAndExpiry persists the session token + sets the expiry clocks
+  // used by both login paths. The backend's expires_at is authoritative; if it
+  // is missing (shouldn't happen on the RBAC path, but the legacy far-future
+  // stub path omits it) we fall back to a local duration derived from rememberMe.
+  const storeSessionAndExpiry = useCallback((token: string, expiresAt: string | undefined, rememberMe: boolean) => {
+    const remoteExpiry = expiresAt ? new Date(expiresAt).getTime() : NaN
+    const expiry = Number.isFinite(remoteExpiry)
+      ? remoteExpiry
+      : Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
+    setSession({ token, expiry, remembered: rememberMe })
+    setIsAuthenticated(true)
+    setSessionExpiry(new Date(expiry))
+  }, [])
+
   const login = useCallback(
-    async (password: string, rememberMe: boolean): Promise<{ success: boolean; error?: string }> => {
+    async (username: string, password: string, rememberMe: boolean): Promise<LoginResult> => {
       try {
-        const res = await api.auth.login(password, rememberMe)
-        const remoteExpiry = new Date(res.expires_at).getTime()
-        const expiry = Number.isFinite(remoteExpiry)
-          ? remoteExpiry
-          : Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
-        setSession({ token: res.token, expiry, remembered: rememberMe })
-        setIsAuthenticated(true)
-        setSessionExpiry(new Date(expiry))
-        // Re-resolve identity right after login so admin-only UI (Users nav,
-        // backup buttons) appears without waiting for the next /auth/session
-        // poll. Failing here is non-fatal: checkSession will fill it in on the
-        // next mount; swallow the error so a transient network blip does not
-        // log the just-authenticated user out.
-        try {
-          const sess = await api.auth.session()
-          if (sess?.username) setUsername(sess.username)
-          if (sess?.role) setRole(sess.role)
-        } catch {
-          /* identity re-resolve is best-effort */
+        const res = await api.auth.login(username, password, rememberMe)
+        // 2FA-enabled account: backend issued a challenge, not a token. Do
+        // NOT persist anything yet — the caller must complete login2FA(). We
+        // stay unauthenticated so protected routes keep gating.
+        if (res.requires_2fa && res.challenge_token) {
+          return { requires2FA: true, challengeToken: res.challenge_token }
         }
+        if (!res.token) {
+          // Defensive: a non-2FA response without a token is a contract
+          // violation; surface it as a generic failure rather than crash.
+          clearSession()
+          return { success: false, error: t('login.loginFailed') }
+        }
+        storeSessionAndExpiry(res.token, res.expires_at, rememberMe)
+        await settleIdentity()
         return { success: true }
       } catch (err) {
         // Map the backend's AuthError (invalid password / locked out / 2FA
@@ -180,7 +217,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return { success: false, error: msg }
       }
     },
-    [t],
+    [t, settleIdentity, storeSessionAndExpiry],
+  )
+
+  const login2FA = useCallback(
+    async (
+      challengeToken: string,
+      code: string,
+      rememberMe: boolean,
+    ): Promise<{ success: boolean; error?: string }> => {
+      try {
+        const res = await api.auth.login2FA(challengeToken, code)
+        storeSessionAndExpiry(res.token, res.expires_at, rememberMe)
+        await settleIdentity()
+        return { success: true }
+      } catch (err) {
+        // Backend reasons: "invalid 2FA code", "challenge expired",
+        // "account disabled", etc. Surface verbatim through {msg}.
+        const backendMsg = err instanceof Error && err.message ? err.message : ''
+        const msg = backendMsg ? t('login.loginFailed', { msg: backendMsg }) : t('login.loginFailed')
+        return { success: false, error: msg }
+      }
+    },
+    [t, settleIdentity, storeSessionAndExpiry],
   )
 
   const logout = useCallback(async () => {
@@ -205,7 +264,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ isAuthenticated, isLoading, login, logout, sessionExpiry, username, role, isAdmin }}
+      value={{ isAuthenticated, isLoading, login, login2FA, logout, sessionExpiry, username, role, isAdmin }}
     >
       {children}
     </AuthContext.Provider>

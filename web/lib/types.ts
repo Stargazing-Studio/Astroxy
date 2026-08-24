@@ -321,6 +321,49 @@ export interface VersionInfo {
   goVersion?: string
 }
 
+// --- RBAC / 2FA (users surface) --------------------------------------------
+//
+// Managed user as returned by GET /api/users and POST /api/users. Secrets
+// (password hash, TOTP secret, backup codes) are deliberately omitted — the
+// backend never serializes them. See internal/api/users.go userDTO.
+export type UserRole = 'admin' | 'operator' | 'viewer'
+
+export interface ManagedUser {
+  id: string
+  username: string
+  role: UserRole | string
+  totpEnabled: boolean
+  disabled: boolean
+  createdAt: string
+}
+
+// POST /api/auth/login can take one of two shapes depending on whether the
+// caller's account has 2FA enabled:
+//   - immediate success: { token, expires_at }
+//   - 2FA challenge:     { requires_2fa: true, challenge_token }
+// The client discriminates on `requires_2fa`. The legacy password-only path
+// (no username) always returns the immediate-success shape.
+export interface LoginResponse {
+  token?: string
+  expires_at?: string
+  requires_2fa?: boolean
+  challenge_token?: string
+}
+
+// Phase-1 enable-2fa response: the raw TOTP secret + an otpauth:// URI the
+// frontend renders as a QR for the user to import into their authenticator.
+export interface Enable2FASecretResponse {
+  secret: string
+  otpauth_uri: string
+}
+
+// Phase-2 enable-2fa response: the one-time backup codes, returned in
+// plaintext exactly once. The backend stores bcrypt hashes only.
+export interface Enable2FAConfirmResponse {
+  ok: true
+  backup_codes: string[]
+}
+
 // WebSocket event payloads (contract section 6)
 export interface WSCheckProgress {
   done: number

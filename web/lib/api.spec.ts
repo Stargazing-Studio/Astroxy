@@ -60,12 +60,12 @@ describe('api client', () => {
     ;(globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(
       jsonResponse({ token: 'tok-1', expires_at: '2026-01-01T00:00:00Z' }),
     )
-    await api.auth.login('admin', true)
+    await api.auth.login('admin', 'admin', true)
     const [url, init] = lastCall()
     expect(url).toBe('/api/auth/login')
     expect(init?.method).toBe('POST')
     expect(init?.headers).not.toHaveProperty('Authorization')
-    expect(JSON.parse(init!.body as string)).toMatchObject({ password: 'admin', remember: true })
+    expect(JSON.parse(init!.body as string)).toMatchObject({ username: 'admin', password: 'admin', remember: true })
   })
 
   it('builds query strings for node listing with filters', async () => {
@@ -110,7 +110,7 @@ describe('api client', () => {
     ;(globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(
       jsonResponse({ error: 'bad password' }, 401),
     )
-    await expect(api.auth.login('wrong', false)).rejects.toBeInstanceOf(ApiError)
+    await expect(api.auth.login('wrong', 'badpass', false)).rejects.toBeInstanceOf(ApiError)
     expect((window.location as unknown as { assign: ReturnType<typeof vi.fn> }).assign).not.toHaveBeenCalled()
   })
 

@@ -1,12 +1,12 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Zap, Eye, EyeOff, Loader2, Server, CheckCircle2, AlertCircle } from 'lucide-react'
+import { Zap, Eye, EyeOff, Loader2, Server, CheckCircle2, AlertCircle, ArrowLeft, ShieldCheck } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { clearSession, REMEMBER_KEY } from '@/lib/session'
 import { useAuth } from '@/lib/auth-context'
@@ -20,7 +20,8 @@ interface ValidationError {
 export default function LoginPage() {
   const router = useRouter()
   const { t } = useI18n()
-  const { login } = useAuth()
+  const { login, login2FA } = useAuth()
+  const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [rememberMe, setRememberMe] = useState(false)
@@ -28,6 +29,13 @@ export default function LoginPage() {
   const [errors, setErrors] = useState<ValidationError[]>([])
   const [loginState, setLoginState] = useState<'idle' | 'success' | 'error'>('idle')
   const [errorMessage, setErrorMessage] = useState('')
+  // 2FA challenge state. When login() returns { requires2FA }, we swap the form
+  // to the code-entry step without losing username/password/remember context.
+  // challengeToken is the backend-issued single-use credential; the user
+  // enters a 6-digit TOTP or a one-time backup code to complete the login.
+  const [challengeToken, setChallengeToken] = useState('')
+  const [twofaCode, setTwofaCode] = useState('')
+  const twofaInputRef = useRef<HTMLInputElement>(null)
 
   // Restore remember-me preference and short-circuit if already authenticated.
   useEffect(() => {
@@ -77,7 +85,21 @@ export default function LoginPage() {
     setLoginState('idle')
 
     try {
-      const result = await login(password, rememberMe)
+      const result = await login(username, password, rememberMe)
+      if ('requires2FA' in result && result.requires2FA) {
+        // Backend issued a challenge — swap to the 2FA code-entry step. We
+        // keep username/password/rememberMe so a back-to-credentials action
+        // restores the form as the user left it. Clear the password field
+        // error state; the 2FA step has its own validation.
+        setChallengeToken(result.challengeToken)
+        setTwofaCode('')
+        setErrors([])
+        setIsLoading(false)
+        // Autofocus the code input on the next tick so the user can type
+        // immediately without tabbing.
+        requestAnimationFrame(() => twofaInputRef.current?.focus())
+        return
+      }
       if (!result.success) {
         throw new Error(result.error || t('login.invalidPassword'))
       }
@@ -97,6 +119,51 @@ export default function LoginPage() {
     } finally {
       setIsLoading(false)
     }
+  }
+
+  // Completes the 2FA challenge. A wrong code does NOT burn the challenge on
+  // the backend (it peeks until success), so the user can retry; we just
+  // surface the localized backend reason and keep the step open.
+  const handleTwofaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const code = twofaCode.trim()
+    if (!code) {
+      setErrors([{ field: 'twofa', message: t('login.twofaCodeRequired') }])
+      return
+    }
+    setErrors([])
+    setErrorMessage('')
+    setIsLoading(true)
+    setLoginState('idle')
+    try {
+      const result = await login2FA(challengeToken, code, rememberMe)
+      if (!result.success) {
+        throw new Error(result.error || t('login.invalidPassword'))
+      }
+      setLoginState('success')
+      router.push('/dashboard')
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message || t('login.invalidPassword')
+          : err instanceof Error
+            ? err.message
+            : t('login.loginFailed')
+      setLoginState('error')
+      setErrorMessage(msg)
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  // Back-to-credentials: drop the challenge, clear the code + any error, but
+  // preserve username/password/rememberMe so the form is exactly as it was.
+  const handleBackToCredentials = () => {
+    setChallengeToken('')
+    setTwofaCode('')
+    setErrors([])
+    setErrorMessage('')
+    setLoginState('idle')
   }
 
   const passwordError = getFieldError('password')
@@ -159,21 +226,84 @@ export default function LoginPage() {
           )}
 
           {/* Form */}
-          <form onSubmit={handleSubmit} className="space-y-5">
-            <div className="space-y-2">
-              <label
-                htmlFor="password"
-                className="text-sm font-medium text-foreground"
-              >
-                {t('login.passwordLabel')}
-              </label>
-              <div className="relative">
+          {challengeToken ? (
+            // --- 2FA code-entry step ---
+            <form onSubmit={handleTwofaSubmit} className="space-y-5">
+              <div className="mb-2 flex items-center gap-2 rounded-xl bg-primary/5 p-3">
+                <ShieldCheck className="h-5 w-5 text-primary" />
+                <div>
+                  <p className="text-sm font-medium text-foreground">{t('login.twofaTitle')}</p>
+                  <p className="text-xs text-muted-foreground">{t('login.twofaDesc')}</p>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <label htmlFor="twofa" className="text-sm font-medium text-foreground">
+                  {t('login.twofaCodeLabel')}
+                </label>
                 <Input
-                  id="password"
-                  type={showPassword ? 'text' : 'password'}
-                  value={password}
+                  ref={twofaInputRef}
+                  id="twofa"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={twofaCode}
                   onChange={(e) => {
-                    setPassword(e.target.value)
+                    setTwofaCode(e.target.value)
+                    if (errors.length > 0) setErrors([])
+                    if (loginState === 'error') {
+                      setLoginState('idle')
+                      setErrorMessage('')
+                    }
+                  }}
+                  placeholder={t('login.twofaCodePlaceholder')}
+                  className={cn(
+                    'h-11 text-center text-lg tracking-[0.3em] transition-all duration-200',
+                    getFieldError('twofa') && 'border-destructive focus-visible:ring-destructive',
+                  )}
+                  autoFocus
+                  disabled={isLoading || loginState === 'success'}
+                />
+                {getFieldError('twofa') && (
+                  <p className="text-sm text-destructive animate-fade-in">{getFieldError('twofa')}</p>
+                )}
+              </div>
+              <Button
+                type="submit"
+                className="h-11 w-full font-medium transition-all duration-200"
+                disabled={isLoading || !twofaCode || loginState === 'success'}
+              >
+                {isLoading ? (
+                  <>
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    {loginState === 'success' ? t('login.redirecting') : t('login.twofaVerifying')}
+                  </>
+                ) : (
+                  t('login.twofaVerify')
+                )}
+              </Button>
+              <button
+                type="button"
+                onClick={handleBackToCredentials}
+                className="flex w-full items-center justify-center gap-1 text-sm text-muted-foreground transition-colors hover:text-foreground"
+                disabled={isLoading}
+              >
+                <ArrowLeft className="h-4 w-4" />
+                {t('login.twofaBack')}
+              </button>
+            </form>
+          ) : (
+            // --- Credentials step ---
+            <form onSubmit={handleSubmit} className="space-y-5">
+              <div className="space-y-2">
+                <label htmlFor="username" className="text-sm font-medium text-foreground">
+                  {t('login.usernameLabel')}
+                </label>
+                <Input
+                  id="username"
+                  type="text"
+                  value={username}
+                  onChange={(e) => {
+                    setUsername(e.target.value)
                     if (errors.length > 0) {
                       setErrors([])
                     }
@@ -182,71 +312,100 @@ export default function LoginPage() {
                       setErrorMessage('')
                     }
                   }}
-                  placeholder={t('login.passwordPlaceholder')}
-                  className={cn(
-                    'h-11 pr-10 transition-all duration-200',
-                    passwordError && 'border-destructive focus-visible:ring-destructive'
-                  )}
-                  autoFocus
+                  placeholder={t('login.usernamePlaceholder')}
+                  className="h-11 transition-all duration-200"
+                  autoComplete="username"
                   disabled={isLoading || loginState === 'success'}
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
-                  tabIndex={-1}
-                >
-                  {showPassword ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
-                </button>
               </div>
-              {passwordError && (
-                <p className="text-sm text-destructive animate-fade-in">{passwordError}</p>
-              )}
-            </div>
+              <div className="space-y-2">
+                <label
+                  htmlFor="password"
+                  className="text-sm font-medium text-foreground"
+                >
+                  {t('login.passwordLabel')}
+                </label>
+                <div className="relative">
+                  <Input
+                    id="password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value)
+                      if (errors.length > 0) {
+                        setErrors([])
+                      }
+                      if (loginState === 'error') {
+                        setLoginState('idle')
+                        setErrorMessage('')
+                      }
+                    }}
+                    placeholder={t('login.passwordPlaceholder')}
+                    className={cn(
+                      'h-11 pr-10 transition-all duration-200',
+                      passwordError && 'border-destructive focus-visible:ring-destructive'
+                    )}
+                    autoComplete="current-password"
+                    disabled={isLoading || loginState === 'success'}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
+                    tabIndex={-1}
+                  >
+                    {showPassword ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+                {passwordError && (
+                  <p className="text-sm text-destructive animate-fade-in">{passwordError}</p>
+                )}
+              </div>
 
-            {/* Remember me */}
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="remember"
-                checked={rememberMe}
-                onCheckedChange={(checked) => setRememberMe(checked as boolean)}
-                disabled={isLoading || loginState === 'success'}
-              />
-              <label
-                htmlFor="remember"
-                className="text-sm text-muted-foreground cursor-pointer select-none"
+              {/* Remember me */}
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="remember"
+                  checked={rememberMe}
+                  onCheckedChange={(checked) => setRememberMe(checked as boolean)}
+                  disabled={isLoading || loginState === 'success'}
+                />
+                <label
+                  htmlFor="remember"
+                  className="text-sm text-muted-foreground cursor-pointer select-none"
+                >
+                  {t('login.remember')}
+                </label>
+              </div>
+
+              <Button
+                type="submit"
+                className={cn(
+                  'h-11 w-full font-medium transition-all duration-200',
+                  loginState === 'success' && 'bg-status-healthy hover:bg-status-healthy'
+                )}
+                disabled={isLoading || !password || loginState === 'success'}
               >
-                {t('login.remember')}
-              </label>
-            </div>
-
-            <Button
-              type="submit"
-              className={cn(
-                'h-11 w-full font-medium transition-all duration-200',
-                loginState === 'success' && 'bg-status-healthy hover:bg-status-healthy'
-              )}
-              disabled={isLoading || !password || loginState === 'success'}
-            >
-              {isLoading ? (
-                <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  {loginState === 'success' ? t('login.redirecting') : t('login.connecting')}
-                </>
-              ) : loginState === 'success' ? (
-                <>
-                  <CheckCircle2 className="mr-2 h-4 w-4" />
-                  {t('login.success')}
-                </>
-              ) : (
-                t('login.signIn')
-              )}
-            </Button>
-          </form>
+                {isLoading ? (
+                  <>
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    {loginState === 'success' ? t('login.redirecting') : t('login.connecting')}
+                  </>
+                ) : loginState === 'success' ? (
+                  <>
+                    <CheckCircle2 className="mr-2 h-4 w-4" />
+                    {t('login.success')}
+                  </>
+                ) : (
+                  t('login.signIn')
+                )}
+              </Button>
+            </form>
+          )}
 
           {/* System status */}
           <div className="mt-8 flex items-center justify-center gap-2 rounded-xl bg-muted/50 px-4 py-3">

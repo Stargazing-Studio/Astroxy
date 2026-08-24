@@ -13,12 +13,15 @@ import {
   DistributeRefreshResult,
   DistributeResult,
   DistributeStats,
+  Enable2FAConfirmResponse,
+  Enable2FASecretResponse,
   ErrorDistribution,
   HealthEvent,
   ImportParseResult,
   ImportResult,
   LatencyDistribution,
   LogEntry,
+  ManagedUser,
   NodeStatus,
   Paginated,
   ProxyNode,
@@ -28,6 +31,8 @@ import {
   SubMeta,
   SystemHealth,
   TrafficData,
+  LoginResponse,
+  UserRole,
   VersionInfo,
   WSCheckDone,
   WSCheckProgress,
@@ -221,10 +226,24 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 // 1. Auth
 // ---------------------------------------------------------------------------
 export const auth = {
-  login: (password: string, remember: boolean) =>
-    request<{ token: string; expires_at: string }>('auth/login', {
+  // login() posts { username?, password, remember }. When a username is
+  // supplied and the account has 2FA enabled, the backend returns a 2FA
+  // challenge ({ requires_2fa: true, challenge_token }) instead of a token —
+  // the caller must then complete login2FA(). With no username the request
+  // falls through to the legacy password-only path, which always returns the
+  // immediate-success shape. The caller discriminates on `requires_2fa`.
+  login: (username: string, password: string, remember: boolean) =>
+    request<LoginResponse>('auth/login', {
       method: 'POST',
-      body: { password, remember },
+      body: { username, password, remember },
+    }),
+  // Completes a 2FA login started by login(). The challenge_token came from
+  // the login() response; `code` is either a 6-digit TOTP or a one-time
+  // backup code. On success the backend issues a real session token.
+  login2FA: (challengeToken: string, code: string) =>
+    request<{ token: string; expires_at: string }>('auth/login/2fa', {
+      method: 'POST',
+      body: { challenge_token: challengeToken, code },
     }),
   logout: () =>
     request<{ ok: true }>('auth/logout', { method: 'POST' }),
@@ -511,6 +530,52 @@ export const system = {
 }
 
 // ---------------------------------------------------------------------------
+// 11. Users (RBAC + 2FA)
+// ---------------------------------------------------------------------------
+// Mirrors internal/api/users.go. All routes are admin-only on the backend
+// (rbacAllowed gates /api/users*), so callers need not gate client-side — but
+// the Users nav item is already hidden for non-admins (app-sidebar.tsx).
+export const users = {
+  // GET /api/users → 200 { items, total }
+  list: (signal?: AbortSignal) =>
+    request<Paginated<ManagedUser>>('users', { signal }),
+  // GET /api/users/{id}
+  get: (id: string, signal?: AbortSignal) =>
+    request<ManagedUser>(`users/${encodeURIComponent(id)}`, { signal }),
+  // POST /api/users → 201 with the created user (password is hashed, never echoed)
+  create: (body: { username: string; password: string; role: string; disabled?: boolean }) =>
+    request<ManagedUser>('users', { method: 'POST', body }),
+  // PUT /api/users/{id} — partial update; username is immutable. role/disabled
+  // both go through last-admin guards (409 "cannot demote/disable the last admin").
+  update: (id: string, body: { role?: string; disabled?: boolean }) =>
+    request<ManagedUser>(`users/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+  // DELETE /api/users/{id} → 204. Self-deletion + last-admin both 409.
+  remove: (id: string) =>
+    request<void>(`users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // POST /api/users/{id}/change-password — body { new_password }. Hashes + persists.
+  changePassword: (id: string, newPassword: string) =>
+    request<{ ok: true }>(`users/${encodeURIComponent(id)}/change-password`, {
+      method: 'POST',
+      body: { new_password: newPassword },
+    }),
+  // Two-phase enable-2fa via the single endpoint POST /api/users/{id}/enable-2fa:
+  //   - no code → phase 1: backend mints a provisional secret + otpauth URI and
+  //     returns { secret, otpauth_uri }. The frontend renders a QR (qrcode lib)
+  //     for the user to import, then collects a 6-digit code and calls again.
+  //   - with code → phase 2: backend validates, finalizes TotpEnabled, and
+  //     returns the one-time backup codes { ok: true, backup_codes: [...] }.
+  // A 409 means 2FA is already enabled; 400 means no provisional secret yet.
+  enable2FA: (id: string, code?: string) =>
+    request<Enable2FASecretResponse | Enable2FAConfirmResponse>(
+      `users/${encodeURIComponent(id)}/enable-2fa`,
+      { method: 'POST', body: code ? { code } : {} },
+    ),
+  // POST /api/users/{id}/disable-2fa — clears secret + enabled + backup codes.
+  disable2FA: (id: string) =>
+    request<{ ok: true }>(`users/${encodeURIComponent(id)}/disable-2fa`, { method: 'POST' }),
+}
+
+// ---------------------------------------------------------------------------
 // WebSocket client for /api/ws
 // ---------------------------------------------------------------------------
 type WSEventHandler = (type: string, payload: unknown) => void
@@ -731,6 +796,7 @@ export const api = {
   groups,
   sub,
   system,
+  users,
 }
 
 export default api
