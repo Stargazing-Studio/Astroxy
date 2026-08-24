@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -111,6 +113,67 @@ func (s *memStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 
 // Close is a no-op for the memory store.
 func (s *memStore) Close() error { return nil }
+
+// memSnapshot is the JSON-serializable shape of a memStore backup: the three
+// maps (proxies/sources/users) keyed by ID. sessions are not held in memStore,
+// so they are absent. Encoding through an exported-shaped anonymous struct
+// keeps the on-disk format stable across internal field renames.
+type memSnapshot struct {
+	Proxies map[string]model.Proxy `json:"proxies"`
+	Sources map[string]Source      `json:"sources"`
+	Users   map[string]User        `json:"users"`
+}
+
+// Backup writes a JSON snapshot of the in-memory state to w. It is the memStore
+// counterpart to bboltStore.Backup and round-trips through memStore.Restore.
+func (s *memStore) Backup(_ context.Context, w io.Writer) error {
+	s.mu.RLock()
+	snap := memSnapshot{
+		Proxies: make(map[string]model.Proxy, len(s.proxies)),
+		Sources: make(map[string]Source, len(s.sources)),
+		Users:   make(map[string]User, len(s.users)),
+	}
+	for k, v := range s.proxies {
+		snap.Proxies[k] = v
+	}
+	for k, v := range s.sources {
+		snap.Sources[k] = v
+	}
+	for k, v := range s.users {
+		snap.Users[k] = v
+	}
+	s.mu.RUnlock()
+
+	enc := json.NewEncoder(w)
+	return enc.Encode(snap)
+}
+
+// Restore replaces the in-memory state from a JSON snapshot produced by
+// Backup. The swap happens under the write lock so concurrent readers observe
+// the new state atomically. A malformed body returns an error before any
+// mutation, so a failed restore leaves the existing state intact.
+func (s *memStore) Restore(_ context.Context, r io.Reader) error {
+	var snap memSnapshot
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(&snap); err != nil {
+		return fmt.Errorf("decode memStore snapshot: %w", err)
+	}
+	if snap.Proxies == nil {
+		snap.Proxies = make(map[string]model.Proxy)
+	}
+	if snap.Sources == nil {
+		snap.Sources = make(map[string]Source)
+	}
+	if snap.Users == nil {
+		snap.Users = make(map[string]User)
+	}
+	s.mu.Lock()
+	s.proxies = snap.Proxies
+	s.sources = snap.Sources
+	s.users = snap.Users
+	s.mu.Unlock()
+	return nil
+}
 
 // --- Source CRUD (mem) -----------------------------------------------------
 

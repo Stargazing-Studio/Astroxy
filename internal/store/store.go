@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -96,6 +97,21 @@ type Store interface {
 	// User CRUD (RBAC managed accounts, C9). Embedded so every store
 	// implementation — bbolt and in-memory — must provide users management.
 	UserStore
+
+	// Backup streams a full, self-contained snapshot of the store to w that
+	// can be restored verbatim by Restore. For bbolt this is a raw database
+	// image (a valid bbolt file written by Tx.WriteTo); for the in-memory
+	// store it is a JSON document. Either format round-trips through the
+	// matching Restore on the same implementation.
+	Backup(ctx context.Context, w io.Writer) error
+	// Restore replaces the entire live store contents with the snapshot read
+	// from r, which must be a value previously produced by Backup on a
+	// compatible store. The replacement is atomic from the caller's
+	// perspective: after Restore returns, the live handle (and every existing
+	// pointer to it) observes the restored data — the bbolt implementation
+	// rebuilds in place rather than closing/reopening the handle, so callers
+	// that hold the *Store (e.g. the API server) keep working.
+	Restore(ctx context.Context, r io.Reader) error
 }
 
 // bboltStore persists proxies and sources to a single BoltDB file.
@@ -253,6 +269,126 @@ func (s *bboltStore) DeleteStale(_ context.Context, before time.Time) (int, erro
 
 // Close releases the bbolt file handle.
 func (s *bboltStore) Close() error { return s.db.Close() }
+
+// Backup streams a complete, self-contained bbolt database image to w via
+// Tx.WriteTo. The result is a valid bbolt file: it can be copied back over the
+// live database file, opened read-only by bbolt.Open, or restored in place by
+// Restore. The read transaction holds a consistent snapshot, so a concurrent
+// writer cannot produce a torn image. The returned byte count from WriteTo is
+// discarded — callers consume the bytes via w.
+func (s *bboltStore) Backup(_ context.Context, w io.Writer) error {
+	return s.db.View(func(tx *bbolt.Tx) error {
+		_, err := tx.WriteTo(w)
+		return err
+	})
+}
+
+// Restore replaces the live database contents in place from a bbolt image read
+// from r. It deliberately does NOT close and reopen s.db: the live *bbolt.DB
+// handle is shared with the API server, the token store, and the audit
+// buffer, and closing it would leave every one of those callers holding a dead
+// pointer. Instead, the uploaded image is materialized as a separate
+// read-only bbolt.DB, its bucket contents are read into memory under a single
+// View transaction, and a single Update transaction on the live database
+// clears each known bucket and copies every key+value from the snapshot. This
+// keeps the live handle valid throughout — callers holding the *Store (the
+// API server, the token store) keep working. Buckets present in the live DB
+// but absent from the snapshot are still cleared, so a restore never leaves
+// stale records behind.
+//
+// The snapshot is first written to a temp file because bbolt.Open requires a
+// file path (it mmaps it); streaming straight from r is not supported.
+func (s *bboltStore) Restore(_ context.Context, r io.Reader) error {
+	// Materialize the uploaded image to a temp file so bbolt can mmap it. The
+	// temp file is removed before returning regardless of outcome.
+	tmp, err := os.CreateTemp("", "astroxy-restore-*.db")
+	if err != nil {
+		return fmt.Errorf("create restore temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := io.Copy(tmp, r); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write restore temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close restore temp file: %w", err)
+	}
+	// Open the snapshot read-only. A bad image surfaces as a bbolt error here
+	// before we touch the live database.
+	srcDB, err := bbolt.Open(tmpName, 0o400, &bbolt.Options{Timeout: 2 * time.Second, ReadOnly: true})
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("open restore snapshot (not a valid bbolt image?): %w", err)
+	}
+	defer func() {
+		_ = srcDB.Close()
+		cleanup()
+	}()
+
+	// The four top-level buckets the live store manages. A snapshot produced
+	// by Backup contains exactly these.
+	buckets := [][]byte{s.bucket, s.sourceBucket, sessionBucket, userBucket}
+
+	// Read every bucket's key+value from the snapshot into memory. We cannot
+	// cross-read from a separate bbolt.DB handle inside the live write
+	// transaction, so snapshot all bytes up front. Values are copied because
+	// bbolt reuses its mmap buffers after the View transaction ends.
+	type kv struct{ k, v []byte }
+	snapshot := make(map[string][]kv, len(buckets))
+	if err := srcDB.View(func(tx *bbolt.Tx) error {
+		for _, name := range buckets {
+			b := tx.Bucket(name)
+			if b == nil {
+				// Bucket absent from snapshot → leave the in-memory slice nil;
+				// the live bucket will still be cleared below.
+				continue
+			}
+			pairs := []kv{}
+			if err := b.ForEach(func(k, v []byte) error {
+				pairs = append(pairs, kv{append([]byte(nil), k...), append([]byte(nil), v...)})
+				return nil
+			}); err != nil {
+				return err
+			}
+			snapshot[string(name)] = pairs
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("read restore snapshot: %w", err)
+	}
+
+	// Replace the live buckets: clear each, then copy the snapshot pairs in.
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		for _, name := range buckets {
+			dst := tx.Bucket(name)
+			if dst == nil {
+				// Should not happen — NewBoltStore creates all four — but be
+				// defensive: recreate so Restore is idempotent.
+				dst, err = tx.CreateBucketIfNotExists(name)
+				if err != nil {
+					return err
+				}
+			}
+			// Clear existing keys. bbolt has no "truncate"; walk and delete.
+			c := dst.Cursor()
+			for k, _ := c.First(); k != nil; k, _ = c.Next() {
+				if err := c.Delete(); err != nil {
+					return err
+				}
+			}
+			// Copy the snapshot bucket's pairs, if any.
+			for _, p := range snapshot[string(name)] {
+				if err := dst.Put(p.k, p.v); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
 
 // putProxy serializes and stores a proxy under its ID.
 func putProxy(b *bbolt.Bucket, p model.Proxy) error {

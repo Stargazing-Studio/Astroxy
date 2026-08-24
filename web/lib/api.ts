@@ -96,6 +96,16 @@ interface RequestOptions {
   body?: unknown
   // when true, return raw Response text (for text/plain sub endpoints)
   raw?: boolean
+  // when true, return the response body as an ArrayBuffer (binary downloads
+  // like /api/backup where UTF-8 text decoding would corrupt the bytes).
+  binary?: boolean
+  // verbatim request body (Blob/File/string) sent as-is, bypassing JSON
+  // encoding. Used by binary uploads like /api/restore where the backend reads
+  // r.Body directly. Pair with `headers` to set the right Content-Type.
+  rawBody?: BodyInit
+  // extra headers merged onto the request. Caller-provided Content-Type wins
+  // over the auto-detected default (JSON / text/plain).
+  headers?: Record<string, string>
   // query params
   query?: Record<string, string | number | boolean | undefined | null>
   // skip auth header (e.g. login). Public paths already skip automatically.
@@ -119,19 +129,25 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const url = buildUrl(path, opts.query)
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = { ...(opts.headers || {}) }
   const skipAuth = opts.noAuth || isPublic(path.startsWith('/api') ? path : `/api/${path}`)
   if (!skipAuth) {
     const token = getToken()
     if (token) headers['Authorization'] = `Bearer ${token}`
   }
   let body: BodyInit | undefined
-  if (opts.body !== undefined) {
+  if (opts.rawBody !== undefined) {
+    // Binary / verbatim upload: send the body as-is. Do not impose a
+    // Content-Type unless the caller set one — for a raw File upload the
+    // browser's sniffed type (e.g. application/octet-stream) is correct and
+    // handleRestore reads r.Body directly regardless of Content-Type.
+    body = opts.rawBody
+  } else if (opts.body !== undefined) {
     if (typeof opts.body === 'string' && opts.raw) {
       body = opts.body
       if (!headers['Content-Type']) headers['Content-Type'] = 'text/plain'
     } else {
-      headers['Content-Type'] = 'application/json'
+      if (!headers['Content-Type']) headers['Content-Type'] = 'application/json'
       body = JSON.stringify(opts.body)
     }
   }
@@ -155,6 +171,14 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 
   if (resp.status === 401 && !skipAuth) {
     handle401()
+  }
+
+  if (opts.binary) {
+    const buf = await resp.arrayBuffer()
+    if (!resp.ok) {
+      throw new ApiError(`Request failed: ${resp.status}`, resp.status, buf)
+    }
+    return buf as unknown as T
   }
 
   if (opts.raw) {
@@ -468,6 +492,22 @@ export const sub = {
 export const system = {
   health: () => request<SystemHealth>('health'),
   version: () => request<VersionInfo>('version'),
+  // backup() downloads a complete database snapshot (POST /api/backup streams
+  // the store image with Content-Disposition: astroxy-<ts>.db). Returns the raw
+  // octet-stream bytes as an ArrayBuffer so the caller can wrap them in a Blob
+  // + browser download. Admin-only on the backend (rbacAllowed gates /api/backup).
+  backup: () =>
+    request<ArrayBuffer>('backup', { method: 'POST', binary: true }),
+  // restore() uploads a previously-downloaded snapshot File as the raw request
+  // body — the backend (handleRestore) reads r.Body directly, NOT multipart. It
+  // writes a pre-restore safety copy, rebuilds the live store in place, and
+  // returns reloadRequired:true (the operator should restart to guarantee
+  // every subsystem re-reads the restored data). Admin-only.
+  restore: (file: File) =>
+    request<{ ok: true; reloadRequired: boolean; restoredAt: string }>('restore', {
+      method: 'POST',
+      rawBody: file,
+    }),
 }
 
 // ---------------------------------------------------------------------------

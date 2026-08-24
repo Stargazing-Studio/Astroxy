@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -82,9 +83,77 @@ func runStoreTests(t *testing.T, s Store) {
 	assert.Error(t, s.Save(ctx, model.Proxy{ID: ""}))
 }
 
+// runBackupRestoreTests exercises Backup → Restore round-trip parity against
+// an arbitrary Store, after seeding it with proxies + sources + a user.
+func runBackupRestoreTests(t *testing.T, s Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	// Seed: a couple of proxies, a source, and a user so all four buckets/maps
+	// carry data that must survive the round-trip.
+	ps := sampleProxies()
+	srcs := sampleSources()
+	require.NoError(t, s.BulkSave(ctx, ps))
+	for _, src := range srcs {
+		require.NoError(t, s.SaveSource(ctx, src))
+	}
+	require.NoError(t, s.SaveUser(ctx, User{
+		ID:       "u1",
+		Username: "admin",
+		Role:     RoleAdmin,
+	}))
+
+	// Snapshot.
+	var buf bytes.Buffer
+	require.NoError(t, s.Backup(ctx, &buf))
+	require.NotEmpty(t, buf.Bytes(), "backup must produce bytes")
+
+	// Mutate the live store: delete everything so it is visibly empty before
+	// restore. IDs come from the seeded records (ProxyID is a hash, so we use
+	// the computed ID rather than a literal string).
+	for _, p := range ps {
+		require.NoError(t, s.Delete(ctx, p.ID))
+	}
+	require.NoError(t, s.DeleteSource(ctx, srcs[0].ID))
+	require.NoError(t, s.DeleteSource(ctx, srcs[1].ID))
+	require.NoError(t, s.DeleteUser(ctx, "u1"))
+	all, err := s.List(ctx, Filter{})
+	require.NoError(t, err)
+	require.Empty(t, all)
+	gotSrcs, err := s.ListSources(ctx)
+	require.NoError(t, err)
+	require.Empty(t, gotSrcs)
+	users, err := s.ListUsers(ctx)
+	require.NoError(t, err)
+	require.Empty(t, users)
+
+	// Restore from the snapshot.
+	require.NoError(t, s.Restore(ctx, bytes.NewReader(buf.Bytes())))
+
+	// The live handle is the same; data must match the pre-snapshot state.
+	all, err = s.List(ctx, Filter{})
+	require.NoError(t, err)
+	assert.Len(t, all, 3, "proxies restored")
+	gotSrcs, err = s.ListSources(ctx)
+	require.NoError(t, err)
+	assert.Len(t, gotSrcs, 2, "sources restored")
+	users, err = s.ListUsers(ctx)
+	require.NoError(t, err)
+	require.Len(t, users, 1, "user restored")
+	if assert.Len(t, users, 1) {
+		assert.Equal(t, "admin", users[0].Username)
+	}
+}
+
 // TestMemStore runs the shared suite against the in-memory store.
 func TestMemStore(t *testing.T) {
 	runStoreTests(t, NewMemStore())
+}
+
+// TestMemStoreBackupRestore runs the Backup/Restore round-trip against the
+// in-memory store.
+func TestMemStoreBackupRestore(t *testing.T) {
+	runBackupRestoreTests(t, NewMemStore())
 }
 
 // TestBoltStore runs the shared suite against the bbolt store in a temp file.
@@ -94,6 +163,17 @@ func TestBoltStore(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close()
 	runStoreTests(t, s)
+}
+
+// TestBoltStoreBackupRestore runs the Backup/Restore round-trip against the
+// bbolt store. It is the regression guard for the in-place rebuild path: the
+// live *bbolt.DB handle stays open across restore.
+func TestBoltStoreBackupRestore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restore.db")
+	s, err := NewBoltStore(path)
+	require.NoError(t, err)
+	defer s.Close()
+	runBackupRestoreTests(t, s)
 }
 
 // TestBoltStoreCreatesParentDir verifies NewBoltStore creates the parent

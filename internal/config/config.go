@@ -202,6 +202,12 @@ type SchedulerConfig struct {
 // StoreConfig points at the on-disk bbolt database file.
 type StoreConfig struct {
 	Path string `yaml:"path"`
+	// BackupDir is where automated on-disk backup snapshots are written before
+	// a restore (a pre-restore safety copy of the live database) and where the
+	// API writes on-demand backups when an operator downloads via /api/backup
+	// but also wants a copy on disk. Empty disables on-disk retention; the API
+	// /api/backup stream still works without it. Defaults to "data/backups".
+	BackupDir string `yaml:"backup_dir"`
 }
 
 // APIConfig configures the HTTP server.
@@ -426,6 +432,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Store.Path == "" {
 		c.Store.Path = "data/astroxy.db"
+	}
+	// BackupDir defaults alongside the database file. Empty is allowed (the
+	// on-disk pre-restore copy is skipped) but a sensible default keeps the
+	// safety copy on for fresh deployments.
+	if c.Store.BackupDir == "" {
+		c.Store.BackupDir = "data/backups"
 	}
 	if c.API.Addr == "" {
 		c.API.Addr = "127.0.0.1:8080"

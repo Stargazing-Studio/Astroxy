@@ -412,6 +412,16 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Post("/users/{id}/enable-2fa", s.handleEnable2FA)
 			r.Post("/users/{id}/disable-2fa", s.handleDisable2FA)
 
+			// Backup/restore. rbacAllowed gates both /api/backup and
+			// /api/restore to admin (the backup download streams the whole
+			// database, and restore rewrites it in place). The GET download is
+			// audited via sensitiveReadPrefixes ("/api/backup"); the POST
+			// restore is a mutation so auditMiddleware records it
+			// unconditionally, and handleRestore also appends an explicit
+			// audit line.
+			r.Post("/backup", s.handleBackup)
+			r.Post("/restore", s.handleRestore)
+
 			r.Get("/ws", s.handleWS)
 		})
 	})

@@ -53,6 +53,7 @@ import {
   Download,
   Upload,
   FileWarning,
+  Database,
 } from 'lucide-react'
 
 interface SettingsSectionProps {
@@ -266,6 +267,16 @@ export default function SettingsPage() {
   const [pendingImportName, setPendingImportName] = useState<string>('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  // Backup / restore (G4). backing up downloads a full store snapshot
+  // (astroxy-<ts>.db) as raw bytes; restoring wipes + replaces the live store
+  // from an uploaded snapshot and is always reload-required. Both are
+  // admin-only on the backend.
+  const [backing, setBacking] = useState(false)
+  const [restoring, setRestoring] = useState(false)
+  const [showRestoreDialog, setShowRestoreDialog] = useState(false)
+  const [pendingRestore, setPendingRestore] = useState<File | null>(null)
+  const restoreInputRef = useRef<HTMLInputElement>(null)
+
   // Settings state
   const [settings, setSettings] = useState(initialSettings)
   // The baseline loaded from the backend — used to compute "changed" fields.
@@ -449,6 +460,67 @@ export default function SettingsPage() {
       toast.error(t('settings.configImportFailed'), { description: msg })
     } finally {
       setImporting(false)
+    }
+  }
+
+  // handleBackup downloads a full database snapshot via POST /api/backup. The
+  // backend streams the store image with Content-Disposition: astroxy-<ts>.db;
+  // we receive it as an ArrayBuffer and turn it into a Blob + browser download.
+  const handleBackup = async () => {
+    setBacking(true)
+    try {
+      const buf = await api.system.backup()
+      const blob = new Blob([buf], { type: 'application/octet-stream' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `astroxy-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.db`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      toast.success(t('settings.backupDone'))
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.backupFailed')
+      toast.error(t('settings.backupFailed'), { description: msg })
+    } finally {
+      setBacking(false)
+    }
+  }
+
+  // handlePickRestore opens the file picker for a snapshot file; the chosen
+  // file is staged and a confirm dialog is shown. Restore wipes + replaces
+  // the entire live database, so it requires explicit confirmation.
+  const handlePickRestore = () => {
+    restoreInputRef.current?.click()
+  }
+
+  const handleRestoreFileChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    // Always reset the input so picking the same file twice re-triggers.
+    e.target.value = ''
+    if (!file) return
+    setPendingRestore(file)
+    setShowRestoreDialog(true)
+  }
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestore) return
+    setRestoring(true)
+    try {
+      const res = await api.system.restore(pendingRestore)
+      toast.success(t('settings.restoreDone'), {
+        description: res.reloadRequired
+          ? t('settings.restoreReloadDesc')
+          : undefined,
+      })
+      setShowRestoreDialog(false)
+      setPendingRestore(null)
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.restoreFailed')
+      toast.error(t('settings.restoreFailed'), { description: msg })
+    } finally {
+      setRestoring(false)
     }
   }
 
@@ -1339,6 +1411,53 @@ export default function SettingsPage() {
             </div>
           </SettingRow>
         </SettingsSection>
+
+        {/* Backup / Restore (G4) */}
+        <SettingsSection
+          icon={Database}
+          title={t('settings.secBackupTitle')}
+          description={t('settings.secBackupDesc')}
+        >
+          <SettingRow
+            label={t('settings.backup')}
+            description={t('settings.backupDesc')}
+          >
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-9 gap-2"
+              onClick={handleBackup}
+              disabled={backing}
+            >
+              {backing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              {t('settings.backup')}
+            </Button>
+          </SettingRow>
+          <SettingRow
+            label={t('settings.restore')}
+            description={t('settings.restoreDesc')}
+          >
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-9 gap-2"
+                onClick={handlePickRestore}
+                disabled={restoring}
+              >
+                {restoring ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                {t('settings.restorePick')}
+              </Button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".db,application/octet-stream"
+                className="hidden"
+                onChange={handleRestoreFileChosen}
+              />
+            </div>
+          </SettingRow>
+        </SettingsSection>
       </div>
 
       {/* Import confirm dialog */}
@@ -1369,6 +1488,38 @@ export default function SettingsPage() {
             >
               {importing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {t('settings.configImportConfirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Restore confirm dialog */}
+      <AlertDialog open={showRestoreDialog} onOpenChange={setShowRestoreDialog}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('settings.restoreDialogTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('settings.restoreDialogDesc', { name: pendingRestore?.name ?? '' })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              onClick={() => {
+                setPendingRestore(null)
+              }}
+              disabled={restoring}
+            >
+              {t('common.cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(e) => {
+                e.preventDefault()
+                handleConfirmRestore()
+              }}
+              disabled={restoring}
+            >
+              {restoring ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              {t('settings.restoreConfirm')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
