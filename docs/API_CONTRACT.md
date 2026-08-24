@@ -4,7 +4,17 @@
 
 Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 在 `/api/ws`。
 
-认证:`POST /api/auth/login` 建立会话。前端把 session token 存在 localStorage(`ep_session`)。受保护的 `/api/*` 端点(除 `/api/auth/*`、`/api/sub*`、`/api/health`、`/api/metrics` 外)需要有效会话 — 接受 `Authorization: Bearer <token>` 头 **或** `session` cookie。浏览器 WebSocket 无法设头,可用 `?token=` 查询参数。缺失/无效 → 401。前端 auth-context 纯客户端会话簿记;后端每次受保护调用都须验证 token。默认密码来自 config(`auth.password`),默认 `admin`。成功返回 `{ token, expires_at }`。登录失败按客户端 IP 锁定:锁定窗口内再尝试直接 `429 Too Many Requests` + `Retry-After: <seconds>` 头,响应体 `{ "error": "..." }`。
+认证:`POST /api/auth/login` 建立会话。前端把 session token 存在 localStorage(`ep_session`)。受保护的 `/api/*` 端点(除 `/api/auth/*`、`/api/sub*`、`/api/health`、`/api/metrics` 外)需要有效会话 — 接受 `Authorization: Bearer <token>` 头 **或** `session` cookie。浏览器 WebSocket 无法设头,可用 `?token=` 查询参数。缺失/无效 → 401。前端 auth-context 纯客户端会话簿记;后端每次受保护调用都须验证 token。
+
+**两种登录路径**(详见 §1):
+- **RBAC(用户名登录)** — 当 body 带 `username` 时,后端从用户存储解析该账户,校验 bcrypt 口令,拒绝已禁用账户;账户开启 2FA 时返回 `{ requires_2fa: true, challenge_token }`,客户端再 `POST /api/auth/login/2fa` 提交 TOTP/备份码换发正式 session。会话 token 携带 `username` + `role`(`admin`/`operator`/`viewer`),`GET /api/auth/session` 回显两者供前端按角色 gate admin-only 入口。
+- **Legacy/bootstrap(仅口令,无 username)** — 当 `username` 缺省或对应用户不存在时,回退到 config 的 bootstrap 口令(`auth.password`,默认 `admin`,支持 bcrypt hash,见 §1),以单 admin 身份发 session,兼容历史部署与无 RBAC 用户的环境。空角色与 dev 模式(无 authenticator)等同 admin。
+
+**RBAC 三角色**(详见 §11):`admin`(全权)、`operator`(节点/源/分发/配置读写 + 诊断/抓取/排空,但**不能**管理用户 / 备份恢复 / 配置导入导出)、`viewer`(全只读)。写操作(POST/PUT/DELETE)对 viewer 一律 403;`/api/users*`、`/api/backup`、`/api/restore`、`/api/config/export`、`/api/config/import` 对非 admin 一律 403。
+
+**X-API-Key 范围限制**:分发客户端可用 `X-API-Key` 头(匹配 `entry.api_keys[].key`)替代 session 鉴权,**但仅放行 `/api/distribute*`**;访问任何其它受保护路径一律 403(`API key is restricted to /api/distribute*`),防泄露的分发 key 横向提权到管理面。API-Key 调用者审计 actor 为 `key:<name>`。
+
+登录失败按客户端 IP 锁定:锁定窗口内再尝试直接 `429 Too Many Requests` + `Retry-After: <seconds>` 头,响应体 `{ "error": "..." }`。
 
 所有列表端点在 UI 分页处支持分页:`?page=1&size=25`。分页列表响应:`{ items: [], total: number }`。非分页列表返回裸数组。
 
@@ -12,11 +22,16 @@ Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 
 
 ## 1. 认证
 - `POST /api/auth/login`
-  - body:`{ password: string, remember: boolean }`
-  - 200:`{ token: string, expires_at: string(ISO) }`;401:`{ error: string }`
-  - 429:登录限流(per-IP 锁定),`Retry-After: <seconds>` 头 + `{ error: string }`
-- `POST /api/auth/logout` — 受保护;200 `{ ok: true }`
-- `GET /api/auth/session` — 受保护;200 `{ authenticated: true, expires_at: string }`(用于 rehydrate/校验)
+  - body:`{ username?: string, password: string, remember: boolean }`
+  - RBAC 路径(`username` 非空且用户存在):解析账户 → 禁用账户 403 `{ error: "account disabled" }` → bcrypt 校验失败 401 → 2FA 已开则 200 `{ requires_2fa: true, challenge_token: string }`(`challenge_token` 为后端发的单次凭据,绑定 username+role+remember;验证前仅 peek 不消耗,失败可重试);否则 200 `{ token: string, expires_at: string(ISO) }`。
+  - Legacy 路径(`username` 缺省或用户不存在):回退到 `auth.password` bootstrap 口令,200 `{ token, expires_at }`,actor 为 `admin`。
+  - 401:`{ error: string }`(口令/用户错);403(账户禁用);429:per-IP 登录限流 + `Retry-After: <seconds>` 头 + `{ error: string }`。成功同时设 `session` cookie(`HttpOnly`、`SameSite=Strict`、TLS 时带 `Secure`)。
+  - 口令格式:`auth.password` 支持明文 **或** bcrypt hash(`$2` 前缀);bcrypt 时走 `bcrypt.CompareHashAndPassword`,否则维持明文常量时间比较。运维可手动把 config.yaml 的 `password` 换成 bcrypt hash(向后兼容,不强制迁移)。
+- `POST /api/auth/login/2fa`
+  - body:`{ challenge_token: string, code: string }`
+  - `code` 为 6 位 TOTP 码 **或** 一次性备份码(校验先 TOTP 后备份码);成功消耗 challenge 并换发正式 session。200 `{ token: string, expires_at: string(ISO) }` + 设 `session` cookie;401(失效 challenge / 用户不存在 / TOTP 与备份码均不符)。备份码命中即吊销(从用户 `BackupCodes` 切片移除并持久化);TOTP 失败不消耗 challenge,可重试。
+- `POST /api/auth/logout` — 受保护;200 `{ ok: true }`(吊销当前 token,清 `session` cookie)
+- `GET /api/auth/session` — 受保护;200 `{ authenticated: true, expires_at: string(ISO), username?: string, role?: string }`。`username`/`role` 仅在 RBAC 路径发(供前端按角色 gate admin-only 入口);legacy in-memory 路径回退到 `expires_at: "2099-01-01T00:00:00Z"` 不带身份。
 
 ## 2. Dashboard / Stats
 - `GET /api/stats` →
@@ -102,6 +117,11 @@ Node JSON(所有节点响应的单对象 shape):
 - `POST /api/nodes/:id/disable` → Node(status=disabled)
 - Bulk:`POST /api/nodes/bulk` body:`{ ids: string[], action: "probe"|"blacklist"|"enable"|"disable"|"remove" }` → `{ affected: number }`
 - `GET /api/nodes/regions` → `["Asia Pacific","Europe","North America","Oceania","Other"]`
+- `GET /api/nodes/export?format=csv&<同 list 的 filter/sort 参数>` → CSV 下载(admin/operator/viewer 均可,只读导出)
+  - `format` 仅 `csv`(省略亦同),其它值 → 400 `unsupported export format %q (only csv)`。
+  - 复用 `GET /api/nodes` 的全部 query(`search`/`protocol`/`region`/`country`/`status`/`tier`/`source`/`anonymity`/`alive`/`enabled`/`sort`/`dir`),同口径过滤 + 排序。
+  - 响应:`Content-Type: text/csv; charset=utf-8`、`Content-Disposition: attachment; filename="astroxy-nodes.csv"`,首写 UTF-8 BOM(`EF BB BF`,供 Excel 正确识别编码)。
+  - 表头 19 列:`id,name,host,port,protocol,country,country_code,region,tier,status,enabled,anonymity,latency_ms,source,success_count,failure_count,forward_success,forward_failure,latest_error`。`protocol` 为 `protocolLabel(scheme)` 大写标签;`tier` 为 `model.SpeedTier(latencyMs)`;`status` 为 `CurrentStatus()`;`forward_success`/`forward_failure` 来自 metrics overlay(同 §3 DTO)。
 
 ## 4. Sources
 Source JSON:
@@ -194,7 +214,15 @@ Settings JSON(设置页整体保存该对象):
 - `GET /api/config` → Settings(从不返回 `auth.password`;用 `hasPassword: true` 标记)
 - `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`(持久化到 config 文件;能热改的当场应用,listener/端口变更标记 needsReload)。`requiresReload` 仅在 **mode 切换(proxy↔distributor)** 或 **listener 端口变更(httpPort/socksPort)** 时为 `true` —— 这两类必须重启 listener 才能生效;其余字段(strategy、healthCheckInterval、healthCheckTimeout、maxRetries、retryDelay、unhealthyThreshold、autoBlacklist、nodeTTL、reaperInterval、refreshInterval 等)经 `entry.UpdateConfig` / `scheduler.UpdateConfig` / `source.Manager.Rebuild` 热加载,无需重启。
 - `POST /api/config/reload` → `{ ok: true }`(用新配置重启 listener/scheduler)
-- `logLevel` 现已生效:启动时由 `internal/logx` 解析为 debug/info/warn/error 分级 logger,作用于 main、scheduler、entry 的运行时日志(过滤 debug/info/warn/error);`PUT /api/config` 改 `logLevel` 持久化成功,但**当前需重启进程**才能让新级别作用于 logger(列为本轮已知限制,P2 计划接 onSave 热更新)。
+- `GET /api/config/export[?include_secrets=true]` → YAML 下载(admin only,审计为敏感 GET)
+  - 默认脱敏:导出的 YAML 把 `auth.password`、`auth.sub_token`、`entry.auth_token`、`entry.api_keys[].key` 替换为 `"<redacted>"`(字符串占位,不泄露真实凭据)。
+  - `?include_secrets=true` 仅 admin,返回含真实凭据的完整 YAML。
+  - 响应:`Content-Type: text/yaml`、`Content-Disposition: attachment; filename="config.yaml"`,body = `yaml.Marshal(cfg)`(即 `config.Persist` 的内存版)。
+- `POST /api/config/import` body:`<config.yaml 文本>` → `{ ok: true, reloadRequired: true }`(admin only)
+  - `yaml.Unmarshal` → `config.ApplyDefaults` 补缺 → `config.Validate` → 持久化(`config.Persist`)→ 触发 onSave 热加载 hook(scheduler/entry/mgr/logx)。
+  - **始终**返回 `reloadRequired: true`(导入重写整个运行时配置,稳妥起见提示重启)。
+  - 危险操作:导入前前端应 confirm;审计记 `POST /api/config/import`。
+- `logLevel` 现已生效:启动时由 `internal/logx` 解析为 debug/info/warn/error 分级 logger,作用于 main、scheduler、entry 的运行时日志;`PUT /api/config` 改 `logLevel` 后经 save hook 调 `appLog.SetLevel` **热生效,无需重启**(P2 已接 onSave 热更新)。
 
 ## 8a. Entry 配置(独立段,持久化在同一 YAML)
 
@@ -415,11 +443,68 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 - 本轮 stats **不加 source/group 维度**(保持统计轻量),后续可扩展。
 
 ## 10. System
-- `GET /api/health` → `{ ok: true, ready: bool, draining: bool, mode, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)。`ready` 在优雅关闭排空阶段为 false,供外部 LB 在进程停止前摘除流量;`draining` 显式镜像该标志;`mode` 为 `proxy` / `distributor`。
+- `GET /api/health` → `{ ok: true, ready: bool, draining: bool, mode, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)。`ready` 在优雅关闭排空阶段为 false,供外部 LB 在进程停止前摘除流量;`draining` 显式镜像该标志;`mode` 为 `proxy` / `distributor`。**排空期返回 HTTP 503**(body 仍为 `ok:true, ready:false, draining:true`,供人工读 JSON 诊断;只有状态码翻为 503),故 Docker healthcheck(`wget --spider /api/health`)与外部 LB 探针在排空期见非 2xx 即判失败并停止发流量;非排空期维持 200。
 - `GET /api/version` → `{ version, build, goVersion }`(免认证)
 - `GET /api/metrics` → Prometheus 0.0.4 text exposition(免认证,供 Prometheus 抓取器无 session 拉取)。指标族:`astroxy_up` / `astroxy_nodes_total{status}` / `astroxy_nodes_alive` / `astroxy_traffic_bytes_total{direction}` / `astroxy_check_duration_seconds` / `astroxy_check_alive_ratio` / `astroxy_fetch_duration_seconds{source}` / `astroxy_forward_requests_total{outcome}` / `astroxy_active_connections` / `astroxy_sources_total{status}`
 - `POST /api/fetch` → `{ ok: true }`(受保护)。立即触发一次跨所有启用源的聚合 fetch(同 fetchLoop 的按计划路径);fetch 本身异步完成,逐源结果经 `/api/events`(`fetch.start`/`fetch.done`/`fetch.error`)回传。无 scheduler 时返回 503;TriggerFetch 失败返回 500。逐源细粒度刷新用 `/api/sources/{id}/refresh` 或 `/api/sources/refresh-all`。
 - `POST /api/drain` body `{ drain: bool }` → `{ ok: true, draining: bool }`(受保护)。切换排空标志:`drain:true` 后 `/api/health.ready` 立即变 false,供 LB 摘流;`drain:false` 恢复 ready。main 在收到关闭信号后自动置 `drain:true` 再停 entry listener。非 JSON body 返回 400。
+
+---
+
+## 11. Users(用户与权限 / RBAC)
+
+本节 `/api/users*` 全部**仅 admin** 可访问(operator/viewer 一律 403,API-Key 调用者也因仅 `/api/distribute*` 范围限制而 403)。自保护(不能删自己、不能降级/禁用最后一个 admin)是数据完整性约束,在 handler 层而非中间件层强制。
+
+### 角色矩阵(admin ⊇ operator ⊇ viewer)
+
+| 能力 | admin | operator | viewer |
+|---|---|---|---|
+| 读所有受保护 GET(nodes/sources/stats/groups/sub/diagnostics/config/entry/keys/health/version/metrics) | ✓ | ✓ | ✓ |
+| 写 nodes / sources / import / check / fetch / drain / distribute / entry/keys / diagnostics / `PUT /api/config` | ✓ | ✓ | ✗(403) |
+| `GET /api/users*`(枚举用户名/角色) | ✓ | ✗(403) | ✗(403) |
+| `/api/users*` CRUD / 改密 / 2FA 管理 | ✓ | ✗(403) | ✗(403) |
+| `/api/backup` / `/api/restore`(全库快照/还原) | ✓ | ✗(403) | ✗(403) |
+| `/api/config/export` / `/api/config/import` | ✓ | ✗(403) | ✗(403) |
+
+空角色与 dev 模式(无 authenticator)等同 admin,保证 legacy/bootstrap 路径与无 RBAC 用户环境不被锁死。API-Key 调用者**不**进入 RBAC(在 `authMiddleware` 即被限定到 `/api/distribute*`)。
+
+### 用户对象 `userDTO`
+
+```json
+{ "id": "admin", "username": "admin", "role": "admin",
+  "totpEnabled": false, "disabled": false, "createdAt": "2026-08-24T00:00:00Z" }
+```
+
+`userDTO` **刻意省略** `passwordHash` / `totpSecret` / `backupCodes`——这些密钥永不在 API 上回读。`totpEnabled` 仅用于 UI 提示 2FA 是否已开;TOTP 密钥仅在启用时返回一次(见 enable-2fa)。
+
+### 端点
+
+- `GET /api/users` → `{ items: userDTO[], total: number }`(admin)。`total === items.length`(非分页,用户数通常很少)。
+- `GET /api/users/{id}` → `userDTO`(200);用户不存在 404。
+- `POST /api/users` body `{ username: string, password: string, role: "admin"|"operator"|"viewer", disabled?: boolean }` → 201 `userDTO`。校验:`username` 必填(空白→400 `username required`)、`password` 必填(空白→400 `password required`)、`role` 必须是三合法值之一(否则 400 `invalid role (admin|operator|viewer)`)。`password` 经 `bcrypt` 哈希存储,明文从不持久化。`id` 由 username 派生(`store.UserID`),故同名重建是幂等的;若同名已被另一账户占用 → 409 `username taken`。
+- `PUT /api/users/{id}` body `{ role?: string, disabled?: boolean }`(部分更新,省略字段保持原值) → 200 `userDTO`。**username 不可变**(id 由 username 派生,重命名会改 id 并孤立记录;��改名需删后重建)。**最后 admin 守卫**:把当前最后一个已启用 admin 降级为非 admin → 409 `cannot demote the last admin`;禁用最后一个已启用 admin → 409 `cannot disable the last admin`。store 失败按 §statusForUserErr 映射。
+- `DELETE /api/users/{id}` → 204(无 body)。**自保护**:删除自己(`caller != "" && u.Username == caller`)→ 409 `cannot delete your own account`;删除最后一个已启用 admin → 409 `cannot delete the last admin`。用户不存在 404。
+- `POST /api/users/{id}/change-password` body `{ new_password: string }` → 200 `{ ok: true }`。新口令 `bcrypt` 哈希存储;`new_password` 空白 → 400。**注意:此操作不失效该用户现有会话**(auth store 按 token 索引会话而非按用户,无用户→tokens 反查索引;轮换 bootstrap-admin 口令走 `SetPassword` 才会 drop 所有会话)。
+- `POST /api/users/{id}/enable-2fa` —— **两阶段单端点**:
+  - 阶段 1(body 无 `code` 或为空):生成新 TOTP secret,存为 `totpSecret`(`totpEnabled` 仍为 false,故此时登录**不**要求验证码——provisional secret 不阻断登录),返回 200 `{ secret: string(base32), otpauth_uri: string }`。`otpauth_uri` 的 label 为 `Astroxy:<username>`、issuer 为 `Astroxy`,供前端渲染二维码导入验证器。
+  - 阶段 2(body 带 `code`):用已存的 provisional secret 校验 6 位 TOTP。成功 → 置 `totpEnabled=true`、铸造 **8 个一次性备份码**(`bcrypt` 哈希存储,明文仅此一次返回),返回 200 `{ ok: true, backup_codes: string[] }`。失败 → 401 `invalid 2FA code`(challenge 保持 provisional,可换码重试)。
+  - 已启用 2FA → 409 `2FA already enabled; disable it first`(拒绝重发 secret 以免静默失效用户现有验证器条目)。带 `code` 但无 provisional secret(从未走阶段 1)→ 400 `no provisional 2FA secret; call enable-2fa without a code first`。
+- `POST /api/users/{id}/disable-2fa` → 200 `{ ok: true }`。清空 `totpSecret` / `totpEnabled` / `backupCodes`。用于用户丢失验证器、admin 重新 enrollment,或不再需要 2FA。
+
+### 备份码格式
+
+8 个一次性码,每码由 5 个随机字节渲染为 10 位 hex、中间加连字符:`xxxxx-xxxxx`。`bcrypt` 哈希存储(`store.HashBackupCode`),明文**仅在启用成功响应里返回一次**,之后无法再读——运维必须当场保存。登录时(§1 login/2fa)可作为 TOTP 的后备凭据,匹配即消费(revoke)且不可重用。
+
+---
+
+## 12. Backup / Restore(全库快照与还原)
+
+全库快照/还原为 admin-only(`rbacAllowed` 对 `/api/backup`、`/api/restore` 仅放行 admin),且 `/api/backup` 因属敏感读被 `auditMiddleware` 审计(`/api/restore` 是 mutation,本就审计)。
+
+- `POST /api/backup` → 200,流式下载完整、自包含的数据库快照文件 `astroxy-<ts>.db`(`ts` 为 `YYYYMMDD-HHMMSS`)。`Content-Type: application/octet-stream`,`Content-Disposition: attachment; filename="astroxy-<ts>.db"`。底层 `Store.Backup`(bbolt 即 `Tx.WriteTo`)产出有效 bbolt 文件镜像,可后续经 `/api/restore` 还原,或离线用 bbolt 工具检视。**同一份流同时 tee 到配置的 `store.backup_dir`**(若已配置),这样运维下载后即便丢失文件也有一份磁盘安全副本;磁盘写入**best-effort**,失败只记 warn 日志、绝不阻断下载流(已写入的 HTTP 响应无法再切回 JSON 错误,故流式失败时记 error 并中止,客户端会看到截断的下载)。
+- `POST /api/restore` body:上传的快照文件(`application/octet-stream` 或裸字节流)。流程:① **还原前安全副本**——先把当前在线库快照写一份 `pre-restore-<ts>.db` 到 `backup_dir`(best-effort,失败只 warn 不阻断);② `io.LimitReader(body, backupBodyLimit+1)` 读取上传内容,`backupBodyLimit = 256 MiB`(防无界上传耗尽内存/磁盘;bbolt 代理池库通常几十 MB,256 MiB 刻意宽松,且 `store.Restore` 走临时文件而非全量驻 RAM);③ `Store.Restore` 就地重建在线库(**不** close/reopen 共享 `*bbolt.DB` 句柄,故 API server、token store、audit buffer 对还原后数据继续工作)。成功 → 200 `{ ok: true, reloadRequired: true, restoredAt: string(RFC3339 UTC) }`;坏镜像/超限 → 400 `restore failed: <err>`。还原后审计 `audit POST /api/restore -> store rebuilt from uploaded snapshot`。
+- **始终 reloadRequired**:store 层已重建,但 store 之外的长期内存态(scheduler 已 fetch 的节点集、entry listener 的 key 集、各缓存)**不**被 store 级还原失效,故运维应重启以确使所有子系统观察到还原后数据——UI 会明确提示需重启。
+- 配置:`store.backup_dir`(yaml `backup_dir`),默认 `data/backups`(`ApplyDefaults` 填充)。空值允许——此时跳过磁盘副本,仅做 HTTP 下载/还原前安全副本则需运维自行管理落盘。
 
 ---
 

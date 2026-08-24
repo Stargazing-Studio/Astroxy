@@ -31,6 +31,8 @@
 首次启动默认密码 `admin`(`config.auth.password`)。浏览器打开
 `http://127.0.0.1:8090/` 登录。
 
+> ⚠️ **默认口令警告**:`admin` 仅用于首次开箱即用。生产部署**必须**在 `configs/config.yaml` 把 `auth.password` 改成强口令(或换成 bcrypt 哈希,见下),并通过管理 UI 创建 admin 用户、启用 2FA。启动时若检测到仍在用默认口令,日志会打印 `using default password — change it immediately` 警告。
+
 ### 运行模式切换
 
 `configs/config.yaml` 顶层 `mode` 字段控制运行模式:
@@ -109,6 +111,7 @@ docker compose down              # 停止
 | `checker` | `concurrency`、`timeout_s`、`speedtest_url` + `speedtest_fallbacks`、`download_bytes`、`egress_echo_urls` |
 | `scheduler` | `fetch_interval_s`、`check_interval_s` |
 | `store.path` | bbolt 路径(`data/astroxy.db`) |
+| `store.backup_dir` | `POST /api/backup` 与 `/api/restore` 的磁盘副本目录(默认 `data/backups`) |
 | `api` | `addr`、`cors_origins`(跨域白名单,空则 `*` + 不带 credentials;非空则只回放这些 origin 且 `AllowCredentials: true`) |
 | `auth` | `password`(默认 `admin`)、`sub_token`(非空则 `/api/sub` 需 `?token=` 或 `X-Sub-Token`) |
 | `entry` | `http_port` / `socks_port`(均为 0 = 关闭)、`bind_address`、`allow_lan`、多端口范围、`auth_token`(入口 token,空则放行无限制)、`allow_private_targets`、`api_keys`(per-client API key 数组,见下)、`rules`(域名路由规则数组,见下) |
@@ -152,6 +155,34 @@ flowchart LR
 
 CORS 由 `api.cors_origins` 控制:非空白名单(默认 `127.0.0.1:8090` / `localhost:8090`)只回放这些 origin 并 `AllowCredentials: true`;空则退化为 `*` + `AllowCredentials: false`(可跨源但不带 cookie,杜绝 `*` + credentials 的 CSRF 风险)。WS Origin 检查与 CORS 同源(空表降级时跳过 Origin 校验)。
 
+### 口令哈希(bcrypt)
+
+`auth.password` 支持 bcrypt 哈希:若值以 `$2` 开头(`$2a$` / `$2b$` / `$2y$` 等 bcrypt 前缀),后端用 `bcrypt.CompareHashAndPassword` 校验;否则维持原有明文常量时间比较(向后兼容,不破坏现有部署)。运维可把 `config.yaml` 的 `password` 手动替换为 bcrypt 哈希避免明文落盘——settings 页不会回写哈希,保持现有流程不变。RBAC 用户的口令一律 bcrypt 存储(见下)。
+
+### RBAC 用户与角色
+
+除 legacy bootstrap 口令外,Astroxy 支持 RBAC 多用户(`/api/users`,仅 admin)。三角色严格包含链 **admin ⊇ operator ⊇ viewer**:
+
+- **admin** — 全权,含用户管理、备份/还原、配置导入/导出。
+- **operator** — 节点/源/分发/配置读写 + 诊断/抓取/排空,但**不能**管理用户、备份/还原、配置导入/导出。
+- **viewer** — 全只读;所有 POST/PUT/DELETE 一律 403。
+
+启动时若 `users` bucket 为空且 `auth.password` 非空,自动 seed 一个 `admin` 用户(口令取自 `auth.password`,明文转 bcrypt),保证现有部署零迁移。登录带 `username` 走 RBAC 路径(账户级 bcrypt 校验、禁用账户拒绝、2FA),不带 `username` 回退到 legacy bootstrap 口令路径。
+
+### 2FA / TOTP
+
+任意用户(含 admin 自己)可在用户管理页启用两步验证:
+
+1. **阶段 1** — `POST /api/users/{id}/enable-2fa`(body 无 `code`)→ 返回 `{ secret, otpauth_uri }`。前端渲染二维码(`otpauth://totp/Astroxy:<username>?secret=...&issuer=Astroxy`)导入验证器(Apple/Google Authenticator 等)。此时 2FA **尚未**启用,登录仍不要求验证码。
+2. **阶段 2** — 再次 `POST /api/users/{id}/enable-2fa` body `{ code: "123456" }`,后端用已存 secret 校验 6 位 TOTP → 成功即置 `totpEnabled=true` 并铸造 **8 个一次性备份码**(明文仅此一次返回,`bcrypt` 哈希存储),响应 `{ ok: true, backup_codes: [...] }`。**务必当场保存备份码**——之后无法再读。
+
+启用后,登录两步走:`POST /api/auth/login` 返回 `{ requires_2fa: true, challenge_token }` → 客户端 `POST /api/auth/login/2fa { challenge_token, code }`,`code` 接受当前 TOTP **或**任一未消费备份码(备份码匹配即消费、不可重用)。失锁验证器时 admin 可 `POST /api/users/{id}/disable-2fa` 清空后重新 enrollment。
+
+### 备份与还原
+
+- `POST /api/backup`(admin)流式下载全库快照 `astroxy-<ts>.db`,同时 tee 一份到 `store.backup_dir`(默认 `data/backups`,best-effort)。
+- `POST /api/restore`(admin)上传快照还原全库;上传上限 256 MiB,还原前自动写一份 `pre-restore-<ts>.db` 安全副本到 `backup_dir`。**还原始终需重启**——store 已重建,但 scheduler/entry 等内存态需重启才观察到还原后数据,UI 会提示 `reloadRequired`。
+
 ## 功能亮点
 
 - **三阶段测活** — TCP 可达性闸门 → 多目标连通性探测(primary + fallbacks,首个成功即活)→ 速度测量(只填 `SpeedKBps`,不杀节点)。
@@ -163,7 +194,9 @@ CORS 由 `api.cors_origins` 控制:非空白名单(默认 `127.0.0.1:8090` / `lo
 - **per-client API key** — `entry.api_keys: [{name, key}]` 多客户端各自可吊销;HTTP `Proxy-Authorization` 与 SOCKS5 用户名/密码匹配任一 key(常量时间比较);管理端 `GET/POST/DELETE /api/entry/keys`(admin)热加载,无需重启 listener。
 - **域名路由规则** — `entry.rules: [{match, action, target}]`,action=`proxy`(可 pin 到 target 节点)/ `direct`(直连,仍走 SSRF 过滤)/ `reject`(拒绝);支持精确、`*.suffix`(严格子域,不含 apex)、`*`(任一域名)通配;IP 字面量永远不匹配(走默认 proxy);首条匹配胜出。
 - **节点名可读性修复(M3)** — v2base64 解析器从 URI `#fragment` 与 vmess JSON 的 `ps` 字段提取节点名,不再把整条 URI 当 name;无 fragment 时回退 `scheme-host:port`。
-- **安全加固** — 默认密码警告 + 短密码/短 key 警告、登录限流(429 + Retry-After)、CORS 白名单、WS Origin 校验、入口 SSRF 过滤(`entry.IsBlockedURL` 拒 loopback/RFC1918/CGNAT/link-local/cloud-metadata/ULA/multicast/reserved 与非 http(s) scheme)、入口 `auth_token`。
+- **RBAC + 2FA** — 多用户三角色(admin/operator/viewer,严格包含链),TOTP 两步登录(RFC 6238,vendored stdlib 实现零新依赖),8 个一次性备份码;启动自动 seed admin(口令取自 `auth.password`),现有部署零迁移。
+- **备份/还原 + 配置导入导出 + CSV 导出** — `POST /api/backup`/`/api/restore`(admin)全库快照/还原(`backup_dir` 磁盘安全副本);`GET /api/config/export[?include_secrets=true]`/`POST /api/config/import`(admin,默认脱敏口令与密钥);`GET /api/nodes/export?format=csv`(带筛选的 UTF-8 BOM CSV 导出)。
+- **安全加固** — 默认密码警告 + 短密码/短 key 警告、登录限流(429 + Retry-After)、CORS 白名单、WS Origin 校验、入口 SSRF 过滤(`entry.IsBlockedURL` 拒 loopback/RFC1918/CGNAT/link-local/cloud-metadata/ULA/multicast/reserved 与非 http(s) scheme)、入口 `auth_token`、API-Key 仅 `/api/distribute*` 范围限制(防分发 key 横向提权)。
 - **Docker + Prometheus** — 多阶段 Dockerfile 自带前端构建 + Go 编译 + 精简 Alpine 运行时,`docker compose up -d --build` 即用;`GET /api/metrics`(公开)输出 Prometheus 0.0.4 text exposition(节点/流量/转发/源/耗时指标族)。
 
 ## 测试

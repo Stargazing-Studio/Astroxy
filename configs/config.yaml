@@ -217,6 +217,13 @@ scheduler:
     reaper_interval_s: 3600
 store:
     path: data/astroxy.db
+    # Directory where POST /api/backup tees a copy of each downloaded snapshot
+    # (astroxy-<ts>.db) and where POST /api/restore writes its pre-restore safety
+    # copy (pre-restore-<ts>.db). Both writes are best-effort. Empty (default via
+    # ApplyDefaults: data/backups) skips the on-disk copy for /api/backup and
+    # skips the pre-restore safety copy for /api/restore. Set to an absolute path
+    # (or volume mount in Docker) to retain snapshots across restarts.
+    backup_dir: data/backups
 api:
     addr: 0.0.0.0:8090
     # TLS certificate + key. When BOTH are set the server serves HTTPS; when
