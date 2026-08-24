@@ -448,6 +448,28 @@ func (a *Authenticator) ConsumeChallenge(challenge string) {
 	a.mu.Unlock()
 }
 
+// ConsumeChallengeIf returns true iff the challenge was live and this call
+// consumed it (deleted it). Returns false if the challenge was already
+// consumed/expired/unknown. It is the atomic consume counterpart to
+// LookupChallenge: LookupChallenge peeks (non-destructive) for retry-tolerant
+// wrong-code handling; ConsumeChallengeIf atomically claims the challenge
+// so that two concurrent successful-verifies on the same challenge mint at
+// most one session.
+func (a *Authenticator) ConsumeChallengeIf(challenge string) bool {
+	challenge = strings.TrimSpace(challenge)
+	if challenge == "" {
+		return false
+	}
+	now := a.clock()
+	a.mu.Lock()
+	info, ok := a.challenges[challenge]
+	if ok {
+		delete(a.challenges, challenge)
+	}
+	a.mu.Unlock()
+	return ok && info.expiry.After(now)
+}
+
 // SessionFor returns the full session info bound to a valid (non-expired)
 // session token, or ok=false when the token is unknown/expired/a challenge
 // token (challenges live in a separate map and are deliberately not sessions).
@@ -514,11 +536,21 @@ func (a *Authenticator) InvalidateSession(token string) {
 
 // InvalidateUserSessions revokes every session whose bound username matches the
 // given user, both in-memory and in the persisted SessionStore. Used after a
-// password change (handleChangePassword) and after 2FA disablement
-// (handleDisable2FA) so the user's outstanding sessions — including those that
-// only exist in the persisted store, e.g. across a restart — are dropped and
-// the user must re-authenticate with the new password / without 2FA. Other
-// users' sessions are untouched. Safe to call with an unknown username.
+// password change (handleChangePassword), a user disable (handleUserUpdate), a
+// user delete (handleUserDelete), and after 2FA disablement (handleDisable2FA)
+// so the user's outstanding sessions — including those that only exist in the
+// persisted store, e.g. across a restart — are dropped and the user must
+// re-authenticate with the new password / without 2FA. Other users' sessions
+// are untouched. Safe to call with an unknown username.
+//
+// The in-memory delete and the persisted delete are performed while holding
+// a.mu for the full duration. This closes a race where, between the in-memory
+// delete and the persisted delete, a concurrent SessionFor could re-warm a
+// revoked token into the in-memory map from the persisted store (see
+// SessionFor's fallback path), resurrecting a session the caller just asked to
+// revoke. Holding a.mu across both deletes makes the revocation atomic with
+// respect to SessionFor's re-warm path (which also takes a.mu), mirroring
+// InvalidateSession's structure.
 func (a *Authenticator) InvalidateUserSessions(username string) {
 	if username == "" {
 		return
@@ -530,10 +562,10 @@ func (a *Authenticator) InvalidateUserSessions(username string) {
 		}
 	}
 	sessions := a.sessions
-	a.mu.Unlock()
 	if sessions != nil {
 		_ = sessions.DeleteSessionsByUsername(username)
 	}
+	a.mu.Unlock()
 }
 
 // CheckLoginLocked reports whether clientIP is currently locked out of login.

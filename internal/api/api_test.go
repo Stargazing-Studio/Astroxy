@@ -444,6 +444,60 @@ func TestSourceRefreshAll(t *testing.T) {
 	sched.mu.Unlock()
 }
 
+// TestSourceCreateRejectsBadScheme verifies the F4 fix: POST /api/sources
+// rejects a non-http(s) URL (e.g. file:///etc/passwd) with 400 rather than
+// persisting an unvalidated URL. The fetch path would reject non-http(s)
+// later via http.NewRequestWithContext, but persisting an unvalidated URL is
+// a footgun, so this is defense-in-depth at the persistence boundary.
+func TestSourceCreateRejectsBadScheme(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+	body := `{"name":"evil","url":"file:///etc/passwd","format":"clash"}`
+	w := do(s, "POST", "/api/sources", tok, []byte(body))
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "http(s) URL")
+}
+
+// TestSourceCreateRejectsRelativeURL verifies the F4 fix rejects a URL with
+// no host (relative/empty), which url.Parse accepts but is not fetchable.
+func TestSourceCreateRejectsRelativeURL(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+	body := `{"name":"rel","url":"/just/a/path","format":"clash"}`
+	w := do(s, "POST", "/api/sources", tok, []byte(body))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+// TestSourceCreateAcceptsHTTP verifies a valid http(s) URL is still accepted
+// (the F4 validation must not reject legitimate subscription URLs).
+func TestSourceCreateAcceptsHTTP(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+	body := `{"name":"ok","url":"https://example.com/sub","format":"clash"}`
+	w := do(s, "POST", "/api/sources", tok, []byte(body))
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+}
+
+// TestSourceUpdateRejectsBadScheme verifies the F4 fix also applies to the
+// PATCH path: updating a source's URL to a non-http(s) value is rejected.
+func TestSourceUpdateRejectsBadScheme(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+	// Create a valid source first.
+	body := `{"name":"ok","url":"https://example.com/sub","format":"clash"}`
+	w := do(s, "POST", "/api/sources", tok, []byte(body))
+	require.Equal(t, http.StatusCreated, w.Code)
+	var created sourceDTO
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&created))
+
+	// PATCH to a file:// URL must be rejected. (The route is wired as
+	// PUT /api/sources/{id}, not PATCH.)
+	patch := `{"url":"file:///etc/passwd"}`
+	w = do(s, "PUT", "/api/sources/"+created.ID, tok, []byte(patch))
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "http(s) URL")
+}
+
 // --- import -----------------------------------------------------------------
 
 func TestImportParse(t *testing.T) {

@@ -276,7 +276,7 @@ entry:
 
 ### `GET /api/sub` — 订阅输出
 
-**公开路由**(Clash 客户端无会话)。当 `auth.sub_token` 非空时,需 `?token=<sub_token>` 查询参数 **或** `X-Sub-Token` 请求头匹配,否则 401。`sub_token` 为空(默认)时完全公开。
+**Fail-closed 路由**(Clash 客户端无会话,但需有效 sub_token)。`auth.sub_token` 必须非空,且请求须带匹配的 `?token=<sub_token>` 查询参数 **或** `X-Sub-Token` 请求头,否则 401。`sub_token` 缺省或为空时一律返回 401(fail-closed,不再公开)——运维须显式配置 sub_token 并经订阅 URL 内嵌 `?token=` 分发给客户端。
 
 查询参数:
 
@@ -289,7 +289,7 @@ entry:
 | `group` | `country-US` / `tier-fast` | — | 后过滤(去前缀,匹配 country 或 tier) |
 | `limit` | int | — | sort 后取最低延迟前 N |
 | `sort` | `latency` / `quality` / `country` | `latency` | limit 前排序 |
-| `token` | string | — | `auth.sub_token` 非空时必需(也可用 `X-Sub-Token` 头) |
+| `token` | string | — | 必需(`auth.sub_token` 必须非空,否则端点 401;也可用 `X-Sub-Token` 头) |
 
 响应格式:
 
@@ -308,11 +308,11 @@ entry:
 
 Share-link 还原(`sub.URI(p)` 按 scheme):`http/https/socks5/socks4` → `scheme://[user[:pass]@]host:port#name`;`ss` → SIP003 `ss://base64(cipher:pass)@host:port?plugin=..#name`;`vmess` → `vmess://base64(json)`;`trojan/vless/tuic/hysteria2/anytls` → 各自 builder 重发完整 transport 元数据(ws/grpc/tls/sni/alpn/reality/obfs),保证往返保真。
 
-### `GET /api/sub/merge` — 外部订阅合并(公开)
+### `GET /api/sub/merge` — 外部订阅合并(fail-closed)
 
 subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 
-**公开路由**;`auth.sub_token` 非空时同样需 `?token=` 或 `X-Sub-Token`。
+**Fail-closed 路由**;`auth.sub_token` 必须非空,且需匹配的 `?token=` 或 `X-Sub-Token`,否则 401(与 `/api/sub` 同门,`sub_token` 缺省或为空时一律 401)。
 
 查询参数:
 
@@ -374,7 +374,7 @@ subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 
 ## 9a. Distribute(分发)
 
-distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API 把选中节点交给客户端)。`/api/distribute` 与 `/api/distribute/stats` 受保护,`authMiddleware` 接受 `Authorization: Bearer`、`session` cookie、`?token=` **以及** `X-API-Key`(per-client entry key,供分发客户端免会话鉴权)。两个读面 `/distribute` + `/distribute/stats` 是被高频轮询的抓取面,故套 per-IP token-bucket 限流;`/distribute/refresh` 是运维操作,不受限流。
+distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API 把选中节点交给客户端)。`/api/distribute` 与 `/api/distribute/stats` 受保护,`authMiddleware` 接受 `Authorization: Bearer`、`session` cookie、`?token=` **以及** `X-API-Key`(per-client entry key,供分发客户端免会话鉴权)。`/distribute` + `/distribute/stats` 两个读面是被高频轮询的抓取面,`/distribute/refresh` 是运维操作但会触发全量源重抓、开销高,故三者均套同一 per-IP token-bucket 限流;`/distribute/refresh` 同样受限,调用方可能收到 429 + `Retry-After`。
 
 ### `GET /api/distribute` — 选中节点并按格式输出
 
@@ -402,11 +402,11 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
   `nodes` 为选中并去重后的节点列表(`nodeDTO` shape 同 §3 Node),`total` 为候选集大小(`totalAvailable`,非选中数)。
 - `format=clash|v2ray|plain|surge|quantumult|loon` → 同 `/api/sub` 的订阅输出(content-disposition 附件,文件名 `astroxy-distributed.<ext>`,带 `subscription-userinfo` / `profile-title` 头),body 仅含选中节点子集(非全池)。各格式语法与限制同 §9(含 iOS 传输保真说明)。
 
-**限流**:`/api/distribute` 与 `/api/distribute/stats` 共用一个 per-IP token-bucket,由 `api.distribute_rate`(默认 5 req/s)与 `api.distribute_burst`(默认 10)构造。`distribute_rate <= 0` 关闭限流;`ApplyDefaults` 将 0 视为「未设置」并补 5.0,故显式关闭需写负值或调整 UI。
+**限流**:`/api/distribute`、`/api/distribute/stats`、`/api/distribute/refresh` 共用一个 per-IP token-bucket,由 `api.distribute_rate`(默认 5 req/s)与 `api.distribute_burst`(默认 10)构造。`distribute_rate <= 0` 关闭限流;`ApplyDefaults` 将 0 视为「未设置」并补 5.0,故显式关闭需写负值或调整 UI。
 
 ### `POST /api/distribute/refresh` — 重测选中节点
 
-运维操作,不受限流。body:
+运维操作,受与其它 distribute 端点相同的按 IP 限流(超限返回 429 + `Retry-After`)。body:
 
 ```json
 { "ids": ["node-id1", "node-id2"] }

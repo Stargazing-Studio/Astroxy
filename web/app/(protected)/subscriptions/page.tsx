@@ -625,7 +625,7 @@ export default function SubscriptionsPage() {
                         {g.name}
                       </p>
                       <p className="text-[10px] uppercase text-muted-foreground">
-                        {g.type || 'group'}
+                        {g.type || t('subscriptions.groupTypeDefault')}
                       </p>
                     </div>
                     <Badge variant="secondary" className="ml-2 shrink-0">

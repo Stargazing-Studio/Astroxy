@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -73,6 +74,15 @@ func (s *Server) handleSourceCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("name required"))
 		return
 	}
+	// Defense-in-depth: persist only absolute http(s) URLs. The fetch path
+	// (http.NewRequestWithContext) would reject non-http(s) schemes later,
+	// but storing an unvalidated URL is a footgun (e.g. a file:/// or
+	// javascript: URL would be persisted and surfaced in list responses).
+	u, err := url.Parse(body.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeError(w, http.StatusBadRequest, errors.New("source URL must be an absolute http(s) URL"))
+		return
+	}
 	src := store.Source{
 		ID:              store.SourceID(body.Name, body.URL),
 		Name:            body.Name,
@@ -130,6 +140,17 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 		src.Name = v
 	}
 	if v, ok := body["url"].(string); ok {
+		// Validate only when a non-empty URL is supplied; an update may omit
+		// the field to leave it unchanged (an empty string would fail the
+		// scheme/host check below, so guard against that and let an explicit
+		// empty string no-op rather than 400 on an unchanged-field patch).
+		if v != "" {
+			u, err := url.Parse(v)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				writeError(w, http.StatusBadRequest, errors.New("source URL must be an absolute http(s) URL"))
+				return
+			}
+		}
 		src.URL = v
 	}
 	if v, ok := body["format"].(string); ok {

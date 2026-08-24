@@ -712,7 +712,7 @@ export default function UsersPage() {
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={qrDataUrl}
-                        alt="2FA QR code"
+                        alt={t('users.enable2faQrAlt')}
                         className="h-48 w-48 rounded-lg border border-border"
                       />
                     </div>

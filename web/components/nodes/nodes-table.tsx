@@ -399,12 +399,13 @@ export function NodesTable({
 // the flag emoji, and the ISO code text. Falls back to a muted "—/?" pill when
 // the country is unknown so the column stays visually consistent.
 function CountryBadge({ code, name }: { code?: string; name?: string }) {
+  const { t } = useI18n()
   const cc = (code || '').toUpperCase()
   const flag = getFlagEmoji(cc)
   if (!cc) {
     return (
       <span
-        title={name || 'Unknown'}
+        title={name || t('common.unknown')}
         className="inline-flex h-5 min-w-[2rem] items-center justify-center gap-1 rounded-md bg-muted px-1.5 font-mono text-[10px] font-semibold tracking-wide text-muted-foreground"
       >
         ?

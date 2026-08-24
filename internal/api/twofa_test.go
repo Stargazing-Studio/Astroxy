@@ -27,15 +27,25 @@ import (
 // returned in the order matching the hashes.
 func seed2FAUser(t *testing.T, s *Server, st store.Store) (secret string, backupPlaintext []string) {
 	t.Helper()
+	return seed2FAUserN(t, s, st, "alpha-bravo-charlie")
+}
+
+// seed2FAUserN creates a managed RBAC user with a known TOTP secret, 2FA
+// enabled, and n DISTINCT known backup codes (plaintext forms returned in the
+// order matching the hashes). It is the multi-code variant of seed2FAUser,
+// used by the F2 same-challenge/different-backup-codes concurrency test which
+// needs two different valid backup codes for the same user.
+func seed2FAUserN(t *testing.T, s *Server, st store.Store, plaintextCodes ...string) (secret string, backupPlaintext []string) {
+	t.Helper()
 	secret, err := auth.GenerateSecret()
 	require.NoError(t, err)
 
-	// One bcrypt-hashed backup code whose plaintext we know, so the one-time-use
-	// + revoke test can assert both the successful first use and the rejected
-	// second use.
-	const plain = "alpha-bravo-charlie"
-	h, err := store.HashBackupCode(plain)
-	require.NoError(t, err)
+	hashes := make([]string, 0, len(plaintextCodes))
+	for _, plain := range plaintextCodes {
+		h, herr := store.HashBackupCode(plain)
+		require.NoError(t, herr)
+		hashes = append(hashes, h)
+	}
 
 	pw, err := store.HashPassword("pw")
 	require.NoError(t, err)
@@ -47,10 +57,10 @@ func seed2FAUser(t *testing.T, s *Server, st store.Store) (secret string, backup
 		Role:         store.RoleAdmin,
 		TotpSecret:   secret,
 		TotpEnabled:  true,
-		BackupCodes:  []string{h},
+		BackupCodes:  hashes,
 		CreatedAt:    time.Now(),
 	}))
-	return secret, []string{plain}
+	return secret, plaintextCodes
 }
 
 // Test2FAEndToEnd is the regression guard for the two-step 2FA login flow
@@ -342,4 +352,86 @@ func Test2FABackupCodeTOCTOUConcurrent(t *testing.T) {
 	u, err = st.GetUserByUsername(context.Background(), "2fa-user")
 	require.NoError(t, err)
 	assert.Empty(t, u.BackupCodes, "the single backup code must be revoked exactly once")
+}
+
+// Test2FASameChallengeDifferentBackupCodesConcurrent is the regression guard
+// for the F2 atomic-challenge-consume fix: two concurrent requests that present
+// the SAME challenge token but TWO DIFFERENT valid backup codes for the same
+// user must result in exactly ONE session (200) and one 401, and the user's
+// BackupCodes slice must shrink by exactly ONE (only the winner's backup code
+// is revoked; the loser's survives because ConsumeChallengeIf gates the revoke).
+//
+// Before the F2 fix, the challenge was consumed AFTER IssueSession (or not at
+// all under the lock), so two concurrent requests with the same challenge and
+// different valid backup codes could BOTH verify, BOTH revoke their own backup
+// code, and BOTH mint a session — spending two one-time codes and issuing two
+// sessions against a single challenge. The fix moves ConsumeChallengeIf BEFORE
+// the backup-code revoke (and before IssueSession), still under the per-user
+// lock, so only the first caller wins the challenge; the loser 401s without
+// revoking its backup code.
+//
+// The test loops 10x internally to stress the race window. Each iteration uses
+// a fresh user record (to reset BackupCodes) and a fresh challenge.
+func Test2FASameChallengeDifferentBackupCodesConcurrent(t *testing.T) {
+	for iter := 0; iter < 10; iter++ {
+		s, st, _, _ := newServer(t)
+		// Seed TWO distinct known backup codes for the same user. The TOTP
+		// secret is unused here — both requests submit backup codes, so they
+		// skip the TOTP branch and hit VerifyBackupCode.
+		_, plains := seed2FAUserN(t, s, st, "code-one-aaaa", "code-two-bbbb")
+		require.Len(t, plains, 2)
+
+		// A SINGLE challenge token, shared by both concurrent requests.
+		w := do(s, "POST", "/api/auth/login", "", []byte(`{"username":"2fa-user","password":"pw"}`))
+		require.Equal(t, http.StatusOK, w.Code, "login body: %s", w.Body.String())
+		var step1 struct {
+			ChallengeToken string `json:"challenge_token"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&step1))
+		sharedChallenge := step1.ChallengeToken
+		require.NotEmpty(t, sharedChallenge)
+
+		// Before use, exactly two backup codes are present.
+		u, err := st.GetUserByUsername(context.Background(), "2fa-user")
+		require.NoError(t, err)
+		require.Len(t, u.BackupCodes, 2, "iter %d: seeded with two backup codes", iter)
+
+		// Fire two concurrent 2FA submits with the SAME challenge but DIFFERENT
+		// backup codes.
+		var wg sync.WaitGroup
+		var r1, r2 *httptest.ResponseRecorder
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			r1 = do(s, "POST", "/api/auth/login/2fa", "",
+				[]byte(`{"challenge_token":"`+sharedChallenge+`","code":"`+plains[0]+`"}`))
+		}()
+		go func() {
+			defer wg.Done()
+			r2 = do(s, "POST", "/api/auth/login/2fa", "",
+				[]byte(`{"challenge_token":"`+sharedChallenge+`","code":"`+plains[1]+`"}`))
+		}()
+		wg.Wait()
+		require.NotNil(t, r1)
+		require.NotNil(t, r2)
+
+		// Exactly one must succeed (200), the other must fail (401). Order is
+		// not deterministic; sort the codes to assert the invariant.
+		codes := []int{r1.Code, r2.Code}
+		sort.Ints(codes)
+		assert.Equal(t, []int{http.StatusOK, http.StatusUnauthorized}, codes,
+			"iter %d: exactly one concurrent request must succeed; got %d and %d (bodies: %q / %q)",
+			iter, r1.Code, r2.Code, r1.Body.String(), r2.Body.String())
+
+		// The BackupCodes slice must have shrunk by EXACTLY one (2 -> 1), not
+		// zero (loser must not revoke) and not two (only one session was
+		// minted). Before the F2 fix, both requests could revoke their own
+		// backup code because the revoke happened before the challenge was
+		// consumed; the fix gates the revoke on ConsumeChallengeIf succeeding.
+		u, err = st.GetUserByUsername(context.Background(), "2fa-user")
+		require.NoError(t, err)
+		assert.Len(t, u.BackupCodes, 1,
+			"iter %d: exactly one backup code must be revoked (2 -> 1); got %d",
+			iter, len(u.BackupCodes))
+	}
 }

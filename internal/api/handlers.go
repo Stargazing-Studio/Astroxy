@@ -284,11 +284,21 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, errors.New("user not found"))
 		return
 	}
-	// TOTP first, then backup codes. A backup code is one-time: on a match the
-	// used hash is revoked by removing it from the slice and persisting.
+	// Verify the 2FA code (TOTP first, then backup codes). A backup code is
+	// one-time. ConsumeChallengeIf is called AFTER the code verifies but BEFORE
+	// any side effects (backup-code revoke), so a concurrent sibling that already
+	// consumed the challenge is rejected here without revoking its backup code.
+	// This guarantees exactly one backup code is consumed even when two
+	// concurrent requests present different valid backup codes against the same
+	// challenge token. The userLock serializes same-user requests so only the
+	// first ConsumeChallengeIf returns true; different users cannot share a
+	// challenge (a challenge is bound to one username at IssueChallenge), so
+	// there is no false rejection. LookupChallenge above stays non-destructive
+	// so a wrong code does not burn the challenge (mistype tolerance).
+	backupIdx := -1
 	if !auth.Validate(u.TotpSecret, code) {
-		idx := store.VerifyBackupCode(u.BackupCodes, code)
-		if idx < 0 {
+		backupIdx = store.VerifyBackupCode(u.BackupCodes, code)
+		if backupIdx < 0 {
 			// Wrong code: record the failure against the per-IP lockout so the
 			// 2FA step enjoys the same exponential-backoff throttle as the
 			// password step. The challenge is peeked (not consumed) upstream
@@ -301,15 +311,15 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
 			return
 		}
-		// Revoke the used backup code. We re-read the user under the per-user
-		// lock before revoking so a concurrent request that also matched the
-		// same code sees the now-revoked slice and fails VerifyBackupCode.
+		// Re-read the user under the per-user lock before revoking so a concurrent
+		// request that also matched the same code sees the now-revoked slice and
+		// fails VerifyBackupCode.
 		fresh, ferr := s.store.GetUserByUsername(r.Context(), username)
 		if ferr == nil {
 			u = fresh
-			idx = store.VerifyBackupCode(u.BackupCodes, code)
+			backupIdx = store.VerifyBackupCode(u.BackupCodes, code)
 		}
-		if idx < 0 {
+		if backupIdx < 0 {
 			// The code was already consumed by a concurrent request between
 			// our first verify and our re-read. Treat it as a bad code so the
 			// caller cannot spend the same one-time code twice.
@@ -320,15 +330,30 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
 			return
 		}
-		u.BackupCodes = append(u.BackupCodes[:idx], u.BackupCodes[idx+1:]...)
+	}
+	// The code is verified (TOTP matched or backup code matched). Atomically
+	// consume the challenge BEFORE revoking the backup code, so that if a
+	// concurrent sibling already consumed the challenge, this caller is rejected
+	// here WITHOUT revoking its backup code. The loser's backup code survives
+	// for a fresh challenge.
+	consumed := s.auth.ConsumeChallengeIf(challenge)
+	if !consumed {
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (challenge already consumed)", username, ip, s.nowT())
+		}
+		writeError(w, http.StatusUnauthorized, errors.New("2FA challenge already used"))
+		return
+	}
+	// Revoke the used backup code (if the backup-code path was taken). This
+	// happens AFTER ConsumeChallengeIf succeeded, so only the winning request
+	// revokes. The loser never reaches here — it 401'd above.
+	if backupIdx >= 0 {
+		u.BackupCodes = append(u.BackupCodes[:backupIdx], u.BackupCodes[backupIdx+1:]...)
 		if err := s.store.SaveUser(r.Context(), u); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 	}
-	// Success: consume the challenge so it cannot be replayed, then issue a
-	// real session carrying the identity bound at the password step.
-	s.auth.ConsumeChallenge(challenge)
 	tok, exp := s.auth.IssueSession(username, role, remember)
 	s.setSessionCookie(w, r, tok, exp)
 	if s.logs != nil {

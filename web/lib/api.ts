@@ -795,6 +795,17 @@ export function getWSClient(): WSClient {
         }
       }
     }
+    // Wire the disconnect hook once on the singleton: when reconnect attempts
+    // are exhausted (backend permanently unreachable), dispatch a window
+    // 'ws:disconnected' CustomEvent so a UI surface (e.g. top-bar) can react to
+    // "live updates stopped" without each consumer polling the client. Mirrors
+    // the onAuthStale wiring above. The UI consumer is intentionally left as a
+    // future hook — the event is the stable seam.
+    ws.onDisconnect = () => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ws:disconnected'))
+      }
+    }
     _wsClient = ws
   }
   return _wsClient

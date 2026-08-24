@@ -30,6 +30,14 @@ type nodeCreateBody struct {
 	Password string `json:"password"`
 }
 
+// maxBulkNodes caps the number of node IDs a single POST /api/nodes/bulk
+// request may carry. The "probe" action runs store.Get + checker.Check +
+// store.Save per ID synchronously, so an unbounded list blocks the API and
+// pins checker capacity. 500 matches maxDistributeCount in distribute.go;
+// kept as a separate constant (rather than reusing maxDistributeCount) to
+// keep the nodes-package concerns local, with this cross-reference.
+const maxBulkNodes = 500
+
 // nodeDTO builds a node DTO and overlays the real forward success/failure
 // counters from the metrics store (s.metrics may be nil in tests).
 func (s *Server) nodeDTO(p model.Proxy) nodeDTO {
@@ -389,6 +397,10 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if len(body.IDs) > maxBulkNodes {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("too many ids (max %d)", maxBulkNodes))
+		return
+	}
 	affected := 0
 	for _, id := range body.IDs {
 		switch body.Action {
@@ -557,7 +569,17 @@ func applyNodePatch(p *model.Proxy, body map[string]any) {
 		p.Host = v
 	}
 	if v, ok := body["port"].(float64); ok {
-		p.Port = int(v)
+		// Range-guard the port: handleNodeCreate rejects body.Port <= 0, but
+		// the PATCH path previously accepted any int. Mirror the >= 1 lower
+		// bound and add a <= 65535 upper bound as defense-in-depth (the
+		// create path does not check the upper bound either). An out-of-range
+		// port is silently ignored (the field keeps its old value) rather
+		// than rejected with a 400, consistent with applyNodePatch's void
+		// contract for other unknown/invalid fields.
+		n := int(v)
+		if n >= 1 && n <= 65535 {
+			p.Port = n
+		}
 	}
 	if v, ok := body["protocol"].(string); ok {
 		if s := schemeFromProtocol(v); s != "" {

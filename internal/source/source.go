@@ -36,13 +36,29 @@ type Fetcher interface {
 	Fetch(ctx context.Context, url string) ([]byte, error)
 }
 
+// maxSourceBodyBytes caps the size of a fetched source body. Sources are
+// subscription text/YAML/JSON — modest in size (tens of KB to a few MB even
+// for very large pools) — but the fetch endpoint accepts an arbitrary remote
+// URL, so we cap it well above any realistic subscription while preventing a
+// malicious or hijacked source from streaming an unbounded body that exhausts
+// process memory. 64 MiB is deliberately generous: a pathological or
+// future-format subscription still succeeds, and the LimitReader bound means
+// the reader never holds the whole body in RAM past the cap. Every other
+// external-body read in the codebase is similarly bounded (backupBodyLimit in
+// internal/api/backup.go, decodeJSON's MaxBytesReader, download_bytes in
+// checker).
+const maxSourceBodyBytes = 64 << 20 // 64 MiB
+
 // HTTPFetcher is the production Fetcher backed by net/http.
 type HTTPFetcher struct {
 	Client    *http.Client
 	UserAgent string
 }
 
-// Fetch sends a GET request with the configured User-Agent and returns the body.
+// Fetch sends a GET request with the configured User-Agent and returns the
+// body. The body is capped at maxSourceBodyBytes: a larger body is rejected
+// with an error so a malicious or hijacked source cannot exhaust process
+// memory by streaming an arbitrarily large response.
 func (f *HTTPFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -59,7 +75,19 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("fetch %s: status %d", url, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	// Bound the read at maxSourceBodyBytes+1 so an over-limit body is
+	// detectable by length: io.ReadAll on a LimitReader returns whatever was
+	// read up to the limit without an error when the limit is hit, so we
+	// reject explicitly when the returned length exceeds the cap.
+	limited := io.LimitReader(resp.Body, maxSourceBodyBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxSourceBodyBytes {
+		return nil, fmt.Errorf("fetch %s: body exceeds %d bytes", url, maxSourceBodyBytes)
+	}
+	return data, nil
 }
 
 // Source is the pluggable fetch source interface.

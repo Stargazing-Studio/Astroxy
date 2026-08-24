@@ -3,6 +3,9 @@ package source
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -411,4 +414,56 @@ func TestGeoNodeFetch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, out, 1)
 	assert.Equal(t, "geo", s.Name())
+}
+
+// --- HTTPFetcher bounded read (F1) ------------------------------------------
+
+// httpBodyServer returns a server that writes n bytes of 'a' then closes.
+func httpBodyServer(n int64) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, io.LimitReader(neverEnding('a'), n))
+	}))
+}
+
+// neverEnding is an io.Reader that returns the same byte forever, used to feed
+// a known-length body into the test server.
+type neverEnding byte
+
+func (n neverEnding) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(n)
+	}
+	return len(p), nil
+}
+
+// TestHTTPFetcherBoundedBody verifies the F1 fix: HTTPFetcher.Fetch caps the
+// response body at maxSourceBodyBytes and returns an error when the body
+// exceeds the cap, rather than exhausting process memory.
+func TestHTTPFetcherBoundedBody(t *testing.T) {
+	// A body exactly at the cap is accepted.
+	srv := httpBodyServer(maxSourceBodyBytes)
+	defer srv.Close()
+	f := &HTTPFetcher{Client: srv.Client()}
+	data, err := f.Fetch(context.Background(), srv.URL)
+	require.NoError(t, err)
+	assert.EqualValues(t, maxSourceBodyBytes, int64(len(data)))
+
+	// A body one byte over the cap is rejected.
+	srv2 := httpBodyServer(maxSourceBodyBytes + 1)
+	defer srv2.Close()
+	_, err = f.Fetch(context.Background(), srv2.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds")
+}
+
+// TestHTTPFetcherSmallBody verifies a normal small body is returned verbatim.
+func TestHTTPFetcherSmallBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer srv.Close()
+	f := &HTTPFetcher{Client: srv.Client()}
+	data, err := f.Fetch(context.Background(), srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, "hello", string(data))
 }

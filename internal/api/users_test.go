@@ -144,3 +144,195 @@ func TestChangePasswordStampsPasswordChangedAt(t *testing.T) {
 	assert.False(t, store.VerifyPassword(updated.PasswordHash, "original"),
 		"old password must no longer verify")
 }
+
+// TestDisableUserRevokesSessions is the regression guard for F1: when an
+// admin disables a user via PUT /api/users/{id} with {disabled: true}, the
+// user's outstanding sessions must be revoked (InvalidateUserSessions) so the
+// disabled user's live token stops working immediately. authMiddleware only
+// re-validates the token via Validate + SessionFor; it does NOT re-resolve the
+// user from the store or re-check u.Disabled, so without this revocation a
+// disabled user's token keeps working until natural expiry. A bystander user
+// who is not disabled must keep their session.
+func TestDisableUserRevokesSessions(t *testing.T) {
+	s, st, _, a := newServer(t)
+	ctx := context.Background()
+
+	// Seed two RBAC users: the target (alice) will be disabled, the bystander
+	// (bob) is untouched.
+	seedRBACUser := func(username, password string) store.User {
+		hash, err := store.HashPassword(password)
+		require.NoError(t, err)
+		u := store.User{
+			ID:           store.UserID(username),
+			Username:     username,
+			PasswordHash: hash,
+			Role:         store.RoleOperator,
+			CreatedAt:    time.Now(),
+		}
+		require.NoError(t, st.SaveUser(ctx, u))
+		return u
+	}
+	target := seedRBACUser("alice", "alice-pw")
+	seedRBACUser("bob", "bob-pw")
+
+	// Mint a session for each. IssueSession records the username on the
+	// session, which is what InvalidateUserSessions scans against.
+	targetTok, _ := a.IssueSession(target.Username, string(store.RoleOperator), false)
+	bystanderTok, _ := a.IssueSession("bob", string(store.RoleOperator), false)
+	require.NotEmpty(t, targetTok)
+	require.NotEmpty(t, bystanderTok)
+
+	// Both tokens must work before the disable.
+	w := do(s, "GET", "/api/stats", targetTok)
+	require.Equal(t, http.StatusOK, w.Code, "target token works before disable; body: %s", w.Body.String())
+	w = do(s, "GET", "/api/stats", bystanderTok)
+	require.Equal(t, http.StatusOK, w.Code, "bystander token works before disable; body: %s", w.Body.String())
+
+	// Admin drives the disable.
+	adminTok := loginOK(t, s)
+	w = do(s, "PUT", "/api/users/"+target.ID, adminTok, []byte(`{"disabled":true}`))
+	require.Equal(t, http.StatusOK, w.Code, "disable body: %s", w.Body.String())
+	var resp struct {
+		Disabled bool `json:"disabled"`
+	}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.True(t, resp.Disabled, "user is now disabled")
+
+	// The target's session must now be revoked: a request with the old token
+	// is rejected. This is the core of F1 — a disabled user's live token must
+	// not keep working until natural expiry.
+	w = do(s, "GET", "/api/stats", targetTok)
+	assert.Equal(t, http.StatusUnauthorized, w.Code,
+		"target token must be revoked after disable; body: %s", w.Body.String())
+
+	// The bystander's session must still work. InvalidateUserSessions scopes
+	// revocation to the target username.
+	w = do(s, "GET", "/api/stats", bystanderTok)
+	assert.Equal(t, http.StatusOK, w.Code,
+		"bystander token must survive another user being disabled; body: %s", w.Body.String())
+
+	// The disabled user must NOT be able to log in (the login path rejects
+	// disabled accounts before issuing a token).
+	w = do(s, "POST", "/api/auth/login", "", []byte(`{"username":"alice","password":"alice-pw"}`))
+	assert.Equal(t, http.StatusForbidden, w.Code,
+		"disabled user must not be able to log in; body: %s", w.Body.String())
+}
+
+// TestReEnableUserDoesNotRevokeSessions verifies the F1 guard: a re-enable
+// (PUT with {disabled: false}) must NOT revoke sessions, because re-enable is
+// not a security-relevant event. Only a disable transition revokes. This
+// guards against churning sessions for innocuous updates.
+func TestReEnableUserDoesNotRevokeSessions(t *testing.T) {
+	s, st, _, a := newServer(t)
+	ctx := context.Background()
+
+	hash, err := store.HashPassword("alice-pw")
+	require.NoError(t, err)
+	u := store.User{
+		ID:        store.UserID("alice"),
+		Username:  "alice",
+		PasswordHash: hash,
+		Role:      store.RoleOperator,
+		Disabled:  true,
+		CreatedAt: time.Now(),
+	}
+	require.NoError(t, st.SaveUser(ctx, u))
+
+	// Mint a session. In a real re-enable flow the user would log in fresh,
+	// but we only need to assert the session survives a re-enable PUT.
+	tok, _ := a.IssueSession("alice", string(store.RoleOperator), false)
+	require.NotEmpty(t, tok)
+
+	// Re-enable the user. This must NOT revoke the session.
+	adminTok := loginOK(t, s)
+	w := do(s, "PUT", "/api/users/"+u.ID, adminTok, []byte(`{"disabled":false}`))
+	require.Equal(t, http.StatusOK, w.Code, "re-enable body: %s", w.Body.String())
+
+	// The session minted before the re-enable must still work. (It was
+	// minted directly via IssueSession, bypassing the login disabled-check.)
+	w = do(s, "GET", "/api/stats", tok)
+	assert.Equal(t, http.StatusOK, w.Code,
+		"re-enable must not revoke outstanding sessions; body: %s", w.Body.String())
+}
+
+// TestRoleEditDoesNotRevokeSessions verifies the F1 guard: a plain role edit
+// (PUT with {role: "viewer"}, no disabled field) must NOT revoke sessions,
+// because a role change is not a disable transition. This guards against
+// churning sessions for innocuous updates.
+func TestRoleEditDoesNotRevokeSessions(t *testing.T) {
+	s, st, _, a := newServer(t)
+	ctx := context.Background()
+
+	hash, err := store.HashPassword("alice-pw")
+	require.NoError(t, err)
+	u := store.User{
+		ID:           store.UserID("alice"),
+		Username:     "alice",
+		PasswordHash: hash,
+		Role:         store.RoleOperator,
+		CreatedAt:    time.Now(),
+	}
+	require.NoError(t, st.SaveUser(ctx, u))
+
+	// Mint a session for alice.
+	tok, _ := a.IssueSession("alice", string(store.RoleOperator), false)
+	require.NotEmpty(t, tok)
+
+	// Change alice's role to viewer (no disabled field). This must NOT revoke
+	// the session — only a disable transition revokes.
+	adminTok := loginOK(t, s)
+	w := do(s, "PUT", "/api/users/"+u.ID, adminTok, []byte(`{"role":"viewer"}`))
+	require.Equal(t, http.StatusOK, w.Code, "role edit body: %s", w.Body.String())
+
+	// The session minted before the role edit must still work. (The role
+	// change is not applied retroactively to the existing session — that is
+	// a separate concern; here we only assert the session is not revoked.)
+	w = do(s, "GET", "/api/stats", tok)
+	assert.Equal(t, http.StatusOK, w.Code,
+		"role edit must not revoke outstanding sessions; body: %s", w.Body.String())
+}
+
+// TestDeleteUserRevokesSessions is the regression guard for F1: when an admin
+// deletes a user via DELETE /api/users/{id}, the user's outstanding sessions
+// must be revoked (InvalidateUserSessions) so the deleted user's live token
+// stops working immediately. authMiddleware only re-validates the token; it
+// does NOT re-resolve the user from the store, so without this revocation a
+// deleted user's token keeps working until natural expiry.
+func TestDeleteUserRevokesSessions(t *testing.T) {
+	s, st, _, a := newServer(t)
+	ctx := context.Background()
+
+	// Seed the target user (a non-admin so the last-admin guard does not
+	// block the delete).
+	hash, err := store.HashPassword("alice-pw")
+	require.NoError(t, err)
+	target := store.User{
+		ID:           store.UserID("alice"),
+		Username:     "alice",
+		PasswordHash: hash,
+		Role:         store.RoleOperator,
+		CreatedAt:    time.Now(),
+	}
+	require.NoError(t, st.SaveUser(ctx, target))
+
+	// Mint a session for alice. The username on the session is what
+	// InvalidateUserSessions scans against.
+	tok, _ := a.IssueSession("alice", string(store.RoleOperator), false)
+	require.NotEmpty(t, tok)
+
+	// The session must work before the delete.
+	w := do(s, "GET", "/api/stats", tok)
+	require.Equal(t, http.StatusOK, w.Code, "token works before delete; body: %s", w.Body.String())
+
+	// Admin drives the delete.
+	adminTok := loginOK(t, s)
+	w = do(s, "DELETE", "/api/users/"+target.ID, adminTok)
+	require.Equal(t, http.StatusNoContent, w.Code, "delete body: %s", w.Body.String())
+
+	// The deleted user's session must now be revoked: a request with the old
+	// token is rejected. This is the core of F1 — a deleted user's live token
+	// must not keep working until natural expiry.
+	w = do(s, "GET", "/api/stats", tok)
+	assert.Equal(t, http.StatusUnauthorized, w.Code,
+		"deleted user's token must be revoked; body: %s", w.Body.String())
+}

@@ -215,6 +215,20 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
+	// Revoke the user's outstanding sessions on a disable transition so any
+	// live token minted before the suspension stops working immediately.
+	// Re-enable does NOT revoke (the security-relevant event is the disable,
+	// and re-enabling an account does not invalidate its freshly-issued
+	// sessions). Only a disable transition is a revocation event, NOT a plain
+	// role edit, so innocuous updates do not churn unrelated sessions.
+	if body.Disabled != nil && *body.Disabled {
+		if s.auth != nil {
+			s.auth.InvalidateUserSessions(u.Username)
+		}
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "PUT /api/users/{id} -> sessions revoked (disabled)", u.Username, auth.ClientIPFromRequest(r), s.nowT())
+		}
+	}
 	writeJSON(w, http.StatusOK, toUserDTO(u))
 }
 
@@ -244,6 +258,18 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteUser(r.Context(), u.ID); err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
+	}
+	// Revoke the user's outstanding sessions so any live token minted before
+	// the deletion stops working immediately. u.Username is captured BEFORE
+	// DeleteUser (DeleteUser does not zero the local u variable). This closes
+	// the window where a deleted user's live token keeps working until natural
+	// expiry, since authMiddleware only re-validates the token, not the user
+	// record.
+	if s.auth != nil {
+		s.auth.InvalidateUserSessions(u.Username)
+	}
+	if s.logs != nil {
+		s.logs.AppendWith("audit", "DELETE /api/users/{id} -> sessions revoked (deleted)", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
