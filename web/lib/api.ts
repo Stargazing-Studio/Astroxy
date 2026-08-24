@@ -379,6 +379,25 @@ export const config = {
       body,
     }),
   reload: () => request<{ ok: true }>('config/reload', { method: 'POST' }),
+  // export() downloads the full runtime config as YAML. By default secrets are
+  // redacted; pass includeSecrets to receive credentials verbatim (admin-only on
+  // the backend regardless). Returns the raw YAML text so the caller can turn
+  // it into a Blob + browser download.
+  export: (includeSecrets = false) =>
+    request<string>('config/export', {
+      query: includeSecrets ? { include_secrets: 'true' } : undefined,
+      raw: true,
+    }),
+  // import() uploads a full config YAML body, replacing the live config. The
+  // backend validates + applies defaults + persists + hot-swaps via the save
+  // hook. Returns reloadRequired (import always may require a restart since it
+  // can change mode/ports).
+  import: (yaml: string) =>
+    request<{ ok: true; reloadRequired: boolean }>('config/import', {
+      method: 'POST',
+      body: yaml,
+      headers: { 'Content-Type': 'text/yaml; charset=utf-8' },
+    }),
 }
 
 // ---------------------------------------------------------------------------

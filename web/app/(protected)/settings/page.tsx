@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -50,6 +50,9 @@ import {
   Eye,
   EyeOff,
   Send,
+  Download,
+  Upload,
+  FileWarning,
 } from 'lucide-react'
 
 interface SettingsSectionProps {
@@ -253,6 +256,16 @@ export default function SettingsPage() {
   const [addingKey, setAddingKey] = useState(false)
   const [revealedKeys, setRevealedKeys] = useState<Set<string>>(new Set())
 
+  // Config import/export (G3). exporting downloads the full config YAML
+  // (secrets redacted by default); importing replaces the live config from a
+  // chosen YAML file. Both are admin-only on the backend.
+  const [exporting, setExporting] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const [showImportDialog, setShowImportDialog] = useState(false)
+  const [pendingImport, setPendingImport] = useState<string | null>(null)
+  const [pendingImportName, setPendingImportName] = useState<string>('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
   // Settings state
   const [settings, setSettings] = useState(initialSettings)
   // The baseline loaded from the backend — used to compute "changed" fields.
@@ -355,6 +368,88 @@ export default function SettingsPage() {
       }
       return next
     })
+  }
+
+  // handleExportConfig downloads the live config as YAML. Secrets are
+  // redacted on the server unless the operator opts in via the confirm
+  // dialog (includeSecrets=true), which is the safer default for a file that
+  // often gets shared or stashed in version control.
+  const handleExportConfig = async (includeSecrets: boolean) => {
+    setExporting(true)
+    try {
+      const yaml = await api.config.export(includeSecrets)
+      const blob = new Blob([yaml], { type: 'text/yaml;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'config.yaml'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      toast.success(t('settings.configExportDone'), {
+        description: includeSecrets
+          ? t('settings.configExportSecretsDesc')
+          : t('settings.configExportRedactedDesc'),
+      })
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.configExportFailed')
+      toast.error(t('settings.configExportFailed'), { description: msg })
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  // handlePickImport reads the chosen YAML file into memory and opens a
+  // confirm dialog before sending it to the server. Import replaces the ENTIRE
+  // live config, so we require explicit confirmation.
+  const handlePickImport = () => {
+    fileInputRef.current?.click()
+  }
+
+  const handleImportFileChosen = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    // Always reset the input so picking the same file twice re-triggers.
+    e.target.value = ''
+    if (!file) return
+    try {
+      const text = await file.text()
+      setPendingImport(text)
+      setPendingImportName(file.name)
+      setShowImportDialog(true)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t('settings.configImportFailed')
+      toast.error(t('settings.configImportFailed'), { description: msg })
+    }
+  }
+
+  const handleConfirmImport = async () => {
+    if (pendingImport == null) return
+    setImporting(true)
+    try {
+      const res = await api.config.import(pendingImport)
+      toast.success(t('settings.configImportDone'), {
+        description: res.reloadRequired
+          ? t('settings.configImportReloadDesc')
+          : t('settings.configImportAppliedDesc'),
+      })
+      // Import may have changed anything; reload the form from the server.
+      api.config.get().then((cfg) => {
+        const mapped = mapConfigToForm(cfg)
+        setSettings(mapped)
+        setBaseline(mapped)
+        setChangedFields(new Set())
+        setRequiresReload(false)
+      })
+      setShowImportDialog(false)
+      setPendingImport(null)
+      setPendingImportName('')
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.configImportFailed')
+      toast.error(t('settings.configImportFailed'), { description: msg })
+    } finally {
+      setImporting(false)
+    }
   }
 
   const isDistributor = settings.mode === 'distributor'
@@ -1182,7 +1277,102 @@ export default function SettingsPage() {
             )}
           </div>
         </div>
+
+        {/* Config Import/Export (G3) */}
+        <SettingsSection
+          icon={FileWarning}
+          title={t('settings.secConfigIoTitle')}
+          description={t('settings.secConfigIoDesc')}
+        >
+          <SettingRow
+            label={t('settings.configExport')}
+            description={t('settings.configExportDesc')}
+          >
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-9 gap-2"
+                onClick={() => handleExportConfig(false)}
+                disabled={exporting}
+              >
+                {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                {t('settings.configExportRedacted')}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-9 gap-2"
+                onClick={() => {
+                  if (confirm(t('settings.configExportSecretsConfirm'))) {
+                    handleExportConfig(true)
+                  }
+                }}
+                disabled={exporting}
+              >
+                {t('settings.configExportSecrets')}
+              </Button>
+            </div>
+          </SettingRow>
+          <SettingRow
+            label={t('settings.configImport')}
+            description={t('settings.configImportDesc')}
+          >
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-9 gap-2"
+                onClick={handlePickImport}
+                disabled={importing}
+              >
+                {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                {t('settings.configImportPick')}
+              </Button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".yaml,.yml,text/yaml,application/yaml"
+                className="hidden"
+                onChange={handleImportFileChosen}
+              />
+            </div>
+          </SettingRow>
+        </SettingsSection>
       </div>
+
+      {/* Import confirm dialog */}
+      <AlertDialog open={showImportDialog} onOpenChange={setShowImportDialog}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('settings.configImportDialogTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('settings.configImportDialogDesc', { name: pendingImportName })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              onClick={() => {
+                setPendingImport(null)
+                setPendingImportName('')
+              }}
+              disabled={importing}
+            >
+              {t('common.cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(e) => {
+                e.preventDefault()
+                handleConfirmImport()
+              }}
+              disabled={importing}
+            >
+              {importing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              {t('settings.configImportConfirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Unsaved changes dialog */}
       <AlertDialog open={showUnsavedDialog} onOpenChange={setShowUnsavedDialog}>

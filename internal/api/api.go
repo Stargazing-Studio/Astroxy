@@ -359,6 +359,11 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/config", s.handleGetConfig)
 			r.Put("/config", s.handlePutConfig)
 			r.Post("/config/reload", s.handleConfigReload)
+			// Config import/export. Registered as separate leaf routes (not under
+			// /config/{id}) and before any catch-all; rbacAllowed gates both to
+			// admin, and the export GET is audited via sensitiveReadPrefixes.
+			r.Get("/config/export", s.handleConfigExport)
+			r.Post("/config/import", s.handleConfigImport)
 
 			r.Get("/groups", s.handleGroups)
 

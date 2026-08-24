@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -110,6 +111,112 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleConfigExport streams the live configuration as a YAML download. By
+// default it redacts secret fields (auth.password, auth.sub_token,
+// entry.auth_token, and every entry.api_keys[].key) to "<redacted>" so a
+// downloaded file is safe to share or stash in version control without
+// leaking credentials. Passing ?include_secrets=true returns the full secrets
+// verbatim — admin-only already (rbacAllowed gates /api/config/export to
+// admin) and the GET is in sensitiveReadPrefixes so it is always audited.
+//
+// The exported YAML is the full runtime config exactly as persisted, so it
+// round-trips through POST /api/config/import.
+func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
+	includeSecrets := r.URL.Query().Get("include_secrets") == "true"
+
+	s.cfgMu.RLock()
+	cfg := *s.cfg
+	s.cfgMu.RUnlock()
+
+	if !includeSecrets {
+		redactConfigSecrets(&cfg)
+	}
+
+	data, err := yamlMarshal(&cfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="config.yaml"`)
+	_, _ = w.Write(data)
+}
+
+// handleConfigImport replaces the live configuration from an uploaded YAML
+// body. It mirrors handlePutConfig's validate→persist→save-hook flow but
+// takes a whole Config instead of a Settings patch, so it is the natural
+// inverse of handleConfigExport. Only admin may call it (rbacAllowed gates
+// /api/config/import), and import is always a mutating audit record.
+//
+// Import is treated as always reload-required: an imported file may change
+// mode/ports/bind addresses that the save hook cannot hot-swap, and we cannot
+// cheaply diff an arbitrary imported struct against the prior config, so we
+// return reload_required=true and let the operator decide whether to restart.
+func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
+	body := readBody(r)
+	var imported config.Config
+	if err := yaml.Unmarshal(body, &imported); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid config YAML: %w", err))
+		return
+	}
+	// ApplyDefaults fills anything the file omitted (user_agent, intervals,
+	// store path, api addr) so a partial export still imports cleanly.
+	imported.ApplyDefaults()
+	if err := imported.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	s.cfgMu.Lock()
+	cfg := imported
+	data, err := yamlMarshal(&cfg)
+	if err != nil {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := writeFile(s.cfgPath, data); err != nil {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	*s.cfg = cfg
+	onSave := s.onSave
+	s.cfgMu.Unlock()
+
+	if onSave != nil {
+		if err := onSave(&cfg); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reloadRequired": true})
+}
+
+// redactConfigSecrets overwrites the credential-bearing fields of c with the
+// "<redacted>" placeholder. It mutates the copy the caller already took under
+// the read lock, never the live config. A re-import of a redacted file would
+// leave "<redacted>" in those slots, which Validate tolerates (they are just
+// strings); operators who import a redacted file back must re-fill the secrets.
+func redactConfigSecrets(c *config.Config) {
+	const placeholder = "<redacted>"
+	if c.Auth.Password != "" {
+		c.Auth.Password = placeholder
+	}
+	if c.Auth.SubToken != "" {
+		c.Auth.SubToken = placeholder
+	}
+	if c.Entry.AuthToken != "" {
+		c.Entry.AuthToken = placeholder
+	}
+	for i := range c.Entry.APIKeys {
+		if c.Entry.APIKeys[i].Key != "" {
+			c.Entry.APIKeys[i].Key = placeholder
+		}
+	}
 }
 
 // readBody drains r.Body and returns its bytes, capped at maxRequestBody
