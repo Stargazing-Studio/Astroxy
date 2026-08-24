@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { formatBytes } from '@/lib/format'
+import { formatBytesI18n } from '@/lib/format-i18n'
 import { TrafficData } from '@/lib/types'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useI18n } from '@/lib/i18n'
@@ -93,7 +93,7 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
                 axisLine={false}
                 tickLine={false}
                 tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
-                tickFormatter={(value) => formatBytes(value).split(' ')[0]}
+                tickFormatter={(value) => formatBytesI18n(value, locale).split(' ')[0]}
                 width={40}
               />
               <Tooltip
@@ -104,7 +104,7 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
                       <p className="text-xs font-medium text-foreground">{label}</p>
                       {payload.map((entry, index) => (
                         <p key={index} className="text-xs text-muted-foreground">
-                          {entry.name}: {formatBytes(entry.value as number)}
+                          {entry.name}: {formatBytesI18n(entry.value as number, locale)}
                         </p>
                       ))}
                     </div>

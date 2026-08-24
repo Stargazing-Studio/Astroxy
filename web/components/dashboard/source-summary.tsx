@@ -98,11 +98,11 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
                 <div className="flex items-center gap-2 shrink-0">
                   <span
                     className={cn(
-                      'rounded px-1.5 py-0.5 text-[10px] font-medium capitalize',
+                      'rounded px-1.5 py-0.5 text-[10px] font-medium',
                       qualityStyles[source.quality || 'fair'] || qualityStyles.fair,
                     )}
                   >
-                    {source.quality || 'fair'}
+                    {source.quality ? t(`quality.${source.quality}`) : t('quality.fair')}
                   </span>
                   <span className="text-xs text-muted-foreground">
                     {source.nodeCount}

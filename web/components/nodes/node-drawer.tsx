@@ -7,7 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
 import { QualityBadge } from '@/components/quality-badge'
 import { ProxyNode, HealthEvent } from '@/lib/types'
-import { formatBytes } from '@/lib/format'
+import { formatBytesI18n } from '@/lib/format-i18n'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { api, ApiError } from '@/lib/api'
 import { useFetch } from '@/hooks/use-fetch'
@@ -404,7 +404,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                       <div>
                         <p className="text-xs text-muted-foreground">{t('dashboard.kpi.upload')}</p>
                         <p className="text-lg font-semibold text-foreground">
-                          {formatBytes(node.uploadTotal ?? 0)}
+                          {formatBytesI18n(node.uploadTotal ?? 0, locale)}
                         </p>
                       </div>
                     </div>
@@ -415,7 +415,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                       <div>
                         <p className="text-xs text-muted-foreground">{t('dashboard.kpi.download')}</p>
                         <p className="text-lg font-semibold text-foreground">
-                          {formatBytes(node.downloadTotal ?? 0)}
+                          {formatBytesI18n(node.downloadTotal ?? 0, locale)}
                         </p>
                       </div>
                     </div>

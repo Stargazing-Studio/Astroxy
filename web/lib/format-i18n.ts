@@ -52,3 +52,13 @@ export function formatBytesI18n(bytes: number, locale: Locale): string {
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`
 }
+
+// formatSpeedI18n renders a byte-per-second rate in the active locale. Suffix is
+// locale-aware so zh-CN can render "/秒" if needed (today identical to en).
+const speedSuffix: Record<Locale, string> = {
+  'zh-CN': '/s',
+  en: '/s',
+}
+export function formatSpeedI18n(bytesPerSecond: number, locale: Locale): string {
+  return `${formatBytesI18n(bytesPerSecond, locale)}${speedSuffix[locale]}`
+}

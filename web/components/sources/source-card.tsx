@@ -3,7 +3,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { cn } from '@/lib/utils'
 import { Source } from '@/lib/types'
-import { formatRelativeTime } from '@/lib/format'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { api, ApiError, getWSClient } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -111,9 +110,9 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
       const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60))
 
       if (hours > 0) {
-        setCountdown(`${hours}h ${minutes}m`)
+        setCountdown(t('topbar.timeRemaining.hours', { h: hours, m: minutes }))
       } else {
-        setCountdown(`${minutes}m`)
+        setCountdown(t('topbar.timeRemaining.minutes', { m: minutes }))
       }
     }
 
@@ -292,11 +291,11 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
           <div className="flex items-center gap-2">
             <span
               className={cn(
-                'rounded-full border px-2.5 py-0.5 text-[10px] font-medium capitalize',
+                'rounded-full border px-2.5 py-0.5 text-[10px] font-medium',
                 qualityStyles[(source.quality ?? 'poor') as keyof typeof qualityStyles]
               )}
             >
-              {source.quality}
+              {source.quality ? t(`quality.${source.quality}`) : t('quality.poor')}
             </span>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>

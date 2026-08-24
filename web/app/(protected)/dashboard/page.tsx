@@ -24,7 +24,7 @@ import {
   TrafficData,
   WSTrafficEvent,
 } from '@/lib/types'
-import { formatBytes, formatSpeed } from '@/lib/format'
+import { formatBytesI18n, formatSpeedI18n } from '@/lib/format-i18n'
 import { useI18n } from '@/lib/i18n'
 import {
   Network,
@@ -131,7 +131,7 @@ function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
 }
 
 export default function DashboardPage() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const statsFetch = useFetch<DashboardStats>(() => api.stats.get(), [], { pollMs: 10000 })
   const eventsFetch = useFetch<HealthEvent[]>(() => api.events.list(50), [], { pollMs: 10000 })
   const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [], { pollMs: 15000 })
@@ -253,8 +253,8 @@ export default function DashboardPage() {
             ) : (
               <KPICard
                 title={t('dashboard.kpi.upload')}
-                value={formatSpeed(uploadSpeed)}
-                subtitle={formatBytes(stats?.totalUpload ?? 0)}
+                value={formatSpeedI18n(uploadSpeed, locale)}
+                subtitle={formatBytesI18n(stats?.totalUpload ?? 0, locale)}
                 icon={ArrowUpRight}
                 variant="default"
                 href="/diagnostics"
@@ -273,8 +273,8 @@ export default function DashboardPage() {
             ) : (
               <KPICard
                 title={t('dashboard.kpi.download')}
-                value={formatSpeed(downloadSpeed)}
-                subtitle={formatBytes(stats?.totalDownload ?? 0)}
+                value={formatSpeedI18n(downloadSpeed, locale)}
+                subtitle={formatBytesI18n(stats?.totalDownload ?? 0, locale)}
                 icon={ArrowDownRight}
                 variant="default"
                 href="/diagnostics"

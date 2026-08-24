@@ -23,8 +23,7 @@ import {
   LatencyDistribution,
   LogEntry,
 } from '@/lib/types'
-import { formatBytes, formatSpeed, formatRelativeTime } from '@/lib/format'
-import { formatRelativeTimeI18n } from '@/lib/format-i18n'
+import { formatBytesI18n, formatSpeedI18n, formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -500,7 +499,7 @@ export default function DiagnosticsPage() {
               <span className="h-2 w-2 rounded-full bg-primary animate-pulse" />
             </div>
             <p className="mt-3 text-3xl font-bold tabular-nums text-foreground">
-              {formatSpeed(traffic.upload)}
+              {formatSpeedI18n(traffic.upload, locale)}
             </p>
           </div>
 
@@ -514,7 +513,7 @@ export default function DiagnosticsPage() {
               <span className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
             </div>
             <p className="mt-3 text-3xl font-bold tabular-nums text-foreground">
-              {formatSpeed(traffic.download)}
+              {formatSpeedI18n(traffic.download, locale)}
             </p>
           </div>
 
@@ -659,7 +658,7 @@ export default function DiagnosticsPage() {
                     axisLine={false}
                     tickLine={false}
                     tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
-                    tickFormatter={(v) => formatBytes(v).split(' ')[0]}
+                    tickFormatter={(v) => formatBytesI18n(v, locale).split(' ')[0]}
                     width={40}
                   />
                   <Tooltip
@@ -670,7 +669,7 @@ export default function DiagnosticsPage() {
                           <p className="text-xs font-medium text-foreground">{label}</p>
                           {payload.map((e, i) => (
                             <p key={i} className="text-xs text-muted-foreground">
-                              {e.name}: {formatBytes(e.value as number)}
+                              {e.name}: {formatBytesI18n(e.value as number, locale)}
                             </p>
                           ))}
                         </div>
@@ -799,7 +798,7 @@ export default function DiagnosticsPage() {
                   className="flex items-center justify-between rounded-lg bg-muted/30 p-3 cursor-pointer transition-colors hover:bg-muted/50"
                   onClick={() => {
                     toast.info(node.name, {
-                      description: t('diagnostics.topTrafficToast', { upload: formatBytes(node.uploadTotal ?? 0), download: formatBytes(node.downloadTotal ?? 0) }),
+                      description: t('diagnostics.topTrafficToast', { upload: formatBytesI18n(node.uploadTotal ?? 0, locale), download: formatBytesI18n(node.downloadTotal ?? 0, locale) }),
                     })
                   }}
                 >
@@ -813,7 +812,7 @@ export default function DiagnosticsPage() {
                     </div>
                   </div>
                   <span className="text-sm font-medium text-foreground">
-                    {formatBytes(node.downloadTotal ?? 0)}
+                    {formatBytesI18n(node.downloadTotal ?? 0, locale)}
                   </span>
                 </div>
               ))}

@@ -303,6 +303,11 @@ export const zhCN: Record<string, unknown> = {
     asOrg: 'AS 组织',
     notEvaluatedHint: '未评估（节点已死或未加载 IP 质量数据库）',
     hint: '出口 IP 质量：{type}，评分 {score}/100（离线）',
+    // 源刷新质量等级（source.quality 枚举），与上方的出口 IP quality.type.* 命名空间区分
+    excellent: '优秀',
+    good: '良好',
+    fair: '一般',
+    poor: '较差',
     type: {
       residential: '住宅',
       datacenter: '数据中心',

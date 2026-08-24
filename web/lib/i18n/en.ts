@@ -303,6 +303,12 @@ export const en: Record<string, unknown> = {
     asOrg: 'AS organization',
     notEvaluatedHint: 'Not evaluated (node was dead or no IP-quality DB loaded)',
     hint: 'Exit-IP quality: {type}, score {score}/100 (offline)',
+    // Source-level refresh quality grade (source.quality enum), distinct from
+    // the exit-IP quality.type.* namespace above.
+    excellent: 'Excellent',
+    good: 'Good',
+    fair: 'Fair',
+    poor: 'Poor',
     type: {
       residential: 'residential',
       datacenter: 'datacenter',

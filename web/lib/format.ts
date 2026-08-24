@@ -1,4 +1,10 @@
 // Formatting helpers shared across the UI.
+//
+// NOTE: prefer the locale-aware variants in `lib/format-i18n.ts`
+// (formatBytesI18n / formatSpeedI18n / formatRelativeTimeI18n) for any user-
+// facing string; pass the `locale` from `useI18n()`. These non-i18n helpers are
+// kept only so legacy imports (e.g. `lib/mock-data.ts` re-export) keep resolving
+// and for any context where the locale is genuinely unavailable.
 
 // Format bytes into a human-readable string.
 export function formatBytes(bytes: number): string {
