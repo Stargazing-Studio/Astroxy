@@ -1,8 +1,11 @@
 package api
 
 import (
+	"encoding/csv"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -36,31 +39,10 @@ func (s *Server) nodeDTO(p model.Proxy) nodeDTO {
 // handleNodesList returns the paginated, filtered, sorted node list.
 func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	f := store.Filter{
-		Country:   q.Get("country"),
-		Scheme:    schemeFromProtocol(q.Get("protocol")),
-		Region:    q.Get("region"),
-		Status:    q.Get("status"),
-		Tier:      q.Get("tier"),
-		Search:    q.Get("search"),
-		Source:    q.Get("source"),
-		Anonymity: q.Get("anonymity"),
-	}
-	if a := q.Get("alive"); a != "" {
-		b, err := parseBool(a)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, errors.New("invalid alive"))
-			return
-		}
-		f.Alive = &b
-	}
-	if e := q.Get("enabled"); e != "" {
-		b, err := parseBool(e)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, errors.New("invalid enabled"))
-			return
-		}
-		f.Enabled = &b
+	f, err := parseNodeFilter(q)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
 	}
 	ps, err := s.store.List(r.Context(), f)
 	if err != nil {
@@ -85,6 +67,123 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 		items = append(items, s.nodeDTO(p))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
+}
+
+// handleNodesExport streams the filtered node list as a CSV download. It
+// reuses the same Filter query parsing as handleNodesList (minus pagination,
+// since the export is a single file) and applies the same sort, so an
+// operator exporting "VMess in Europe, sorted by latency" gets exactly the
+// rows the table shows. rbacAllowed lets every authenticated role GET
+// /api/nodes/export (it is not /api/users*), which is intentional: a viewer
+// can already read the full node list through the table, so CSV is a
+// convenience, not a privilege escalation; the sensitive surfaces remain
+// admin/operator-only.
+func (s *Server) handleNodesExport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	// Only CSV is supported today; reject anything else early so a typo does
+	// not silently return JSON.
+	if f := strings.ToLower(q.Get("format")); f != "" && f != "csv" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unsupported export format %q (only csv)", q.Get("format")))
+		return
+	}
+	f, err := parseNodeFilter(q)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	ps, err := s.store.List(r.Context(), f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	sortNodes(ps, q.Get("sort"), q.Get("dir"))
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="astroxy-nodes.csv"`)
+	// A UTF-8 BOM so Excel opens the file with the right encoding instead of
+	// mangling non-ASCII node names/countries into mojibake.
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+
+	cw := csv.NewWriter(w)
+	header := []string{
+		"id", "name", "host", "port", "protocol",
+		"country", "country_code", "region", "tier",
+		"status", "enabled", "anonymity",
+		"latency_ms", "source",
+		"success_count", "failure_count",
+		"forward_success", "forward_failure",
+		"latest_error",
+	}
+	if err := cw.Write(header); err != nil {
+		return
+	}
+	for _, p := range ps {
+		d := s.nodeDTO(p)
+		if err := cw.Write([]string{
+			p.ID,
+			p.DisplayName(),
+			p.Host,
+			itoaN(p.Port),
+			protocolLabel(p.Scheme),
+			p.CountryName,
+			p.Country,
+			regionOr(p),
+			model.SpeedTier(p.LatencyMs),
+			string(p.CurrentStatus()),
+			boolStr(p.Enabled),
+			p.AnonymityOrUnknown(),
+			itoaN(p.LatencyMs),
+			p.Source,
+			itoaN(p.SuccessCount),
+			itoaN(p.FailureCount),
+			itoaN(d.ForwardSuccessCount),
+			itoaN(d.ForwardFailureCount),
+			p.LatestError,
+		}); err != nil {
+			return
+		}
+	}
+	cw.Flush()
+}
+
+// parseNodeFilter builds a store.Filter from the query string shared by the
+// node list and CSV export endpoints. Returns an error on a malformed alive
+// / enabled flag so the caller can 400 instead of silently treating it as
+// "any".
+func parseNodeFilter(q url.Values) (store.Filter, error) {
+	f := store.Filter{
+		Country:   q.Get("country"),
+		Scheme:    schemeFromProtocol(q.Get("protocol")),
+		Region:    q.Get("region"),
+		Status:    q.Get("status"),
+		Tier:      q.Get("tier"),
+		Search:    q.Get("search"),
+		Source:    q.Get("source"),
+		Anonymity: q.Get("anonymity"),
+	}
+	if a := q.Get("alive"); a != "" {
+		b, err := parseBool(a)
+		if err != nil {
+			return f, errors.New("invalid alive")
+		}
+		f.Alive = &b
+	}
+	if e := q.Get("enabled"); e != "" {
+		b, err := parseBool(e)
+		if err != nil {
+			return f, errors.New("invalid enabled")
+		}
+		f.Enabled = &b
+	}
+	return f, nil
+}
+
+// boolStr renders a bool as the lowercase string CSV consumers expect.
+func boolStr(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
 }
 
 // handleNodeGet returns a single node or 404.

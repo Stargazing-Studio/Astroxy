@@ -323,6 +323,7 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/nodes", s.handleNodesList)
 			r.Post("/nodes", s.handleNodeCreate)
 			r.Get("/nodes/regions", s.handleNodesRegions)
+			r.Get("/nodes/export", s.handleNodesExport)
 			r.Post("/nodes/bulk", s.handleNodesBulk)
 			r.Get("/nodes/{id}", s.handleNodeGet)
 			r.Put("/nodes/{id}", s.handleNodeUpdate)

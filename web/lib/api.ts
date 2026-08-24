@@ -274,6 +274,15 @@ export const nodes = {
     }),
   regions: (signal?: AbortSignal) =>
     request<string[]>('nodes/regions', { signal }),
+  // export() downloads the filtered node list as CSV. Returns the raw CSV
+  // text (the response is text/csv with Content-Disposition: attachment), so
+  // the caller can turn it into a Blob and trigger a browser download. Pass
+  // the same filters the table currently shows so the CSV matches the view.
+  export: (params: NodeListParams = {}) =>
+    request<string>('nodes/export', {
+      query: { ...params, format: 'csv' } as RequestOptions['query'],
+      raw: true,
+    }),
 }
 
 // ---------------------------------------------------------------------------

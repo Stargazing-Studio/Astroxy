@@ -53,6 +53,7 @@ import {
   Power,
   PowerOff,
   Bookmark,
+  Download,
 } from 'lucide-react'
 
 const protocols = ['All', 'HTTP', 'HTTPS', 'SOCKS5', 'SS', 'VMess', 'Trojan']
@@ -260,6 +261,39 @@ function NodesPageInner() {
     selectedRegion !== 'All' ||
     selectedStatus !== 'all'
 
+  // Export the currently-filtered view as CSV. We reuse the exact listParams
+  // the table is built from (minus page/size, since the export streams the
+  // full filtered set, not just the current page), so the downloaded file
+  // matches what the operator sees. A viewer can already read every row
+  // through the table, so exporting is not a privilege escalation.
+  const [exporting, setExporting] = useState(false)
+  const handleExportCSV = async () => {
+    setExporting(true)
+    try {
+      const { page: _p, size: _s, ...exportParams } = listParams
+      void _p
+      void _s
+      const csv = await api.nodes.export(exportParams)
+      // `csv` is the raw text body; turn it into a download via a Blob so the
+      // browser shows "save / open" instead of navigating to the CSV text.
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'astroxy-nodes.csv'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      toast.success(t('nodes.exportCsvDone'))
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodes.exportCsvFailed')
+      toast.error(t('nodes.exportCsvFailed'), { description: msg })
+    } finally {
+      setExporting(false)
+    }
+  }
+
   const subtitle = `${total} ${t('nodes.nodesCount')}${selectedNodes.length > 0 ? ` · ${selectedNodes.length} ${t('nodes.selected')}` : ''}`
 
   return (
@@ -379,6 +413,11 @@ function NodesPageInner() {
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+
+            <Button variant="outline" size="sm" className="h-9 gap-2" onClick={handleExportCSV} disabled={exporting}>
+              {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              {t('nodes.exportCsv')}
+            </Button>
 
             <Button variant="outline" size="sm" className="h-9" onClick={() => { listFetch.refresh(); statsFetch.refresh() }}>
               <RefreshCw className={cn('h-4 w-4', listFetch.loading && 'animate-spin')} />

@@ -258,6 +258,9 @@ export const en: Record<string, unknown> = {
     presetHealthyAsia: 'Healthy · Asia Pacific',
     presetAllBlacklisted: 'All blacklisted',
     presetVMessEU: 'VMess · Europe',
+    exportCsv: 'Export CSV',
+    exportCsvDone: 'CSV exported',
+    exportCsvFailed: 'CSV export failed',
   },
   nodesTable: {
     selectAll: 'Select all',

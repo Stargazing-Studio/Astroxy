@@ -258,6 +258,9 @@ export const zhCN: Record<string, unknown> = {
     presetHealthyAsia: '健康 · 亚太',
     presetAllBlacklisted: '全部拉黑',
     presetVMessEU: 'VMess · 欧洲',
+    exportCsv: '导出 CSV',
+    exportCsvDone: 'CSV 已导出',
+    exportCsvFailed: '导出 CSV 失败',
   },
   nodesTable: {
     selectAll: '全选',
