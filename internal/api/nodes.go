@@ -215,8 +215,8 @@ func (s *Server) handleNodeCreate(w http.ResponseWriter, r *http.Request) {
 	if scheme == "" {
 		scheme = model.SchemeHTTP
 	}
-	if body.Host == "" || body.Port <= 0 {
-		writeError(w, http.StatusBadRequest, errors.New("host and port required"))
+	if body.Host == "" || body.Port < 1 || body.Port > 65535 {
+		writeError(w, http.StatusBadRequest, errors.New("host and port (1-65535) required"))
 		return
 	}
 	p := model.Proxy{

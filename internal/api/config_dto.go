@@ -44,7 +44,12 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 // them live where possible. requiresReload signals listener/port/mode changes
 // that cannot be hot-swapped.
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	settings, err := config.ParseSettingsJSON(readBody(r))
+	body, err := readBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	settings, err := config.ParseSettingsJSON(body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -178,7 +183,11 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 // cheaply diff an arbitrary imported struct against the prior config, so we
 // return reload_required=true and let the operator decide whether to restart.
 func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
-	body := readBody(r)
+	body, err := readBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	var imported config.Config
 	if err := yaml.Unmarshal(body, &imported); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid config YAML: %w", err))
@@ -269,10 +278,12 @@ func redactConfigSecrets(c *config.Config) {
 }
 
 // readBody drains r.Body and returns its bytes, capped at maxRequestBody
-// (1 MiB) to prevent memory-exhaustion attacks.
-func readBody(r *http.Request) []byte {
+// (1 MiB) to prevent memory-exhaustion attacks. An oversized body now returns
+// an error instead of being silently truncated; callers should map the error
+// to 400.
+func readBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
-		return nil
+		return nil, nil
 	}
 	defer r.Body.Close()
 	limited := io.LimitReader(r.Body, maxRequestBody+1)
@@ -288,10 +299,10 @@ func readBody(r *http.Request) []byte {
 		}
 	}
 	if len(buf) > maxRequestBody {
-		// Truncate to the limit; callers that need strict enforcement should
-		// check the returned length. The LimitReader already stopped reading
-		// past maxRequestBody+1, so this is at most maxRequestBody+1 bytes.
-		buf = buf[:maxRequestBody]
+		// Oversized body: reject rather than silently truncate. The
+		// LimitReader stopped reading past maxRequestBody+1, so this is at
+		// most maxRequestBody+1 bytes — well over the cap.
+		return nil, fmt.Errorf("request body exceeds %d bytes", maxRequestBody)
 	}
-	return buf
+	return buf, nil
 }

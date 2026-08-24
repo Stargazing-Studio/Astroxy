@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -672,6 +673,15 @@ const adminUserID = "admin"
 // (the API stays open / dev-mode). The function is idempotent: a non-empty
 // users store is left untouched, so an operator who has added their own
 // accounts never has their set overwritten on restart.
+//
+// If cfg.Auth.Password is prefixed with "$2" it is treated as a pre-hashed
+// bcrypt digest (e.g. "$2a$10$...") and stored verbatim — NOT re-hashed. This
+// mirrors equalPassword's $2 detection on the legacy password-only login
+// path, so an operator who pastes a bcrypt digest into auth.password in
+// configs/config.yaml gets a stored PasswordHash that matches the plaintext
+// they type at POST /api/auth/login (store.VerifyPassword =
+// bcrypt.CompareHashAndPassword). Re-hashing here would double-hash the
+// digest and break username/password login for the bootstrap admin.
 func seedUsers(st store.Store, cfg *config.Config, log *logx.Logger) error {
 	if cfg.Auth.Password == "" {
 		return nil
@@ -687,9 +697,20 @@ func seedUsers(st store.Store, cfg *config.Config, log *logx.Logger) error {
 		// only for the empty-store first-run case.
 		return nil
 	}
-	hash, err := store.HashPassword(cfg.Auth.Password)
-	if err != nil {
-		return fmt.Errorf("hash admin password: %w", err)
+	var hash string
+	if strings.HasPrefix(cfg.Auth.Password, "$2") {
+		// Operator supplied a pre-hashed bcrypt digest in config.yaml. Store it
+		// as-is so store.VerifyPassword (bcrypt.CompareHashAndPassword) at RBAC
+		// login matches the plaintext the operator types — mirroring equalPassword's
+		// $2 detection on the legacy password-only path. Re-hashing here would
+		// double-hash the digest and break username/password login.
+		hash = cfg.Auth.Password
+	} else {
+		h, err := store.HashPassword(cfg.Auth.Password)
+		if err != nil {
+			return fmt.Errorf("hash admin password: %w", err)
+		}
+		hash = h
 	}
 	u := store.User{
 		ID:           adminUserID,

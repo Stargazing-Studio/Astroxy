@@ -110,3 +110,33 @@ func TestNodeUpdatePortOutOfRange(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 8080, after.Port)
 }
+
+// --- handleNodeCreate port range guard ---------------------------------------
+
+// TestNodeCreateRejectsOutOfRangePort verifies the create guard rejects ports
+// outside the valid 1-65535 range (upper bound 99999 and lower bound 0) with
+// 400, while a valid port (8080) still creates the node (201). This closes the
+// asymmetry with applyNodePatch, which already range-guards the port.
+func TestNodeCreateRejectsOutOfRangePort(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+
+	// Upper bound: 99999 must be rejected with 400.
+	bad := `{"name":"bad-port","protocol":"HTTP","host":"9.9.9.9","port":99999}`
+	w := do(s, "POST", "/api/nodes", tok, []byte(bad))
+	require.Equal(t, http.StatusBadRequest, w.Code, "out-of-range port 99999 must be rejected; body: %s", w.Body.String())
+
+	// Lower bound: 0 must also be rejected (regression guard).
+	zero := `{"name":"zero-port","protocol":"HTTP","host":"9.9.9.9","port":0}`
+	w = do(s, "POST", "/api/nodes", tok, []byte(zero))
+	require.Equal(t, http.StatusBadRequest, w.Code, "port 0 must be rejected; body: %s", w.Body.String())
+
+	// Valid port: 8080 still creates the node (201).
+	good := `{"name":"good-port","protocol":"HTTP","host":"9.9.9.9","port":8080}`
+	w = do(s, "POST", "/api/nodes", tok, []byte(good))
+	require.Equal(t, http.StatusCreated, w.Code, "valid port 8080 must create; body: %s", w.Body.String())
+	var n nodeDTO
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&n))
+	assert.Equal(t, "good-port", n.Name)
+	assert.Equal(t, 8080, n.Port)
+}

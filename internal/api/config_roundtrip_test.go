@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -100,4 +101,36 @@ func TestConfigImportRejectsRedactedSecrets(t *testing.T) {
 	after := do(s, "GET", "/api/config/export", tok)
 	require.Equal(t, http.StatusOK, after.Code)
 	assert.Equal(t, liveBefore, after.Body.String(), "live config must be untouched after a refused import")
+}
+
+// TestConfigImportRejectsOversizedBody is the regression guard for the
+// readBody silent-truncation bug: readBody capped the body at maxRequestBody
+// (1 MiB) and, when the body exceeded the cap, silently truncated it to
+// maxRequestBody with no error. For YAML imports a truncated body can still
+// parse (a comment line is ignored by the parser, and ApplyDefaults fills
+// missing fields), so a >1 MiB import could be persisted as a truncated
+// config — silent data corruption. After the fix readBody returns an error
+// for an oversized body and the import handler maps it to 400.
+func TestConfigImportRejectsOversizedBody(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	seed(t, st)
+	tok := loginOK(t, s)
+
+	// Start from a valid exported config (with secrets) so the body is
+	// structurally valid YAML that would otherwise round-trip cleanly.
+	w := do(s, "GET", "/api/config/export?include_secrets=true", tok)
+	require.Equal(t, http.StatusOK, w.Code, "export body: %s", w.Body.String())
+	exported := w.Body.String()
+	require.NotEmpty(t, exported)
+
+	// Append a huge YAML comment line so the total exceeds 1 MiB while
+	// remaining valid YAML (a comment is ignored by the parser, so if
+	// truncation were still happening the YAML would still parse and the
+	// import would succeed with 200 — which is exactly why silent
+	// truncation is dangerous).
+	oversized := exported + "# " + strings.Repeat("x", 1<<20)
+
+	// The oversized import must be rejected with 400, not 200.
+	w = do(s, "POST", "/api/config/import", tok, []byte(oversized))
+	require.Equal(t, http.StatusBadRequest, w.Code, "oversized import must be rejected; body: %s", w.Body.String())
 }
