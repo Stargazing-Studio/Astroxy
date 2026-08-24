@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,4 +161,106 @@ func Test2FABadChallengeRejected(t *testing.T) {
 	s, _, _, _ := newServer(t)
 	w := do(s, "POST", "/api/auth/login/2fa", "", []byte(`{"challenge_token":"does-not-exist","code":"123456"}`))
 	assert.Equal(t, http.StatusUnauthorized, w.Code, "bad challenge rejected; body: %s", w.Body.String())
+}
+
+// Test2FACodeRateLimit verifies the P1 fix: POST /api/auth/login/2fa is gated
+// by the same per-IP exponential-backoff lockout as POST /api/auth/login. An
+// attacker who obtained a valid challenge token (e.g. via a phished password)
+// must NOT be able to submit unlimited 6-digit TOTP guesses — after
+// maxAuthFailuresBeforeLock wrong codes from one IP, the next POST
+// /api/auth/login/2fa returns 429 (not 401) with a Retry-After header, before
+// the TOTP code is even probed.
+//
+// The test mirrors TestLoginRateLimitReturns429 in security_test.go: it drives
+// failures via a fixed-IP RemoteAddr, reuses the same threshold
+// (maxAuthFailuresBeforeLock, mirrored from auth.maxFailuresBeforeLock), and
+// asserts the lockout response shape rather than sleeping on wall-clock time
+// (the limiter uses the Authenticator's clock, which is real time but the
+// lockout is armed deterministically by the failure count alone).
+func Test2FACodeRateLimit(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	secret, _ := seed2FAUser(t, s, st)
+
+	// Step 1: password login for the TotpEnabled user yields a challenge token.
+	const clientIP = "203.0.113.42" // fixed IP so the per-IP lockout triggers
+	step1Login := func() string {
+		r := httptest.NewRequest("POST", "/api/auth/login",
+			strings.NewReader(`{"username":"2fa-user","password":"pw"}`))
+		r.RemoteAddr = clientIP + ":1111"
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, r)
+		require.Equal(t, http.StatusOK, w.Code, "step 1 login body: %s", w.Body.String())
+		var resp struct {
+			Requires2FA    bool   `json:"requires_2fa"`
+			ChallengeToken string `json:"challenge_token"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		require.True(t, resp.Requires2FA)
+		require.NotEmpty(t, resp.ChallengeToken)
+		return resp.ChallengeToken
+	}
+
+	// Submit a wrong 2FA code from the fixed IP. A code far outside the
+	// ±totpSkew window (2 minutes in the past) is guaranteed invalid.
+	submit2FA := func(challenge string) *httptest.ResponseRecorder {
+		wrong, err := auth.Code(secret, time.Now().Add(-2*time.Minute))
+		require.NoError(t, err)
+		body := `{"challenge_token":"` + challenge + `","code":"` + wrong + `"}`
+		r := httptest.NewRequest("POST", "/api/auth/login/2fa", strings.NewReader(body))
+		r.RemoteAddr = clientIP + ":2222"
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, r)
+		return w
+	}
+
+	// Burn through (maxAuthFailuresBeforeLock - 1) wrong codes: still 401, and
+	// the challenge is peeked (not consumed) so we can keep reusing it. The
+	// lockout threshold is exactly maxAuthFailuresBeforeLock, so the
+	// (maxAuthFailuresBeforeLock)th wrong code is the one that arms the lock;
+	// we then assert the NEXT request returns 429.
+	challenge := step1Login()
+	for i := 0; i < maxAuthFailuresBeforeLock; i++ {
+		w := submit2FA(challenge)
+		require.Equal(t, http.StatusUnauthorized, w.Code,
+			"attempt %d: wrong code should be 401, not yet locked; body: %s", i, w.Body.String())
+	}
+
+	// The next 2FA attempt from the same IP must be 429 (locked out), NOT 401.
+	// The handler returns 429 before consulting the challenge or the TOTP code,
+	// so the brute-force surface is closed past the threshold. Reuse the same
+	// challenge (still valid: wrong-code attempts do not consume it) to prove
+	// the lockout gates even a valid challenge.
+	w := submit2FA(challenge)
+	require.Equal(t, http.StatusTooManyRequests, w.Code,
+		"after %d wrong 2FA codes the IP must be locked (429), not 401; body: %s",
+		maxAuthFailuresBeforeLock, w.Body.String())
+	retry := w.Header().Get("Retry-After")
+	require.NotEmpty(t, retry, "Retry-After header must be set on 429")
+	n, err := strconv.Atoi(retry)
+	require.NoError(t, err)
+	assert.Greater(t, n, 0, "Retry-After must be a positive number of seconds")
+
+	// The lockout is per-IP: a different IP can still complete 2FA normally,
+	// proving the gate targets the brute-forcing attacker, not the user.
+	const otherIP = "198.51.100.7"
+	code, err := auth.Code(secret, time.Now())
+	require.NoError(t, err)
+	r := httptest.NewRequest("POST", "/api/auth/login",
+		strings.NewReader(`{"username":"2fa-user","password":"pw"}`))
+	r.RemoteAddr = otherIP + ":3333"
+	w2 := httptest.NewRecorder()
+	s.Router().ServeHTTP(w2, r)
+	require.Equal(t, http.StatusOK, w2.Code, "other IP step 1 body: %s", w2.Body.String())
+	var step1Other struct {
+		ChallengeToken string `json:"challenge_token"`
+	}
+	require.NoError(t, json.NewDecoder(w2.Body).Decode(&step1Other))
+	require.NotEmpty(t, step1Other.ChallengeToken)
+	r2 := httptest.NewRequest("POST", "/api/auth/login/2fa",
+		strings.NewReader(`{"challenge_token":"`+step1Other.ChallengeToken+`","code":"`+code+`"}`))
+	r2.RemoteAddr = otherIP + ":4444"
+	w3 := httptest.NewRecorder()
+	s.Router().ServeHTTP(w3, r2)
+	require.Equal(t, http.StatusOK, w3.Code,
+		"different IP must not be locked; 2FA should succeed; body: %s", w3.Body.String())
 }

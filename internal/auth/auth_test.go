@@ -113,6 +113,63 @@ func TestTokenStorePersistence(t *testing.T) {
 	assert.False(t, a.Validate(tok))
 }
 
+// TestInvalidateAllTokens verifies the P2 fix: InvalidateAllTokens drops the
+// in-memory fast-path token map WITHOUT touching the persisted store. This is
+// the post-Restore path — Restore has already rebuilt the persisted sessions
+// bucket from the snapshot, so we only want to force live in-memory tokens to
+// re-validate against it. A token that is still in the persisted store must
+// survive (re-warmed on next SessionFor); a token that is only in memory (a
+// compromised session not in the restored snapshot) must be dropped.
+func TestInvalidateAllTokens(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	// A TokenStore that also implements SessionStore (the bbolt adapter does
+	// this in production) so the full-session fallback in SessionFor is
+	// exercised: after the in-memory clear, a token still in the persisted
+	// store re-validates and re-warms the map.
+	ts := &memSessionStore{sessions: map[string]SessionInfo{}}
+	a := New("secret", WithTokenStore(ts), WithClock(func() time.Time { return clk.now }))
+
+	// Issue a session: it lives in both the in-memory map and the persisted store.
+	tok, _, _ := a.Login("secret", false, "1.2.3.4")
+	assert.True(t, a.Validate(tok), "token valid before invalidate")
+	_, stillPersisted := ts.LookupSession(tok)
+	require.True(t, stillPersisted, "token persisted before invalidate")
+
+	// InvalidateAllTokens clears only the in-memory map.
+	a.InvalidateAllTokens()
+
+	// The persisted store is UNTOUCHED (Restore rebuilt it; we must not wipe it).
+	_, stillPersistedAfter := ts.LookupSession(tok)
+	assert.True(t, stillPersistedAfter,
+		"persisted store must NOT be wiped by InvalidateAllTokens (Restore owns it)")
+
+	// The in-memory hit is gone, but SessionFor falls back to the persisted
+	// store and re-warms the map — so a legitimate restored session still
+	// validates. This is the restore-from-clean-snapshot happy path: a token
+	// in the restored persisted store survives.
+	assert.True(t, a.Validate(tok),
+		"token in persisted store must re-validate after in-memory clear (re-warmed)")
+}
+
+// TestInvalidateAllTokensDropsMemoryOnly verifies the P2 security property: a
+// token that exists ONLY in the in-memory map (not in the persisted store) is
+// revoked by InvalidateAllTokens. This is the compromised-session case — after
+// a Restore from a clean snapshot, an attacker's token that was never persisted
+// (or was removed from the restored snapshot) must stop working without a
+// process restart.
+func TestInvalidateAllTokensDropsMemoryOnly(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	// No TokenStore: the in-memory map is the ONLY place this token lives.
+	a := newTestAuth("secret", clk)
+	tok, _, _ := a.Login("secret", false, "1.2.3.4")
+	assert.True(t, a.Validate(tok), "token valid before invalidate")
+
+	a.InvalidateAllTokens()
+
+	assert.False(t, a.Validate(tok),
+		"memory-only token must be revoked after InvalidateAllTokens (no persisted fallback)")
+}
+
 // --- login rate limiting -----------------------------------------------------
 
 // TestLoginLockoutAfterFailures verifies that maxFailuresBeforeLock consecutive

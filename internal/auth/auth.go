@@ -250,6 +250,21 @@ func (a *Authenticator) invalidateAllLocked() {
 	a.tokens = make(map[string]SessionInfo)
 }
 
+// InvalidateAllTokens clears every in-memory session token so all live
+// sessions must re-validate against the persisted store on their next request.
+// Used after a store Restore: the persisted sessions bucket was just replaced,
+// so any token that only exists in the live in-memory map (e.g. a compromised
+// session not present in the restored snapshot) must be dropped. This does NOT
+// touch the persisted token store — Restore has already rebuilt it and we want
+// the restored sessions to remain valid. It is the same clear SetPassword uses
+// to drop in-memory sessions, minus the password change and minus wiping the
+// persisted store.
+func (a *Authenticator) InvalidateAllTokens() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.invalidateAllLocked()
+}
+
 // Login validates the password and, on success, issues a new opaque token with
 // its expiry. When remember is true the token is long-lived. A wrong password
 // yields ErrInvalidPassword; if the client IP has exceeded the failure

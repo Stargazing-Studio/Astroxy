@@ -39,3 +39,74 @@ func (m *memTokenStore) DeleteAll() error {
 	m.mu.Unlock()
 	return nil
 }
+
+// memSessionStore is an in-memory TokenStore that ALSO implements SessionStore,
+// so tests can exercise the full-session persistence fallback path in
+// SessionFor (the bbolt adapter does this in production). It carries the full
+// SessionInfo (identity + expiry) per token.
+type memSessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]SessionInfo
+}
+
+func (m *memSessionStore) Save(token string, expiry time.Time) error {
+	m.mu.Lock()
+	if m.sessions == nil {
+		m.sessions = map[string]SessionInfo{}
+	}
+	m.sessions[token] = SessionInfo{Expiry: expiry}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memSessionStore) Lookup(token string) (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, ok := m.sessions[token]
+	return info.Expiry, ok
+}
+
+func (m *memSessionStore) Delete(token string) error {
+	m.mu.Lock()
+	delete(m.sessions, token)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memSessionStore) DeleteAll() error {
+	m.mu.Lock()
+	m.sessions = make(map[string]SessionInfo)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memSessionStore) SaveSession(token string, info SessionInfo) error {
+	m.mu.Lock()
+	if m.sessions == nil {
+		m.sessions = map[string]SessionInfo{}
+	}
+	m.sessions[token] = info
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memSessionStore) LookupSession(token string) (SessionInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, ok := m.sessions[token]
+	return info, ok
+}
+
+func (m *memSessionStore) DeleteSession(token string) error {
+	m.mu.Lock()
+	delete(m.sessions, token)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memSessionStore) DeleteAllSessions() error {
+	m.mu.Lock()
+	m.sessions = make(map[string]SessionInfo)
+	m.mu.Unlock()
+	return nil
+}

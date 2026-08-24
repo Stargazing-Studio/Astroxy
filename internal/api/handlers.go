@@ -217,6 +217,24 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := auth.ClientIPFromRequest(r)
+	// Pre-flight lockout check so a locked-out client gets a 429 (with the
+	// Retry-After hint) before we even look up the challenge or probe the
+	// TOTP code. This mirrors handleLogin's gate: without it, an attacker who
+	// obtained a valid challenge token (phished/leaked password) could submit
+	// unlimited 6-digit TOTP guesses at this endpoint and brute-force the code
+	// within the 5-minute challenge TTL.
+	if locked, until := s.auth.CheckLoginLocked(ip); locked {
+		retryAfter := int(time.Until(until).Seconds())
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 429 (login:locked-out)", "login:2fa", ip, s.nowT())
+		}
+		writeError(w, http.StatusTooManyRequests, errors.New("too many failed login attempts, try again later"))
+		return
+	}
 	challenge := strings.TrimSpace(body.ChallengeToken)
 	code := strings.TrimSpace(body.Code)
 	username, role, remember, err := s.auth.LookupChallenge(challenge)
@@ -246,6 +264,12 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	if !auth.Validate(u.TotpSecret, code) {
 		idx := store.VerifyBackupCode(u.BackupCodes, code)
 		if idx < 0 {
+			// Wrong code: record the failure against the per-IP lockout so the
+			// 2FA step enjoys the same exponential-backoff throttle as the
+			// password step. The challenge is peeked (not consumed) upstream
+			// for mistype tolerance, so the rate limiter is the bound that
+			// stops online TOTP brute-force — not challenge consumption.
+			s.recordLoginFailure(ip, username, "bad-2fa-code")
 			if s.logs != nil {
 				s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (bad code)", username, ip, s.nowT())
 			}

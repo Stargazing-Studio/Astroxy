@@ -122,6 +122,19 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Restore replaced the persisted sessions bucket, but the Authenticator's
+	// in-memory fast-path map still holds tokens issued against the pre-restore
+	// store. Drop them so every live session must re-validate against the
+	// restored persisted store on its next request — a compromised session that
+	// exists only in memory (not in the restored snapshot) is revoked here
+	// without a process restart. We deliberately do NOT call DeleteAllSessions:
+	// Restore has already populated the persisted store with the snapshot's
+	// legitimate sessions, and wiping them would revoke users who are still
+	// valid in the restored state.
+	if s.auth != nil {
+		s.auth.InvalidateAllTokens()
+	}
+
 	// Audit a successful restore: it rewrites the entire store, so it is one
 	// of the most consequential mutations an operator can make.
 	if s.logs != nil {
