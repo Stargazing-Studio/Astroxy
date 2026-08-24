@@ -467,3 +467,68 @@ func TestHTTPFetcherSmallBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "hello", string(data))
 }
+
+// TestHTTPFetcherBlocksRedirectToLoopback is the regression guard for the P3
+// SSRF redirect defence-in-depth fix: HTTPFetcher with the safe default client
+// (Client == nil, or constructed via NewHTTPFetcher) must NOT follow a 3xx
+// redirect to a loopback/private address. A fetched source URL that responds
+// 302 Location: http://127.0.0.1:<port>/ would otherwise let a hostile source
+// SSRF the operator's loopback services; entry.IsBlockedURL (reused from
+// SubscriptionFetcher) rejects the redirect target.
+//
+// The test stands up an httptest.Server that 302-redirects to the loopback
+// address of a second httptest.Server, constructs an HTTPFetcher with a nil
+// Client (so the package-level safe default with CheckRedirect is used), and
+// asserts Fetch returns an error (redirect blocked) rather than following it.
+//
+// NOTE: a "legitimate public-style 302 IS followed" positive test cannot be
+// expressed via httptest.Server here because httptest binds to 127.0.0.1 and
+// entry.IsBlockedURL (correctly) rejects loopback. The blocked-redirect
+// assertion is the load-bearing one; the legitimate-redirect path is exercised
+// in production by the source fetcher following normal http→https upgrades.
+func TestHTTPFetcherBlocksRedirectToLoopback(t *testing.T) {
+	// The target server: if the redirect WERE followed, this handler would
+	// be reached and return a body containing "REACHED-LOOPBACK".
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("REACHED-LOOPBACK"))
+	}))
+	defer target.Close()
+
+	// The redirecting server: 302 to the loopback target URL.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	// HTTPFetcher with Client == nil uses the package-level safeHTTPFetcher,
+	// whose CheckRedirect re-runs entry.IsBlockedURL on every redirect target.
+	f := &HTTPFetcher{Client: nil, UserAgent: "test"}
+	_, err := f.Fetch(context.Background(), redirector.URL)
+	require.Error(t, err, "redirect to loopback must be blocked, not followed")
+	assert.Contains(t, err.Error(), "entry:",
+		"block must come from entry.IsBlockedURL, got: %v", err)
+}
+
+// TestHTTPFetcherNewHTTPFetcherBlocksRedirect covers the constructor path:
+// NewHTTPFetcher returns an HTTPFetcher whose Client is the package-level safe
+// default with CheckRedirect, so a 3xx to a loopback address is blocked there
+// too. This guards the migration path where callers use NewHTTPFetcher instead
+// of constructing &HTTPFetcher{Client: http.DefaultClient, ...} directly.
+func TestHTTPFetcherNewHTTPFetcherBlocksRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("REACHED-LOOPBACK"))
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	f := NewHTTPFetcher("test")
+	require.NotNil(t, f.Client, "NewHTTPFetcher must wire the safe default client")
+	_, err := f.Fetch(context.Background(), redirector.URL)
+	require.Error(t, err, "NewHTTPFetcher must block redirect to loopback")
+	assert.Contains(t, err.Error(), "entry:",
+		"block must come from entry.IsBlockedURL, got: %v", err)
+}

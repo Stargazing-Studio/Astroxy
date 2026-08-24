@@ -130,11 +130,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// branch above. The legacy bootstrap path is only reached when the
 		// caller did NOT supply a username (body.Username == ""), which
 		// preserves the RBAC-rollout UX for password-only deployments.
+		//
+		// Audit-side enumeration closure: BOTH the unknown-user branch here
+		// and the known-user wrong-password branch above write the SAME
+		// audit label via recordLoginFailure(ip, username, "bad-password")
+		// — i.e. "POST /api/auth/login -> 401 (bad-password)". No separate
+		// "login:unknown-user" audit entry is emitted, so the audit trail
+		// cannot distinguish "user does not exist" from "user exists but
+		// wrong password" — an auditor reading the logs sees only the
+		// unified "bad-password" label for both cases. Other failure labels
+		// (disabled, login:locked-out, login:failed) are intentionally left
+		// as-is: they do not reveal user existence on their own.
 		if s.store != nil {
 			s.recordLoginFailure(ip, username, "bad-password")
-			if s.logs != nil {
-				s.logs.AppendWith("audit", "POST /api/auth/login -> 401 (login:unknown-user)", username, ip, s.nowT())
-			}
 			writeError(w, http.StatusUnauthorized, auth.ErrInvalidPassword)
 			return
 		}

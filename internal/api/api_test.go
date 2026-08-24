@@ -203,6 +203,90 @@ func TestLoginWrongPassword(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
+// TestLoginAuditLabelUnified is the regression guard for the P3 audit-side
+// username-enumeration closure: the unknown-user branch and the known-user
+// wrong-password branch of handleLogin must write the SAME audit label
+// ("POST /api/auth/login -> 401 (bad-password)") so an auditor reading
+// /api/logs?level=audit cannot distinguish "user does not exist" from
+// "user exists but wrong password". A previous build additionally wrote a
+// separate "login:unknown-user" audit entry for the unknown-user branch,
+// which leaked user existence; that extra entry is now removed and both
+// paths funnel through recordLoginFailure(ip, username, "bad-password").
+//
+// The test seeds a known RBAC user, drives one wrong-password attempt for
+// that known user and one any-password attempt for an unknown username from
+// a fixed IP, then reads the audit log and asserts BOTH attempts produced
+// an entry whose message contains "(bad-password)" and NEITHER produced a
+// message containing "unknown-user". It reuses the existing logEntryDTO +
+// GET /api/logs?level=audit harness from p0_lifecycle_test.go and the
+// seedRBACUser pattern from users_test.go.
+func TestLoginAuditLabelUnified(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	ctx := context.Background()
+
+	// Seed a known RBAC user with a known password.
+	hash, err := store.HashPassword("known-pw")
+	require.NoError(t, err)
+	known := store.User{
+		ID:           store.UserID("alice"),
+		Username:     "alice",
+		PasswordHash: hash,
+		Role:         store.RoleOperator,
+		CreatedAt:    time.Now(),
+	}
+	require.NoError(t, st.SaveUser(ctx, known))
+
+	// Use a fixed IP so both failures attribute to the same actor label and
+	// the per-IP lockout does not trip on only two attempts.
+	const clientIP = "203.0.113.42"
+	loginWith := func(username, password string) {
+		r := httptest.NewRequest("POST", "/api/auth/login",
+			bytes.NewReader([]byte(`{"username":"`+username+`","password":"`+password+`"}`)))
+		r.RemoteAddr = clientIP + ":1234"
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, r)
+		assert.Equal(t, http.StatusUnauthorized, w.Code,
+			"both known-user-wrong-password and unknown-user must return 401")
+	}
+
+	// (a) wrong password for a KNOWN user.
+	loginWith("alice", "wrong-pw")
+	// (b) any password for an UNKNOWN but supplied username.
+	loginWith("no-such-user", "any-pw")
+
+	// Read the audit log and assert both attempts produced the SAME label.
+	tok := loginOK(t, s) // bootstrap admin token to read /api/logs
+	w := do(s, "GET", "/api/logs?level=audit&limit=50", tok)
+	require.Equal(t, http.StatusOK, w.Code)
+	var logs struct {
+		Items []logEntryDTO `json:"items"`
+		Total int           `json:"total"`
+	}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&logs))
+
+	// Collect every audit entry attributed to either username from our two
+	// attempts; assert each carries the unified "bad-password" label and
+	// none carries the leaked "unknown-user" label.
+	var sawKnown, sawUnknown bool
+	for _, e := range logs.Items {
+		if e.Actor != "alice" && e.Actor != "no-such-user" {
+			continue
+		}
+		assert.Contains(t, e.Message, "(bad-password)",
+			"audit entry for %s must use the unified bad-password label: %s", e.Actor, e.Message)
+		assert.NotContains(t, e.Message, "unknown-user",
+			"audit entry for %s must NOT leak user existence via unknown-user label: %s", e.Actor, e.Message)
+		if e.Actor == "alice" {
+			sawKnown = true
+		}
+		if e.Actor == "no-such-user" {
+			sawUnknown = true
+		}
+	}
+	assert.True(t, sawKnown, "missing audit entry for known-user wrong-password attempt")
+	assert.True(t, sawUnknown, "missing audit entry for unknown-user attempt")
+}
+
 func TestProtectedRouteRequiresAuth(t *testing.T) {
 	s, _, _, _ := newServer(t)
 	w := do(s, "GET", "/api/stats", "")

@@ -205,7 +205,7 @@ func run(args []string) int {
 	defer func() { qualityCancel(); qualityUpdater.Stop() }()
 
 	// Sources.
-	fetcher := &source.HTTPFetcher{Client: http.DefaultClient, UserAgent: cfg.UserAgent}
+	fetcher := source.NewHTTPFetcher(cfg.UserAgent)
 	mgr, err := source.NewManager(cfg, fetcher)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "source manager: %v\n", err)

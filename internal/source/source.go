@@ -20,12 +20,14 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sync"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
@@ -55,11 +57,46 @@ type HTTPFetcher struct {
 	UserAgent string
 }
 
+// safeHTTPFetcher is the package-level default client used when HTTPFetcher.Client
+// is nil. It mirrors SubscriptionFetcher's redirect policy: every redirect target
+// is re-validated against entry.IsBlockedURL so a 3xx to a private/loopback/
+// link-local/unspecified address is refused (SSRF redirect defence-in-depth), and
+// the redirect chain is capped at 10 hops. Legitimate redirects (http→https, or
+// to a public CDN) are still followed — only private/reserved targets are blocked.
+var safeHTTPFetcher = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if err := entry.IsBlockedURL(req.URL.String()); err != nil {
+			return err
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	},
+}
+
+// NewHTTPFetcher returns an HTTPFetcher whose *http.Client applies the same
+// SSRF redirect guard as SubscriptionFetcher: each redirect target is validated
+// against entry.IsBlockedURL, so a fetched source URL that responds 3xx to a
+// private/loopback/internal address is not followed. Legitimate redirects
+// (http→https, public CDN) remain allowed. Callers that need a custom client can
+// still set HTTPFetcher.Client directly after construction, but then they own
+// redirect safety.
+func NewHTTPFetcher(userAgent string) *HTTPFetcher {
+	return &HTTPFetcher{Client: safeHTTPFetcher, UserAgent: userAgent}
+}
+
 // Fetch sends a GET request with the configured User-Agent and returns the
 // body. The body is capped at maxSourceBodyBytes: a larger body is rejected
 // with an error so a malicious or hijacked source cannot exhaust process
-// memory by streaming an arbitrarily large response.
+// memory by streaming an arbitrarily large response. When f.Client is nil a
+// package-level safe default client is used whose CheckRedirect re-runs
+// entry.IsBlockedURL on every redirect, blocking 302-to-intranet SSRF bypasses.
 func (f *HTTPFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
+	client := f.Client
+	if client == nil {
+		client = safeHTTPFetcher
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -67,7 +104,7 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
 	if f.UserAgent != "" {
 		req.Header.Set("User-Agent", f.UserAgent)
 	}
-	resp, err := f.Client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
