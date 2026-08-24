@@ -73,7 +73,7 @@ type Source struct {
 	LastError      string    `json:"last_error"`
 }
 
-// Store is the proxy + source persistence interface.
+// Store is the proxy + source + user persistence interface.
 type Store interface {
 	Save(ctx context.Context, p model.Proxy) error
 	Get(ctx context.Context, id string) (model.Proxy, error)
@@ -92,6 +92,10 @@ type Store interface {
 	GetSource(ctx context.Context, id string) (Source, error)
 	ListSources(ctx context.Context) ([]Source, error)
 	DeleteSource(ctx context.Context, id string) error
+
+	// User CRUD (RBAC managed accounts, C9). Embedded so every store
+	// implementation — bbolt and in-memory — must provide users management.
+	UserStore
 }
 
 // bboltStore persists proxies and sources to a single BoltDB file.
@@ -105,6 +109,10 @@ type bboltStore struct {
 // session tokens → expiry, so logins survive restarts. The raw *bbolt.DB is
 // shared with the proxy/source buckets.
 var sessionBucket = []byte("sessions")
+
+// userBucket is the bbolt bucket mapping User.ID → JSON-encoded User (RBAC
+// managed accounts, C9). Created in NewBoltStore alongside the other buckets.
+var userBucket = []byte("users")
 
 // NewBoltStore opens (or creates) the bbolt database at path and ensures the
 // proxies and sources buckets exist.
@@ -128,6 +136,9 @@ func NewBoltStore(path string) (Store, error) {
 			return err
 		}
 		if _, err := tx.CreateBucketIfNotExists(sessionBucket); err != nil {
+			return err
+		}
+		if _, err := tx.CreateBucketIfNotExists(userBucket); err != nil {
 			return err
 		}
 		return nil
@@ -350,3 +361,108 @@ func (s *bboltStore) DeleteSource(_ context.Context, id string) error {
 		return tx.Bucket(s.sourceBucket).Delete([]byte(id))
 	})
 }
+
+// --- User CRUD (bbolt, C9 RBAC) --------------------------------------------
+
+// SaveUser upserts a user record keyed by User.ID. Usernames are unique: a
+// save that would point a second ID at an already-claimed username fails with
+// ErrUsernameTaken before any write. A save that keeps the same ID and same
+// username (e.g. a role/2FA update) is allowed.
+func (s *bboltStore) SaveUser(_ context.Context, u User) error {
+	if u.ID == "" {
+		return fmt.Errorf("user has empty ID")
+	}
+	if u.Username == "" {
+		return fmt.Errorf("user has empty username")
+	}
+	data, err := json.Marshal(u)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(userBucket)
+		// Enforce username uniqueness across all records except the one we
+		// are about to overwrite (same ID).
+		if dup := findUserByUsername(b, u.Username); dup != "" && dup != u.ID {
+			return ErrUsernameTaken
+		}
+		return b.Put([]byte(u.ID), data)
+	})
+}
+
+// GetUser reads a single user by ID.
+func (s *bboltStore) GetUser(_ context.Context, id string) (User, error) {
+	var u User
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		data := tx.Bucket(userBucket).Get([]byte(id))
+		if data == nil {
+			return ErrUserNotFound
+		}
+		return json.Unmarshal(data, &u)
+	})
+	return u, err
+}
+
+// GetUserByUsername scans for the user with the given username. Returns
+// ErrUserNotFound when none matches.
+func (s *bboltStore) GetUserByUsername(_ context.Context, username string) (User, error) {
+	var u User
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(userBucket)
+		id := findUserByUsername(b, username)
+		if id == "" {
+			return ErrUserNotFound
+		}
+		data := b.Get([]byte(id))
+		return json.Unmarshal(data, &u)
+	})
+	return u, err
+}
+
+// ListUsers returns all users sorted by ID for determinism.
+func (s *bboltStore) ListUsers(_ context.Context) ([]User, error) {
+	var out []User
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(userBucket).ForEach(func(_, v []byte) error {
+			var u User
+			if err := json.Unmarshal(v, &u); err != nil {
+				return err
+			}
+			out = append(out, u)
+			return nil
+		})
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, err
+}
+
+// DeleteUser removes a user by ID. Deleting a non-existent user is a no-op
+// (bbolt bucket.Delete on a missing key returns nil).
+func (s *bboltStore) DeleteUser(_ context.Context, id string) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(userBucket).Delete([]byte(id))
+	})
+}
+
+// findUserByUsername scans the users bucket for an ID whose decoded User has
+// the given username, returning the matching ID or "". Scanning is acceptable
+// here — the users set is small (a handful of operators), so an index bucket
+// is not warranted. The scan runs inside the caller's transaction so the read
+// is consistent with the write that follows.
+func findUserByUsername(b *bbolt.Bucket, username string) string {
+	var matchID string
+	_ = b.ForEach(func(k, v []byte) error {
+		var u User
+		if json.Unmarshal(v, &u) == nil && u.Username == username {
+			matchID = string(k)
+			return errStop // sentinel to short-circuit ForEach
+		}
+		return nil
+	})
+	return matchID
+}
+
+// errStop is a sentinel returned by findUserByUsername's ForEach callback to
+// short-circuit the scan once the username match is found. ForEach surfaces it
+// as the error result of the walk; the caller ignores it.
+var errStop = errors.New("stop")

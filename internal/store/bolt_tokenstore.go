@@ -1,6 +1,7 @@
 // Package store (bolt_tokenstore.go) adapts the shared bbolt database to the
-// auth.TokenStore interface so session tokens survive restarts. The token →
-// expiry mapping lives in the "sessions" bucket created by NewBoltStore.
+// auth.TokenStore + auth.SessionStore interfaces so session tokens (and, under
+// RBAC, their bound username + role) survive restarts. The token → record
+// mapping lives in the "sessions" bucket created by NewBoltStore.
 package store
 
 import (
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
 	"go.etcd.io/bbolt"
 )
 
@@ -20,13 +22,19 @@ var ErrTokenStoreUnsupported = errors.New("bolt token store: no database")
 // It shares the *bbolt.DB opened by NewBoltStore so proxies, sources, and
 // sessions live in one file. It is safe for concurrent use (bbolt serializes
 // transactions).
+//
+// BoltTokenStore implements both auth.TokenStore (validity-only, for the
+// legacy password-only path and the in-memory test helper) and auth.SessionStore
+// (full identity, for RBAC). auth.New upgrades to SessionStore via a type
+// assertion when it is available, so a restart re-establishes the username +
+// role on the live token without forcing a re-login.
 type BoltTokenStore struct {
 	db *bbolt.DB
 }
 
-// NewBoltTokenStore wraps db as a TokenStore. The "sessions" bucket must
-// already exist (NewBoltStore creates it); if it does not, the first Save/Lookup
-// call returns bbolt's bucket-missing error.
+// NewBoltTokenStore wraps db as a TokenStore/SessionStore. The "sessions"
+// bucket must already exist (NewBoltStore creates it); if it does not, the
+// first Save/Lookup call returns bbolt's bucket-missing error.
 func NewBoltTokenStore(db *bbolt.DB) *BoltTokenStore {
 	if db == nil {
 		return &BoltTokenStore{}
@@ -34,18 +42,26 @@ func NewBoltTokenStore(db *bbolt.DB) *BoltTokenStore {
 	return &BoltTokenStore{db: db}
 }
 
-// tokenRecord is the JSON envelope stored under each token key. Only the
-// expiry is needed, but a small struct keeps the schema explicit and extensible.
-type tokenRecord struct {
-	Expiry time.Time `json:"expiry"`
+// sessionRecord is the JSON envelope stored under each token key. Expiry is
+// always present; Username + Role are populated by the SessionStore path (RBAC)
+// and left empty by the validity-only TokenStore path, so a record written by
+// either path deserializes cleanly for the other (Lookup reads only Expiry,
+// LookupSession reads the full struct).
+type sessionRecord struct {
+	Expiry   time.Time `json:"expiry"`
+	Username string    `json:"username,omitempty"`
+	Role     string    `json:"role,omitempty"`
 }
 
-// Save persists token → expiry, overwriting any prior value.
+// Save persists token → expiry (validity-only), overwriting any prior value.
+// Under RBAC the SessionStore path (SaveSession) is preferred because it also
+// carries the identity; both write the same bucket+key, so the richer record
+// wins when both are issued for the same token.
 func (s *BoltTokenStore) Save(token string, expiry time.Time) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
-	data, err := json.Marshal(tokenRecord{Expiry: expiry})
+	data, err := json.Marshal(sessionRecord{Expiry: expiry})
 	if err != nil {
 		return err
 	}
@@ -58,12 +74,14 @@ func (s *BoltTokenStore) Save(token string, expiry time.Time) error {
 	})
 }
 
-// Lookup returns the expiry recorded for token and whether it exists.
+// Lookup returns the expiry recorded for token and whether it exists. It reads
+// only the Expiry field, so it works for records written by either Save or
+// SaveSession.
 func (s *BoltTokenStore) Lookup(token string) (time.Time, bool) {
 	if s.db == nil {
 		return time.Time{}, false
 	}
-	var rec tokenRecord
+	var rec sessionRecord
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(sessionBucket)
 		if b == nil {
@@ -115,4 +133,77 @@ func (s *BoltTokenStore) DeleteAll() error {
 			return b.Delete(k)
 		})
 	})
+}
+
+// --- SessionStore (RBAC full-identity persistence) -------------------------
+
+// Compile-time check: BoltTokenStore implements both auth.TokenStore and
+// auth.SessionStore. The TokenStore side is exercised by the password-only
+// path and tests; the SessionStore side is picked up by auth.New when RBAC is
+// in play so a restart preserves the username + role on a live token.
+var (
+	_ auth.TokenStore   = (*BoltTokenStore)(nil)
+	_ auth.SessionStore = (*BoltTokenStore)(nil)
+)
+
+// SaveSession persists the full session (token → identity + expiry). It
+// overwrites any validity-only record written by Save, so the richer record
+// (carrying username + role) is the one that survives.
+func (s *BoltTokenStore) SaveSession(token string, info auth.SessionInfo) error {
+	if s.db == nil {
+		return ErrTokenStoreUnsupported
+	}
+	data, err := json.Marshal(sessionRecord{
+		Expiry:   info.Expiry,
+		Username: info.Username,
+		Role:     info.Role,
+	})
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(sessionBucket)
+		if b == nil {
+			return ErrTokenStoreUnsupported
+		}
+		return b.Put([]byte(token), data)
+	})
+}
+
+// LookupSession returns the full session info for token. Records written by
+// the validity-only Save path have empty Username/Role; such a token still
+// validates (its Expiry is intact) but carries no identity, so the RBAC
+// middleware treats it as the bootstrap admin — matching the legacy behavior
+// where a password-only session is the admin.
+func (s *BoltTokenStore) LookupSession(token string) (auth.SessionInfo, bool) {
+	if s.db == nil {
+		return auth.SessionInfo{}, false
+	}
+	var rec sessionRecord
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(sessionBucket)
+		if b == nil {
+			return ErrTokenStoreUnsupported
+		}
+		data := b.Get([]byte(token))
+		if data == nil {
+			return errTokenMissing
+		}
+		return json.Unmarshal(data, &rec)
+	})
+	if err != nil {
+		return auth.SessionInfo{}, false
+	}
+	return auth.SessionInfo{Expiry: rec.Expiry, Username: rec.Username, Role: rec.Role}, true
+}
+
+// DeleteSession removes a single session. Safe to call with an unknown token.
+func (s *BoltTokenStore) DeleteSession(token string) error {
+	return s.Delete(token) // same bucket + key
+}
+
+// DeleteAllSessions removes every persisted session. Used by auth.SetPassword
+// to invalidate all RBAC sessions across restarts.
+func (s *BoltTokenStore) DeleteAllSessions() error {
+	return s.DeleteAll() // same bucket
 }

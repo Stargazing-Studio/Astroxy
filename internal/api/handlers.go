@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
@@ -20,8 +21,15 @@ const maxRequestBody = 1 << 20 // 1 MiB
 
 // --- Auth (§1) -------------------------------------------------------------
 
-// loginBody is the POST /api/auth/login body.
+// loginBody is the POST /api/auth/login body. Username is optional: when
+// omitted (the legacy form used by every existing test + the bootstrap admin),
+// the request authenticates against the configured bootstrap-admin password via
+// s.auth.Login. When present, the request authenticates against the RBAC user
+// store (s.store.GetUserByUsername) and honors that user's role + 2FA state —
+// a TotpEnabled user is issued a challenge and the caller completes the login
+// at POST /api/auth/login/2fa instead of receiving a session token here.
 type loginBody struct {
+	Username string `json:"username,omitempty"`
 	Password string `json:"password"`
 	Remember bool   `json:"remember"`
 }
@@ -31,6 +39,18 @@ type loginBody struct {
 // (login *establishes* the session, so authMiddleware cannot attribute it),
 // so we append audit entries here directly with the client IP and a
 // "login"/"login:failed" actor label for accountability.
+//
+// Two login paths:
+//
+//   - Legacy/bootstrap (no username): authenticate against the configured
+//     bootstrap-admin password via s.auth.Login. This preserves every existing
+//     password-only test fixture (loginOK posts {password,remember} only) and
+//     the seeded single-admin deployments.
+//   - RBAC (username present): resolve the user via the store, verify the
+//     bcrypt password, reject disabled accounts, and either issue a session
+//     (2FA off) or issue a 2FA challenge (2FA on) and return
+//     {requires_2fa: true, challenge_token} so the client completes the login
+//     at /api/auth/login/2fa.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body loginBody
 	if err := decodeJSON(r, &body); err != nil {
@@ -57,6 +77,54 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, errors.New("too many failed login attempts, try again later"))
 		return
 	}
+
+	// RBAC path: a username means the caller wants a managed account. Resolve
+	// it from the user store and verify the password + 2FA state here. When
+	// the user store is unavailable (e.g. an in-memory test store without
+	// users wired) we fall through to the legacy password path so a username
+	// against a no-users deployment still authenticates as bootstrap admin.
+	username := strings.TrimSpace(body.Username)
+	if username != "" && s.store != nil {
+		if u, err := s.store.GetUserByUsername(r.Context(), username); err == nil {
+			if u.Disabled {
+				s.recordLoginFailure(ip, username, "disabled")
+				writeError(w, http.StatusForbidden, errors.New("account disabled"))
+				return
+			}
+			if !store.VerifyPassword(u.PasswordHash, body.Password) {
+				s.recordLoginFailure(ip, username, "bad-password")
+				writeError(w, http.StatusUnauthorized, auth.ErrInvalidPassword)
+				return
+			}
+			// Password OK. If 2FA is enabled, issue a challenge and defer the
+			// session to the second step. The challenge carries the identity
+			// (username + role + remember) so /api/auth/login/2fa does not
+			// need to re-authenticate.
+			if u.TotpEnabled {
+				challenge := s.auth.IssueChallenge(u.Username, string(u.Role), body.Remember)
+				if s.logs != nil {
+					s.logs.AppendWith("audit", "POST /api/auth/login -> 2FA challenge", u.Username, ip, s.nowT())
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"requires_2fa":    true,
+					"challenge_token": challenge,
+				})
+				return
+			}
+			tok, exp := s.auth.IssueSession(u.Username, string(u.Role), body.Remember)
+			s.setSessionCookie(w, r, tok, exp)
+			if s.logs != nil {
+				s.logs.AppendWith("audit", "POST /api/auth/login -> 200", u.Username, ip, s.nowT())
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
+			return
+		}
+		// User not found: fall through to the legacy path so a typo'd
+		// username against a deployment that has not set up RBAC users
+		// still authenticates against the bootstrap password. This keeps
+		// the login UX forgiving during the RBAC rollout.
+	}
+
 	tok, exp, err := s.auth.Login(body.Password, body.Remember, ip)
 	if err != nil {
 		if errors.Is(err, auth.ErrLoginLocked) {
@@ -74,6 +142,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, err)
 			return
 		}
+		// The legacy Login path already recorded the per-IP failure internally
+		// (its recordFailure side-effect), so do NOT double-count via
+		// recordLoginFailure here — that would halve the lockout threshold.
 		if s.logs != nil {
 			s.logs.AppendWith("audit", "POST /api/auth/login -> 401 (login:failed)", "login:failed", ip, s.nowT())
 		}
@@ -84,13 +155,117 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// prevents the cookie from being sent on cross-site requests (CSRF
 	// defense-in-depth: even with a credentialed CORS allowlist, a third-party
 	// site cannot ride the user's session).
+	s.setSessionCookie(w, r, tok, exp)
+	if s.logs != nil {
+		s.logs.AppendWith("audit", "POST /api/auth/login -> 200 (admin)", "admin", ip, s.nowT())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
+}
+
+// recordLoginFailure records a failed login attempt against the per-IP rate
+// limiter via the exported RecordLoginFailure. The username is used only for
+// audit attribution; the rate-limit key is always the client IP. Failures from
+// the RBAC path are recorded so the lockout protects the managed-account
+// surface the same way it protects the bootstrap password.
+func (s *Server) recordLoginFailure(ip, username, reason string) {
+	if s.auth == nil {
+		return
+	}
+	s.auth.RecordLoginFailure(ip)
+	if s.logs != nil && username != "" {
+		s.logs.AppendWith("audit", "POST /api/auth/login -> 401 ("+reason+")", username, ip, s.nowT())
+	}
+}
+
+// setSessionCookie writes the HttpOnly session cookie for browser callers.
+// SameSite=Strict prevents the cookie from being sent on cross-site requests
+// (CSRF defense-in-depth: even with a credentialed CORS allowlist, a
+// third-party site cannot ride the user's session). Secure is set when the
+// request arrived over TLS.
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, tok string, exp time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name: "session", Value: tok, Path: "/", HttpOnly: true,
 		Expires: exp, SameSite: http.SameSiteStrictMode,
 		Secure: r.TLS != nil,
 	})
+}
+
+// login2FABody is the POST /api/auth/login/2fa body. challenge_token is the
+// token returned by the first login step; code is the 6-digit TOTP code OR a
+// one-time backup code (the verify path tries TOTP first, then backup codes).
+type login2FABody struct {
+	ChallengeToken string `json:"challenge_token"`
+	Code           string `json:"code"`
+}
+
+// handleLogin2FA completes a two-step 2FA login. The caller already proved
+// their password at /api/auth/login and received a challenge token bound to
+// their identity; here they submit a TOTP code (or a backup code). On success
+// the challenge is consumed and a real session is issued. The challenge is
+// peeked (LookupChallenge) rather than consumed up-front so a mistyped code
+// does NOT burn the challenge — the user can retry within the challenge TTL.
+// On a successful verify the challenge is consumed via ConsumeChallenge so it
+// cannot be replayed to mint a second session.
+func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
+	var body login2FABody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.auth == nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("auth not configured"))
+		return
+	}
+	ip := auth.ClientIPFromRequest(r)
+	challenge := strings.TrimSpace(body.ChallengeToken)
+	code := strings.TrimSpace(body.Code)
+	username, role, remember, err := s.auth.LookupChallenge(challenge)
+	if err != nil {
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (bad challenge)", "login:2fa", ip, s.nowT())
+		}
+		writeError(w, http.StatusUnauthorized, err)
+		return
+	}
+	// Resolve the user to verify the code against their stored secret + backup
+	// codes. A missing user (deleted between the two steps) is an auth failure.
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("user store not configured"))
+		return
+	}
+	u, err := s.store.GetUserByUsername(r.Context(), username)
+	if err != nil {
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (user gone)", username, ip, s.nowT())
+		}
+		writeError(w, http.StatusUnauthorized, errors.New("user not found"))
+		return
+	}
+	// TOTP first, then backup codes. A backup code is one-time: on a match the
+	// used hash is revoked by removing it from the slice and persisting.
+	if !auth.Validate(u.TotpSecret, code) {
+		idx := store.VerifyBackupCode(u.BackupCodes, code)
+		if idx < 0 {
+			if s.logs != nil {
+				s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (bad code)", username, ip, s.nowT())
+			}
+			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
+			return
+		}
+		// Revoke the used backup code.
+		u.BackupCodes = append(u.BackupCodes[:idx], u.BackupCodes[idx+1:]...)
+		if err := s.store.SaveUser(r.Context(), u); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	// Success: consume the challenge so it cannot be replayed, then issue a
+	// real session carrying the identity bound at the password step.
+	s.auth.ConsumeChallenge(challenge)
+	tok, exp := s.auth.IssueSession(username, role, remember)
+	s.setSessionCookie(w, r, tok, exp)
 	if s.logs != nil {
-		s.logs.AppendWith("audit", "POST /api/auth/login -> 200 (admin)", "admin", ip, s.nowT())
+		s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 200", username, ip, s.nowT())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
 }

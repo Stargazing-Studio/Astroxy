@@ -16,6 +16,7 @@ type memStore struct {
 	mu      sync.RWMutex
 	proxies map[string]model.Proxy
 	sources map[string]Source
+	users   map[string]User
 }
 
 // NewMemStore returns a new in-memory store.
@@ -23,6 +24,7 @@ func NewMemStore() Store {
 	return &memStore{
 		proxies: make(map[string]model.Proxy),
 		sources: make(map[string]Source),
+		users:   make(map[string]User),
 	}
 }
 
@@ -150,6 +152,72 @@ func (s *memStore) ListSources(_ context.Context) ([]Source, error) {
 func (s *memStore) DeleteSource(_ context.Context, id string) error {
 	s.mu.Lock()
 	delete(s.sources, id)
+	s.mu.Unlock()
+	return nil
+}
+
+// --- User CRUD (mem, C9 RBAC) ----------------------------------------------
+
+// SaveUser upserts a user record keyed by ID. Usernames are unique: a save
+// that would point a second ID at an already-claimed username fails with
+// ErrUsernameTaken. Same-ID/same-username updates are allowed.
+func (s *memStore) SaveUser(_ context.Context, u User) error {
+	if u.ID == "" {
+		return fmt.Errorf("user has empty ID")
+	}
+	if u.Username == "" {
+		return fmt.Errorf("user has empty username")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, existing := range s.users {
+		if existing.Username == u.Username && id != u.ID {
+			return ErrUsernameTaken
+		}
+	}
+	s.users[u.ID] = u
+	return nil
+}
+
+// GetUser reads a single user by ID.
+func (s *memStore) GetUser(_ context.Context, id string) (User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u, ok := s.users[id]
+	if !ok {
+		return User{}, ErrUserNotFound
+	}
+	return u, nil
+}
+
+// GetUserByUsername scans for the user with the given username.
+func (s *memStore) GetUserByUsername(_ context.Context, username string) (User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.users {
+		if u.Username == username {
+			return u, nil
+		}
+	}
+	return User{}, ErrUserNotFound
+}
+
+// ListUsers returns all users sorted by ID for determinism.
+func (s *memStore) ListUsers(_ context.Context) ([]User, error) {
+	s.mu.RLock()
+	out := make([]User, 0, len(s.users))
+	for _, u := range s.users {
+		out = append(out, u)
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// DeleteUser removes a user by ID. Missing keys are a no-op.
+func (s *memStore) DeleteUser(_ context.Context, id string) error {
+	s.mu.Lock()
+	delete(s.users, id)
 	s.mu.Unlock()
 	return nil
 }

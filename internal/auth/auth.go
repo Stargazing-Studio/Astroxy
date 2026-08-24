@@ -74,6 +74,37 @@ type TokenStore interface {
 	DeleteAll() error
 }
 
+// SessionInfo is the identity + validity bound to an issued session token. The
+// Role is carried as a string (mirroring store.Role values: "admin" /
+// "operator" / "viewer") so the auth package does not need to import store.
+type SessionInfo struct {
+	Expiry   time.Time
+	Username string
+	Role     string
+}
+
+// SessionStore is the optional persistence backend that carries the full
+// session (identity + expiry), not just validity. When the configured
+// TokenStore also implements SessionStore (the bbolt adapter does), the
+// Authenticator upgrades to it so a token's username + role survive restarts;
+// otherwise identity is kept in-memory only and a restart re-establishes it on
+// the next login. Implementations must be safe for concurrent use.
+type SessionStore interface {
+	SaveSession(token string, info SessionInfo) error
+	LookupSession(token string) (SessionInfo, bool)
+	DeleteSession(token string) error
+	DeleteAllSessions() error
+}
+
+// Role string constants carried in SessionInfo. They mirror store.Role values
+// so the api layer can reconstruct a store.Role from SessionInfo.Role without
+// auth importing store.
+const (
+	roleAdmin    = "admin"
+	roleOperator = "operator"
+	roleViewer   = "viewer"
+)
+
 // ipFailure tracks a single IP's consecutive login failures.
 type ipFailure struct {
 	// consecutive counts failures since the last successful login. A success
@@ -88,14 +119,39 @@ type ipFailure struct {
 	lastUpdate time.Time
 }
 
+// challengeTTL is how long a 2FA challenge token is valid. It is short on
+// purpose: the user has already proved their password and only needs to type
+// a fresh TOTP code, so a 5-minute window is ample for a human and tight
+// enough that a leaked challenge cannot be replayed later.
+const challengeTTL = 5 * time.Minute
+
 // Authenticator issues and validates session tokens against a configured
-// password.
+// password (legacy single-admin path) or an externally-verified identity
+// (RBAC path, via IssueSession). It also issues short-lived 2FA challenge
+// tokens (IssueChallenge / ExchangeChallenge) that let the API layer split
+// login into a password step and a TOTP step without the challenge acting as
+// a usable session token.
 type Authenticator struct {
 	password string
 	ttl      time.Duration
-	tokens   map[string]time.Time // token -> expiry
-	persist  TokenStore
-	clock    func() time.Time
+	// tokens maps a session token to its full session info (identity +
+	// expiry). The in-memory map is the fast path; the optional persist /
+	// sessions backends are the restart-survival fallback.
+	tokens map[string]SessionInfo
+	// challenges maps a 2FA challenge token to the identity that passed the
+	// password step and is pending TOTP verification. Challenge tokens are
+	// deliberately kept OUT of tokens so Validate / SessionFor reject them
+	// for ordinary routes — they are only redeemable at /api/auth/login/2fa
+	// via ExchangeChallenge.
+	challenges map[string]challengeInfo
+	persist    TokenStore
+	// sessions is the optional full-session persistence backend. When the
+	// configured TokenStore also implements SessionStore (the bbolt adapter
+	// does), New upgrades to it so username + role survive restarts; when
+	// it does not (e.g. the in-memory test TokenStore), identity is kept
+	// in-memory only and a restart re-establishes it on the next login.
+	sessions SessionStore
+	clock     func() time.Time
 
 	// failures maps client IP -> failure state. Sized-bounded by
 	// lockoutResetTTL garbage collection on each Login call.
@@ -105,13 +161,26 @@ type Authenticator struct {
 	mu sync.Mutex
 }
 
+// challengeInfo is the pending-2FA identity bound to a challenge token. remember
+// is carried through so the final session honors the user's "remember me"
+// choice without the /api/auth/login/2fa request having to repeat it.
+type challengeInfo struct {
+	expiry   time.Time
+	username string
+	role     string
+	remember bool
+}
+
 // Option configures an Authenticator.
 type Option func(*Authenticator)
 
 // WithTTL overrides the default session TTL (applied when remember is false).
 func WithTTL(d time.Duration) Option { return func(a *Authenticator) { a.ttl = d } }
 
-// WithTokenStore enables optional token persistence across restarts.
+// WithTokenStore enables optional token persistence across restarts. If the
+// store also implements SessionStore, New upgrades to it so the full session
+// (username + role + expiry) survives restarts; otherwise only validity is
+// persisted and identity is kept in-memory.
 func WithTokenStore(s TokenStore) Option { return func(a *Authenticator) { a.persist = s } }
 
 // WithClock injects a clock (for tests).
@@ -121,14 +190,25 @@ func WithClock(f func() time.Time) Option { return func(a *Authenticator) { a.cl
 // treated as the contract default "admin".
 func New(password string, opts ...Option) *Authenticator {
 	a := &Authenticator{
-		password: normalizePassword(password),
-		ttl:      defaultTTL,
-		tokens:   make(map[string]time.Time),
-		failures: make(map[string]*ipFailure),
-		clock:    time.Now,
+		password:   normalizePassword(password),
+		ttl:        defaultTTL,
+		tokens:     make(map[string]SessionInfo),
+		challenges: make(map[string]challengeInfo),
+		failures:   make(map[string]*ipFailure),
+		clock:      time.Now,
 	}
 	for _, o := range opts {
 		o(a)
+	}
+	// Upgrade to full-session persistence when the configured TokenStore also
+	// implements SessionStore. The bbolt adapter does; the in-memory test
+	// TokenStore does not (and tests build it as a bare TokenStore, so this
+	// type-assertion is a no-op for them — preserving the existing
+	// password-only test fixtures).
+	if a.persist != nil {
+		if ss, ok := a.persist.(SessionStore); ok {
+			a.sessions = ss
+		}
 	}
 	return a
 }
@@ -155,15 +235,19 @@ func (a *Authenticator) SetPassword(p string) {
 	a.password = normalizePassword(p)
 	a.invalidateAllLocked()
 	persist := a.persist
+	sessions := a.sessions
 	a.mu.Unlock()
 	if persist != nil {
 		_ = persist.DeleteAll()
+	}
+	if sessions != nil {
+		_ = sessions.DeleteAllSessions()
 	}
 }
 
 // invalidateAllLocked clears the in-memory session map. Caller must hold a.mu.
 func (a *Authenticator) invalidateAllLocked() {
-	a.tokens = make(map[string]time.Time)
+	a.tokens = make(map[string]SessionInfo)
 }
 
 // Login validates the password and, on success, issues a new opaque token with
@@ -202,16 +286,202 @@ func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string
 		ttl = rememberedTTL
 	}
 	expiry := now.Add(ttl)
+	info := SessionInfo{Expiry: expiry, Username: adminUsername, Role: roleAdmin}
 	tok := newToken()
 	a.mu.Lock()
-	a.tokens[tok] = expiry
+	a.tokens[tok] = info
 	a.pruneLocked(now)
 	persist := a.persist
+	sessions := a.sessions
 	a.mu.Unlock()
 	if persist != nil {
 		_ = persist.Save(tok, expiry)
 	}
+	if sessions != nil {
+		_ = sessions.SaveSession(tok, info)
+	}
 	return tok, expiry, nil
+}
+
+// adminUsername is the principal label carried on the legacy password-only
+// session. It mirrors the seeded bootstrap admin's username so audit entries
+// keep their historical "admin" actor and the RBAC layer treats a password
+// login as the bootstrap admin regardless of whether the operator has set up
+// additional managed users.
+const adminUsername = "admin"
+
+// IssueSession mints a session token for an identity the caller has already
+// authenticated out-of-band (the RBAC user store + 2FA path). It is the RBAC
+// counterpart to Login: Login proves the bootstrap-admin password and issues
+// in one step; IssueSession is called after /api/users/{id}/login-style
+// verification (password + optional TOTP) has resolved a store.User. The
+// issued token carries the user's username + role so authMiddleware can
+// enforce RBAC without a second lookup.
+func (a *Authenticator) IssueSession(username, role string, remember bool) (string, time.Time) {
+	now := a.clock()
+	ttl := a.ttl
+	if remember {
+		ttl = rememberedTTL
+	}
+	expiry := now.Add(ttl)
+	info := SessionInfo{Expiry: expiry, Username: username, Role: role}
+	tok := newToken()
+	a.mu.Lock()
+	a.tokens[tok] = info
+	a.pruneLocked(now)
+	sessions := a.sessions
+	a.mu.Unlock()
+	if sessions != nil {
+		_ = sessions.SaveSession(tok, info)
+	}
+	return tok, expiry
+}
+
+// IssueChallenge mints a short-lived challenge token for an identity that has
+// passed the password step but still owes a TOTP code (2FA). The challenge is
+// NOT a usable session token: Validate and SessionFor reject it, so it cannot
+// reach any protected route. It is redeemable only at /api/auth/login/2fa via
+// ExchangeChallenge, which (on a valid TOTP) issues a real session through
+// IssueSession. The challenge encodes the username + role + remember choice so
+// the second step does not need to re-authenticate.
+func (a *Authenticator) IssueChallenge(username, role string, remember bool) string {
+	now := a.clock()
+	tok := newToken()
+	a.mu.Lock()
+	a.challenges[tok] = challengeInfo{
+		expiry:   now.Add(challengeTTL),
+		username: username,
+		role:     role,
+		remember: remember,
+	}
+	a.mu.Unlock()
+	return tok
+}
+
+// ErrChallengeInvalid is returned by ExchangeChallenge when the challenge token
+// is unknown, expired, or already consumed.
+var ErrChallengeInvalid = errors.New("invalid or expired 2FA challenge")
+
+// ErrTotpRequired is returned by the RBAC login helper when the resolved user
+// has 2FA enabled; the caller should issue a challenge and branch to the TOTP
+// step instead of issuing a session.
+var ErrTotpRequired = errors.New("2FA required")
+
+// ExchangeChallenge validates a 2FA challenge token. When valid, the challenge
+// is consumed (deleted) and the bound identity is returned so the caller can
+// issue a real session via IssueSession. On any failure (unknown/expired/
+// consumed) it returns ErrChallengeInvalid. The TOTP code itself is verified
+// by the caller (the api layer has access to the user store + totp package);
+// this method only handles the challenge token lifecycle, keeping the auth
+// package free of a user-store dependency.
+func (a *Authenticator) ExchangeChallenge(challenge string) (username, role string, remember bool, err error) {
+	challenge = strings.TrimSpace(challenge)
+	if challenge == "" {
+		return "", "", false, ErrChallengeInvalid
+	}
+	now := a.clock()
+	a.mu.Lock()
+	info, ok := a.challenges[challenge]
+	if ok {
+		delete(a.challenges, challenge)
+	}
+	a.mu.Unlock()
+	if !ok || !info.expiry.After(now) {
+		return "", "", false, ErrChallengeInvalid
+	}
+	return info.username, info.role, info.remember, nil
+}
+
+// LookupChallenge peeks at a 2FA challenge token's bound identity WITHOUT
+// consuming it. It is the retry-tolerant counterpart to ExchangeChallenge:
+// /api/auth/login/2fa calls LookupChallenge on every TOTP attempt so a
+// mistyped code does not burn the challenge (which would force the user to
+// re-enter their password). The challenge is consumed only on a successful
+// verify via ConsumeChallenge. Returns ErrChallengeInvalid when the token is
+// unknown/expired.
+func (a *Authenticator) LookupChallenge(challenge string) (username, role string, remember bool, err error) {
+	challenge = strings.TrimSpace(challenge)
+	if challenge == "" {
+		return "", "", false, ErrChallengeInvalid
+	}
+	now := a.clock()
+	a.mu.Lock()
+	info, ok := a.challenges[challenge]
+	a.mu.Unlock()
+	if !ok || !info.expiry.After(now) {
+		return "", "", false, ErrChallengeInvalid
+	}
+	return info.username, info.role, info.remember, nil
+}
+
+// ConsumeChallenge deletes a 2FA challenge token. Called by the
+// /api/auth/login/2fa handler after a successful TOTP/backup-code verify so the
+// challenge cannot be replayed to mint a second session within its TTL. Safe to
+// call with an unknown or already-consumed token.
+func (a *Authenticator) ConsumeChallenge(challenge string) {
+	challenge = strings.TrimSpace(challenge)
+	if challenge == "" {
+		return
+	}
+	a.mu.Lock()
+	delete(a.challenges, challenge)
+	a.mu.Unlock()
+}
+
+// SessionFor returns the full session info bound to a valid (non-expired)
+// session token, or ok=false when the token is unknown/expired/a challenge
+// token (challenges live in a separate map and are deliberately not sessions).
+// It is the RBAC-aware replacement for the boolean Validate: the api layer
+// uses it in authMiddleware to populate ctxUser/ctxRole for per-route
+// enforcement. Expired tokens are pruned on access.
+func (a *Authenticator) SessionFor(token string) (SessionInfo, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return SessionInfo{}, false
+	}
+	now := a.clock()
+	a.mu.Lock()
+	info, ok := a.tokens[token]
+	if ok && !info.Expiry.After(now) {
+		delete(a.tokens, token)
+		ok = false
+	}
+	a.pruneLocked(now)
+	a.mu.Unlock()
+	if ok {
+		return info, true
+	}
+	// Fall back to optional full-session persistence (bbolt adapter). Only
+	// consulted when the in-memory map missed (e.g. after a restart), and only
+	// when the configured store carries identity (SessionStore). A plain
+	// TokenStore (test helper) has no identity, so this branch is a no-op for
+	// the password-only tests.
+	if a.sessions != nil {
+		if info, found := a.sessions.LookupSession(token); found && info.Expiry.After(now) {
+			// Re-warm the in-memory map so subsequent hits skip persistence.
+			a.mu.Lock()
+			a.tokens[token] = info
+			a.mu.Unlock()
+			return info, true
+		}
+	}
+	return SessionInfo{}, false
+}
+
+// InvalidateSession revokes a single session token (used by /api/auth/logout
+// and by admin force-logout). Safe to call with an unknown token.
+func (a *Authenticator) InvalidateSession(token string) {
+	token = strings.TrimSpace(token)
+	a.mu.Lock()
+	delete(a.tokens, token)
+	sessions := a.sessions
+	persist := a.persist
+	a.mu.Unlock()
+	if sessions != nil {
+		_ = sessions.DeleteSession(token)
+	} else if persist != nil {
+		_ = persist.Delete(token)
+	}
 }
 
 // CheckLoginLocked reports whether clientIP is currently locked out of login.
@@ -220,6 +490,18 @@ func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string
 // when not locked).
 func (a *Authenticator) CheckLoginLocked(clientIP string) (bool, time.Time) {
 	return a.isLocked(clientIP, a.clock())
+}
+
+// RecordLoginFailure increments the per-IP login failure counter (and arms the
+// lockout when the threshold is crossed) WITHOUT touching the configured
+// password. It is the exported counterpart to the internal recordFailure, used
+// by the RBAC login path (which verifies the password against the user store
+// rather than the configured bootstrap password) so failed managed-account
+// logins are rate-limited identically to failed bootstrap-admin logins. Safe to
+// call with an empty clientIP (recordFailure tolerates it; it simply keys a
+// "<nil>"-style entry that the GC eventually reaps).
+func (a *Authenticator) RecordLoginFailure(clientIP string) {
+	a.recordFailure(clientIP, a.clock())
 }
 
 // isLocked reports whether clientIP is currently locked out and, if so, when
@@ -329,50 +611,31 @@ func (a *Authenticator) equalPassword(pw string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// Validate reports whether the token is known and not expired. Expired tokens
-// are removed on access.
+// Validate reports whether the token is a known, non-expired session token.
+// Challenge tokens (2FA) are deliberately rejected — they live in a separate
+// map and are only redeemable via ExchangeChallenge. Expired tokens are pruned
+// on access. This is the legacy boolean predicate; RBAC-aware callers should
+// use SessionFor to also get the username + role.
 func (a *Authenticator) Validate(token string) bool {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return false
-	}
-	now := a.clock()
-	a.mu.Lock()
-	expiry, ok := a.tokens[token]
-	if ok && !expiry.After(now) {
-		delete(a.tokens, token)
-		ok = false
-	}
-	a.pruneLocked(now)
-	a.mu.Unlock()
-	if ok {
-		return true
-	}
-	// Fall back to optional persistence.
-	if a.persist != nil {
-		if ex, found := a.persist.Lookup(token); found && ex.After(now) {
-			return true
-		}
-	}
-	return false
+	_, ok := a.SessionFor(token)
+	return ok
 }
 
 // Logout revokes a token. It is safe to call with an unknown token.
 func (a *Authenticator) Logout(token string) {
-	token = strings.TrimSpace(token)
-	a.mu.Lock()
-	delete(a.tokens, token)
-	a.mu.Unlock()
-	if a.persist != nil {
-		_ = a.persist.Delete(token)
-	}
+	a.InvalidateSession(token)
 }
 
-// pruneLocked removes expired tokens. Caller must hold a.mu.
+// pruneLocked removes expired session + challenge tokens. Caller must hold a.mu.
 func (a *Authenticator) pruneLocked(now time.Time) {
-	for tok, ex := range a.tokens {
-		if !ex.After(now) {
+	for tok, info := range a.tokens {
+		if !info.Expiry.After(now) {
 			delete(a.tokens, tok)
+		}
+	}
+	for tok, ch := range a.challenges {
+		if !ch.expiry.After(now) {
+			delete(a.challenges, tok)
 		}
 	}
 }

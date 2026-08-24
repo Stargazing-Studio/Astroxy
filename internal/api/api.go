@@ -295,6 +295,11 @@ func (s *Server) mountAPI(r chi.Router) {
 	r.Route("/api", func(r chi.Router) {
 		// Public routes (no auth).
 		r.Post("/auth/login", s.handleLogin)
+		// Two-step 2FA login: after a password-only login returns
+		// {requires_2fa: true, challenge_token}, the client submits the
+		// TOTP/backup code here to exchange the challenge for a real session
+		// token. Public because the caller has not yet authenticated.
+		r.Post("/auth/login/2fa", s.handleLogin2FA)
 		r.Get("/health", s.handleHealth)
 		r.Get("/version", s.handleVersion)
 		// /metrics is public (like /health) so Prometheus scrapers with no
@@ -388,6 +393,19 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Post("/entry/keys", s.handleEntryKeyCreate)
 			r.Delete("/entry/keys/{name}", s.handleEntryKeyDelete)
 
+			// User management (RBAC). rbacAllowed gates the entire /api/users*
+			// surface to admin for both reads and mutations, so these handlers
+			// need not re-check the role; self-protection and last-admin guards
+			// live in users.go as data-integrity checks.
+			r.Get("/users", s.handleUsersList)
+			r.Post("/users", s.handleUserCreate)
+			r.Get("/users/{id}", s.handleUserGet)
+			r.Put("/users/{id}", s.handleUserUpdate)
+			r.Delete("/users/{id}", s.handleUserDelete)
+			r.Post("/users/{id}/change-password", s.handleChangePassword)
+			r.Post("/users/{id}/enable-2fa", s.handleEnable2FA)
+			r.Post("/users/{id}/disable-2fa", s.handleDisable2FA)
+
 			r.Get("/ws", s.handleWS)
 		})
 	})
@@ -458,8 +476,22 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 type ctxKey string
 
 const (
-	ctxActor   ctxKey = "actor" // "admin" for session/bearer auth, "key:<name>" for X-API-Key
+	// ctxActor is the audit principal: "admin"/"<username>" for session/bearer
+	// auth, "key:<name>" for X-API-Key, "anonymous" for dev mode. Kept for the
+	// audit trail so existing entries keep their historical actor label.
+	ctxActor ctxKey = "actor"
+	// ctxActorIP is the client IP captured for audit attribution.
 	ctxActorIP ctxKey = "actorIP"
+	// ctxUser is the authenticated username for a session/bearer token. Empty
+	// for API-key and dev-mode (anonymous) callers; used by the RBAC handlers
+	// to attribute user-management mutations.
+	ctxUser ctxKey = "user"
+	// ctxRole is the authenticated role for a session/bearer token, one of
+	// store.RoleAdmin / RoleOperator / RoleViewer (as a string). Empty for
+	// API-key and dev-mode callers; authMiddleware's RBAC check treats an
+	// empty role as admin so the legacy password-only path (which carries no
+	// store.User) stays fully privileged.
+	ctxRole ctxKey = "role"
 )
 
 // actorFromContext returns the principal string stored by authMiddleware,
@@ -470,6 +502,31 @@ func actorFromContext(ctx context.Context) string {
 		return a
 	}
 	return "anonymous"
+}
+
+// userFromContext returns the authenticated username stored by authMiddleware,
+// or "" when the caller authenticated via an API key or dev mode (neither
+// carries a username). Used by user-management handlers to attribute and
+// self-target operations (e.g. preventing a user from disabling themselves).
+func userFromContext(ctx context.Context) string {
+	if u, ok := ctx.Value(ctxUser).(string); ok {
+		return u
+	}
+	return ""
+}
+
+// roleFromContext returns the authenticated role stored by authMiddleware as
+// a store.Role, defaulting to store.RoleAdmin when none is present. The
+// admin default preserves the legacy password-only path (which authenticates
+// as the bootstrap admin) and dev mode, so neither is accidentally locked out
+// by the RBAC layer.
+func roleFromContext(ctx context.Context) store.Role {
+	if r, ok := ctx.Value(ctxRole).(string); ok && r != "" {
+		if store.ValidRole(store.Role(r)) {
+			return store.Role(r)
+		}
+	}
+	return store.RoleAdmin
 }
 
 // ipFromContext returns the client IP stored by authMiddleware, or the raw
@@ -532,11 +589,88 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))
 			return
 		}
-		// Session/bearer auth is always the console operator → actor "admin".
-		ctx := context.WithValue(r.Context(), ctxActor, "admin")
+		// Resolve the full session (username + role) for RBAC. The legacy
+		// password-only Login path and a re-warmed token after restart both
+		// carry the bootstrap-admin identity (username="admin", role=admin),
+		// so the audit actor stays "admin" and all existing tests keep their
+		// expected actor label. API-key callers are already handled above; dev
+		// mode above. Empty Username/Role (a validity-only token from a plain
+		// TokenStore) is treated as the bootstrap admin for backward
+		// compatibility.
+		info, _ := s.auth.SessionFor(tok)
+		username := info.Username
+		role := info.Role
+		if username == "" {
+			username = "admin"
+		}
+		if role == "" {
+			role = string(store.RoleAdmin)
+		}
+		actor := username
+		if !rbacAllowed(role, r.Method, r.URL.Path) {
+			// Keep the audit actor stable ("admin" for the bootstrap path) so
+			// the deny log reads naturally; the username is the principal.
+			if s.logs != nil {
+				s.logs.AppendWith("audit",
+					fmt.Sprintf("%s %s -> 403 (rbac:denied role=%s)", r.Method, r.URL.Path, role),
+					actor, auth.ClientIPFromRequest(r), s.nowT())
+			}
+			writeError(w, http.StatusForbidden, errors.New("insufficient role for this operation"))
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxActor, actor)
 		ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
+		ctx = context.WithValue(ctx, ctxUser, info.Username) // raw username (may be "")
+		ctx = context.WithValue(ctx, ctxRole, role)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// rbacAllowed reports whether a caller with the given role may perform method
+// on path. The model is a strict superset chain admin ⊇ operator ⊇ viewer:
+//
+//   - viewer:  read-only. Every GET/HEAD is allowed; every mutation
+//     (POST/PUT/DELETE) is denied.
+//   - operator: everything viewer can do, plus mutations on the operational
+//     surface (nodes, sources, import, check, fetch, drain, distribute,
+//     entry/keys, diagnostics). Denied: user management (/api/users*) and
+//     backup/restore (/api/backup, /api/restore) and config import/export
+//     (/api/config/import, /api/config/export) — those are admin-only.
+//   - admin:   everything.
+//
+// API-key callers never reach this function (they are scoped to
+// /api/distribute* in authMiddleware before RBAC). An empty role is treated
+// as admin (the legacy password-only / dev path) so neither is locked out.
+//
+// Path matching is prefix-based so sub-routes (e.g. /api/users/{id}/enable-2fa)
+// inherit their parent's rule.
+func rbacAllowed(role, method, path string) bool {
+	if role == "" || role == string(store.RoleAdmin) {
+		return true
+	}
+	// Every role may read.
+	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
+		// User management reads (GET /api/users*) are admin-only — the user list
+		// reveals usernames and roles an operator/viewer should not enumerate.
+		if strings.HasPrefix(path, "/api/users") {
+			return role == string(store.RoleAdmin)
+		}
+		return true
+	}
+
+	// Mutations from here down.
+	switch {
+	case strings.HasPrefix(path, "/api/users"), strings.HasPrefix(path, "/api/backup"), strings.HasPrefix(path, "/api/restore"):
+		// User management + backup/restore are admin-only.
+		return role == string(store.RoleAdmin)
+	case strings.HasPrefix(path, "/api/config/export"), strings.HasPrefix(path, "/api/config/import"):
+		// Config import/export is admin-only (export can include_secrets, import
+		// rewrites the whole runtime config).
+		return role == string(store.RoleAdmin)
+	}
+	// Everything else (nodes, sources, import, check, fetch, drain, distribute,
+	// entry/keys, diagnostics, PUT /api/config) is an operator mutation.
+	return role != string(store.RoleViewer)
 }
 
 // auditMiddleware records a level="audit" log entry for mutating requests

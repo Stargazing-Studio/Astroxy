@@ -221,6 +221,18 @@ func run(args []string) int {
 		return 1
 	}
 
+	// Seed the bootstrap admin user when the users store is empty so a fresh
+	// deployment has a known-managed account to log in with (RBAC, C9). The
+	// password is bcrypt-hashed from cfg.Auth.Password — the same value the
+	// legacy password-only Login path checks — so the console password and the
+	// admin user's password stay in lockstep. Idempotent: a non-empty users
+	// store is left untouched so an operator who has added/removed accounts
+	// never has their set clobbered on restart.
+	if err := seedUsers(st, cfg, appLog); err != nil {
+		fmt.Fprintf(os.Stderr, "seed users: %v\n", err)
+		return 1
+	}
+
 	// Checker.
 	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
 		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
@@ -637,6 +649,54 @@ func seedSources(st store.Store, cfg *config.Config) error {
 		if err := st.SaveSource(ctx, src); err != nil {
 			return fmt.Errorf("seed source %q: %w", sc.Name, err)
 		}
+	}
+	return nil
+}
+
+// adminUserID is the stable ID of the bootstrap admin user seeded on first
+// run. A fixed ID (rather than a hash of the username) keeps the seeded
+// record addressable across restarts so re-seeding detects it and skips.
+const adminUserID = "admin"
+
+// seedUsers ensures a bootstrap admin account exists when the users store is
+// empty (RBAC, C9). The password is bcrypt-hashed from cfg.Auth.Password — the
+// same value the legacy password-only Login path checks — so the console
+// password and the managed admin's password are the same on first run. When
+// cfg.Auth.Password is empty (auth explicitly disabled), no user is seeded
+// (the API stays open / dev-mode). The function is idempotent: a non-empty
+// users store is left untouched, so an operator who has added their own
+// accounts never has their set overwritten on restart.
+func seedUsers(st store.Store, cfg *config.Config, log *logx.Logger) error {
+	if cfg.Auth.Password == "" {
+		return nil
+	}
+	ctx := context.Background()
+	existing, err := st.ListUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("list users: %w", err)
+	}
+	if len(existing) > 0 {
+		// An admin user may already exist with a different ID (an operator who
+		// created accounts via the API). Do not clobber it; the seeded admin is
+		// only for the empty-store first-run case.
+		return nil
+	}
+	hash, err := store.HashPassword(cfg.Auth.Password)
+	if err != nil {
+		return fmt.Errorf("hash admin password: %w", err)
+	}
+	u := store.User{
+		ID:           adminUserID,
+		Username:     "admin",
+		PasswordHash: hash,
+		Role:         store.RoleAdmin,
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := st.SaveUser(ctx, u); err != nil {
+		return fmt.Errorf("seed admin user: %w", err)
+	}
+	if log != nil {
+		log.Infof("seeded bootstrap admin user %q (change its password from the Users page)", u.Username)
 	}
 	return nil
 }
