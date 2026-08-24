@@ -402,9 +402,21 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 				// A higher-priority stored node already owns this endpoint;
 				// don't add the lower-priority fresh node alongside it.
 				skip[f.ID] = struct{}{}
-			} else {
-				// The fresh node supersedes this lower-or-equal stored sibling.
+			} else if sprio < fprio {
+				// The fresh node supersedes this strictly-lower-priority stored
+				// sibling → it is an orphan to delete, and the fresh node
+				// takes over the endpoint.
 				orphans = append(orphans, sib.ID)
+			}
+			// On a TIE (sprio == fprio) the stored sibling and the fresh node
+			// are the same scheme by definition of schemePriority; dedupByHostPort
+			// already resolved same-batch ties (first-wins), and a stored sibling
+			// that survived prior cycles is the already-persisted owner. Evicting
+			// it on a tie would discard the stored node's preserved check state
+			// (latency/speed/last-check/counts) every re-fetch, so on a tie we
+			// keep the stored node and skip the fresh duplicate instead.
+			if sprio == fprio {
+				skip[f.ID] = struct{}{}
 			}
 		}
 	}
@@ -435,6 +447,17 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 		f.DownloadTotal = old.DownloadTotal
 		f.ActiveConnections = old.ActiveConnections
 		f.Enabled = old.Enabled
+		// Offline IP-quality scoring + identity metadata is computed once after
+		// liveness (internal/ipquality) and is expensive to re-derive, and the
+		// node's Name / operator Tags are UI-side edits — none of these come from
+		// the source material a fetch refreshes, so they must survive a re-fetch
+		// the same way check/lifecycle state does.
+		f.IPQualityScore = old.IPQualityScore
+		f.IPQualityType = old.IPQualityType
+		f.ASN = old.ASN
+		f.ASOrg = old.ASOrg
+		f.Name = old.Name
+		f.Tags = old.Tags
 		// If the fetcher brought no transport metadata, keep the previous one so
 		// a Clash/v2 node doesn't lose its ws/grpc/tls options on re-fetch.
 		if f.Transport == nil {

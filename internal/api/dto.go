@@ -176,11 +176,11 @@ func toSourceDTO(s store.Source) sourceDTO {
 	}
 }
 
-// sourceStatus derives the runtime status (active|error|refreshing). With no
-// live-refresh tracking, refreshing collapses to active when enabled.
+// sourceStatus derives the runtime status (active|disabled|error|refreshing).
+// With no live-refresh tracking, refreshing collapses to active when enabled.
 func sourceStatus(s store.Source) string {
 	if !s.Enabled {
-		return "error"
+		return "disabled"
 	}
 	if s.LastError != "" {
 		return "error"

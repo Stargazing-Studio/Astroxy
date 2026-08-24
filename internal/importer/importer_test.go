@@ -3,10 +3,12 @@ package importer
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -136,6 +138,75 @@ func TestImportNoValid(t *testing.T) {
 func TestImportNilStore(t *testing.T) {
 	_, err := Import(context.Background(), nil, "1.2.3.4:80\n", FormatRaw, "manual")
 	assert.Error(t, err)
+}
+
+// TestImportPreservesExistingState verifies the H5 fix: re-importing the same
+// host:port does NOT clobber a node's accumulated check/lifecycle/traffic
+// state. Before the fix, Import called BulkSave directly, which upserts by ID
+// and so overwrote every field the node earned through checking and forwarding
+// (Alive, Status, LatencyMs, counts, LastCheck, Country, traffic, Enabled, the
+// operator-edited Name). After the fix, Import mirrors scheduler.saveFetched:
+// it preserves the stored node's check/lifecycle/traffic/identity fields and
+// refreshes only source-material (Source/Raw/Username/Password/Transport).
+func TestImportPreservesExistingState(t *testing.T) {
+	st := store.NewMemStore()
+	ctx := context.Background()
+
+	// First import seeds the node fresh.
+	res, err := Import(ctx, st, "1.2.3.4:8080\n", FormatRaw, "manual")
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+
+	// Simulate the node earning state through checking + forwarding: patch the
+	// stored record directly, then re-import the same content. The earned state
+	// must survive the re-import.
+	id := model.ProxyID("1.2.3.4", 8080, model.SchemeHTTP)
+	existing, err := st.Get(ctx, id)
+	require.NoError(t, err)
+	existing.Alive = true
+	existing.Status = model.StatusHealthy
+	existing.LatencyMs = 100
+	existing.SpeedKBps = 512.5
+	existing.SuccessCount = 5
+	existing.FailureCount = 2
+	existing.LastCheck = time.Unix(1_700_000_000, 0)
+	existing.LastSeen = time.Unix(1_700_000_500, 0)
+	existing.Country = "US"
+	existing.CountryName = "United States"
+	existing.Region = "North America"
+	existing.UploadTotal = 1234
+	existing.DownloadTotal = 5678
+	existing.Enabled = false
+	existing.Name = "operator-edited-name"
+	existing.Tags = []string{"prod"}
+	require.NoError(t, st.Save(ctx, existing))
+
+	// Re-import the same host:port. Source material (Raw) may differ; the earned
+	// state above must be preserved.
+	res, err = Import(ctx, st, "1.2.3.4:8080\n", FormatRaw, "manual")
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+
+	got, err := st.Get(ctx, id)
+	require.NoError(t, err)
+	assert.True(t, got.Alive, "Alive preserved across re-import")
+	assert.Equal(t, model.StatusHealthy, got.Status, "Status preserved")
+	assert.Equal(t, 100, got.LatencyMs, "LatencyMs preserved")
+	assert.Equal(t, 512.5, got.SpeedKBps, "SpeedKBps preserved")
+	assert.Equal(t, 5, got.SuccessCount, "SuccessCount preserved")
+	assert.Equal(t, 2, got.FailureCount, "FailureCount preserved")
+	assert.Equal(t, time.Unix(1_700_000_000, 0), got.LastCheck, "LastCheck preserved")
+	assert.Equal(t, time.Unix(1_700_000_500, 0), got.LastSeen, "LastSeen preserved")
+	assert.Equal(t, "US", got.Country, "Country preserved")
+	assert.Equal(t, "United States", got.CountryName, "CountryName preserved")
+	assert.Equal(t, "North America", got.Region, "Region preserved")
+	assert.Equal(t, uint64(1234), got.UploadTotal, "UploadTotal preserved")
+	assert.Equal(t, uint64(5678), got.DownloadTotal, "DownloadTotal preserved")
+	assert.False(t, got.Enabled, "Enabled preserved")
+	assert.Equal(t, "operator-edited-name", got.Name, "operator-edited Name preserved")
+	assert.Equal(t, []string{"prod"}, got.Tags, "Tags preserved")
+	// Source-material is refreshed.
+	assert.Equal(t, "manual", got.Source, "Source refreshed")
 }
 
 // TestDetectFormat covers each branch of the detector.

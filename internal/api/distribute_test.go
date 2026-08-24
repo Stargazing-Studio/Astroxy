@@ -488,6 +488,128 @@ func TestDistributeStats(t *testing.T) {
 	assert.Equal(t, 1, resp.ByTier["slow"])
 }
 
+// --- forwardable filter regression (H_distribute) --------------------------
+
+// TestDistributeExcludesUnforwardableSchemes is the H_distribute regression: a
+// healthy + enabled node whose scheme/transport the in-process forwarder cannot
+// speak (vless/hy2/anytls/tuic, or vless-over-ws) MUST be excluded from the
+// /api/distribute candidate pool and from /api/distribute/stats' TotalAvailable.
+// Before the fix the distributor returned such nodes to clients, handing them
+// a connection that immediately fails — the core "every distributed node is
+// consumable" guarantee was broken. The filter mirrors the entry service's
+// storeNodeSource.HealthyNodes selector via proxydial.Forwardable.
+func TestDistributeExcludesUnforwardableSchemes(t *testing.T) {
+	s, st, _ := newDistributeServer(t, nil)
+	// Seed the standard forwardable set (4 nodes) plus four healthy+enabled
+	// nodes that are NOT forwardable in-process: one per QUIC/non-tcp scheme.
+	seedDistribute(t, st)
+	require.NoError(t, st.BulkSave(t.Context(), []model.Proxy{
+		{
+			ID: model.ProxyID("vless.example", 443, model.SchemeVLESS), Host: "vless.example", Port: 443,
+			Scheme: model.SchemeVLESS, Country: "US", CountryName: "United States", Alive: true,
+			Enabled: true, LatencyMs: 80, Status: model.StatusHealthy, SuccessCount: 8,
+			Source: "src5", Name: "US-VLESS-WS",
+			Transport: &model.Transport{Network: "ws", TLS: true, SNI: "vless.example", WSPath: "/ray"},
+		},
+		{
+			ID: model.ProxyID("hy2.example", 443, model.SchemeHysteria2), Host: "hy2.example", Port: 443,
+			Scheme: model.SchemeHysteria2, Country: "JP", CountryName: "Japan", Alive: true,
+			Enabled: true, LatencyMs: 60, Status: model.StatusHealthy, SuccessCount: 6,
+			Source: "src5", Name: "JP-HY2",
+		},
+		{
+			ID: model.ProxyID("anytls.example", 443, model.SchemeAnyTLS), Host: "anytls.example", Port: 443,
+			Scheme: model.SchemeAnyTLS, Country: "DE", CountryName: "Germany", Alive: true,
+			Enabled: true, LatencyMs: 70, Status: model.StatusHealthy, SuccessCount: 4,
+			Source: "src5", Name: "DE-ANYTLS",
+		},
+		{
+			ID: model.ProxyID("tuic.example", 8443, model.SchemeTUIC), Host: "tuic.example", Port: 8443,
+			Scheme: model.SchemeTUIC, Country: "US", CountryName: "United States", Alive: true,
+			Enabled: true, LatencyMs: 90, Status: model.StatusHealthy, SuccessCount: 3,
+			Source: "src5", Name: "US-TUIC",
+		},
+	}))
+	tok := loginOK(t, s)
+
+	// Request more nodes than the forwardable pool holds; the unforwardable
+	// ones must never appear.
+	w := do(s, "GET", "/api/distribute?count=10&strategy=round-robin", tok)
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp distributeResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	// Total stays 4 — the four unforwardable nodes are excluded from the
+	// candidate pool even though they are healthy+enabled.
+	assert.Equal(t, 4, resp.Total, "TotalAvailable must not count unforwardable nodes")
+	assert.Len(t, resp.Nodes, 4, "must return only the 4 forwardable nodes")
+	got := map[string]bool{}
+	for _, n := range resp.Nodes {
+		got[n.ID] = true
+	}
+	for _, bad := range []string{
+		model.ProxyID("vless.example", 443, model.SchemeVLESS),
+		model.ProxyID("hy2.example", 443, model.SchemeHysteria2),
+		model.ProxyID("anytls.example", 443, model.SchemeAnyTLS),
+		model.ProxyID("tuic.example", 8443, model.SchemeTUIC),
+	} {
+		assert.False(t, got[bad], "unforwardable node %s must not be distributed", bad)
+	}
+
+	// Stats must agree: TotalAvailable excludes the unforwardable nodes, and
+	// the unforwardable protocols (VLESS/Hysteria2/AnyTLS/TUIC) must not appear
+	// in ByProtocol at all.
+	ws := do(s, "GET", "/api/distribute/stats", tok)
+	require.Equal(t, http.StatusOK, ws.Code)
+	var stats distributeStatsResponse
+	require.NoError(t, json.NewDecoder(ws.Body).Decode(&stats))
+	assert.Equal(t, 4, stats.TotalAvailable, "stats TotalAvailable must not count unforwardable nodes")
+	assert.Equal(t, 0, stats.ByProtocol["VLESS"], "VLESS must be excluded from ByProtocol")
+	assert.Equal(t, 0, stats.ByProtocol["Hysteria2"], "Hysteria2 must be excluded from ByProtocol")
+	assert.Equal(t, 0, stats.ByProtocol["AnyTLS"], "AnyTLS must be excluded from ByProtocol")
+	assert.Equal(t, 0, stats.ByProtocol["TUIC"], "TUIC must be excluded from ByProtocol")
+	// The forwardable protocol counts are unchanged from seedDistribute.
+	assert.Equal(t, 1, stats.ByProtocol["HTTP"])
+	assert.Equal(t, 1, stats.ByProtocol["SOCKS5"])
+	assert.Equal(t, 1, stats.ByProtocol["HTTPS"])
+	assert.Equal(t, 1, stats.ByProtocol["SS"])
+}
+
+// TestDistributeVMessOverWSPasses is the documented nuance: proxydial.New does
+// NOT validate the transport, so a vmess-over-ws node — though it would fail at
+// forward time — passes the Forwardable check and IS distributable. This
+// mirrors the entry service's behaviour exactly (the ws/grpc guard lives
+// inside vmessDialer.Dial, not New). The test pins the behaviour so a future
+// "improvement" that tightens Forwardable to also reject vmess-over-ws does
+// not silently change the distributor's contract.
+func TestDistributeVMessOverWSPasses(t *testing.T) {
+	s, st, _ := newDistributeServer(t, nil)
+	seedDistribute(t, st)
+	require.NoError(t, st.BulkSave(t.Context(), []model.Proxy{
+		{
+			ID: model.ProxyID("vmess.example", 443, model.SchemeVMess), Host: "vmess.example", Port: 443,
+			Scheme: model.SchemeVMess, Country: "US", CountryName: "United States", Alive: true,
+			Enabled: true, LatencyMs: 110, Status: model.StatusHealthy, SuccessCount: 2,
+			Source: "src5", Name: "US-VMESS-WS", Password: "uuid-vmess",
+			Transport: &model.Transport{Network: "ws", TLS: true, SNI: "vmess.example", WSPath: "/ray"},
+		},
+	}))
+	tok := loginOK(t, s)
+
+	w := do(s, "GET", "/api/distribute?count=10&strategy=round-robin", tok)
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp distributeResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	// 4 forwardable seed nodes + the vmess-over-ws node = 5.
+	assert.Equal(t, 5, resp.Total, "vmess-over-ws must pass the Forwardable check")
+	assert.Len(t, resp.Nodes, 5)
+	got := map[string]bool{}
+	for _, n := range resp.Nodes {
+		got[n.ID] = true
+	}
+	assert.True(t, got[model.ProxyID("vmess.example", 443, model.SchemeVMess)],
+		"vmess-over-ws node must be included (New does not validate transport)")
+}
+
 // TestDistributeStatsEmpty verifies stats on an empty store returns zeros.
 func TestDistributeStatsEmpty(t *testing.T) {
 	s, _, _ := newDistributeServer(t, nil)

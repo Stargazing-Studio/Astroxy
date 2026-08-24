@@ -158,7 +158,13 @@ func ssURI(p model.Proxy) string {
 	return b.String()
 }
 
-// trojanURI builds trojan://password@host:port?sni=...&allowInsecure=...#name.
+// trojanURI builds trojan://password@host:port?sni=...&allowInsecure=...&alpn=...
+// &type=...&path=...&host=...&serviceName=...#name. The query re-emits the
+// trojan-go transport knobs (type=ws/grpc, path, host, serviceName) so a node
+// fetched from a Clash/v2 source round-trips back into a URI the source parser
+// (parseTrojan) reads back with its transport intact. Before this the builder
+// only carried sni/allowInsecure/alpn, so a ws/grpc trojan lost its transport
+// on the subscription round-trip.
 func trojanURI(p model.Proxy) string {
 	u := &url.URL{
 		Scheme: "trojan",
@@ -175,6 +181,20 @@ func trojanURI(p model.Proxy) string {
 		}
 		if len(t.ALPN) > 0 {
 			q.Set("alpn", strings.Join(t.ALPN, ","))
+		}
+		// trojan-go transport knobs — mirror parseTrojan's reader so the
+		// ws/grpc trojan survives the subscription round-trip.
+		if t.Network != "" {
+			q.Set("type", t.Network)
+		}
+		if t.WSPath != "" {
+			q.Set("path", t.WSPath)
+		}
+		if h, ok := t.WSHeaders["Host"]; ok && h != "" {
+			q.Set("host", h)
+		}
+		if t.GRPCService != "" {
+			q.Set("serviceName", t.GRPCService)
 		}
 	}
 	u.RawQuery = q.Encode()

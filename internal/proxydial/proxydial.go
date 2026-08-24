@@ -100,3 +100,32 @@ func New(p model.Proxy) (Dialer, error) {
 		return nil, ErrUnsupported
 	}
 }
+
+// Forwardable reports whether the in-process forwarder (the entry listener and
+// the /api/distribute selector) can actually speak node p's scheme/transport.
+// HTTP/HTTPS/SOCKS5/SOCKS4 are always forwardable (they go through net/http or
+// the in-package socks4 dialer). ss/vmess/trojan are forwardable when New
+// returns a dialer — i.e. the scheme is implemented. The QUIC-based / non-tcp
+// schemes (vless over ws/grpc, hysteria2, anytls, tuic) are NOT forwardable
+// in-process: the entry tcpForwarder speaks only raw TCP and New-style stream
+// dialers, so exposing such a node to a client would hand it a connection that
+// immediately fails. This is the single source of truth shared by
+// cmd/astroxy's storeNodeSource (the entry selector) and the /api/distribute
+// candidate filter so both paths agree on what the pool can actually forward.
+//
+// Note: New does not validate the transport — vmess-over-ws succeeds here (the
+// ws/grpc guard lives inside vmessDialer.Dial, not New). This mirrors the
+// existing entry-service behaviour: a vmess-over-ws node passes the forwardable
+// check and is only rejected at forward time. Callers that need a stricter
+// probe should use the checker, not this predicate.
+func Forwardable(p model.Proxy) bool {
+	switch p.Scheme {
+	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
+		return true
+	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
+		_, err := New(p)
+		return err == nil
+	default:
+		return false
+	}
+}

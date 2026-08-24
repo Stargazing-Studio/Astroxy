@@ -319,3 +319,51 @@ func TestTrojanQueryParams(t *testing.T) {
 	assert.Equal(t, "1", parsed.Query().Get("allowInsecure"))
 	assert.Equal(t, "h2,http/1.1", parsed.Query().Get("alpn"))
 }
+
+// TestTrojanTransportRoundTrip verifies the H6 fix: a trojan node carrying
+// ws/grpc transport knobs (network, wsPath, ws Host header, grpc serviceName)
+// re-emits them in the share-link URI so parseTrojan reads them back. Before
+// the fix trojanURI only carried sni/allowInsecure/alpn, so a ws/grpc trojan
+// lost its transport on the subscription round-trip — the node would come back
+// as a plain TCP trojan with no ws path, breaking the client connection.
+func TestTrojanTransportRoundTrip(t *testing.T) {
+	p := model.Proxy{
+		Host: "h", Port: 443, Scheme: model.SchemeTrojan, Password: "pw",
+		Transport: &model.Transport{
+			Network:      "ws",
+			WSPath:       "/ray",
+			WSHeaders:    map[string]string{"Host": "ws.example"},
+			GRPCService:  "gunservice", // set but unused for ws; ws path wins
+			SNI:          "s.example",
+			SkipCert:     true,
+			ALPN:         []string{"h2"},
+		},
+	}
+	u, ok := URI(p)
+	require.True(t, ok)
+	parsed, err := url.Parse(u)
+	require.NoError(t, err)
+	assert.Equal(t, "ws", parsed.Query().Get("type"), "network re-emitted as type")
+	assert.Equal(t, "/ray", parsed.Query().Get("path"), "ws path re-emitted")
+	assert.Equal(t, "ws.example", parsed.Query().Get("host"), "ws Host header re-emitted")
+	assert.Equal(t, "s.example", parsed.Query().Get("sni"))
+	assert.Equal(t, "1", parsed.Query().Get("allowInsecure"))
+	assert.Equal(t, "h2", parsed.Query().Get("alpn"))
+}
+
+// TestTrojanGRPCRoundTrip verifies the grpc transport knobs round-trip.
+func TestTrojanGRPCRoundTrip(t *testing.T) {
+	p := model.Proxy{
+		Host: "h", Port: 443, Scheme: model.SchemeTrojan, Password: "pw",
+		Transport: &model.Transport{
+			Network:     "grpc",
+			GRPCService: "gunservice",
+		},
+	}
+	u, ok := URI(p)
+	require.True(t, ok)
+	parsed, err := url.Parse(u)
+	require.NoError(t, err)
+	assert.Equal(t, "grpc", parsed.Query().Get("type"))
+	assert.Equal(t, "gunservice", parsed.Query().Get("serviceName"))
+}

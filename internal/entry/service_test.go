@@ -391,3 +391,60 @@ func TestNewSelectorUnknownDefaultsRoundRobin(t *testing.T) {
 	_, ok := s.Select([]model.Proxy{{ID: "x"}})
 	assert.True(t, ok)
 }
+
+// TestHandleConnectionPinnedByRule verifies the C3 fix: when a routing rule's
+// action is "proxy" with a non-empty target, handleConnection forwards through
+// the pinned node (resolved via NodeByID) rather than running the selector over
+// the healthy pool. The pinned node is used even though the pool contains other
+// healthy nodes the selector would otherwise pick.
+func TestHandleConnectionPinnedByRule(t *testing.T) {
+	// Pool has n1 (would be picked by round-robin) but the rule pins to "pinned".
+	pinned := model.Proxy{ID: "pinned", Scheme: model.SchemeHTTP}
+	src := &stubSource{
+		nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}},
+		byID:  map[string]model.Proxy{"pinned": pinned},
+	}
+	fw := &stubForwarder{up: 1, down: 2}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
+	svc.UpdateRules([]RuleConfig{{Match: "example.com", Action: RuleActionProxy, Target: "pinned"}})
+
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	assert.Equal(t, 1, fw.calls)
+	assert.Equal(t, [2]uint64{1, 2}, rec.Traffic("pinned"), "traffic attributed to the pinned node")
+	assert.Equal(t, 0, rec.Successes("n1"), "pool node not used while a pin is active")
+	assert.Equal(t, 1, rec.Successes("pinned"))
+}
+
+// TestHandleConnectionPinnedNodeMissingFallsBack verifies that when a rule pins
+// to a target node that is not eligible (NodeByID returns ErrNoHealthy),
+// handleConnection falls back to the default selector instead of dropping the
+// connection — matching the NodeByID contract.
+func TestHandleConnectionPinnedNodeMissingFallsBack(t *testing.T) {
+	src := &stubSource{
+		nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}},
+		byID:  map[string]model.Proxy{}, // "missing" not present -> ErrNoHealthy
+	}
+	fw := &stubForwarder{up: 5, down: 6}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
+	svc.UpdateRules([]RuleConfig{{Match: "example.com", Action: RuleActionProxy, Target: "missing"}})
+
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	assert.Equal(t, 1, fw.calls, "fallback to the selector still forwards the connection")
+	assert.Equal(t, [2]uint64{5, 6}, rec.Traffic("n1"), "fallback selected the pool node")
+}
+
+// TestHandleConnectionRejectRuleDoesNotPin verifies a "reject" rule never pins
+// (pinnedNodeID only returns a target for the "proxy" action); handleConnection
+// still runs, but the caller (serveHTTPConn/serveSOCKSConn) is the one that
+// honours reject — here we just confirm pin resolution is empty for reject.
+func TestHandleConnectionRejectRuleDoesNotPin(t *testing.T) {
+	svc := newTestService(t, Config{Strategy: StrategyRoundRobin},
+		&stubSource{nodes: []model.Proxy{{ID: "n1"}}},
+		&stubForwarder{}, newStubRecorder(), &stubBlacklister{})
+	svc.UpdateRules([]RuleConfig{{Match: "example.com", Action: RuleActionReject, Target: "whatever"}})
+	assert.Empty(t, svc.pinnedNodeID("example.com:443"))
+}

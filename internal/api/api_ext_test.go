@@ -246,8 +246,9 @@ func (errSentinel) Error() string { return "no source manager" }
 // --- sourceStatus branches (item 30) -----------------------------------------
 
 func TestSourceStatusBranches(t *testing.T) {
-	// Disabled → "error".
-	assert.Equal(t, "error", sourceStatus(store.Source{Enabled: false}))
+	// Disabled → "disabled" (not "error": a disabled source is intentionally off,
+	// not failing).
+	assert.Equal(t, "disabled", sourceStatus(store.Source{Enabled: false}))
 	// Enabled with LastError → "error".
 	assert.Equal(t, "error", sourceStatus(store.Source{Enabled: true, LastError: "boom"}))
 	// Enabled, no error → "active".

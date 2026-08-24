@@ -305,8 +305,16 @@ func run(args []string) int {
 		}
 	}()
 
-	// Start the scheduler loops.
+	// Start the scheduler loops. Track the goroutine in wg so graceful shutdown
+	// waits for the fetch/check loops to drain — Start blocks until ctx is
+	// cancelled (its internal wg waits on fetchLoop/checkLoop), so this goroutine
+	// returns after ctx.Done() without leaking. A dedicated Stop method would be
+	// redundant: ctx cancellation already halts both loops, and the only
+	// in-flight work the loops own is the ticker-driven tick + the manual-trigger
+	// runCheckWithJob background goroutines, which all observe ctx as well.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := sched.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("scheduler: %v", err)
 		}
@@ -314,7 +322,11 @@ func run(args []string) int {
 
 	// Start the entry listeners (no-op when disabled). In distributor mode the
 	// entry listener is never started — the instance only distributes nodes.
+	// Tracked in wg so graceful shutdown waits for Stop() to close the
+	// listeners + drain in-flight connection handlers before the process exits.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if cfg.Mode == "distributor" {
 			log.Printf("entry: skipped (distributor mode)")
 			return
@@ -326,6 +338,13 @@ func run(args []string) int {
 
 	<-ctx.Done()
 	log.Println("shutting down…")
+	// Stop the entry listener explicitly: Start does not block on ctx (it opens
+	// the listeners and returns, serving in background goroutines tracked by the
+	// service's own wg), so without Stop() those goroutines would leak and the
+	// listening sockets would stay open until process exit. Stop() closes both
+	// listeners and waits for in-flight handlers to finish. In distributor mode
+	// Start was a no-op, so Stop is a no-op too.
+	entrySvc.Stop()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutCtx)
@@ -394,18 +413,14 @@ func toEntryRules(rs []config.RuleConfig) []entry.RuleConfig {
 }
 
 // forwardable reports whether the entry forwarder can speak p's scheme /
-// transport. HTTP/HTTPS/SOCKS are always forwardable; ss/vmess/trojan are
-// forwardable when proxydial.New succeeds (tcp/ws for vmess; all for ss/trojan).
+// transport. It delegates to proxydial.Forwardable, the single source of truth
+// shared with the /api/distribute candidate filter so the entry selector and
+// the distributor never disagree on what the pool can actually forward. See
+// proxydial.Forwardable for the per-scheme semantics (HTTP/HTTPS/SOCKS always
+// forwardable; ss/vmess/trojan when proxydial.New succeeds; vless/hy2/anytls/
+// tuic not forwardable in-process).
 func forwardable(p model.Proxy) bool {
-	switch p.Scheme {
-	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
-		return true
-	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
-		_, err := proxydial.New(p)
-		return err == nil
-	default:
-		return false
-	}
+	return proxydial.Forwardable(p)
 }
 
 // storeBlacklister persists auto-blacklist decisions from the entry listener.

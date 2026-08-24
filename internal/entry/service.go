@@ -442,19 +442,51 @@ func (s *Service) resolveRule(host string) (action, target string) {
 	return engine.resolve(host)
 }
 
+// pinnedNodeID returns the target node id the active routing rule pins this
+// connection to, or "" when the rule action is not "proxy" or no target is set.
+// It is the single place handleConnection consults to decide between a pinned
+// node and the default selector path, so the HTTP and SOCKS5 entry paths share
+// one implementation of rule-pinned forwarding.
+func (s *Service) pinnedNodeID(target string) string {
+	host, _, splitErr := net.SplitHostPort(target)
+	if splitErr != nil {
+		host = target
+	}
+	action, id := s.resolveRule(host)
+	if action != RuleActionProxy {
+		return ""
+	}
+	return id
+}
+
 // handleConnection is the shared per-connection logic: select a node, forward,
 // record traffic + outcome, auto-blacklist on threshold. It is the unit the
 // tests drive directly (with stub forwarders) without opening a real socket.
+//
+// When the active routing rule pins traffic to a specific node (action==proxy
+// with a non-empty target id), the pinned node is resolved via source.NodeByID
+// and used directly instead of running the selector over the healthy pool. A
+// missing / disabled / unhealthy pinned node falls back to the default selector
+// path rather than failing the connection, matching the NodeByID contract.
 func (s *Service) handleConnection(ctx context.Context, client net.Conn, target string) {
 	defer func() { _ = client.Close() }()
 
-	nodes, err := s.source.HealthyNodes(ctx)
-	if err != nil || len(nodes) == 0 {
-		return
+	var node model.Proxy
+	if targetID := s.pinnedNodeID(target); targetID != "" {
+		if pinned, err := s.source.NodeByID(ctx, targetID); err == nil {
+			node = pinned
+		}
 	}
-	node, ok := s.selector.Select(nodes)
-	if !ok {
-		return
+	if node.ID == "" {
+		nodes, err := s.source.HealthyNodes(ctx)
+		if err != nil || len(nodes) == 0 {
+			return
+		}
+		selected, ok := s.selector.Select(nodes)
+		if !ok {
+			return
+		}
+		node = selected
 	}
 	s.recorder.IncActive(node.ID)
 	defer s.recorder.DecActive(node.ID)
@@ -732,8 +764,16 @@ func (noopRecorder) DecActive(string)                     {}
 // netDialer is the default Dialer backed by net.Dialer.
 type netDialer struct{}
 
+// dialTimeout caps how long a single dial may take before we give up and let the
+// selector retry the next node. Without it a dead/unresponsive upstream hangs the
+// dial on the OS default (~2+ minutes on Linux), during which the client connection
+// sits idle, the active-connection counter stays pinned, and a whole round of
+// selection slots can stall on one slow node. 30s is long enough for a slow remote
+// handshake yet short enough that a black-hole host is retired within one tick.
+const dialTimeout = 30 * time.Second
+
 func (netDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	d := net.Dialer{}
+	d := net.Dialer{Timeout: dialTimeout}
 	return d.DialContext(ctx, network, address)
 }
 

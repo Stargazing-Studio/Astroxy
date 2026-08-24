@@ -305,13 +305,15 @@ GET /api/distribute?count=N&strategy=round-robin&country=US&tier=fast&format=jso
 
 | 参数 | 取值 | 默认 | 作用 |
 |---|---|---|---|
-| `count` | int | `10` | 返回节点数量 |
-| `strategy` | `round-robin`/`random`/`least-latency` | `round-robin` | 节点选择策略 |
+| `count` | int(1–500) | `1` | 返回节点数量;超过候选池大小则去重后返回全部可用节点 |
+| `strategy` | `round-robin`/`random`/`least-latency`/`least-connections`/`weighted` | `round-robin` | 节点选择策略 |
 | `country` | ISO 码(如 `US`) | — | 过滤国家 |
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 过滤速度档位 |
 | `format` | `json`/`clash`/`v2ray`/`plain` | `json` | 输出格式 |
 
-`format=json` 返回 Node JSON 数组(同 `GET /api/nodes` 的单对象 shape)。其他 format 与 `/api/sub` 行为一致(见[订阅 API](#5-订阅-api))。
+**可选节点范围(forwardable 过滤)**:`/api/distribute` 只返回进程内转发器能实际拨号的节点,即 `HTTP`/`HTTPS`/`SOCKS5`/`SOCKS4`/`SS`/`VMess`/`Trojan`。`VLESS`/`Hysteria2`/`AnyTLS`/`TUIC` 节点即使健康且已启用也不会出现 —— 这些协议的入站转发未实现,把这类节点分发给客户端只会拿到一个立即失败的连接。`count` 与 `stats` 中的 `totalAvailable` 均以该过滤后的候选池为准。(注:`VMess over ws/grpc` 的传输校验发生在拨号阶段而非选择阶段,因此 vmess-over-ws 节点会通过该过滤、出现在分发结果中,与入口选择器行为一致。)
+
+`format=json` 返回 `{"nodes":[Node…],"total":N}` —— `nodes` 是选中节点数组(单对象 shape 同 `GET /api/nodes`),`total` 是过滤后候选池的大小(可能大于 `nodes` 数量,因为 `count` 限制了返回条数)。其他 format 与 `/api/sub` 行为一致(见[订阅 API](#5-订阅-api)),只包含选中节点。
 
 ```bash
 # 用 X-API-Key 获取 5 个美国 fast 档节点(JSON)
@@ -322,7 +324,14 @@ curl "http://127.0.0.1:8090/api/distribute?count=5&country=US&tier=fast&format=j
 curl "http://127.0.0.1:8090/api/distribute?count=10&format=clash" \
   -H "Authorization: Bearer <token>"
 
-# 响应(json): [{"id":"...","name":"...","protocol":"ss","host":"1.2.3.4","port":8388,...}]
+# 响应(json):
+# {
+#   "nodes": [
+#     {"id":"1.1.1.1:8080:http","name":"US-HTTP-1","protocol":"HTTP","host":"1.1.1.1","port":8080,"countryCode":"US","status":"healthy","latency":100,"speedTier":"ultrafast",...},
+#     ...
+#   ],
+#   "total": 4
+# }
 ```
 
 ### 4.2 刷新节点
@@ -332,7 +341,7 @@ POST /api/distribute/refresh
 body: {"ids": ["id1", "id2"]}
 ```
 
-触发指定节点的重新测活,返回刷新结果。
+触发指定节点的重新测活,返回刷新后的节点状态。响应与 `GET /api/distribute?format=json` 同构:`nodes` 为刷新后节点数组(每项同 nodeDTO shape),`refreshed` 为实际重新探测并持久化的节点数。`ids` 上限 500。未找到的 ID 静默跳过(不计入 `refreshed`)。
 
 ```bash
 curl -X POST http://127.0.0.1:8090/api/distribute/refresh \
@@ -340,8 +349,17 @@ curl -X POST http://127.0.0.1:8090/api/distribute/refresh \
   -H "Content-Type: application/json" \
   -d '{"ids":["node-id-1","node-id-2"]}'
 
-# 响应:{"refreshed":2,"results":[{"id":"node-id-1","healthy":true,"latency":120},...]}
+# 响应:
+# {
+#   "nodes": [
+#     {"id":"node-id-1","name":"...","protocol":"HTTP","host":"...","port":8080,"status":"healthy","latency":120,...},
+#     {"id":"node-id-2",...}
+#   ],
+#   "refreshed": 2
+# }
 ```
+
+> 注意:刷新只针对已存在的节点重跑探测,不应用作"批量获取节点"的替代 —— `GET /api/distribute` 才是选择器入口。
 
 ### 4.3 分发统计
 
@@ -349,7 +367,7 @@ curl -X POST http://127.0.0.1:8090/api/distribute/refresh \
 GET /api/distribute/stats
 ```
 
-返回分发相关的统计信息,包括已分发节点数、按国家/协议/档位分布等。
+返回当前候选池(forwardable 过滤后的健康+启用节点)的聚合统计:总数、按国家/档位/协议分布。`totalAvailable` 与 `GET /api/distribute` 响应的 `total` 同源(都基于 forwardable 过滤),可直接用作"可分发节点规模"的依据。
 
 ```bash
 curl http://127.0.0.1:8090/api/distribute/stats \
@@ -357,13 +375,14 @@ curl http://127.0.0.1:8090/api/distribute/stats \
 
 # 响应:
 # {
-#   "totalDistributed": 150,
-#   "activeNodes": 80,
-#   "byCountry": {"US": 30, "JP": 20, ...},
-#   "byTier": {"ultrafast": 10, "fast": 25, ...},
-#   "byProtocol": {"ss": 40, "vmess": 20, ...}
+#   "totalAvailable": 4,
+#   "byCountry": {"US": 2, "JP": 1, "DE": 1},
+#   "byTier": {"ultrafast": 2, "fast": 1, "slow": 1},
+#   "byProtocol": {"HTTP": 1, "SOCKS5": 1, "HTTPS": 1, "SS": 1}
 # }
 ```
+
+`byProtocol` 的键为 `protocolLabel` 大写形式:`HTTP`/`HTTPS`/`SOCKS5`/`SOCKS4`/`SS`/`VMess`/`Trojan`(与 `GET /api/nodes`、`GET /api/distribute` 的 `protocol` 字段一致)。`VLESS`/`Hysteria2`/`AnyTLS`/`TUIC` 因不参与分发,不会出现在 `byProtocol` 中。`byTier` 键为 `ultrafast`/`fast`/`medium`/`slow`/`auto`。国家码缺失的节点归入 `"unknown"`。
 
 ### 4.4 通用端点(两种模式均可用)
 
@@ -523,26 +542,28 @@ print(f"Check job: {job['job_id']}")
 # --- X-API-Key 方式(分发模式) ---
 api_headers = {"X-API-Key": API_KEY}
 
-# 获取 5 个节点
+# 获取 5 个节点。format=json 返回 {"nodes":[...],"total":N}
 distributed = requests.get(
     f"{BASE_URL}/api/distribute",
     params={"count": 5, "strategy": "round-robin", "format": "json"},
     headers=api_headers,
 )
-for node in distributed.json():
+data = distributed.json()
+for node in data["nodes"]:
     print(f"  {node['name']} ({node['protocol']}) {node['host']}:{node['port']}")
+print(f"Total available: {data['total']}")
 
-# 刷新指定节点
+# 刷新指定节点。响应 {"nodes":[...],"refreshed":N}
 refresh = requests.post(
     f"{BASE_URL}/api/distribute/refresh",
     json={"ids": ["node-id-1", "node-id-2"]},
     headers=api_headers,
 )
-print(f"Refreshed: {refresh.json()}")
+print(f"Refreshed: {refresh.json()['refreshed']}")
 
-# 分发统计
+# 分发统计。响应 {"totalAvailable":N,"byCountry":{...},"byTier":{...},"byProtocol":{...}}
 stats = requests.get(f"{BASE_URL}/api/distribute/stats", headers=api_headers)
-print(f"Distributed total: {stats.json().get('totalDistributed', 0)}")
+print(f"Distributed total available: {stats.json().get('totalAvailable', 0)}")
 ```
 
 ### 7.3 Go(net/http)
@@ -654,10 +675,11 @@ const distResp = await fetch(
   `${BASE_URL}/api/distribute?count=5&strategy=round-robin&format=json`,
   { headers: { "X-API-Key": API_KEY } }
 );
-const distributed = await distResp.json();
-distributed.forEach((node) => {
+const distributed = await distResp.json(); // { nodes: [...], total: N }
+distributed.nodes.forEach((node) => {
   console.log(`  ${node.name} (${node.protocol}) ${node.host}:${node.port}`);
 });
+console.log(`Total available: ${distributed.total}`);
 
 // 刷新节点
 const refreshResp = await fetch(`${BASE_URL}/api/distribute/refresh`, {
@@ -668,15 +690,15 @@ const refreshResp = await fetch(`${BASE_URL}/api/distribute/refresh`, {
   },
   body: JSON.stringify({ ids: ["node-id-1", "node-id-2"] }),
 });
-const refresh = await refreshResp.json();
-console.log("Refresh result:", refresh);
+const refresh = await refreshResp.json(); // { nodes: [...], refreshed: N }
+console.log(`Refreshed: ${refresh.refreshed}`);
 
 // 分发统计
 const statsResp = await fetch(`${BASE_URL}/api/distribute/stats`, {
   headers: { "X-API-Key": API_KEY },
 });
-const stats = await statsResp.json();
-console.log(`Distributed total: ${stats.totalDistributed}`);
+const stats = await statsResp.json(); // { totalAvailable, byCountry, byTier, byProtocol }
+console.log(`Distributed total available: ${stats.totalAvailable}`);
 
 // --- WebSocket 事件流 ---
 const ws = new WebSocket(`${BASE_URL}/api/ws?token=${token}`);

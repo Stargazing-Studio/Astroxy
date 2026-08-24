@@ -130,17 +130,22 @@ func ApplySettings(c *Config, s Settings) bool {
 		c.Scheduler.CheckIntervalS = s.HealthCheckInterval
 	}
 
-	// Per-client entry API keys + routing rules are merged verbatim. The
-	// config-layer Validate enforces name uniqueness + non-empty keys + action
-	// enum. A nil/empty slice overwrites whatever was there, matching the
-	// "settings page is the source of truth" semantics.
-	c.Entry.APIKeys = append([]APIKeyConfig(nil), s.EntryAPIKeys...)
-	c.Entry.Rules = append([]RuleConfig(nil), s.EntryRules...)
+	// Per-client entry API keys + routing rules are managed via the dedicated
+	// /api/entry/keys + /api/config endpoints (API_CONTRACT.md §8a/§8b) and MUST
+	// NOT be touched here: the Settings page reads them (ToSettings surfaces
+	// EntryAPIKeys/EntryRules) so the UI can display them, but a PUT /api/config
+	// body that omits them — which is the normal case, since the UI edits keys
+	// and rules on a separate page — would silently erase the live key set /
+	// rule set if we copied them over verbatim. Leaving c.Entry.APIKeys + Rules
+	// untouched keeps "settings page is the source of truth" true only for the
+	// fields the page actually owns.
 
-	// A reload is required when listener ports or the strategy / health-check
-	// cadence change. Rule changes are applied live (the rule engine reads the
-	// slice each connection) so they do NOT force a reload.
-	requiresReload := s.HTTPPort != 0 || s.SOCKSPort != 0 || s.Strategy != "" || s.HealthCheckInterval > 0
+	// A reload is required when the run mode, listener ports, or the strategy /
+	// health-check cadence change. Mode changes switch between proxy (full
+	// entry listener) and distributor (no listener), so they force a reload.
+	// Rule changes are applied live (the rule engine reads the slice each
+	// connection) so they do NOT force a reload.
+	requiresReload := s.Mode != "" || s.HTTPPort != 0 || s.SOCKSPort != 0 || s.Strategy != "" || s.HealthCheckInterval > 0
 	return requiresReload
 }
 

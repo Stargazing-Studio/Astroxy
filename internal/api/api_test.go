@@ -304,7 +304,7 @@ func TestNodeBlacklistEnableDisable(t *testing.T) {
 	tok := loginOK(t, s)
 	id := model.ProxyID("1.1.1.1", 8080, model.SchemeHTTP)
 
-	// Blacklist persists an explicit blacklisted state (not cleared by enable).
+	// Blacklist persists an explicit blacklisted state.
 	w := do(s, "POST", "/api/nodes/"+id+"/blacklist", tok)
 	require.Equal(t, http.StatusOK, w.Code)
 	var n nodeDTO
@@ -321,6 +321,39 @@ func TestNodeBlacklistEnableDisable(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&n))
 	assert.Equal(t, "healthy", n.Status)
+}
+
+// TestNodeEnableClearsBlacklist is the C2 regression guard: enabling a node
+// that is *still* blacklisted (no intervening disable) must clear the blacklist
+// marker and reset the metrics fail streak, otherwise the entry listener's
+// auto-blacklist re-blacklists the node on its next failure.
+func TestNodeEnableClearsBlacklist(t *testing.T) {
+	s, st, _, _ := newServer(t)
+	seed(t, st)
+	tok := loginOK(t, s)
+	id := model.ProxyID("1.1.1.1", 8080, model.SchemeHTTP)
+
+	// Blacklist, then enable directly (no disable in between).
+	w := do(s, "POST", "/api/nodes/"+id+"/blacklist", tok)
+	require.Equal(t, http.StatusOK, w.Code)
+	var n nodeDTO
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&n))
+	assert.Equal(t, "blacklisted", n.Status)
+
+	w = do(s, "POST", "/api/nodes/"+id+"/enable", tok)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&n))
+	assert.Equal(t, "healthy", n.Status, "enable must clear the blacklist (alive=true -> healthy)")
+
+	// Confirm the persisted status no longer carries the blacklist marker.
+	p, err := st.Get(context.Background(), id)
+	require.NoError(t, err)
+	assert.NotEqual(t, model.StatusBlacklisted, p.Status)
+
+	// And the metrics fail streak was reset (0), not left at the threshold.
+	if s.metrics != nil {
+		assert.Equal(t, int64(0), s.metrics.FailStreak(id), "enable must reset the fail streak")
+	}
 }
 
 func TestNodeCreate(t *testing.T) {

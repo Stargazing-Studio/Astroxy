@@ -1,0 +1,6 @@
+# This directory holds the compiled Next.js export mirrored from /web/dist by
+# `make web`. The contents (everything except this .gitkeep) are build artifacts
+# and are git-ignored; see .gitignore (`/internal/web/dist/` is ignored there).
+# This placeholder exists so the directory is tracked in version control and a
+# fresh clone (or a `go:embed all:dist` under the `dist` build tag) finds a valid
+# directory even before the frontend is first built.

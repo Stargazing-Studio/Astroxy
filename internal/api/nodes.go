@@ -229,7 +229,13 @@ func (s *Server) handleNodeBlacklist(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.nodeDTO(p))
 }
 
-// handleNodeEnable re-enables a node (status -> healthy if alive, else pending).
+// handleNodeEnable re-enables a node. Clearing the blacklist here (rather than
+// preserving it) is what lets an operator recover a node that was auto- or
+// manually blacklisted: an explicit "enable" is an instruction to rejoin the
+// pool, so we drop the blacklist marker (status -> "") and, critically, reset
+// the metrics fail streak. Without the streak reset the entry listener's
+// auto-blacklist would re-blacklist the node on its very next failure, since
+// the streak counter survived the enable and is already at/past the threshold.
 func (s *Server) handleNodeEnable(w http.ResponseWriter, r *http.Request) {
 	p, err := s.getNode(r)
 	if err != nil {
@@ -237,8 +243,9 @@ func (s *Server) handleNodeEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Enabled = true
-	if p.Status != model.StatusBlacklisted {
-		p.Status = ""
+	p.Status = "" // clear blacklist/disabled so the next probe re-derives.
+	if s.metrics != nil {
+		s.metrics.ResetFailStreak(p.ID)
 	}
 	if err := s.store.Save(r.Context(), p); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -290,8 +297,9 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 				p.Status = model.StatusBlacklisted
 			case "enable":
 				p.Enabled = true
-				if p.Status != model.StatusBlacklisted {
-					p.Status = ""
+				p.Status = "" // clear blacklist/disabled so the next probe re-derives.
+				if s.metrics != nil {
+					s.metrics.ResetFailStreak(p.ID)
 				}
 			case "disable":
 				p.Enabled = false

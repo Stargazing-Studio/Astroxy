@@ -128,6 +128,23 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 		}
 		ps = append(ps, p)
 	}
+	// Preserve check/lifecycle/traffic state across a manual re-import. BulkSave
+	// upserts by ID, so re-importing the same content (a common operator flow:
+	// paste the same subscription twice, or re-import after a tweak) would
+	// overwrite every accumulated field a node has earned through checking and
+	// forwarding — Alive, Status, LatencyMs, SpeedKBps, counts, LastCheck,
+	// Country, traffic totals, Enabled, IP-quality, the operator-edited Name —
+	// exactly the regression scheduler.saveFetched was written to prevent. We
+	// mirror that preservation here: look up existing records by ID and, for
+	// each match, copy the stored node's check/lifecycle/traffic/identity fields
+	// back onto the fresh node, refreshing only the source-material fields
+	// (Source, Raw, Username, Password, Transport). A node the import no longer
+	// mentions is left untouched (manual imports don't prune). When List fails we
+	// fall back to a plain BulkSave so a store that can't List still ingests.
+	existing, err := st.List(ctx, store.Filter{})
+	if err == nil {
+		mergePreserved(ps, existing)
+	}
 	if err := st.BulkSave(ctx, ps); err != nil {
 		return out, fmt.Errorf("save nodes: %w", err)
 	}
@@ -145,6 +162,64 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 	}
 	_ = st.SaveSource(ctx, src)
 	return out, nil
+}
+
+// mergePreserved copies each fresh node's preserved (non-source-material)
+// fields from the matching stored record. It mirrors scheduler.saveFetched's
+// state-preservation block: a manual re-import refreshes only the source-
+// material fields (Source, Raw, Username, Password, Transport) and keeps
+// everything the node earned through checking/forwarding and operator editing.
+// fresh is mutated in place; existing need not be sorted. A fresh node with no
+// stored match keeps rawToProxy's defaults (genuinely new node).
+func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
+	if len(fresh) == 0 || len(existing) == 0 {
+		return
+	}
+	idx := make(map[string]model.Proxy, len(existing))
+	for _, p := range existing {
+		idx[p.ID] = p
+	}
+	for i := range fresh {
+		f := &fresh[i]
+		old, ok := idx[f.ID]
+		if !ok {
+			continue // genuinely new node: keep rawToProxy's defaults
+		}
+		// Preserve check/lifecycle/traffic state.
+		f.Alive = old.Alive
+		f.Status = old.Status
+		f.LatencyMs = old.LatencyMs
+		f.SpeedKBps = old.SpeedKBps
+		f.Anonymity = old.Anonymity
+		f.LastCheck = old.LastCheck
+		f.LastSeen = old.LastSeen
+		f.CreatedAt = old.CreatedAt
+		f.SuccessCount = old.SuccessCount
+		f.FailureCount = old.FailureCount
+		f.LastSuccessAt = old.LastSuccessAt
+		f.LastFailureAt = old.LastFailureAt
+		f.LatestError = old.LatestError
+		f.Country = old.Country
+		f.CountryName = old.CountryName
+		f.Region = old.Region
+		f.UploadTotal = old.UploadTotal
+		f.DownloadTotal = old.DownloadTotal
+		f.ActiveConnections = old.ActiveConnections
+		f.Enabled = old.Enabled
+		// Offline IP-quality + identity metadata is computed/edited once and
+		// must survive a re-import the same way check state does.
+		f.IPQualityScore = old.IPQualityScore
+		f.IPQualityType = old.IPQualityType
+		f.ASN = old.ASN
+		f.ASOrg = old.ASOrg
+		f.Name = old.Name
+		f.Tags = old.Tags
+		// If the import brought no transport metadata, keep the previous one so
+		// a Clash/v2 node doesn't lose its ws/grpc/tls options on re-import.
+		if f.Transport == nil {
+			f.Transport = old.Transport
+		}
+	}
 }
 
 // parseWith dispatches to the right source parser for the format. It returns

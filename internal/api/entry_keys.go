@@ -5,7 +5,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -55,7 +54,7 @@ func (s *Server) handleEntryKeyCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var dto entryKeyDTO
-	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+	if err := decodeJSON(r, &dto); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

@@ -19,7 +19,13 @@ coverage.html
 /web/node_modules/
 /web/dist/
 /web/.vite/
-/internal/web/dist/
+# The compiled Next.js export mirrored into the embed dir by `make web` is a
+# build artifact, but the directory itself must stay tracked so a fresh clone
+# has a valid target for `//go:embed all:dist` (build tag `dist`) and so the
+# .gitkeep placeholder below is version-controlled. Ignore the contents, not
+# the directory, then re-include the placeholder.
+/internal/web/dist/*
+!internal/web/dist/.gitkeep
 *.local
 
 # Data / runtime
@@ -44,7 +50,9 @@ configs/config.local.yaml
 # Scratch artifacts (coverage reports, build outputs)
 /artifacts/
 /bin/
-/internal/web/dist/
+# Mirrored Next.js build output (re-asserted: the .gitkeep is re-included above).
+/internal/web/dist/*
+!internal/web/dist/.gitkeep
 
 # Local smoke-test scratch files
 /smoke.out

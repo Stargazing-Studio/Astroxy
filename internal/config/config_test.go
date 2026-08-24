@@ -257,6 +257,33 @@ func TestApplySettingsNoReload(t *testing.T) {
 	assert.Equal(t, "X", cfg.SystemName)
 }
 
+// TestApplySettingsModeTriggersReload verifies a run-mode change forces a
+// reload even when ports are unchanged (proxy <-> distributor switches the
+// entry listener on/off).
+func TestApplySettingsModeTriggersReload(t *testing.T) {
+	cfg := &Config{Mode: "proxy"}
+	reload := ApplySettings(cfg, Settings{Mode: "distributor", SystemName: "X"})
+	assert.True(t, reload)
+	assert.Equal(t, "distributor", cfg.Mode)
+}
+
+// TestApplySettingsPreservesEntryKeysAndRules verifies a PUT /api/config body
+// that OMITS entryAPIKeys/entryRules (the normal case — the UI edits keys +
+// rules on a separate page) does NOT erase the live per-client keys / rules.
+// This is the regression guard for the silent-erase bug where ApplySettings
+// unconditionally overwrote c.Entry.APIKeys/Rules with the (empty) wire slice.
+func TestApplySettingsPreservesEntryKeysAndRules(t *testing.T) {
+	cfg := &Config{}
+	cfg.Entry.APIKeys = []APIKeyConfig{{Name: "client-a", Key: "secret-a"}}
+	cfg.Entry.Rules = []RuleConfig{{Match: "*.cn", Action: "direct"}}
+	// Settings body edits only system-name — keys/rules fields left zero.
+	ApplySettings(cfg, Settings{SystemName: "X"})
+	assert.Len(t, cfg.Entry.APIKeys, 1, "per-client keys preserved when PUT body omits entryAPIKeys")
+	assert.Equal(t, "client-a", cfg.Entry.APIKeys[0].Name)
+	assert.Len(t, cfg.Entry.Rules, 1, "routing rules preserved when PUT body omits entryRules")
+	assert.Equal(t, "*.cn", cfg.Entry.Rules[0].Match)
+}
+
 // TestSettingsJSONRoundtrip verifies the JSON encode/decode round-trips.
 func TestSettingsJSONRoundtrip(t *testing.T) {
 	s := Settings{SystemName: "X", HTTPPort: 8080, HasPassword: true}

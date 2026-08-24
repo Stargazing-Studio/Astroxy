@@ -1,13 +1,14 @@
 //go:build dist
 
-// Package web embeds the compiled Vue frontend so the single Go binary serves
-// the SPA without external assets.
+// Package web embeds the compiled Next.js frontend so the single Go binary
+// serves the SPA without external assets.
 //
-// Building the frontend writes its output to web/dist (the Vite outDir). The
-// Makefile `web` target then mirrors web/dist into internal/web/dist so the
-// embed directive below can pick it up. This file is selected with the `dist`
-// build tag; without it the fallback file (web_nodist.go) serves a placeholder
-// so `go build ./...` works even before the frontend is built.
+// Building the frontend writes its output to web/dist (the Next.js out
+// directory, via `next build` with `output: 'export'`). The Makefile `web`
+// target then mirrors web/dist into internal/web/dist so the embed directive
+// below can pick it up. This file is selected with the `dist` build tag;
+// without it the fallback file (web_nodist.go) serves a placeholder so
+// `go build ./...` works even before the frontend is built.
 //
 // Build the frontend with:  make web
 package web

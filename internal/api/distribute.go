@@ -20,6 +20,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/clash"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
 )
@@ -112,13 +113,23 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Filter to enabled nodes and apply tier.
+	// Filter to enabled nodes and apply tier + forwardability. The forwardable
+	// check mirrors the entry service's storeNodeSource.HealthyNodes filter so a
+	// distributor client never receives a node the in-process forwarder cannot
+	// actually speak (vless/hy2/anytls/tuic, or any scheme proxydial doesn't
+	// implement) — otherwise the client gets a connection that immediately fails.
+	// In distributor mode this is the core guarantee: every distributed node is
+	// consumable by a standard v2ray/clash client; in proxy mode it keeps the
+	// operator's programmatic query consistent with the entry selector.
 	var candidates []model.Proxy
 	for _, p := range ps {
 		if !p.Enabled {
 			continue
 		}
 		if p.Status == model.StatusBlacklisted || p.Status == model.StatusDisabled {
+			continue
+		}
+		if !proxydial.Forwardable(p) {
 			continue
 		}
 		if tier := q.Get("tier"); tier != "" {
@@ -259,6 +270,13 @@ func (s *Server) handleDistributeStats(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if p.Status == model.StatusBlacklisted || p.Status == model.StatusDisabled {
+			continue
+		}
+		// Only count nodes the pool can actually forward, matching the
+		// /api/distribute candidate filter. A "totalAvailable" that includes
+		// vless/hy2/anytls/tuic nodes would mislead a distributor client that
+		// treats the stats as the selectable pool size.
+		if !proxydial.Forwardable(p) {
 			continue
 		}
 		resp.TotalAvailable++
