@@ -283,6 +283,12 @@ func run(args []string) int {
 		if cfg.Auth.Password == auth.DefaultPassword {
 			appLog.Warnf("SECURITY: using default password %q — change it via the settings page or config.yaml before exposing the API", auth.DefaultPassword)
 		}
+	} else {
+		// M3: auth is explicitly disabled (empty auth.password). Every protected
+		// route is wide open — authMiddleware short-circuits to anonymous-admin,
+		// so any network-reachable caller can read secrets, mutate config, and
+		// manage users. Warn loudly so this never ships exposed by accident.
+		appLog.Warnf("SECURITY: auth disabled (empty auth.password) — all API endpoints are open to any caller; do not expose this instance to untrusted networks")
 	}
 
 	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the

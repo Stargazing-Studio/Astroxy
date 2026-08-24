@@ -62,3 +62,24 @@ const speedSuffix: Record<Locale, string> = {
 export function formatSpeedI18n(bytesPerSecond: number, locale: Locale): string {
   return `${formatBytesI18n(bytesPerSecond, locale)}${speedSuffix[locale]}`
 }
+
+// formatDateTimeI18n renders an absolute date+time (e.g. a "created at" column)
+// in the active locale, instead of the host default that toLocaleString() with
+// no argument would pick. Returns the em-dash placeholder for empty/invalid
+// input so callers can render the same "no value" marker everywhere.
+export function formatDateTimeI18n(
+  dateInput: string | Date | null | undefined,
+  locale: Locale,
+): string {
+  if (!dateInput) return relUnits[locale].dash
+  const date = dateInput instanceof Date ? dateInput : new Date(dateInput)
+  if (Number.isNaN(date.getTime())) return relUnits[locale].dash
+  return new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date)
+}

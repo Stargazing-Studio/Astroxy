@@ -459,12 +459,16 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 
 | 能力 | admin | operator | viewer |
 |---|---|---|---|
-| 读所有受保护 GET(nodes/sources/stats/groups/sub/diagnostics/config/entry/keys/health/version/metrics) | ✓ | ✓ | ✓ |
-| 写 nodes / sources / import / check / fetch / drain / distribute / entry/keys / diagnostics / `PUT /api/config` | ✓ | ✓ | ✗(403) |
+| 读通用受保护 GET(nodes/sources/stats/groups/sub/diagnostics/health/version/metrics,以及脱敏的 `GET /api/config`) | ✓ | ✓ | ✓ |
+| 写 nodes / sources / import / check / fetch / drain / distribute / diagnostics / `PUT /api/config` | ✓ | ✓ | ✗(403) |
 | `GET /api/users*`(枚举用户名/角色) | ✓ | ✗(403) | ✗(403) |
 | `/api/users*` CRUD / 改密 / 2FA 管理 | ✓ | ✗(403) | ✗(403) |
 | `/api/backup` / `/api/restore`(全库快照/还原) | ✓ | ✗(403) | ✗(403) |
 | `/api/config/export` / `/api/config/import` | ✓ | ✗(403) | ✗(403) |
+| `GET /api/entry/keys`(列出 per-client key 明文) | ✓ | ✗(403) | ✗(403) |
+| `POST /api/entry/keys` / `DELETE /api/entry/keys/:name`(per-client key 写) | ✓ | ✓ | ✗(403) |
+
+`GET /api/config/export`(含或不含 `?include_secrets=true`)**仅 admin**:`rbacAllowed` GET 分支将 `GET /api/config/export` 整体归为 admin-only,默认导出为脱敏占位,但仍是整份运行时配置快照(端口/绑定/源 URL/路由规则);`?include_secrets=true` 返回明文密钥,在 handler 层(`roleFromContext != admin` → 403)再校验一次作为 defense-in-depth。`GET /api/config`(脱敏 Settings,仅 `hasPassword` 布尔)对 operator/viewer 可读。`GET /api/entry/keys` 返回 key 明文,**仅 admin**(见 §8b);但 `POST/DELETE /api/entry/keys` 是 operator 可写的运维操作(同 nodes CRUD 归属)。
 
 空角色与 dev 模式(无 authenticator)等同 admin,保证 legacy/bootstrap 路径与无 RBAC 用户环境不被锁死。API-Key 调用者**不**进入 RBAC(在 `authMiddleware` 即被限定到 `/api/distribute*`)。
 

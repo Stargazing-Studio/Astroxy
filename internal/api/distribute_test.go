@@ -661,6 +661,34 @@ func TestDistributeAPIKeyAlsoWorksForStats(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+// TestDistributeAPIKeyAntiPivot is the C1 regression guard for the
+// authMiddleware anti-pivot branch (api.go): a valid X-API-Key must NOT unlock
+// any console surface outside /api/distribute*. A leaked distributor key must
+// never pivot into admin actions, so hitting any other protected route with the
+// key yields 403 "API key is restricted to /api/distribute*" even though the key
+// itself is valid. The distribute endpoints the key IS meant for still return 200.
+func TestDistributeAPIKeyAntiPivot(t *testing.T) {
+	s, st, _ := newDistributeServer(t, []entry.APIKey{{Name: "c", Key: "secret"}})
+	seedDistribute(t, st)
+
+	// A valid key to a non-distribute protected route -> 403 (anti-pivot).
+	req := httptest.NewRequest("GET", "/api/nodes", nil)
+	req.Header.Set("X-API-Key", "secret")
+	w := httptest.NewRecorder()
+	s.Router().ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code, "API key must not pivot to /api/nodes; body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "restricted to /api/distribute")
+
+	// The same key to the distribute endpoints it is scoped to -> 200.
+	for _, target := range []string{"/api/distribute?count=1", "/api/distribute/stats"} {
+		req := httptest.NewRequest("GET", target, nil)
+		req.Header.Set("X-API-Key", "secret")
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code, "API key works on %s; body: %s", target, w.Body.String())
+	}
+}
+
 // --- checker stubs (for refresh-with-checker test) --------------------------
 
 // distStubDialer is a checker.Dialer that always succeeds (the proxy host is

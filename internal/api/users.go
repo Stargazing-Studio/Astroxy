@@ -178,6 +178,13 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	// Serialize against concurrent last-admin-guarded mutations (PUT/DELETE on
+	// /api/users). Acquired AFTER the read + decode, BEFORE the isLastEnabledAdmin
+	// check, so the ListUsers read and the SaveUser write cannot interleave with
+	// a concurrent sibling request and both pass the guard. Held through the
+	// SaveUser so the write lands under the same critical section.
+	s.userManageMu.Lock()
+	defer s.userManageMu.Unlock()
 	if body.Role != nil {
 		role := store.Role(strings.TrimSpace(*body.Role))
 		if !store.ValidRole(role) {
@@ -220,6 +227,11 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
+	// See handleUserUpdate: serialize against concurrent last-admin-guarded
+	// mutations. Acquired AFTER the read, BEFORE the isLastEnabledAdmin check,
+	// and held through the DeleteUser write.
+	s.userManageMu.Lock()
+	defer s.userManageMu.Unlock()
 	caller := userFromContext(r.Context())
 	if caller != "" && u.Username == caller {
 		writeError(w, http.StatusConflict, errors.New("cannot delete your own account"))

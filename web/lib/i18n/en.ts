@@ -76,7 +76,6 @@ export const en: Record<string, unknown> = {
     logoutSuccess: 'Logged out',
     logoutSuccessDesc: 'You have been signed out successfully',
     admin: 'Admin',
-    adminEmail: 'admin@localhost',
     openMenu: 'Open menu',
     closeMenu: 'Close menu',
     themeToggle: 'Toggle theme',
@@ -88,6 +87,8 @@ export const en: Record<string, unknown> = {
       hours: '{h}h {m}m',
       minutes: '{m}m',
     },
+    roleOperator: 'Operator',
+    roleViewer: 'Viewer',
   },
   time: {
     now: 'Just now',
@@ -799,6 +800,8 @@ export const en: Record<string, unknown> = {
     apiKeyEmpty: 'No API keys configured',
     apiKeyEmptyDesc: 'Add a key for clients to fetch nodes',
     apiKeyDeleteConfirm: 'Delete this API key?',
+    apiKeyDeleteDialogTitle: 'Delete API key',
+    apiKeyDeleteDialogDesc: 'This permanently removes the key. Clients using it will no longer be able to fetch nodes.',
     apiKeyMasked: 'hidden',
     // Config import/export (G3)
     secConfigIoTitle: 'Config Import / Export',
@@ -808,6 +811,8 @@ export const en: Record<string, unknown> = {
     configExportRedacted: 'Export (redacted)',
     configExportSecrets: 'Export with secrets',
     configExportSecretsConfirm: 'Export the config INCLUDING secrets (passwords, tokens, API keys)? Anyone with this file can authenticate.',
+    configExportSecretsDialogTitle: 'Export config with secrets?',
+    configExportSecretsDialogDesc: 'The exported file will contain passwords, tokens, and API keys in plaintext. Anyone with this file can authenticate. Keep it safe.',
     configExportDone: 'Config exported',
     configExportRedactedDesc: 'Secret fields replaced with <redacted>',
     configExportSecretsDesc: 'Full secrets included — keep this file safe',
@@ -893,6 +898,8 @@ export const en: Record<string, unknown> = {
   },
   users: {
     subtitle: 'Accounts, roles, and two-factor authentication',
+    notAdminTitle: 'Admins only',
+    notAdminDesc: 'User management is restricted to administrators.',
     // summary card
     totalUsers: 'Total Users',
     admins: 'Admins',

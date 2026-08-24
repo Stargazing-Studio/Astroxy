@@ -32,6 +32,7 @@ import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { clearSession, getSession } from '@/lib/session'
+import { useAuth } from '@/lib/auth-context'
 
 interface TopBarProps {
   title: string
@@ -41,11 +42,29 @@ interface TopBarProps {
 export function TopBar({ title, subtitle }: TopBarProps) {
   const router = useRouter()
   const { t, locale } = useI18n()
+  const { username, role } = useAuth()
   const [isConnected, setIsConnected] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date())
   const [sessionExpiry, setSessionExpiry] = useState<Date | null>(null)
   const [searchValue, setSearchValue] = useState('')
+
+  // The profile menu shows the backend-authenticated identity from the session
+  // (handleSession echoes username + role). username is "" only until the
+  // /api/auth/session rehydrate completes (which, on the protected routes
+  // where TopBar renders, happens before RequireAuth unveils the page); we fall
+  // back to a loading label rather than a hardcoded fake identity.
+  const displayName = username || t('common.loading')
+  const displayEmail = username
+  const roleLabel =
+    role === 'admin'
+      ? t('topbar.admin')
+      : role === 'operator'
+        ? t('topbar.roleOperator')
+        : role === 'viewer'
+          ? t('topbar.roleViewer')
+          : t('topbar.admin')
+  const initials = (username || '?').slice(0, 2).toUpperCase()
 
   // Hold the latest t in a ref so the health-poll effect can depend on [] and
   // not tear down + restart the interval every time the locale changes (which
@@ -251,15 +270,18 @@ export function TopBar({ title, subtitle }: TopBarProps) {
             <Button variant="ghost" size="icon" className="h-9 w-9 rounded-full">
               <Avatar className="h-8 w-8">
                 <AvatarFallback className="bg-primary text-primary-foreground text-xs">
-                  AD
+                  {initials}
                 </AvatarFallback>
               </Avatar>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-[220px]">
             <div className="px-3 py-2">
-              <p className="text-sm font-medium">{t('topbar.admin')}</p>
-              <p className="text-xs text-muted-foreground">{t('topbar.adminEmail')}</p>
+              <p className="text-sm font-medium">{displayName}</p>
+              {displayEmail && (
+                <p className="text-xs text-muted-foreground">{displayEmail}</p>
+              )}
+              <p className="mt-0.5 text-[10px] text-muted-foreground">{roleLabel}</p>
             </div>
             <DropdownMenuSeparator />
             <DropdownMenuItem className="gap-2">

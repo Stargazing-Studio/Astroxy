@@ -521,12 +521,12 @@ func TestServeSOCKSConnSSRFBlock(t *testing.T) {
 	conn, err := net.Dial("tcp", "127.0.0.1:"+itoaE(svc.cfg.SOCKSPort))
 	require.NoError(t, err)
 	defer conn.Close()
-	// Client SOCKS5 handshake targeting 169.254.169.254:80.
-	require.NoError(t, socks5ClientHandshake(conn, "169.254.169.254:80", "", ""))
-	// The server's success reply is written BEFORE the SSRF check (which runs
-	// after the handshake returns). The connection is then closed by the server
-	// once the filter rejects the target. A subsequent write/read should fail or
-	// return nothing 鈥?assert the forwarder was never dialed.
+	// Client SOCKS5 handshake targeting 169.254.169.254:80. The SSRF filter
+	// fires BEFORE the success reply is written, so the client sees a 0x02
+	// (connection not allowed) reply instead of a success frame followed by a
+	// silent drop — the handshake returns an error. Assert the forwarder was
+	// never dialed.
+	require.Error(t, socks5ClientHandshake(conn, "169.254.169.254:80", "", ""))
 	require.Eventually(t, func() bool { return fw.Calls() == 0 }, 1*time.Second, 5*time.Millisecond)
 }
 

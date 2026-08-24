@@ -77,7 +77,6 @@ export const zhCN: Record<string, unknown> = {
     logoutSuccess: '已退出登录',
     logoutSuccessDesc: '您已成功退出',
     admin: '管理员',
-    adminEmail: 'admin@localhost',
     openMenu: '打开菜单',
     closeMenu: '关闭菜单',
     themeToggle: '切换主题',
@@ -89,6 +88,8 @@ export const zhCN: Record<string, unknown> = {
       hours: '{h}小时 {m}分',
       minutes: '{m}分',
     },
+    roleOperator: '操作员',
+    roleViewer: '访客',
   },
   time: {
     now: '刚刚',
@@ -796,6 +797,8 @@ export const zhCN: Record<string, unknown> = {
     apiKeyEmpty: '未配置 API 密钥',
     apiKeyEmptyDesc: '添加密钥以供客户端获取节点',
     apiKeyDeleteConfirm: '确定要删除此 API 密钥吗？',
+    apiKeyDeleteDialogTitle: '删除 API 密钥',
+    apiKeyDeleteDialogDesc: '此操作将永久删除该密钥，使用该密钥的客户端将无法再获取节点。',
     apiKeyMasked: '已隐藏',
     // 配置导入/导出 (G3)
     secConfigIoTitle: '配置导入 / 导出',
@@ -805,6 +808,8 @@ export const zhCN: Record<string, unknown> = {
     configExportRedacted: '导出（脱敏）',
     configExportSecrets: '含密钥导出',
     configExportSecretsConfirm: '导出包含完整密钥（密码、令牌、API 密钥）的配置？任何持有该文件者均可登录。',
+    configExportSecretsDialogTitle: '含密钥导出配置？',
+    configExportSecretsDialogDesc: '导出的文件将以明文形式包含密码、令牌和 API 密钥。任何持有该文件者均可登录，请妥善保管。',
     configExportDone: '配置已导出',
     configExportRedactedDesc: '密钥字段已替换为 <redacted>',
     configExportSecretsDesc: '包含完整密钥 — 请妥善保管',
@@ -890,6 +895,8 @@ export const zhCN: Record<string, unknown> = {
   },
   users: {
     subtitle: '账号、角色与两步验证',
+    notAdminTitle: '仅限管理员',
+    notAdminDesc: '用户管理仅对管理员开放。',
     // 概要卡片
     totalUsers: '用户总数',
     admins: '管理员',

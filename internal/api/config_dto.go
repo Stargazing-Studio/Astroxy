@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 // defaultWriteFile writes data to path, creating parent dirs.
@@ -116,15 +118,34 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 // handleConfigExport streams the live configuration as a YAML download. By
 // default it redacts secret fields (auth.password, auth.sub_token,
 // entry.auth_token, and every entry.api_keys[].key) to "<redacted>" so a
-// downloaded file is safe to share or stash in version control without
-// leaking credentials. Passing ?include_secrets=true returns the full secrets
-// verbatim — admin-only already (rbacAllowed gates /api/config/export to
-// admin) and the GET is in sensitiveReadPrefixes so it is always audited.
+// downloaded file is safe to share or stash in version control without leaking
+// credentials. Passing ?include_secrets=true returns the full secrets verbatim.
+//
+// The entire GET /api/config/export path is admin-only: rbacAllowed gates it
+// to admin in the GET branch (alongside /api/users and /api/entry/keys) — a
+// viewer/operator cannot pull even the redacted export, since it is still a
+// full runtime config snapshot (listener ports, bind addresses, source URLs,
+// routing rules). The include_secrets=true branch is re-checked here against
+// roleFromContext as defense-in-depth, so the secret-bearing path can never
+// be served unless the caller is truly an admin, even if a future routing or
+// middleware change let a lesser role reach this handler. GET /api/config/export
+// is audited via sensitiveReadPrefixes regardless of include_secrets.
 //
 // The exported YAML is the full runtime config exactly as persisted, so it
 // round-trips through POST /api/config/import.
 func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	includeSecrets := r.URL.Query().Get("include_secrets") == "true"
+
+	// Defense-in-depth: rbacAllowed already gates GET /api/config/export to
+	// admin, so a non-admin would be 403'd in the middleware before reaching
+	// here. Re-check the role on the secret-bearing branch anyway so the
+	// include_secrets=true path is never served unless the caller is truly an
+	// admin, even if a future routing/middleware change let a lesser role
+	// through to this handler.
+	if includeSecrets && roleFromContext(r.Context()) != store.RoleAdmin {
+		writeError(w, http.StatusForbidden, errors.New("exporting with secrets requires admin role"))
+		return
+	}
 
 	s.cfgMu.RLock()
 	cfg := *s.cfg

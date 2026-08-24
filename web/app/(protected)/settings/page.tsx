@@ -267,6 +267,13 @@ export default function SettingsPage() {
   const [pendingImportName, setPendingImportName] = useState<string>('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  // Confirm dialogs for destructive actions that previously used the native
+  // window.confirm(). The API key delete tracks which key is being removed;
+  // the export-with-secrets confirm gates the includeSecrets=true path.
+  const [showApiKeyDeleteDialog, setShowApiKeyDeleteDialog] = useState(false)
+  const [deleteKeyName, setDeleteKeyName] = useState<string | null>(null)
+  const [showExportSecretsDialog, setShowExportSecretsDialog] = useState(false)
+
   // Backup / restore (G4). backing up downloads a full store snapshot
   // (astroxy-<ts>.db) as raw bytes; restoring wipes + replaces the live store
   // from an uploaded snapshot and is always reload-required. Both are
@@ -1336,9 +1343,8 @@ export default function SettingsPage() {
                       size="icon"
                       className="h-8 w-8 shrink-0 text-destructive hover:text-destructive"
                       onClick={() => {
-                        if (confirm(t('settings.apiKeyDeleteConfirm'))) {
-                          handleDeleteKey(k.name)
-                        }
+                        setDeleteKeyName(k.name)
+                        setShowApiKeyDeleteDialog(true)
                       }}
                     >
                       <Trash2 className="h-4 w-4" />
@@ -1375,11 +1381,7 @@ export default function SettingsPage() {
                 variant="outline"
                 size="sm"
                 className="h-9 gap-2"
-                onClick={() => {
-                  if (confirm(t('settings.configExportSecretsConfirm'))) {
-                    handleExportConfig(true)
-                  }
-                }}
+                onClick={() => setShowExportSecretsDialog(true)}
                 disabled={exporting}
               >
                 {t('settings.configExportSecrets')}
@@ -1525,9 +1527,76 @@ export default function SettingsPage() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Unsaved changes dialog */}
-      <AlertDialog open={showUnsavedDialog} onOpenChange={setShowUnsavedDialog}>
+      {/* API key delete confirm dialog */}
+      <AlertDialog open={showApiKeyDeleteDialog} onOpenChange={setShowApiKeyDeleteDialog}>
         <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('settings.apiKeyDeleteDialogTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('settings.apiKeyDeleteDialogDesc')}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              onClick={() => {
+                setDeleteKeyName(null)
+              }}
+            >
+              {t('common.cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={(e) => {
+                e.preventDefault()
+                if (deleteKeyName) {
+                  handleDeleteKey(deleteKeyName)
+                }
+                setDeleteKeyName(null)
+                setShowApiKeyDeleteDialog(false)
+              }}
+            >
+              {t('common.delete')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Export-with-secrets confirm dialog */}
+      <AlertDialog open={showExportSecretsDialog} onOpenChange={setShowExportSecretsDialog}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('settings.configExportSecretsDialogTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('settings.configExportSecretsDialogDesc')}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(e) => {
+                e.preventDefault()
+                setShowExportSecretsDialog(false)
+                handleExportConfig(true)
+              }}
+              disabled={exporting}
+            >
+              {exporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              {t('settings.configExportSecrets')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Unsaved changes dialog.
+          NOTE: the in-app navigation-block path that would drive this dialog
+          (setPendingNavigation) was never wired, so showUnsavedDialog is never
+          set true. The beforeunload listener above still guards a real tab
+          close / external nav with unsaved changes. The AlertDialog markup is
+          kept as a placeholder for a future route-interception guard; if that
+          is not planned, this block and the showUnsavedDialog/pendingNavigation
+          state can be removed. */}
+      <AlertDialog open={showUnsavedDialog} onOpenChange={setShowUnsavedDialog}>
+        <AlertDialogContent className="hidden">
           <AlertDialogHeader>
             <AlertDialogTitle>{t('settings.unsavedDialogTitle')}</AlertDialogTitle>
             <AlertDialogDescription>

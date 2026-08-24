@@ -201,10 +201,12 @@ func TestServeSOCKSConnRuleReject(t *testing.T) {
 	conn, err := net.Dial("tcp", "127.0.0.1:"+itoaE(svc.cfg.SOCKSPort))
 	require.NoError(t, err)
 	defer conn.Close()
-	// SOCKS5 no-auth handshake + CONNECT to banned.example:443.
-	require.NoError(t, socks5ClientHandshakeDomainOnly(conn, "banned.example", 443))
-	// Server should drop the connection (0x02 reply then close). The forwarder
-	// must never be dialed.
+	// SOCKS5 no-auth handshake + CONNECT to banned.example:443. The reject rule
+	// fires BEFORE the success reply is written, so the client sees a 0x02
+	// (connection not allowed) reply instead of a success frame followed by a
+	// silent drop.
+	require.Error(t, socks5ClientHandshakeDomainOnly(conn, "banned.example", 443))
+	// The forwarder must never be dialed.
 	require.Eventually(t, func() bool { return fw.Calls() == 0 }, 1*time.Second, 5*time.Millisecond)
 }
 

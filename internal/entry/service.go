@@ -607,6 +607,28 @@ func (s *Service) pinnedNodeID(target string) string {
 	return id
 }
 
+// hasHealthyNode reports whether at least one healthy node is available to
+// serve a connection. It is a preflight gate the entry callers use BEFORE
+// acknowledging the client's tunnel, so a pool-exhausted reply (HTTP 503 /
+// SOCKS5 0x01) is written in place of a success ack instead of racing it. The
+// pinned-node path counts: when the routing rule pins a target, the pinned
+// node is resolved via NodeByID and treated as the sole candidate. A nil
+// source (tests) reports true so the preflight never short-circuits a stubbed
+// path that intends to exercise exhaustion through the empty-pool branch.
+func (s *Service) hasHealthyNode(ctx context.Context, target string) bool {
+	if s.source == nil {
+		return true
+	}
+	if targetID := s.pinnedNodeID(target); targetID != "" {
+		if _, err := s.source.NodeByID(ctx, targetID); err == nil {
+			return true
+		}
+		return false
+	}
+	nodes, err := s.source.HealthyNodes(ctx)
+	return err == nil && len(nodes) > 0
+}
+
 // writeExhaustedReply writes the protocol-appropriate "pool exhausted"
 // response to the client when no healthy node can serve the target. The
 // responder is protocol-specific because HTTP and SOCKS5 signal failure with
@@ -700,12 +722,19 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 
 	var up, down uint64
 	var ferr error
+	// failed tracks node IDs that have already failed on this connection so a
+	// retry never re-selects a known-bad node. Without it a multi-node pool
+	// could rotate back onto a node that just failed, and a single-node pool
+	// broke immediately because next.ID == node.ID was always true (M2).
+	failed := make(map[string]struct{})
 	retry:
 	for attempt := 0; ; attempt++ {
 		up, down, ferr = s.forwarder.Forward(ctx, client, node, target)
 		if ferr == nil {
 			break
 		}
+		// Mark this node as tried-and-failed so the next selection filters it.
+		failed[node.ID] = struct{}{}
 		// No more retries: record the final failure below.
 		if attempt >= maxRetries {
 			break
@@ -717,18 +746,45 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 		if err != nil || len(nodes) == 0 {
 			break
 		}
+		// Filter out nodes already tried (and failed) on this connection so a
+		// retry selects a node we haven't ruled out yet. A fresh slice keeps
+		// the source's slice untouched.
+		candidates := make([]model.Proxy, 0, len(nodes))
 		for i := range nodes {
-			nodes[i].ActiveConnections = int(s.recorder.Active(nodes[i].ID))
+			if _, bad := failed[nodes[i].ID]; !bad {
+				candidates = append(candidates, nodes[i])
+			}
+		}
+		if len(candidates) == 0 {
+			// Every healthy node has already failed. Fall back to retrying the
+			// current node (single-node pool, or a pool that shrank to one)
+			// rather than aborting — the retry budget (attempt < maxRetries)
+			// above still bounds the loop. This is the same-node retry path.
+			candidates = []model.Proxy{node}
+		}
+		for i := range candidates {
+			candidates[i].ActiveConnections = int(s.recorder.Active(candidates[i].ID))
 		}
 		sel := s.snapshotSelector()
-		next, ok := sel.Select(nodes)
-		if !ok || next.ID == node.ID {
+		next, ok := sel.Select(candidates)
+		if !ok {
 			break
 		}
-		// Rotate the active marker off the old node onto the next candidate.
-		s.recorder.DecActive(node.ID)
-		node = next
-		s.recorder.IncActive(node.ID)
+		if next.ID != node.ID {
+			// Rotating away from a failed node: record the failure on the
+			// abandoned node BEFORE moving the active marker off it, so its
+			// streak reflects the attempt that just failed (M1). Blacklisting
+			// stays at the final-failure path below, which only fires for the
+			// last-tried node — we do not blacklist mid-rotation.
+			s.recorder.RecordFailure(node.ID)
+			s.recorder.DecActive(node.ID)
+			node = next
+			s.recorder.IncActive(node.ID)
+		}
+		// next.ID == node.ID: the selector handed back the same node we just
+		// failed (single-node retry). Don't shuffle the active marker or bump
+		// the streak — the final-failure / success path below records the
+		// outcome for the still-active node.
 		if retryDelay > 0 {
 			select {
 			case <-time.After(retryDelay):
@@ -894,6 +950,18 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		s.handleConnectionDirect(ctx, &drainConn{r: br, Conn: client}, target)
 		return
 	}
+	// Preflight: if no healthy node can serve this target, refuse the tunnel
+	// with an explicit 503 BEFORE writing the success ack. Doing this here (not
+	// inside handleConnection's exhaustedResponder) keeps the 503 from racing the
+	// 200 "Connection Established" bytes the client would otherwise see first.
+	// The exhaustedResponder passed to handleConnection stays as a race-condition
+	// fallback for the window between this check and selection (a node can flip
+	// unhealthy in between), but the common exhaustion case now replies cleanly.
+	if !s.hasHealthyNode(ctx, target) {
+		s.writeExhaustedReply(client, "http", target)
+		_ = client.Close()
+		return
+	}
 	// Acknowledge the tunnel to the client before bridging. The client then
 	// sends its TLS / plaintext bytes through the tunnel.
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
@@ -937,8 +1005,15 @@ func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
 // advertises username/password auth (RFC 1929, method 0x02) and rejects clients
 // that fail it. The target is also run through the SSRF filter and the
 // domain-routing rule engine.
+//
+// The SOCKS5 success reply is written only AFTER the SSRF check, the routing
+// rule, and the pool-preflight check all pass. socks5HandshakeWithAuth returns
+// the success reply bytes (instead of writing them) so this function can choose
+// between acknowledging the tunnel (success reply) and refusing it (0x02 for a
+// ruleset rejection, 0x01 for pool exhaustion) without racing the success frame
+// on the wire.
 func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
-	target, err := socks5HandshakeWithAuth(client, s.authForSocks(), s.checkAuth)
+	target, successReply, err := socks5HandshakeWithAuth(client, s.authForSocks(), s.checkAuth)
 	if err != nil {
 		_ = client.Close()
 		return
@@ -972,9 +1047,30 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	case RuleActionDirect:
-		// The SOCKS5 success reply was already written by socks5Handshake, so
-		// bridge client <-> local dial directly.
+		// Acknowledge the tunnel, then bridge client <-> local dial. The direct
+		// path re-runs the SSRF filter defensively (see handleConnectionDirect).
+		if _, err := client.Write(successReply); err != nil {
+			_ = client.Close()
+			return
+		}
 		s.handleConnectionDirect(ctx, client, target)
+		return
+	}
+	// Pool preflight: if no healthy node can serve this target, refuse with a
+	// SOCKS5 0x01 (general failure) BEFORE acknowledging the tunnel. Doing this
+	// here (not inside handleConnection's exhaustedResponder) keeps the 0x01
+	// refusal from racing the success frame on the wire. The exhaustedResponder
+	// passed to handleConnection stays as a race-condition fallback for the
+	// window between this check and selection (a node can flip unhealthy in
+	// between), but the common exhaustion case now replies cleanly.
+	if !s.hasHealthyNode(ctx, target) {
+		s.writeExhaustedReply(client, "socks", target)
+		_ = client.Close()
+		return
+	}
+	// Acknowledge the tunnel to the client before bridging.
+	if _, err := client.Write(successReply); err != nil {
+		_ = client.Close()
 		return
 	}
 	s.handleConnection(ctx, client, target, func() {

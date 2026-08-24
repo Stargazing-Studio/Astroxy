@@ -112,6 +112,15 @@ type Server struct {
 	events     *eventRing
 	clock      func() time.Time
 
+	// userManageMu serializes the last-admin-guarded user mutations (PUT/DELETE
+	// /api/users/{id}) against each other. isLastEnabledAdmin does a ListUsers
+	// read and the handler then does a SaveUser/DeleteUser write; without this
+	// lock two concurrent requests could both pass the guard and remove the last
+	// admin. The store is a single-process bbolt file so a process-level mutex
+	// is sufficient. handleUserCreate is NOT covered (creating a user can never
+	// remove an admin).
+	userManageMu sync.Mutex
+
 	// sourceMgr live-reloads the in-memory source set after a Sources CRUD
 	// operation so the scheduler's next FetchAll sees the change without a
 	// restart. Optional; when nil (tests) CRUD still persists the record.
@@ -666,9 +675,16 @@ func rbacAllowed(role, method, path string) bool {
 	}
 	// Every role may read.
 	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
-		// User management reads (GET /api/users*) are admin-only — the user list
-		// reveals usernames and roles an operator/viewer should not enumerate.
-		if strings.HasPrefix(path, "/api/users") {
+		// Admin-only reads. User management (GET /api/users*) enumerates
+		// principals (usernames + roles); GET /api/config/export?include_secrets=true
+		// returns cleartext secrets; GET /api/entry/keys returns key material.
+		// A viewer/operator must not exfiltrate any of these via a GET, so all
+		// three prefixes are gated to admin here, mirroring the mutation switch
+		// below. Everything else (nodes, sources, stats, redacted GET /api/config,
+		// diagnostics) is readable by any authenticated role.
+		if strings.HasPrefix(path, "/api/users") ||
+			strings.HasPrefix(path, "/api/config/export") ||
+			strings.HasPrefix(path, "/api/entry/keys") {
 			return role == string(store.RoleAdmin)
 		}
 		return true

@@ -78,33 +78,57 @@ func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 // back to no-auth (0x00) to preserve the original open-proxy behaviour (a
 // caller that left auth_token unset is warned at Start time).
 //
-// It writes the success reply before returning so the forwarder can begin
-// bridging. A failure leaves the connection in a state the caller should close.
+// It writes the success reply before returning so tests driving the server side
+// against a client handshake (which reads the success frame) see the same wire
+// shape. The production SOCKS5 entry path (serveSOCKSConn) calls
+// socks5HandshakeWithAuth directly so it can defer writing the success reply
+// until after the SSRF + routing + pool-preflight checks, keeping an
+// exhaustion 0x01 reply from racing the success frame on the wire.
 func socks5Handshake(client net.Conn, authToken string) (string, error) {
-	return socks5HandshakeWithAuth(client, authToken, nil)
+	target, successReply, err := socks5HandshakeWithAuth(client, authToken, nil)
+	if err != nil {
+		return "", err
+	}
+	if _, err := client.Write(successReply); err != nil {
+		return "", err
+	}
+	return target, nil
 }
+
+// socks5SuccessReply is the SOCKS5 CONNECT-success reply (REP=0x00, bind
+// 0.0.0.0:0). It is returned (not written) by socks5HandshakeWithAuth so the
+// caller decides WHEN to acknowledge the tunnel — after the SSRF / routing /
+// pool-preflight checks pass. Writing it eagerly would let an exhaustion or
+// ruleset refusal race the success frame on the wire.
+var socks5SuccessReply = []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 
 // socks5HandshakeWithAuth is the full-form handshake that accepts a custom
 // password-check function. The function returns (matchedName, ok); when ok is
 // false the handshake fails the client. When the function is nil, the default
 // constTimeEq against authToken is used.
-func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (string, error) {
+//
+// It returns the resolved target and the success reply bytes WITHOUT writing
+// the success reply, so the caller can run the SSRF / routing / pool-preflight
+// checks first and then write either the success reply (tunnel up) or the
+// appropriate failure reply (0x02 ruleset / 0x01 exhaustion). A failure leaves
+// the connection in a state the caller should close.
+func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (string, []byte, error) {
 	br := bufio.NewReader(client)
 	// Greeting: version, nmethods, methods.
 	var ver [1]byte
 	if _, err := io.ReadFull(br, ver[:]); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if ver[0] != 0x05 {
-		return "", errors.New("socks: not v5")
+		return "", nil, errors.New("socks: not v5")
 	}
 	var nmethods [1]byte
 	if _, err := io.ReadFull(br, nmethods[:]); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	methods := make([]byte, nmethods[0])
 	if _, err := io.ReadFull(br, methods); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	// Negotiate auth. When a token is configured we require user/pass (0x02);
 	// otherwise we select no-auth (0x00). If the client offers neither the
@@ -112,76 +136,76 @@ func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword fun
 	if authToken != "" {
 		if !byteIn(methods, 0x02) {
 			_, _ = client.Write([]byte{0x05, 0xFF}) // no acceptable methods
-			return "", errors.New("socks: client refused username/password auth")
+			return "", nil, errors.New("socks: client refused username/password auth")
 		}
 		if _, err := client.Write([]byte{0x05, 0x02}); err != nil { // select user/pass
-			return "", err
+			return "", nil, err
 		}
 		if err := socks5ServerAuth(br, client, authToken, authPassword); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	} else {
 		if !byteIn(methods, 0x00) {
 			_, _ = client.Write([]byte{0x05, 0xFF})
-			return "", errors.New("socks: client offered no acceptable auth")
+			return "", nil, errors.New("socks: client offered no acceptable auth")
 		}
 		if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 
 	// Request: ver, cmd, rsv, atyp, addr, port.
 	var hdr [4]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if hdr[0] != 0x05 {
-		return "", errors.New("socks: bad request version")
+		return "", nil, errors.New("socks: bad request version")
 	}
 	if hdr[1] != 0x01 { // only CONNECT
 		_ = writeSocksReply(client, 0x07) // command not supported
-		return "", errors.New("socks: only CONNECT supported")
+		return "", nil, errors.New("socks: only CONNECT supported")
 	}
 	var host string
 	switch hdr[3] {
 	case 0x01: // IPv4
 		var ip [4]byte
 		if _, err := io.ReadFull(br, ip[:]); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		host = net.IP(ip[:]).String()
 	case 0x03: // domain
 		var ln [1]byte
 		if _, err := io.ReadFull(br, ln[:]); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		dom := make([]byte, ln[0])
 		if _, err := io.ReadFull(br, dom); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		host = string(dom)
 	case 0x04: // IPv6
 		var ip [16]byte
 		if _, err := io.ReadFull(br, ip[:]); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		host = net.IP(ip[:]).String()
 	default:
 		_ = writeSocksReply(client, 0x08) // address type not supported
-		return "", errors.New("socks: bad address type")
+		return "", nil, errors.New("socks: bad address type")
 	}
 	var portBuf [2]byte
 	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 
-	// Reply success: bind 0.0.0.0:0.
-	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return "", err
-	}
-	return target, nil
+	// Return the success reply for the caller to write AFTER its SSRF / routing /
+	// pool-preflight checks pass (see socks5SuccessReply). Returning it instead
+	// of writing it eagerly is what keeps a refusal reply from racing the success
+	// frame on the wire.
+	return target, socks5SuccessReply, nil
 }
 
 // socks5ServerAuth performs the RFC 1929 username/password sub-negotiation on
@@ -272,6 +296,22 @@ func byteIn(set []byte, v byte) bool {
 func writeSocksReply(client net.Conn, code byte) error {
 	_, err := client.Write([]byte{0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 	return err
+}
+
+// isHTTP2xx reports whether line is an HTTP status line carrying a 2xx status
+// code. It splits the status line on spaces and parses field 2 ("HTTP/1.1 200
+// OK" → "200"); a code in [200,300) is accepted. When the line is not shaped
+// like an HTTP status line or the code field is not an integer, it falls back
+// to a substring (" 2") check so a borderline-but-valid reply still tunnels —
+// strict parsing is an improvement, not a regression.
+func isHTTP2xx(line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) >= 2 {
+		if code, err := strconv.Atoi(fields[1]); err == nil {
+			return code >= 200 && code < 300
+		}
+	}
+	return strings.Contains(line, " 2")
 }
 
 // --- bufConn / drainConn ---------------------------------------------------
@@ -406,14 +446,16 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 }
 
 // readHTTPConnectReply reads the CONNECT response status line + headers and
-// accepts any 2xx.
+// accepts any 2xx (200–299). The status code is parsed from field 2 of the
+// status line (e.g. "HTTP/1.1 200 OK"); a parse failure falls back to the
+// legacy substring check so a malformed-but-successful reply still tunnels.
 func readHTTPConnectReply(r io.Reader) error {
 	br := bufio.NewReader(r)
 	line, err := br.ReadString('\n')
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(line, " 2") {
+	if !isHTTP2xx(line) {
 		return fmt.Errorf("connect failed: %s", strings.TrimSpace(line))
 	}
 	for {
@@ -441,7 +483,11 @@ func socks5ClientHandshake(upstream net.Conn, target, username, password string)
 		return fmt.Errorf("bad port: %s", portStr)
 	}
 	// Greeting: offer no-auth, plus user/pass (0x02) when credentials are set.
-	if username != "" {
+	// A password configured with no username (a SOCKS5-only proxy that treats
+	// the password as the shared token) still needs the method offered; the
+	// server-side handshake ignores the username field, so offering 0x02 with a
+	// blank username is valid.
+	if username != "" || password != "" {
 		if _, err := upstream.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
 			return err
 		}

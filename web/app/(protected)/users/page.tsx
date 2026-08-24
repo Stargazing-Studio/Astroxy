@@ -1,6 +1,7 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { useRouter } from 'next/navigation'
 import { AppShell } from '@/components/app-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -46,6 +47,7 @@ import { ManagedUser, UserRole } from '@/lib/types'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
+import { formatDateTimeI18n } from '@/lib/format-i18n'
 import {
   Plus,
   RefreshCw,
@@ -74,18 +76,15 @@ function roleVariant(role: string): 'default' | 'secondary' | 'outline' {
   return 'outline'
 }
 
-function formatDate(iso: string): string {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  // Locale-agnostic short date; the i18n layer does not currently expose a
-  // date formatter and the column is informational, so we use the host locale.
-  return d.toLocaleString()
-}
+// Removed: the old formatDate() helper called toLocaleString() with no locale,
+// so the "Created" column rendered in the host/browser default instead of the
+// app's active locale. Callers now use formatDateTimeI18n(iso, locale) from
+// lib/format-i18n.ts, which honors the zh-CN/en selection.
 
 export default function UsersPage() {
-  const { t } = useI18n()
-  const { username: currentUser } = useAuth()
+  const { t, locale } = useI18n()
+  const { username: currentUser, isAdmin } = useAuth()
+  const router = useRouter()
   const usersFetch = useFetch(() => api.users.list(), [], { pollMs: 30000 })
   const users = useMemo(() => usersFetch.data?.items ?? [], [usersFetch.data])
   const total = usersFetch.data?.total ?? users.length
@@ -324,6 +323,29 @@ export default function UsersPage() {
 
   const isSelf = (u: ManagedUser) => currentUser !== '' && u.username === currentUser
 
+  // Client-side admin gate. The backend already rejects non-admin /api/users
+  // calls with 403; this avoids a confusing failed page for a viewer/operator
+  // who navigates to /users directly. role is "" until the /auth/session
+  // rehydrate completes, so we only redirect once identity is known and is
+  // definitely not admin.
+  useEffect(() => {
+    if (currentUser !== '' && !isAdmin) {
+      router.replace('/dashboard')
+    }
+  }, [currentUser, isAdmin, router])
+
+  if (currentUser !== '' && !isAdmin) {
+    return (
+      <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
+        <div className="flex flex-col items-center justify-center py-24 text-center">
+          <ShieldOff className="h-10 w-10 text-muted-foreground" />
+          <p className="mt-4 text-sm font-medium text-foreground">{t('users.notAdminTitle')}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t('users.notAdminDesc')}</p>
+        </div>
+      </AppShell>
+    )
+  }
+
   return (
     <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
       <div className="space-y-6 animate-fade-in">
@@ -426,7 +448,7 @@ export default function UsersPage() {
                         <Badge variant="secondary">{t('users.active')}</Badge>
                       )}
                     </TableCell>
-                    <TableCell className="text-muted-foreground">{formatDate(u.createdAt)}</TableCell>
+                    <TableCell className="text-muted-foreground">{formatDateTimeI18n(u.createdAt, locale)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-1">
                         {!u.totpEnabled && (

@@ -312,12 +312,15 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 		"loonUrl":       base + "/api/sub?format=loon",
 		// subToken is echoed back so the logged-in Subscriptions page can build
 		// copy-ready URLs that already carry ?token=... without the operator having
-		// to type it. It is only returned when a sub token is configured AND the
-		// request is authenticated (the route is behind the auth middleware, so
-		// reaching this handler already proves the caller is the admin). The
-		// token is never returned to anonymous /api/sub callers — they must
-		// already present it to get past the gate above.
-		"subToken": s.subToken,
+		// to type it. The route /api/sub/meta is PUBLIC (registered before the auth
+		// group, like /api/sub), so authMiddleware has NOT populated the context and
+		// reaching this handler proves nothing about the caller. Re-resolve the
+		// session here: only echo subToken when the caller presents a valid admin
+		// session (bearer token → session cookie → ?token= query). Anonymous
+		// callers get an empty subToken and must already know it to reach /api/sub.
+		// Dev mode (s.auth == nil) echoes s.subToken for local operator
+		// convenience since there is no auth surface to protect.
+		"subToken": s.echoSubToken(r),
 		"groups":   groups,
 		"stats": map[string]any{
 			"total":     total,
@@ -328,7 +331,43 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// sortProxies orders the slice in place by the requested key. Default and
+// echoSubToken returns s.subToken only when the caller of the public
+// /api/sub/meta route presents a valid admin session. The route is public
+// (registered before the auth group), so the context does not carry a role and
+// we must re-resolve the session here. A viewer/operator session yields "" so a
+// lesser-privileged caller cannot harvest the sub token via /api/sub/meta. In
+// dev mode (s.auth == nil) the full s.subToken is returned because there is no
+// auth surface to protect.
+func (s *Server) echoSubToken(r *http.Request) string {
+	if s.auth == nil {
+		return s.subToken
+	}
+	tok := bearerToken(r)
+	if tok == "" {
+		if c, err := r.Cookie("session"); err == nil {
+			tok = c.Value
+		}
+	}
+	if tok == "" {
+		tok = r.URL.Query().Get("token")
+	}
+	if tok == "" || !s.auth.Validate(tok) {
+		return ""
+	}
+	info, ok := s.auth.SessionFor(tok)
+	if !ok {
+		return ""
+	}
+	// info.Role == "" is the legacy password-only bootstrap-admin token (no
+	// identity carried), which roleFromContext treats as admin elsewhere —
+	// echo the subToken for it too.
+	if info.Role == "" || info.Role == string(store.RoleAdmin) {
+		return s.subToken
+	}
+	return ""
+}
+
+
 // "latency" = lowest-latency first (best subscription quality); "quality" =
 // highest IP-quality score first; "country" = alphabetical by country then
 // latency. An empty/unknown key falls back to latency.
