@@ -177,8 +177,13 @@ type Proxy struct {
 	LastCheck   time.Time
 	LastSeen    time.Time
 	CreatedAt   time.Time
-	Raw         string
-	Tags        []string
+	// ExpiresAt is the absolute expiry timestamp managed by the node TTL reaper
+	// (scheduler reaperLoop). A zero value means "never expires" — this is the
+	// default for manually-added nodes and when scheduler.NodeTTL is 0. When
+	// non-zero and in the past, reaperLoop deletes the node via store.DeleteStale.
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Raw       string
+	Tags      []string
 
 	// --- v2 API contract fields -------------------------------------------
 

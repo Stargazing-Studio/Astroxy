@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
@@ -81,6 +82,29 @@ func (s *memStore) Delete(_ context.Context, id string) error {
 	delete(s.proxies, id)
 	s.mu.Unlock()
 	return nil
+}
+
+// DeleteStale removes every expired proxy (ExpiresAt non-zero and before the
+// cutoff), except manually-added nodes (Source == "manual"), which never
+// expire. Returns the count of removed proxies.
+func (s *memStore) DeleteStale(_ context.Context, before time.Time) (int, error) {
+	removed := 0
+	s.mu.Lock()
+	for id, p := range s.proxies {
+		if p.Source == "manual" {
+			continue
+		}
+		if p.ExpiresAt.IsZero() {
+			continue
+		}
+		if !p.ExpiresAt.Before(before) {
+			continue
+		}
+		delete(s.proxies, id)
+		removed++
+	}
+	s.mu.Unlock()
+	return removed, nil
 }
 
 // Close is a no-op for the memory store.

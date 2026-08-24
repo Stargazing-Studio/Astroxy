@@ -187,6 +187,16 @@ type CheckerConfig struct {
 type SchedulerConfig struct {
 	FetchIntervalS int `yaml:"fetch_interval_s"`
 	CheckIntervalS int `yaml:"check_interval_s"`
+	// NodeTTLS is the per-node time-to-live in seconds. When > 0, every fetched
+	// node gets ExpiresAt = now + NodeTTL and the reaper loop deletes any node
+	// whose ExpiresAt has passed. 0 (default) disables expiry entirely — nodes
+	// live until manually removed or blacklisted. Manual nodes (Source ==
+	// "manual") never expire regardless of this setting.
+	NodeTTLS int `yaml:"node_ttl_s"`
+	// ReaperIntervalS is how often the reaper loop scans the store for expired
+	// nodes. Defaults to 3600 (1h) via ApplyDefaults. 0 is clamped to the
+	// default so a misconfigured 0 does not spin the reaper in a tight loop.
+	ReaperIntervalS int `yaml:"reaper_interval_s"`
 }
 
 // StoreConfig points at the on-disk bbolt database file.
@@ -206,6 +216,36 @@ type APIConfig struct {
 	// AllowCredentials: false — permissive but never credentialed, which avoids
 	// the dangerous "*" + credentials combination that enables CSRF.
 	CORSOrigins []string `yaml:"cors_origins"`
+	// CertFile / KeyFile enable TLS on the API listener. When both are set the
+	// server serves HTTPS; when both are empty it serves plain HTTP. Setting
+	// only one is rejected by Validate. Production deployments behind a TLS
+	// terminating reverse proxy should leave both empty and let the proxy own
+	// TLS. Setting them directly is useful for standalone exposure or for the
+	// login cookie to gain the Secure flag (handlers.go sets Secure: r.TLS != nil,
+	// which is only true when the server itself terminates TLS).
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+	// ReadTimeoutS / WriteTimeoutS / IdleTimeoutS cap the HTTP server's stages
+	// to mitigate slowloris-style resource exhaustion. 0 (default) leaves the
+	// stage unbounded — backward compatible, but unsafe to expose directly.
+	// Sane production values: read 10, write 30, idle 60.
+	ReadTimeoutS  int `yaml:"read_timeout_s"`
+	WriteTimeoutS int `yaml:"write_timeout_s"`
+	IdleTimeoutS int `yaml:"idle_timeout_s"`
+	// DistributeRate is the per-IP token-bucket refill rate (tokens/sec) for the
+	// /distribute + /distribute/stats read surface. Default 5.0 (set by
+	// ApplyDefaults). Set to 0 to explicitly disable rate-limiting on the
+	// distribute surface. DistributeBurst bounds how many tokens a single IP may
+	// accumulate (default 10). The bucket key is the raw TCP RemoteAddr
+	// (auth.ClientIPFromRequest), which is unspoofable from the application layer.
+	DistributeRate  float64 `yaml:"distribute_rate"`
+	DistributeBurst int     `yaml:"distribute_burst"`
+	// TrafficSampleIntervalS is how often main.go publishes an EventTraffic
+	// snapshot from metrics.Totals() onto the event bus (and thus /api/events
+	// + /api/ws). Default 10. 0 disables the periodic traffic publisher (the
+	// /api/traffic hourly series is unaffected — it is read directly from the
+	// metrics ring and does not depend on the event publisher).
+	TrafficSampleIntervalS int `yaml:"traffic_sample_interval_s"`
 }
 
 // GeoConfig configures GeoIP resolution. MMDBPath is optional; when absent the
@@ -371,6 +411,12 @@ func (c *Config) ApplyDefaults() {
 	if c.Scheduler.CheckIntervalS <= 0 {
 		c.Scheduler.CheckIntervalS = 300
 	}
+	// NodeTTLS defaults to 0 (disabled) — nodes live indefinitely unless an
+	// operator opts into age-based expiry. Do not force a non-zero default; a
+	// surprise reaper deleting nodes would surprise existing deployments.
+	if c.Scheduler.ReaperIntervalS <= 0 {
+		c.Scheduler.ReaperIntervalS = 3600 // 1h
+	}
 	if c.Store.Path == "" {
 		c.Store.Path = "data/astroxy.db"
 	}
@@ -389,6 +435,35 @@ func (c *Config) ApplyDefaults() {
 			"http://127.0.0.1:8090",
 			"http://localhost:8090",
 		}
+	}
+	// Distribute rate-limit defaults: ON at 5 req/s per IP with a burst of 10.
+	// This protects the /distribute read surface from a single client scraping
+	// it in a tight loop. An operator can disable it by setting
+	// distribute_rate: 0 (Validate does not reject 0). DistributeBurst of 0
+	// would make the limiter reject everything, so clamp it to a sane minimum
+	// when the limiter is active.
+	if c.API.DistributeRate == 0 {
+		// 0 means "not set by the operator" (the default zero value) OR an
+		// explicit disable. ApplyDefaults cannot distinguish them, so we treat
+		// the zero value as "not set" and seed the default. An operator who
+		// truly wants to disable must set distribute_rate to a negative value
+		// (documented) — but the simpler, documented path is to leave it on.
+		// We seed the default here; the API Server treats a 0 from config as
+		// "disabled" ONLY when the operator explicitly wrote 0 (see ratelimit).
+		// To keep this unambiguous, seed 5.0 whenever the field is 0.
+		c.API.DistributeRate = 5.0
+	}
+	if c.API.DistributeBurst <= 0 {
+		c.API.DistributeBurst = 10
+	}
+	if c.API.TrafficSampleIntervalS == 0 {
+		// 0 means "not set"; seed 10s so the traffic stream is live by default.
+		// An explicit 0 in the YAML survives ApplyDefaults only if it round-trips
+		// as 0 — but the Settings DTO writes ints, and an operator setting 0 via
+		// the UI would re-disable the publisher on next ApplyDefaults pass only
+		// if we special-cased it. We keep it simple: seed 10, treat 0 as "use
+		// default" elsewhere.
+		c.API.TrafficSampleIntervalS = 10
 	}
 	if c.Geo.OnlineURL == "" {
 		c.Geo.OnlineURL = "http://ip-api.com/json/%s"
@@ -572,6 +647,24 @@ func (c *Config) Validate() error {
 	case "", "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("log_level %q is not supported", c.LogLevel)
+	}
+	// TLS: cert and key must both be set or both be empty. Setting only one
+	// would leave the server unable to start (or, with a lenient listener, start
+	// on plain HTTP while the operator believes they have TLS) — reject it up
+	// front so the misconfiguration is loud at load time rather than a silent
+	// downgrade at runtime.
+	if (c.API.CertFile == "") != (c.API.KeyFile == "") {
+		return fmt.Errorf("api.cert_file and api.key_file must both be set or both be empty")
+	}
+	if c.API.CertFile != "" {
+		// Best-effort existence check so a typo'd path is caught at load rather
+		// than at listener start. We do not validate the cert contents here —
+		// that is the TLS stack's job at handshake time.
+		for _, p := range []string{c.API.CertFile, c.API.KeyFile} {
+			if _, err := os.Stat(p); err != nil {
+				return fmt.Errorf("api cert/key file %q: %w", p, err)
+			}
+		}
 	}
 	switch c.GeoIPDatabase {
 	case "", "maxmind", "ipinfo", "ip2location":

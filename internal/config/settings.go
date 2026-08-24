@@ -45,6 +45,12 @@ type Settings struct {
 	GeoIPDatabase       string `json:"geoIPDatabase"`
 	PreferredRegions    string `json:"preferredRegions"`
 
+	// NodeTTL is the per-node time-to-live in seconds surfaced on the settings
+	// page. 0 disables age-based expiry. ApplySettings only overwrites the
+	// config when the field is > 0, so a UI save that omits it cannot wipe an
+	// operator's YAML-set TTL.
+	NodeTTL int `json:"nodeTTL,omitempty"`
+
 	// HasPassword is set on GET responses to indicate an auth password is
 	// configured (the password itself is never returned).
 	HasPassword bool `json:"hasPassword,omitempty"`
@@ -94,6 +100,8 @@ func ToSettings(c *Config) Settings {
 	}
 	// Health check interval comes from the scheduler check interval (seconds).
 	s.HealthCheckInterval = c.Scheduler.CheckIntervalS
+	// Node TTL is surfaced so the UI can show/change it. 0 means disabled.
+	s.NodeTTL = c.Scheduler.NodeTTLS
 	return s
 }
 
@@ -128,6 +136,15 @@ func ApplySettings(c *Config, s Settings) bool {
 	c.PreferredRegions = s.PreferredRegions
 	if s.HealthCheckInterval > 0 {
 		c.Scheduler.CheckIntervalS = s.HealthCheckInterval
+	}
+	// Node TTL: only overwrite when the field is explicitly set (> 0). A UI
+	// save that omits nodeTTL leaves the YAML/operator-set value intact; an
+	// explicit 0 here would disable age-based expiry, but we cannot distinguish
+	// "omitted" from "explicit 0" over the JSON wire (both deserialize to 0),
+	// so we treat 0 as "do not touch" and require a config.yaml edit to disable.
+	// This matches the HealthCheckInterval handling above.
+	if s.NodeTTL > 0 {
+		c.Scheduler.NodeTTLS = s.NodeTTL
 	}
 
 	// Per-client entry API keys + routing rules are managed via the dedicated

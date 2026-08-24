@@ -154,7 +154,7 @@ Source JSON:
   ```json
   { "id":"string","nodeId":"string","nodeName":"string","type":"healthy|unhealthy|recovered|blacklisted","timestamp":"ISO","message":"string" }
   ```
-- `GET /api/logs?limit=100&level=&search=` → `{ items: [{id, time, level, message}], total }`(事件日志;level 过滤 all/info/warn/error)。后端维护 ring buffer(如最近 1000 条)。
+- `GET /api/logs?limit=100&level=&search=` → `{ items: [{id, time, level, message, actor?, ip?}], total }`(事件日志;level 过滤 all/audit/info/warn/error)。后端维护 ring buffer(如最近 1000 条)。新增 `audit` 级别专记变更操作(POST/PUT/DELETE)的 actor + 客户端 IP;`/api/logs?level=audit` 即审计视图。`actor` 为 `"admin"`(会话/Bearer)或 `"key:<name>"`(X-API-Key)或系统日志时为空。
 - `GET /api/traffic?hours=24` → `[{ timestamp, upload, download }]`(按小时桶;listener 关闭时为 0,后端合成 0 让图表能渲染)
 - `GET /api/diagnostics/problematic?limit=5` → Node[](按失败率排序)
 - `GET /api/diagnostics/top-traffic?limit=5` → Node[](按 downloadTotal 排序)
@@ -194,6 +194,7 @@ Settings JSON(设置页整体保存该对象):
 - `GET /api/config` → Settings(从不返回 `auth.password`;用 `hasPassword: true` 标记)
 - `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`(持久化到 config 文件;能热改的当场应用,listener/端口变更标记 needsReload)
 - `POST /api/config/reload` → `{ ok: true }`(用新配置重启 listener/scheduler)
+- `logLevel` 现已生效:启动时由 `internal/logx` 解析为 debug/info/warn/error 分级 logger,作用于 main、scheduler、entry 的运行时日志(过滤 debug/info/warn/error);`PUT /api/config` 改 `logLevel` 持久化成功,但**当前需重启进程**才能让新级别作用于 logger(列为本轮已知限制,P2 计划接 onSave 热更新)。
 
 ## 8a. Entry 配置(独立段,持久化在同一 YAML)
 
@@ -339,9 +340,11 @@ subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 `[{ country, countryCode, tier, count }]`(country×tier 矩阵)+ `[{ region, count, healthy }]`(区域)。用 `?by=country|tier|region` 切换。
 
 ## 10. System
-- `GET /api/health` → `{ ok: true, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)
+- `GET /api/health` → `{ ok: true, ready: bool, draining: bool, mode, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)。`ready` 在优雅关闭排空阶段为 false,供外部 LB 在进程停止前摘除流量;`draining` 显式镜像该标志;`mode` 为 `proxy` / `distributor`。
 - `GET /api/version` → `{ version, build, goVersion }`(免认证)
 - `GET /api/metrics` → Prometheus 0.0.4 text exposition(免认证,供 Prometheus 抓取器无 session 拉取)。指标族:`astroxy_up` / `astroxy_nodes_total{status}` / `astroxy_nodes_alive` / `astroxy_traffic_bytes_total{direction}` / `astroxy_check_duration_seconds` / `astroxy_check_alive_ratio` / `astroxy_fetch_duration_seconds{source}` / `astroxy_forward_requests_total{outcome}` / `astroxy_active_connections` / `astroxy_sources_total{status}`
+- `POST /api/fetch` → `{ ok: true }`(受保护)。立即触发一次跨所有启用源的聚合 fetch(同 fetchLoop 的按计划路径);fetch 本身异步完成,逐源结果经 `/api/events`(`fetch.start`/`fetch.done`/`fetch.error`)回传。无 scheduler 时返回 503;TriggerFetch 失败返回 500。逐源细粒度刷新用 `/api/sources/{id}/refresh` 或 `/api/sources/refresh-all`。
+- `POST /api/drain` body `{ drain: bool }` → `{ ok: true, draining: bool }`(受保护)。切换排空标志:`drain:true` 后 `/api/health.ready` 立即变 false,供 LB 摘流;`drain:false` 恢复 ready。main 在收到关闭信号后自动置 `drain:true` 再停 entry listener。非 JSON body 返回 400。
 
 ---
 

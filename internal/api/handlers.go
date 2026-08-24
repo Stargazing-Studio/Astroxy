@@ -27,6 +27,10 @@ type loginBody struct {
 }
 
 // handleLogin validates the password and returns a session token + expiry.
+// Both success and failure are audited: the actor is not yet established
+// (login *establishes* the session, so authMiddleware cannot attribute it),
+// so we append audit entries here directly with the client IP and a
+// "login"/"login:failed" actor label for accountability.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body loginBody
 	if err := decodeJSON(r, &body); err != nil {
@@ -38,30 +42,40 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"token": "dev", "expires_at": "2099-01-01T00:00:00Z"})
 		return
 	}
+	ip := auth.ClientIPFromRequest(r)
 	// Pre-flight lockout check so a locked-out client gets a 429 (with the
 	// Retry-After hint) before we even parse or probe the password.
-	if locked, until := s.auth.CheckLoginLocked(auth.ClientIPFromRequest(r)); locked {
+	if locked, until := s.auth.CheckLoginLocked(ip); locked {
 		retryAfter := int(time.Until(until).Seconds())
 		if retryAfter < 1 {
 			retryAfter = 1
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "POST /api/auth/login -> 429 (login:locked-out)", "login:locked-out", ip, s.nowT())
+		}
 		writeError(w, http.StatusTooManyRequests, errors.New("too many failed login attempts, try again later"))
 		return
 	}
-	tok, exp, err := s.auth.Login(body.Password, body.Remember, auth.ClientIPFromRequest(r))
+	tok, exp, err := s.auth.Login(body.Password, body.Remember, ip)
 	if err != nil {
 		if errors.Is(err, auth.ErrLoginLocked) {
 			retryAfter := 30
-			if locked, until := s.auth.CheckLoginLocked(auth.ClientIPFromRequest(r)); locked {
+			if locked, until := s.auth.CheckLoginLocked(ip); locked {
 				ra := int(time.Until(until).Seconds())
 				if ra > 0 {
 					retryAfter = ra
 				}
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			if s.logs != nil {
+				s.logs.AppendWith("audit", "POST /api/auth/login -> 429 (login:locked-out)", "login:locked-out", ip, s.nowT())
+			}
 			writeError(w, http.StatusTooManyRequests, err)
 			return
+		}
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "POST /api/auth/login -> 401 (login:failed)", "login:failed", ip, s.nowT())
 		}
 		writeError(w, http.StatusUnauthorized, err)
 		return
@@ -75,6 +89,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Expires: exp, SameSite: http.SameSiteStrictMode,
 		Secure: r.TLS != nil,
 	})
+	if s.logs != nil {
+		s.logs.AppendWith("audit", "POST /api/auth/login -> 200 (admin)", "admin", ip, s.nowT())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
 }
 
@@ -97,7 +114,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 
 // --- System (§10) ----------------------------------------------------------
 
-// handleHealth returns the unauth health probe.
+// handleHealth returns the unauth health probe. "ready" is false once the
+// server is draining (graceful shutdown in progress) so an external load
+// balancer can route traffic away; "draining" mirrors that flag explicitly.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	var httpOK, socksOK bool
 	if s.entry != nil {
@@ -108,8 +127,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		socksOK = s.cfg.Entry.SOCKSPort > 0
 		s.cfgMu.RUnlock()
 	}
+	draining := s.draining.Load()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
+		"ready":    !draining,
+		"draining": draining,
 		"mode":     s.currentMode(),
 		"version":  version,
 		"uptime_s": int(s.nowT().Sub(startTime).Seconds()),
@@ -124,6 +146,44 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 		gv = "go1.26"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": version, "build": build, "goVersion": gv})
+}
+
+// --- Operator controls -----------------------------------------------------
+
+// handleFetch triggers an immediate aggregate fetch across all enabled
+// sources via the scheduler (the same path the fetchLoop runs on schedule).
+// It returns once the fetch is dispatched; per-source completion arrives via
+// /api/events (fetch.start/fetch.done/fetch.error). Use the per-source
+// /api/sources/{id}/refresh for finer control.
+func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
+	if s.sched == nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("scheduler not configured"))
+		return
+	}
+	if err := s.sched.TriggerFetch(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// drainBody is the POST /api/drain request body.
+type drainBody struct {
+	Drain bool `json:"drain"`
+}
+
+// handleDrain toggles the server's draining flag. When drain=true, /api/health
+// reports ready=false so an external load balancer stops sending traffic
+// before the process shuts down. When drain=false, the server returns to
+// ready. Returns the resulting draining state for confirmation.
+func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
+	var body drainBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.SetDraining(body.Drain)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "draining": s.draining.Load()})
 }
 
 // --- Stats (§2) ------------------------------------------------------------

@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -30,6 +29,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/ipquality"
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
+	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
@@ -39,13 +39,15 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/web"
 )
 
-// version is the build identifier printed by --version / startup banner.
-var version = "0.1.0-dev"
+// version is the build identifier printed by --version / startup banner. Kept
+// in sync with api.version (internal/api/api.go) — both must read 0.2.0-dev.
+var version = "0.2.0-dev"
 
 // multiFetcher aggregates RawProxy results from every enabled source. It is the
 // scheduler.Fetcher adapter over the source manager.
 type multiFetcher struct {
 	sources []source.Source
+	logger  *logx.Logger
 }
 
 func (m *multiFetcher) FetchAll(ctx context.Context) ([]model.RawProxy, error) {
@@ -53,7 +55,7 @@ func (m *multiFetcher) FetchAll(ctx context.Context) ([]model.RawProxy, error) {
 	for _, s := range m.sources {
 		raws, err := s.Fetch(ctx)
 		if err != nil {
-			log.Printf("source %s: %v", s.Name(), err)
+			m.logger.Warnf("source %s: %v", s.Name(), err)
 			continue
 		}
 		for i := range raws {
@@ -107,7 +109,19 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
 	}
-	fmt.Printf("Astroxy %s — mode=%s, %d sources, api=%s\n", version, cfg.Mode, len(cfg.Sources), cfg.API.Addr)
+	// Leveled application logger. config.LogLevel (config.go) is now a live
+	// field: ParseLevel maps it to a Level and every appLog.Debugf/Infof/...
+	// call below threshold is a no-op. We keep a process-wide instance so the
+	// startup banner, listeners, and shutdown all share the same threshold.
+	// PUT /api/config changes to log_level require a restart to take effect
+	// (the running appLog keeps its initial level) — documented in
+	// API_CONTRACT.md §8 as a known limitation; hot-reload is a P2 item.
+	// ParseLevel falls back to Info on any unrecognized value, so an invalid
+	// level (already rejected by config.Validate) degrades to the default
+	// rather than aborting startup.
+	appLevel, _ := logx.ParseLevel(cfg.LogLevel)
+	appLog := logx.New(appLevel, nil)
+	appLog.Infof("Astroxy %s — mode=%s, %d sources, api=%s", version, cfg.Mode, len(cfg.Sources), cfg.API.Addr)
 
 	// Store.
 	st, err := store.NewBoltStore(cfg.Store.Path)
@@ -132,14 +146,14 @@ func run(args []string) int {
 			parseGeoInterval(cfg.Geo.MMDBRefreshInterval), multi,
 			geo.WithMMDBUserAgent(cfg.UserAgent),
 			geo.WithMMDBLogger(func(format string, args ...any) {
-				log.Printf("geo: "+format, args...)
+				appLog.Infof("geo: "+format, args...)
 			}),
 		)
 		updater.InitialBuild() // populate from any already-downloaded MMDBs
 		if multi.SourceCount() == 0 {
-			log.Printf("geo: no local MMDB yet; downloading %d sources in background", len(cfg.Geo.MMDBSources))
+			appLog.Infof("geo: no local MMDB yet; downloading %d sources in background", len(cfg.Geo.MMDBSources))
 		} else {
-			log.Printf("geo: federated %d MMDB source(s) from disk; refreshing in background", multi.SourceCount())
+			appLog.Infof("geo: federated %d MMDB source(s) from disk; refreshing in background", multi.SourceCount())
 		}
 		geoCtx, geoCancel := context.WithCancel(context.Background())
 		go updater.Start(geoCtx)
@@ -148,14 +162,14 @@ func run(args []string) int {
 	} else if cfg.Geo.MMDBPath != "" {
 		if r, err := geo.NewMMDBResolver(cfg.Geo.MMDBPath); err == nil {
 			resolver = r
-			log.Printf("geo: using MMDB resolver (%s)", cfg.Geo.MMDBPath)
+			appLog.Infof("geo: using MMDB resolver (%s)", cfg.Geo.MMDBPath)
 		} else {
-			log.Printf("geo: MMDB %s unavailable (%v), falling back to online resolver", cfg.Geo.MMDBPath, err)
+			appLog.Warnf("geo: MMDB %s unavailable (%v), falling back to online resolver", cfg.Geo.MMDBPath, err)
 		}
 	}
 	if resolver == nil {
 		resolver = geo.NewHTTPResolver(cfg.Geo.OnlineURL, time.Duration(cfg.Geo.TimeoutS)*time.Second, nil)
-		log.Printf("geo: using online resolver (%s)", cfg.Geo.OnlineURL)
+		appLog.Infof("geo: using online resolver (%s)", cfg.Geo.OnlineURL)
 	}
 	_ = resolver // used by the checker below
 
@@ -171,14 +185,14 @@ func run(args []string) int {
 		parseGeoInterval(cfg.IPQuality.RefreshInterval), qualityEval,
 		ipquality.WithUpdaterUserAgent(cfg.UserAgent),
 		ipquality.WithUpdaterLogger(func(format string, args ...any) {
-			log.Printf("ipquality: "+format, args...)
+			appLog.Infof("ipquality: "+format, args...)
 		}),
 	)
 	qualityUpdater.InitialBuild()
 	if qualityEval.Enabled() {
-		log.Printf("ipquality: evaluator ready (asn+vpn+tor+ip2 from disk); refreshing in background")
+		appLog.Infof("ipquality: evaluator ready (asn+vpn+tor+ip2 from disk); refreshing in background")
 	} else {
-		log.Printf("ipquality: no local DBs yet; downloading in background")
+		appLog.Infof("ipquality: no local DBs yet; downloading in background")
 	}
 	qualityCtx, qualityCancel := context.WithCancel(context.Background())
 	go qualityUpdater.Start(qualityCtx)
@@ -191,7 +205,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "source manager: %v\n", err)
 		return 1
 	}
-	mf := &multiFetcher{sources: mgr.Sources()}
+	mf := &multiFetcher{sources: mgr.Sources(), logger: appLog}
 
 	// Seed configured sources into the store so the Sources admin page and
 	// per-source refresh (RefreshSource) can resolve them by id. Idempotent:
@@ -249,6 +263,8 @@ func run(args []string) int {
 	}, storeNodeSource{st: st},
 		entry.WithRecorder(mtr),
 		entry.WithBlacklister(storeBlacklister{st: st}),
+		entry.WithEventBus(bus),
+		entry.WithLogger(appLog),
 	)
 
 	// Scheduler.
@@ -256,12 +272,18 @@ func run(args []string) int {
 		FetchInterval:    cfg.FetchInterval(),
 		CheckInterval:    cfg.CheckInterval(),
 		RefreshOnStartup: cfg.RefreshOnStartup,
+		NodeTTL:          time.Duration(cfg.Scheduler.NodeTTLS) * time.Second,
+		ReaperInterval:   time.Duration(cfg.Scheduler.ReaperIntervalS) * time.Second,
 	}, scheduler.WithEventBus(bus),
 		scheduler.WithSourceStore(st),
 		scheduler.WithSourceManager(mgr),
-		scheduler.WithMetrics(mtr))
+		scheduler.WithMetrics(mtr),
+		scheduler.WithLogger(appLog))
 
-	// API server.
+	// API server. The per-IP rate limiter protecting the /distribute read
+	// surface is constructed inside the api package via WithDistributeRateLimit
+	// (the limiter type is unexported, so main cannot build it directly). The
+	// sweeper that prunes idle buckets is started below once the server exists.
 	srv := api.New(st, sched, cfg, *cfgPath,
 		api.WithClashOptions(clash.Options{URLTestURL: cfg.Checker.SpeedtestURL}),
 		api.WithAuth(authenticator),
@@ -272,6 +294,7 @@ func run(args []string) int {
 		api.WithEntry(entrySvc),
 		api.WithKeyManager(entrySvc),
 		api.WithChecker(chk),
+		api.WithDistributeRateLimit(cfg.API.DistributeRate, cfg.API.DistributeBurst),
 		// Push live config updates (API keys + routing rules) into the entry
 		// service. A config save may add/remove per-client keys or change the
 		// routing rule set; both are hot-swapped without restarting the
@@ -287,21 +310,41 @@ func run(args []string) int {
 	mountSPA(router, web.FS())
 
 	httpServer := &http.Server{
-		Addr:    cfg.API.Addr,
-		Handler: router,
+		Addr:         cfg.API.Addr,
+		Handler:      router,
+		ReadTimeout:  secsDuration(cfg.API.ReadTimeoutS),
+		WriteTimeout: secsDuration(cfg.API.WriteTimeoutS),
+		IdleTimeout:  secsDuration(cfg.API.IdleTimeoutS),
 	}
 
-	// Graceful shutdown on SIGINT/SIGTERM.
+	// Graceful shutdown on SIGINT/SIGTERM. `stop` also signals the rate-limit
+	// sweeper and the traffic-publish goroutine to exit.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Prune idle rate-limit buckets hourly until shutdown.
+	srv.StartDistributeSweeper(ctx.Done(), time.Hour)
+
+	// Periodically publish an EventTraffic sample so /api/events and the WS
+	// "traffic" channel reflect cumulative throughput. Totals() returns the
+	// process-wide cumulative counters, so each event carries the running
+	// grand total (not a delta) — clients diff against the previous sample.
+	// A zero traffic_sample_interval_s disables publishing entirely.
+	startTrafficPublisher(ctx, bus, mtr, cfg.API.TrafficSampleIntervalS)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		log.Printf("api listening on %s", cfg.API.Addr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("http server: %v", err)
+		appLog.Infof("api listening on %s", cfg.API.Addr)
+		var err error
+		if cfg.API.CertFile != "" {
+			err = httpServer.ListenAndServeTLS(cfg.API.CertFile, cfg.API.KeyFile)
+		} else {
+			err = httpServer.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			appLog.Errorf("http server: %v", err)
 		}
 	}()
 
@@ -316,7 +359,7 @@ func run(args []string) int {
 	go func() {
 		defer wg.Done()
 		if err := sched.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("scheduler: %v", err)
+			appLog.Errorf("scheduler: %v", err)
 		}
 	}()
 
@@ -328,16 +371,21 @@ func run(args []string) int {
 	go func() {
 		defer wg.Done()
 		if cfg.Mode == "distributor" {
-			log.Printf("entry: skipped (distributor mode)")
+			appLog.Infof("entry: skipped (distributor mode)")
 			return
 		}
 		if err := entrySvc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("entry: %v", err)
+			appLog.Errorf("entry: %v", err)
 		}
 	}()
 
 	<-ctx.Done()
-	log.Println("shutting down…")
+	appLog.Infof("shutting down…")
+	// Flip draining first so an external load balancer polling /api/health
+	// immediately sees ready=false and stops sending new traffic, before we
+	// start tearing down the listeners. This makes graceful shutdown visible
+	// to upstreams without a race against the listener close.
+	srv.SetDraining(true)
 	// Stop the entry listener explicitly: Start does not block on ctx (it opens
 	// the listeners and returns, serving in background goroutines tracked by the
 	// service's own wg), so without Stop() those goroutines would leak and the
@@ -350,6 +398,39 @@ func run(args []string) int {
 	_ = httpServer.Shutdown(shutCtx)
 	wg.Wait()
 	return 0
+}
+
+// startTrafficPublisher periodically publishes an EventTraffic sample built
+// from the metrics' cumulative upload/download totals. A zero interval (or a
+// nil bus / nil metrics) disables it — nothing is published and no goroutine
+// is started. The goroutine exits when ctx is cancelled.
+func startTrafficPublisher(ctx context.Context, bus *eventbus.Bus, mtr *metrics.Metrics, intervalS int) {
+	if bus == nil || mtr == nil || intervalS <= 0 {
+		return
+	}
+	go func() {
+		t := time.NewTicker(time.Duration(intervalS) * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				up, down := mtr.Totals()
+				bus.Publish(eventbus.TrafficEvent(up, down, time.Now()))
+			}
+		}
+	}()
+}
+
+// secsDuration converts an int seconds field to a time.Duration, returning 0
+// (no timeout) when the field is unset. The http.Server zero-value means
+// "no timeout" so a 0 here preserves the historical unlimited behavior.
+func secsDuration(s int) time.Duration {
+	if s <= 0 {
+		return 0
+	}
+	return time.Duration(s) * time.Second
 }
 
 // storeNodeSource adapts the store to the entry service's NodeSource interface,

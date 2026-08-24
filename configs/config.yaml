@@ -205,10 +205,51 @@ checker:
 scheduler:
     fetch_interval_s: 600
     check_interval_s: 300
+    # Per-node time-to-live. When > 0, every fetched node gets
+    # ExpiresAt = now + node_ttl_s and the reaper loop deletes any node whose
+    # expiry has passed. 0 (default) disables expiry — nodes live until
+    # manually removed or blacklisted. Manual nodes (created via /api/nodes)
+    # never expire regardless of this setting.
+    node_ttl_s: 0
+    # How often the reaper scans the store for expired nodes. Defaults to
+    # 3600 (1h) via ApplyDefaults; a misconfigured 0 is clamped to the default
+    # so it never spins in a tight loop. Only matters when node_ttl_s > 0.
+    reaper_interval_s: 3600
 store:
     path: data/astroxy.db
 api:
     addr: 0.0.0.0:8090
+    # TLS certificate + key. When BOTH are set the server serves HTTPS; when
+    # BOTH are empty (default) it serves plain HTTP. Setting only one is
+    # rejected at startup. Production behind a TLS-terminating reverse proxy
+    # should leave both empty and let the proxy own TLS. Setting them directly
+    # is useful for standalone exposure, and for the login cookie to gain the
+    # Secure flag (set when r.TLS != nil, which is only true when the server
+    # itself terminates TLS).
+    #   cert_file: /etc/astroxy/cert.pem
+    #   key_file:  /etc/astroxy/key.pem
+    cert_file: ""
+    key_file: ""
+    # HTTP server stage timeouts (seconds) to mitigate slowloris-style
+    # resource exhaustion. 0 (default) leaves the stage unbounded — backward
+    # compatible, but unsafe to expose directly. Sane production values:
+    # read 10, write 30, idle 60.
+    read_timeout_s: 0
+    write_timeout_s: 0
+    idle_timeout_s: 0
+    # Per-IP token-bucket rate-limit on the /distribute + /distribute/stats read
+    # surface (the paths most exposed to abusive node-scraping). DistributeRate
+    # is the refill rate (tokens/sec, default 5.0); DistributeBurst bounds how
+    # many tokens a single IP may accumulate (default 10). The bucket key is the
+    # raw TCP RemoteAddr, unspoofable from the application layer. Set
+    # distribute_rate to 0 to explicitly disable limiting.
+    distribute_rate: 5.0
+    distribute_burst: 10
+    # How often main.go publishes an EventTraffic snapshot from
+    # metrics.Totals() onto the event bus (and thus /api/events + /api/ws).
+    # Default 10s. 0 disables the periodic publisher (the /api/traffic hourly
+    # series is unaffected — it reads the metrics ring directly).
+    traffic_sample_interval_s: 10
     # CORS origin allowlist for credentialed (cookie/session) cross-site
     # requests. When non-empty, only these origins receive
     # Access-Control-Allow-Credentials: true + a reflected Allow-Origin. When

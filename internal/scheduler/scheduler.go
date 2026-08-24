@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/checker"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
@@ -109,6 +111,20 @@ type Config struct {
 	// of serving stale persisted state until the first tick. When false the loops
 	// only fire on their intervals (useful for tests).
 	RefreshOnStartup bool
+
+	// NodeTTL is the absolute lifetime stamped onto freshly-fetched nodes as
+	// ExpiresAt = now + NodeTTL. A zero value disables expiry entirely — nodes
+	// never expire and reaperLoop does nothing — matching the historical
+	// "stale pruning is a separate concern" behavior. Manually-added nodes
+	// (Source == "manual") are never given an ExpiresAt, so they survive the
+	// reaper even when NodeTTL is set.
+	NodeTTL time.Duration
+
+	// ReaperInterval is how often reaperLoop wakes to call store.DeleteStale
+	// and drop nodes whose ExpiresAt is in the past. A zero value disables the
+	// reaper loop (no periodic sweep), even when NodeTTL is set — useful for
+	// tests. The API layer seeds a 1h default.
+	ReaperInterval time.Duration
 }
 
 // Scheduler orchestrates the fetch + check loops and publishes progress.
@@ -167,6 +183,11 @@ type Scheduler struct {
 	sourceStore SourceStore
 	sourceMgr   SourceManager
 	metrics     SchedulerMetrics
+
+	// logger is the leveled runtime logger for fetch/check/reaper errors and
+	// lifecycle notices. A nil logger is safe (logx drops everything) so tests
+	// and callers that opt out of logging can pass nil via WithLogger(nil).
+	logger *logx.Logger
 }
 
 // SourceStore is the subset of the store the scheduler uses to persist source
@@ -229,6 +250,11 @@ func WithSourceManager(m SourceManager) Option { return func(s *Scheduler) { s.s
 // WithMetrics injects a metrics recorder for status derivation.
 func WithMetrics(m SchedulerMetrics) Option { return func(s *Scheduler) { s.metrics = m } }
 
+// WithLogger injects a leveled runtime logger. A nil logger disables logging
+// (logx is nil-safe) — useful for tests that do not want scheduler diagnostics
+// polluting their output.
+func WithLogger(l *logx.Logger) Option { return func(s *Scheduler) { s.logger = l } }
+
 // New builds a scheduler.
 func New(fetcher Fetcher, chk Checker, store Store, cfg Config, opts ...Option) *Scheduler {
 	s := &Scheduler{
@@ -283,7 +309,7 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 // CountryName, Region, UploadTotal, DownloadTotal, ActiveConnections, Enabled)
 // and only refresh the source-material fields (Source, Raw, Username, Password,
 // Name, Transport). A node the fetcher no longer returns is left untouched
-// (stale pruning is a separate concern).
+// (stale pruning is handled by reaperLoop based on ExpiresAt).
 // schemePriority ranks schemes for host:port dedup — when the same IP:port is
 // offered under several protocols, only the highest-priority one is kept so the
 // pool never tests the same endpoint twice just because it advertised multiple
@@ -424,7 +450,14 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 		f := &fresh[i]
 		old, ok := idx[f.ID]
 		if !ok {
-			continue // genuinely new node: keep DefaultRawToProxy's defaults
+			// genuinely new node: keep DefaultRawToProxy's defaults, but stamp
+			// an expiry when NodeTTL is configured so the reaper can age it
+			// out later. Manual nodes never expire (DefaultRawToProxy leaves
+			// ExpiresAt zero and we respect that here).
+			if s.cfg.NodeTTL > 0 && f.Source != "manual" {
+				f.ExpiresAt = s.clock.Now().Add(s.cfg.NodeTTL)
+			}
+			continue
 		}
 		// Preserve check/lifecycle/traffic state; refresh source-material only.
 		f.Alive = old.Alive
@@ -462,6 +495,15 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 		// a Clash/v2 node doesn't lose its ws/grpc/tls options on re-fetch.
 		if f.Transport == nil {
 			f.Transport = old.Transport
+		}
+		// Refresh the expiry deadline so a node the source keeps re-advertising
+		// stays alive. Manual nodes keep a zero ExpiresAt (never expire) and a
+		// zero NodeTTL disables the whole mechanism — in both cases we preserve
+		// whatever ExpiresAt the stored record already had.
+		if s.cfg.NodeTTL > 0 && f.Source != "manual" {
+			f.ExpiresAt = s.clock.Now().Add(s.cfg.NodeTTL)
+		} else {
+			f.ExpiresAt = old.ExpiresAt
 		}
 	}
 	// Drop fresh nodes superseded by a higher-priority stored sibling (see the
@@ -548,6 +590,29 @@ func (s *Scheduler) publish(ev Event) {
 	}
 }
 
+// publishLog publishes a log Event on the bus (if any). This is the single
+// producer for /api/logs and the WS "log" channel: bridgeLogs (main.go)
+// subscribes to the bus and pushes every EventLog into the logbuf ring, so a
+// log only reaches /api/logs once the scheduler emits one here. The level is
+// forwarded verbatim (e.g. "error"/"warn"/"info"); the bus sets the timestamp.
+// A nil bus makes this a no-op so tests without an eventbus are unaffected.
+func (s *Scheduler) publishLog(level, message string) {
+	if s.bus == nil {
+		return
+	}
+	s.bus.Publish(eventbus.LogEvent(level, message))
+}
+
+// publishNodeEvent publishes a node lifecycle Event (status flip or blacklist)
+// on the bus so the WS "node.event" channel surfaces it. The message is the
+// human-readable cause. A nil bus makes this a no-op.
+func (s *Scheduler) publishNodeEvent(p *model.Proxy, status, message string) {
+	if s.bus == nil {
+		return
+	}
+	s.bus.Publish(eventbus.NodeEvent(p.ID, p.Name, status, message))
+}
+
 // Start launches the fetch and check loops until ctx is cancelled. It blocks
 // until both loops have exited.
 //
@@ -565,6 +630,14 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	defer fetchTick.Stop()
 	checkTick := s.clock.NewTicker(s.cfg.CheckInterval)
 	defer checkTick.Stop()
+
+	// reaperTick drives reaperLoop. Only allocate when a reaper interval is
+	// configured; a zero ReaperInterval disables the reaper entirely (tests).
+	var reaperTick Ticker
+	if s.cfg.ReaperInterval > 0 {
+		reaperTick = s.clock.NewTicker(s.cfg.ReaperInterval)
+		defer reaperTick.Stop()
+	}
 
 	// Startup kick. Two modes:
 	//  - RefreshOnStartup: fetch first, THEN check — sequenced so the check
@@ -588,6 +661,10 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	}
 
 	var wg sync.WaitGroup
+	if reaperTick != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.reaperLoop(ctx, reaperTick) }()
+	}
 	wg.Add(2)
 	go func() { defer wg.Done(); s.fetchLoop(ctx, fetchTick) }()
 	go func() { defer wg.Done(); s.checkLoop(ctx, checkTick) }()
@@ -619,6 +696,32 @@ func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
 	}
 }
 
+// reaperLoop periodically drops nodes whose ExpiresAt is in the past via
+// store.DeleteStale. It is the age-based complement to the streak-based auto
+// blacklist: a node that simply stops being re-advertised by its source (so
+// saveFetched never refreshes its ExpiresAt) ages out here instead of lingering
+// as a dead record forever. Manual nodes never get an ExpiresAt, so they are
+// immune. A nil/zero-interval ticker means Start never launched this loop.
+func (s *Scheduler) reaperLoop(ctx context.Context, tk Ticker) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C():
+			removed, err := s.store.DeleteStale(ctx, s.clock.Now())
+			if err != nil {
+				s.logger.Errorf("reaper: delete stale failed: %v", err)
+				s.publishLog("error", "reaper: delete stale failed: "+err.Error())
+				continue
+			}
+			if removed > 0 {
+				s.logger.Infof("reaper: removed %d expired nodes", removed)
+				s.publishLog("info", fmt.Sprintf("reaper: removed %d expired nodes", removed))
+			}
+		}
+	}
+}
+
 // TriggerFetch runs a fetch immediately. It is safe to call concurrently. The
 // provided ctx is ignored in favor of the scheduler's own long-lived context,
 // because a manual trigger comes from an HTTP handler whose request context is
@@ -637,6 +740,8 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 	raws, err := s.fetcher.FetchAll(ctx)
 	if err != nil {
 		s.publish(Event{Type: "fetch.error", Err: err.Error()})
+		s.logger.Errorf("fetch: FetchAll failed: %v", err)
+		s.publishLog("error", "fetch failed: "+err.Error())
 		// Record the fetch duration even on failure so /metrics shows the
 		// wall-clock cost of a failed fetch (the source label is "_aggregate"
 		// because runFetch fetches all sources at once).
@@ -654,6 +759,8 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 	if len(ps) > 0 {
 		if err := s.saveFetched(ctx, ps); err != nil {
 			s.publish(Event{Type: "fetch.error", Err: err.Error()})
+			s.logger.Errorf("fetch: saveFetched failed: %v", err)
+			s.publishLog("error", "fetch save failed: "+err.Error())
 			return err
 		}
 	}
@@ -721,6 +828,8 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	ps, err := s.store.List(ctx, allFilter())
 	if err != nil {
 		s.publish(Event{JobID: jobID, Type: "check.done", Err: err.Error()})
+		s.logger.Errorf("check: list proxies failed: %v", err)
+		s.publishLog("error", "check failed to list proxies: "+err.Error())
 		return err
 	}
 	total := len(ps)
@@ -728,7 +837,15 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: 0, Alive: 0})
 
 	now := s.clock.Now()
+	// finish derives the new lifecycle status from the just-checked Alive flag,
+	// stamps LastCheck and bumps the success/failure counters. It also publishes
+	// a node lifecycle event when the status actually flips (e.g. healthy ->
+	// unavailable, or unavailable -> healthy/recovered) so the WS "node.event"
+	// channel and /api/events surface state transitions to the operator. The
+	// first-ever check (old status empty) is intentionally NOT published — there
+	// is nothing to transition from.
 	finish := func(p *model.Proxy) {
+		oldStatus := string(p.Status)
 		p.Status = deriveStatus(*p)
 		p.LastCheck = now
 		if p.Alive {
@@ -737,6 +854,11 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		} else {
 			p.LastFailureAt = now
 			p.FailureCount++
+		}
+		newStatus := string(p.Status)
+		if newStatus != oldStatus && oldStatus != "" {
+			msg := "node " + p.ID + " status " + oldStatus + " -> " + newStatus
+			s.publishNodeEvent(p, newStatus, msg)
 		}
 	}
 
@@ -781,6 +903,8 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		_ = pc.CheckWithProgress(ctx, ps, progress, batchSize)
 		if streamErr != nil {
 			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone, Err: streamErr.Error()})
+			s.logger.Errorf("check: batch persist failed: %v", streamErr)
+			s.publishLog("error", "check persist failed: "+streamErr.Error())
 		} else {
 			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone})
 		}
@@ -803,6 +927,8 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 	}
 	if err := s.store.BulkSave(ctx, checked); err != nil {
 		s.publish(Event{JobID: jobID, Type: "check.done", Err: err.Error()})
+		s.logger.Errorf("check: persist failed: %v", err)
+		s.publishLog("error", "check persist failed: "+err.Error())
 		return err
 	}
 	s.setProgress(total, alive)
@@ -942,6 +1068,8 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 	}
 	if err != nil {
 		s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
+		s.logger.Errorf("refresh source %s: fetch failed: %v", src.Name, err)
+		s.publishLog("error", "source "+src.Name+" fetch failed: "+err.Error())
 		return jobID, err
 	}
 	ps := make([]model.Proxy, 0, len(raws))
@@ -952,6 +1080,8 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 	if len(ps) > 0 {
 		if err := s.saveFetched(ctx, ps); err != nil {
 			s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
+			s.logger.Errorf("refresh source %s: save failed: %v", src.Name, err)
+			s.publishLog("error", "source "+src.Name+" save failed: "+err.Error())
 			return jobID, err
 		}
 	}

@@ -28,12 +28,14 @@ import (
 
 // fakeScheduler implements the api.Scheduler interface for tests.
 type fakeScheduler struct {
-	mu              sync.Mutex
-	jobID           string
-	err             error
-	checkCalls      int
-	refreshCalls    int
-	refreshAllCalls int
+	mu               sync.Mutex
+	jobID            string
+	err              error
+	checkCalls       int
+	refreshCalls     int
+	refreshAllCalls  int
+	fetchCalls       int
+	fetchErr         error
 }
 
 func (f *fakeScheduler) TriggerCheck(context.Context) (string, error) {
@@ -53,6 +55,12 @@ func (f *fakeScheduler) RefreshAll(context.Context) (string, error) {
 	defer f.mu.Unlock()
 	f.refreshAllCalls++
 	return f.jobID, f.err
+}
+func (f *fakeScheduler) TriggerFetch(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetchCalls++
+	return f.fetchErr
 }
 func (f *fakeScheduler) Subscribe() chan scheduler.Event  { return make(chan scheduler.Event, 1) }
 func (f *fakeScheduler) Unsubscribe(chan scheduler.Event) {}

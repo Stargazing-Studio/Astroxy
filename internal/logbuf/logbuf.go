@@ -23,6 +23,12 @@ type Entry struct {
 	Time    time.Time `json:"time"`
 	Level   string    `json:"level"`
 	Message string    `json:"message"`
+	// Actor is the authenticated principal that produced this log line, used
+	// for audit entries ("admin" for session auth, "key:<name>" for API keys).
+	// Empty for system/runtime logs (scheduler, entry listener, main).
+	Actor string `json:"actor,omitempty"`
+	// IP is the client IP captured for audit entries. Empty for system logs.
+	IP string `json:"ip,omitempty"`
 }
 
 // Buffer is the ring buffer.
@@ -45,8 +51,17 @@ func New(capacity int) *Buffer {
 }
 
 // Append adds a log entry and returns its assigned id. The timestamp defaults
-// to now when zero. An empty level defaults to "info".
+// to now when zero. An empty level defaults to "info". Actor and IP are empty;
+// for audit/system attribution use AppendWith.
 func (b *Buffer) Append(level, message string, ts ...time.Time) Entry {
+	return b.AppendWith(level, message, "", "", ts...)
+}
+
+// AppendWith adds a log entry with optional actor (authenticated principal)
+// and client IP, returning its assigned id. The timestamp defaults to now
+// when zero. An empty level defaults to "info". Use this for audit entries
+// where the actor and source IP matter for accountability.
+func (b *Buffer) AppendWith(level, message, actor, ip string, ts ...time.Time) Entry {
 	now := time.Now()
 	if len(ts) > 0 && !ts[0].IsZero() {
 		now = ts[0]
@@ -59,6 +74,8 @@ func (b *Buffer) Append(level, message string, ts ...time.Time) Entry {
 		Time:    now,
 		Level:   strings.ToLower(level),
 		Message: message,
+		Actor:   actor,
+		IP:      ip,
 	}
 	b.mu.Lock()
 	// Write into the next slot. When full, overwrite the oldest and advance head.
@@ -75,7 +92,7 @@ func (b *Buffer) Append(level, message string, ts ...time.Time) Entry {
 }
 
 // List returns up to limit entries, filtered by level ("" = all, one of
-// all/info/warn/error; "all" means no level filter) and a case-insensitive
+// all/audit/info/warn/error; "all" means no level filter) and a case-insensitive
 // search substring. The result is in newest-first order so the UI renders the
 // most recent line on top. A limit <= 0 returns up to 100 entries.
 func (b *Buffer) List(limit int, level string, search string) []Entry {

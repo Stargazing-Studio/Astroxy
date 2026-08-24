@@ -70,6 +70,11 @@ type Store interface {
 	Delete(ctx context.Context, id string) error
 	BulkSave(ctx context.Context, ps []model.Proxy) error
 	Close() error
+	// DeleteStale removes all proxies that have expired as of `before`. A proxy
+	// expires when ExpiresAt is non-zero and strictly before `before`. Manual
+	// nodes (Source == "manual") never expire and are always retained. Returns
+	// the number of deleted nodes.
+	DeleteStale(ctx context.Context, before time.Time) (int, error)
 
 	// Source CRUD.
 	SaveSource(ctx context.Context, s Source) error
@@ -174,6 +179,41 @@ func (s *bboltStore) Delete(_ context.Context, id string) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(s.bucket).Delete([]byte(id))
 	})
+}
+
+// DeleteStale removes every expired proxy (ExpiresAt non-zero and before the
+// cutoff), except manually-added nodes (Source == "manual"), which are
+// retained regardless of age. The scan and all deletes run inside a single
+// Update transaction; bbolt guarantees the cursor advances past a key before
+// invoking the callback, so b.Delete inside ForEach is safe. Returns the count
+// of removed proxies.
+func (s *bboltStore) DeleteStale(_ context.Context, before time.Time) (int, error) {
+	removed := 0
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(s.bucket)
+		return b.ForEach(func(k, v []byte) error {
+			var p model.Proxy
+			if err := json.Unmarshal(v, &p); err != nil {
+				// Skip unparseable rows rather than aborting the whole sweep.
+				return nil
+			}
+			if p.Source == "manual" {
+				return nil
+			}
+			if p.ExpiresAt.IsZero() {
+				return nil
+			}
+			if !p.ExpiresAt.Before(before) {
+				return nil
+			}
+			if err := b.Delete(k); err != nil {
+				return err
+			}
+			removed++
+			return nil
+		})
+	})
+	return removed, err
 }
 
 // Close releases the bbolt file handle.

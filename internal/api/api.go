@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -43,6 +44,12 @@ type Scheduler interface {
 	TriggerCheck(ctx context.Context) (string, error)
 	RefreshSource(ctx context.Context, id string) (string, error)
 	RefreshAll(ctx context.Context) (string, error)
+	// TriggerFetch kicks off an immediate aggregate fetch across all enabled
+	// sources (the same path the fetchLoop runs on schedule). It returns once
+	// the fetch is dispatched; per-source completion arrives via /api/events
+	// (fetch.start/fetch.done/fetch.error). Use the per-source
+	// /api/sources/refresh-all for finer control.
+	TriggerFetch(ctx context.Context) error
 	Subscribe() chan scheduler.Event
 	Unsubscribe(ch chan scheduler.Event)
 }
@@ -91,6 +98,16 @@ type Server struct {
 	checker    *checker.Checker
 	events     *eventRing
 	clock      func() time.Time
+
+	// draining is set true during graceful shutdown so /api/health reports
+	// ready=false and an external load balancer can route traffic away
+	// before the process stops. Toggled via SetDraining / POST /api/drain.
+	draining atomic.Bool
+	// distributeLimiter rate-limits the /distribute read surface per client
+	// IP (token bucket). nil or rate<=0 disables limiting. Wired in main
+	// from api.distribute_rate / api.distribute_burst; injectable via
+	// WithDistributeLimiter for tests.
+	distributeLimiter *ipLimiter
 }
 
 // Option configures a Server.
@@ -144,6 +161,40 @@ func WithConfigSaveHook(f func(*config.Config) error) Option {
 
 // WithClock injects a clock for tests.
 func WithClock(f func() time.Time) Option { return func(s *Server) { s.clock = f } }
+
+// WithDistributeLimiter injects the per-IP rate limiter that protects the
+// /distribute read surface. A nil limiter or one with rate<=0 disables
+// limiting. main constructs this from api.distribute_rate /
+// api.distribute_burst; tests inject a tuned limiter.
+func WithDistributeLimiter(l *ipLimiter) Option {
+	return func(s *Server) { s.distributeLimiter = l }
+}
+
+// WithDistributeRateLimit constructs and injects the per-IP rate limiter from
+// a rate/burst pair, the shape main.go has from config. It is the exported
+// counterpart to WithDistributeLimiter: the ipLimiter type is unexported, so
+// main cannot build one directly and passes the scalar config values here
+// instead. A rate <= 0 produces a disabled limiter (passes through).
+func WithDistributeRateLimit(rate float64, burst int) Option {
+	return func(s *Server) { s.distributeLimiter = newIPLimiter(rate, burst, time.Now) }
+}
+
+// StartDistributeSweeper launches the background pruner for the distribute
+// rate limiter. It stops when the stop channel closes (main passes
+// ctx.Done()). A no-op when no limiter is configured or the limiter is
+// disabled, so calling it unconditionally from main is safe.
+func (s *Server) StartDistributeSweeper(stop <-chan struct{}, sweepInterval time.Duration) {
+	if s.distributeLimiter == nil {
+		return
+	}
+	s.distributeLimiter.startSweeper(stop, sweepInterval)
+}
+
+// SetDraining toggles the draining flag. When true, /api/health reports
+// ready=false so external load balancers stop sending traffic before the
+// process shuts down. main calls SetDraining(true) the moment shutdown
+// begins, before stopping the entry listener.
+func (s *Server) SetDraining(d bool) { s.draining.Store(d) }
 
 // Version / build identifiers overridable via -ldflags.
 var (
@@ -218,6 +269,7 @@ func (s *Server) mountAPI(r chi.Router) {
 		// Everything else requires auth.
 		r.Group(func(r chi.Router) {
 			r.Use(s.authMiddleware)
+			r.Use(s.auditMiddleware)
 			r.Post("/auth/logout", s.handleLogout)
 			r.Get("/auth/session", s.handleSession)
 
@@ -264,14 +316,29 @@ func (s *Server) mountAPI(r chi.Router) {
 
 			r.Get("/groups", s.handleGroups)
 
+			// Operator controls for fetch + drain. POST /api/fetch triggers an
+			// immediate aggregate fetch across all sources (same path the
+			// fetchLoop runs on schedule); per-source granularity stays at
+			// /api/sources/{id}/refresh. POST /api/drain toggles the draining
+			// flag so /api/health reports ready=false and a load balancer can
+			// route traffic away before the process stops.
+			r.Post("/fetch", s.handleFetch)
+			r.Post("/drain", s.handleDrain)
+
 			// Node distribution API (distributor mode core). Protected by
 			// authMiddleware like every other route in this group; in addition
 			// the X-API-Key header is accepted (see authMiddleware) so
 			// distributor clients with a per-client entry key can authenticate
 			// without a session token.
-			r.Get("/distribute", s.handleDistribute)
+			//
+			// The /distribute and /distribute/stats read surfaces are the paths
+			// most exposed to abusive polling (a client scraping nodes in a
+			// tight loop), so they get a per-IP token-bucket limiter. The
+			// /distribute/refresh operations endpoint stays unthrottled: it is
+			// auth-gated and is an operator action, not a scrape target.
+			r.With(s.rateLimitMiddleware(s.distributeLimiter)).Get("/distribute", s.handleDistribute)
+			r.With(s.rateLimitMiddleware(s.distributeLimiter)).Get("/distribute/stats", s.handleDistributeStats)
 			r.Post("/distribute/refresh", s.handleDistributeRefresh)
-			r.Get("/distribute/stats", s.handleDistributeStats)
 
 			// Per-client entry API keys (CRUD). The handlers mutate s.cfg.Entry.APIKeys
 			// under cfgMu, persist via the same YAML path used by PUT /config, then
@@ -344,6 +411,36 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 
 // --- auth middleware -------------------------------------------------------
 
+// ctxKey is an unexported context key type used to carry audit attribution
+// (the authenticated principal and client IP) from authMiddleware into
+// auditMiddleware so mutating operations get a log line recording who did
+// what from where.
+type ctxKey string
+
+const (
+	ctxActor   ctxKey = "actor" // "admin" for session/bearer auth, "key:<name>" for X-API-Key
+	ctxActorIP ctxKey = "actorIP"
+)
+
+// actorFromContext returns the principal string stored by authMiddleware,
+// or "anonymous" when the context carries none (e.g. no authenticator in dev
+// mode, or a public route that did not pass through authMiddleware).
+func actorFromContext(ctx context.Context) string {
+	if a, ok := ctx.Value(ctxActor).(string); ok && a != "" {
+		return a
+	}
+	return "anonymous"
+}
+
+// ipFromContext returns the client IP stored by authMiddleware, or the raw
+// RemoteAddr when the context carries none.
+func ipFromContext(ctx context.Context, r *http.Request) string {
+	if ip, ok := ctx.Value(ctxActorIP).(string); ok && ip != "" {
+		return ip
+	}
+	return auth.ClientIPFromRequest(r)
+}
+
 // authMiddleware validates the bearer token, session cookie, ?token= query, or
 // X-API-Key header on every protected route. When no authenticator is configured
 // (dev), all requests pass. The token may be supplied via the Authorization:
@@ -359,13 +456,19 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// runs before the session/bearer check so a distributor client with no
 		// session token can still reach the protected /api/distribute endpoints.
 		if apiKey := r.Header.Get("X-API-Key"); apiKey != "" && s.keyManager != nil {
-			if _, ok := s.keyManager.ValidateAPIKey(apiKey); ok {
-				next.ServeHTTP(w, r)
+			if name, ok := s.keyManager.ValidateAPIKey(apiKey); ok {
+				ctx := context.WithValue(r.Context(), ctxActor, "key:"+name)
+				ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 		}
 		if s.auth == nil {
-			next.ServeHTTP(w, r)
+			// Dev mode: no authenticator. Attribute as anonymous so audit
+			// entries still record something; the IP stays the raw RemoteAddr.
+			ctx := context.WithValue(r.Context(), ctxActor, "anonymous")
+			ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 		tok := bearerToken(r)
@@ -381,7 +484,36 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))
 			return
 		}
-		next.ServeHTTP(w, r)
+		// Session/bearer auth is always the console operator → actor "admin".
+		ctx := context.WithValue(r.Context(), ctxActor, "admin")
+		ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// auditMiddleware records a level="audit" log entry for mutating requests
+// (POST/PUT/DELETE) after the handler runs. The entry captures method, path,
+// status, and the actor + client IP populated by authMiddleware, giving an
+// accountability trail for every write operation. GETs are not audited (they
+// do not change state); login success/failure is audited separately in
+// handleLogin because the actor is not yet established when the middleware
+// runs (login *establishes* the session).
+func (s *Server) auditMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Non-mutating methods pass through unaudited.
+		if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodDelete {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		if s.logs == nil {
+			return
+		}
+		actor := actorFromContext(r.Context())
+		ip := ipFromContext(r.Context(), r)
+		s.logs.AppendWith("audit", fmt.Sprintf("%s %s -> %d (%s)",
+			r.Method, r.URL.Path, ww.Status(), actor), actor, ip, s.nowT())
 	})
 }
 

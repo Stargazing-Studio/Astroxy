@@ -15,13 +15,15 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"log"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
@@ -176,6 +178,16 @@ type Service struct {
 	running atomic.Bool
 	wg      sync.WaitGroup
 	cancel  context.CancelFunc
+
+	// bus receives node lifecycle + log events: when a node is auto-blacklisted
+	// by the entry listener (sustained forward failures) we publish an EventNode
+	// (status=blacklisted) so /api/events surfaces it, and an EventLog so /api/logs
+	// carries the blacklist line. A nil bus disables publishing.
+	bus *eventbus.Bus
+
+	// logger is the leveled runtime logger. A nil logger is safe (logx drops
+	// everything) so tests and callers that opt out of logging can pass nil.
+	logger *logx.Logger
 }
 
 // Option configures a Service.
@@ -205,6 +217,18 @@ func WithDialer(d Dialer) Option {
 func WithDirectDialer(d DirectDialer) Option {
 	return func(s *Service) { s.directDialer = d }
 }
+
+// WithEventBus injects an eventbus so the entry listener publishes node
+// lifecycle + log events for the WS layer. The main use case is auto-blacklist:
+// when a node crosses the unhealthy threshold, the entry listener publishes an
+// EventNode (status=blacklisted) and an EventLog here. A nil bus disables
+// publishing.
+func WithEventBus(b *eventbus.Bus) Option { return func(s *Service) { s.bus = b } }
+
+// WithLogger injects a leveled runtime logger. A nil logger disables logging
+// (logx is nil-safe) — useful for tests that do not want entry diagnostics
+// polluting their output.
+func WithLogger(l *logx.Logger) Option { return func(s *Service) { s.logger = l } }
 
 // UpdateAPIKeys replaces the per-client API key set at runtime (called by the
 // API layer when keys are added/removed). A connection that already fetched
@@ -310,10 +334,13 @@ func (s *Service) Start(ctx context.Context) error {
 	// internet. The empty-token case is the default (backward-compatible) but
 	// almost certainly not what an operator allowing bind_address 0.0.0.0 wants.
 	if !s.HasAuth() {
-		log.Printf("entry: WARNING entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)")
+		s.logger.Warnf("entry: entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)")
+		if s.bus != nil {
+			s.bus.Publish(eventbus.LogEvent("warn", "entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)"))
+		}
 	}
 	if s.cfg.AllowPrivateTargets {
-		log.Printf("entry: WARNING allow_private_targets=true — SSRF filter disabled, clients may reach internal/metadata addresses")
+		s.logger.Warnf("entry: allow_private_targets=true — SSRF filter disabled, clients may reach internal/metadata addresses")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -499,6 +526,17 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 			if s.blacklist != nil {
 				_ = s.blacklist.Blacklist(node.ID, ferr.Error())
 			}
+			// Surface the blacklist as a runtime log (so /api/logs carries it) and
+			// a node lifecycle event (so /api/events surfaces the status flip). We
+			// only publish once — at the exact tick the streak crossed the
+			// threshold — not on every subsequent failure of an already-blacklisted
+			// node.
+			msg := fmt.Sprintf("node %s blacklisted after %d failures: %v", node.ID, streak, ferr)
+			s.logger.Warnf("entry: %s", msg)
+			if s.bus != nil {
+				s.bus.Publish(eventbus.LogEvent("warn", msg))
+				s.bus.Publish(eventbus.NodeEvent(node.ID, node.Name, string(model.StatusBlacklisted), msg))
+			}
 		}
 		return
 	}
@@ -520,15 +558,15 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 	}
 	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
 		if berr != nil {
-			log.Printf("entry: direct-rule SSRF block %q: %v", target, berr)
+			s.logger.Warnf("entry: direct-rule SSRF block %q: %v", target, berr)
 		} else {
-			log.Printf("entry: direct-rule SSRF block %q (private/reserved target)", target)
+			s.logger.Warnf("entry: direct-rule SSRF block %q (private/reserved target)", target)
 		}
 		return
 	}
 	upstream, err := s.directDialer.DialContext(ctx, "tcp", target)
 	if err != nil {
-		log.Printf("entry: direct-rule dial %q failed: %v", target, err)
+		s.logger.Warnf("entry: direct-rule dial %q failed: %v", target, err)
 		return
 	}
 	defer upstream.Close()
@@ -592,9 +630,9 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	}
 	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
 		if berr != nil {
-			log.Printf("entry: SSRF block %q: %v", target, berr)
+			s.logger.Warnf("entry: SSRF block %q: %v", target, berr)
 		} else {
-			log.Printf("entry: SSRF block %q (private/reserved target)", target)
+			s.logger.Warnf("entry: SSRF block %q (private/reserved target)", target)
 		}
 		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
 		_ = client.Close()
@@ -667,9 +705,9 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 	}
 	if blocked, berr := s.filter.isBlockedTarget(ctx, host); blocked {
 		if berr != nil {
-			log.Printf("entry: SSRF block %q: %v", target, berr)
+			s.logger.Warnf("entry: SSRF block %q: %v", target, berr)
 		} else {
-			log.Printf("entry: SSRF block %q (private/reserved target)", target)
+			s.logger.Warnf("entry: SSRF block %q (private/reserved target)", target)
 		}
 		_ = writeSocksReply(client, 0x02) // connection not allowed
 		_ = client.Close()
