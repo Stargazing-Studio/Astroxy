@@ -73,6 +73,14 @@ export interface ProxyNode {
   /** Exit IP's AS organization name. */
   asOrg?: string
   raw?: string
+  /**
+   * Canonical v2ray share-link URI (ss://, vmess://, trojan://, vless://, …)
+   * built server-side from the stored credentials + transport. Empty for
+   * schemes with no share-link form. The "copy URI" control copies this
+   * verbatim — it round-trips back into a v2ray client, unlike the old
+   * scheme://host:port reconstruction which dropped credentials/transport.
+   */
+  uri?: string
 }
 
 export interface Source {

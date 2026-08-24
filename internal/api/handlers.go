@@ -279,11 +279,25 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleSession reports the authenticated session's expiry (rehydration).
+// handleSession reports the authenticated session's expiry and identity
+// (rehydration). The middleware has already validated the token; we surface
+// the real per-token expiry from the authenticator's SessionFor when present
+// (so the frontend countdown reflects the backend, not a far-future stub) and
+// the username + role so the UI can gate admin-only affordances (e.g. the Users
+// nav item) without an extra round-trip. We keep the far-future fallback for
+// the legacy in-memory-only authenticator that does not carry identity.
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	// The middleware already validated the token; we report a far-future expiry
-	// as the authenticator does not expose per-token expiry to the API. The
-	// frontend only needs authenticated=true.
+	tok := tokenFromRequest(r)
+	info, ok := s.auth.SessionFor(tok)
+	if ok && !info.Expiry.IsZero() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"expires_at":     info.Expiry.UTC().Format(time.RFC3339),
+			"username":       info.Username,
+			"role":           info.Role,
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "expires_at": "2099-01-01T00:00:00Z"})
 }
 

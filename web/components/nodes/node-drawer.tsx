@@ -49,11 +49,16 @@ interface NodeDrawerProps {
   node: ProxyNode | null
   open: boolean
   onClose: () => void
+  // onChanged fires after any mutating action (probe/blacklist/remove/enable/
+  // disable) succeeds so the parent list/stats can refresh. Probe does not
+  // mutate the node list, but it does update latency/health so a refresh keeps
+  // the parent table in sync with the drawer's fresh probe result.
+  onChanged?: () => void
 }
 
 type ActionType = 'probe' | 'blacklist' | 'remove' | 'enable' | 'disable'
 
-export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
+export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) {
   const { t, locale } = useI18n()
   const [activeTab, setActiveTab] = useState('overview')
   const [confirmAction, setConfirmAction] = useState<ActionType | null>(null)
@@ -85,9 +90,18 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
     .slice(0, 10)
 
   const handleCopyUri = async () => {
-    const host = node.host || node.name
-    const port = node.port || 443
-    const uri = `${node.protocol.toLowerCase()}://${host}:${port}`
+    // Prefer the server-built canonical share-link (ss/vmess/trojan/vless/…
+    // with credentials + transport intact) so the copied URI round-trips back
+    // into a v2ray client. Fall back to a plain scheme://host:port for the
+    // HTTP-family schemes when the backend did not build one (should not
+    // happen in practice — sub.URI emits one — but be defensive: a missing
+    // uri must still copy something usable rather than an empty string).
+    let uri = node.uri
+    if (!uri) {
+      const host = node.host || node.name
+      const port = node.port || 443
+      uri = `${node.protocol.toLowerCase()}://${host}:${port}`
+    }
     try {
       await navigator.clipboard.writeText(uri)
       toast.success(t('nodeDrawer.uriCopied'))
@@ -129,6 +143,10 @@ export function NodeDrawer({ node, open, onClose }: NodeDrawerProps) {
         await api.nodes.disable(node.id)
         toast.success(t('nodeDrawer.disabledTitle'), { description: t('nodeDrawer.disabledDesc', { name: node.name }) })
       }
+      // Every action above mutated node state (probe updates latency/health;
+      // the others change list membership or status) so refresh the parent
+      // list + stats. Fire on success only — a thrown action falls to catch.
+      onChanged?.()
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodeDrawer.actionFailed')
       toast.error(t('nodeDrawer.actionFailed'), { description: msg })

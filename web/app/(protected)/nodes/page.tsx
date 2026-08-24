@@ -169,6 +169,14 @@ function NodesPageInner() {
   useEffect(() => {
     setCurrentPage(1)
   }, [debouncedSearch])
+  // Clear the row selection whenever the query (search/protocol/region/status/
+  // sort/page/size) changes. Without this, checkboxes carry across pages and
+  // silently target rows the user can no longer see — a bulk action would then
+  // mutate nodes that are not on the current page. listParams is a memo of all
+  // query inputs, so any of them changing drops the stale selection.
+  useEffect(() => {
+    setSelectedNodes([])
+  }, [listParams])
 
   const nodes_ = listFetch.data?.items || []
   const total = listFetch.data?.total || 0
@@ -523,7 +531,15 @@ function NodesPageInner() {
       </div>
 
       {/* Node detail drawer */}
-      <NodeDrawer node={selectedNode} open={drawerOpen} onClose={() => setDrawerOpen(false)} />
+      <NodeDrawer
+        node={selectedNode}
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        onChanged={() => {
+          listFetch.refresh()
+          statsFetch.refresh()
+        }}
+      />
 
       {/* Bulk action confirmation */}
       <AlertDialog open={!!bulkAction} onOpenChange={(open) => !open && setBulkAction(null)}>

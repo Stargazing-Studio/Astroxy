@@ -28,7 +28,11 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" suppressHydrationWarning>
+    // lang defaults to the product default locale (zh-CN); the client i18n
+    // provider calls setLocale on hydration, which mirrors the active locale
+    // onto document.documentElement.lang. suppressHydrationWarning keeps that
+    // client-side update from throwing a hydration mismatch on the <html> tag.
+    <html lang="zh-CN" suppressHydrationWarning>
       <body className={`${inter.variable} ${jetbrainsMono.variable} font-sans antialiased`}>
         <ThemeProvider
           attribute="class"
@@ -36,9 +40,13 @@ export default function RootLayout({
           enableSystem
           disableTransitionOnChange
         >
-          <AuthProvider>
-            <I18nProvider>{children}</I18nProvider>
-          </AuthProvider>
+          {/* I18nProvider must wrap AuthProvider: AuthProvider calls useI18n()
+              (login error mapping, RequireAuth loading text), so it needs the
+              i18n context above it. Nesting AuthProvider outside I18nProvider
+              throws "useI18n must be used within I18nProvider" during prerender. */}
+          <I18nProvider>
+            <AuthProvider>{children}</AuthProvider>
+          </I18nProvider>
         </ThemeProvider>
         <Analytics />
       </body>

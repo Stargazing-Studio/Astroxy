@@ -49,6 +49,7 @@ export const zhCN: Record<string, unknown> = {
     distribute: '分发',
     diagnostics: '诊断',
     settings: '设置',
+    users: '用户',
   },
   sidebar: {
     systemOnline: '系统在线',
@@ -77,6 +78,17 @@ export const zhCN: Record<string, unknown> = {
     logoutSuccessDesc: '您已成功退出',
     admin: '管理员',
     adminEmail: 'admin@localhost',
+    openMenu: '打开菜单',
+    closeMenu: '关闭菜单',
+    themeToggle: '切换主题',
+    themeLight: '浅色',
+    themeDark: '深色',
+    themeSystem: '跟随系统',
+    timeRemaining: {
+      days: '{d}天 {h}小时',
+      hours: '{h}小时 {m}分',
+      minutes: '{m}分',
+    },
   },
   time: {
     now: '刚刚',
@@ -139,7 +151,8 @@ export const zhCN: Record<string, unknown> = {
     backendConnected: '后端已连接',
     footer: '个人代理池运营仪表盘',
     invalidPassword: '密码错误，请重试。',
-    loginFailed: '登录失败，请重试。',
+    // {msg} is interpolated with the backend error message when present.
+    loginFailed: '登录失败，{msg}',
   },
   kpi: {
     vsLast: '较上次',

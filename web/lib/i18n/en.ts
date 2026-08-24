@@ -48,6 +48,7 @@ export const en: Record<string, unknown> = {
     distribute: 'Distribute',
     diagnostics: 'Diagnostics',
     settings: 'Settings',
+    users: 'Users',
   },
   sidebar: {
     systemOnline: 'System Online',
@@ -76,6 +77,17 @@ export const en: Record<string, unknown> = {
     logoutSuccessDesc: 'You have been signed out successfully',
     admin: 'Admin',
     adminEmail: 'admin@localhost',
+    openMenu: 'Open menu',
+    closeMenu: 'Close menu',
+    themeToggle: 'Toggle theme',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    themeSystem: 'System',
+    timeRemaining: {
+      days: '{d}d {h}h',
+      hours: '{h}h {m}m',
+      minutes: '{m}m',
+    },
   },
   time: {
     now: 'Just now',
@@ -139,7 +151,8 @@ export const en: Record<string, unknown> = {
     backendConnected: 'Backend connected',
     footer: 'Personal proxy pool operations dashboard',
     invalidPassword: 'Invalid password. Please try again.',
-    loginFailed: 'Login failed. Please try again.',
+    // {msg} is interpolated with the backend error message when present.
+    loginFailed: 'Login failed. {msg}',
   },
   kpi: {
     vsLast: 'vs last',

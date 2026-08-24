@@ -16,6 +16,7 @@ import {
   User,
   Settings,
   Clock,
+  Menu,
 } from 'lucide-react'
 import {
   DropdownMenu,
@@ -25,6 +26,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { LanguageSwitcher } from '@/components/language-switcher'
+import { ThemeToggle } from '@/components/theme-toggle'
 import { useI18n } from '@/lib/i18n'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { toast } from 'sonner'
@@ -128,28 +130,46 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     const minutes = Math.floor((remaining % (1000 * 60 * 60)) / (1000 * 60))
     if (hours > 24) {
       const days = Math.floor(hours / 24)
-      return `${days}d ${hours % 24}h`
+      return t('topbar.timeRemaining.days', { d: days, h: hours % 24 })
     }
-    if (hours > 0) return `${hours}h ${minutes}m`
-    return `${minutes}m`
+    if (hours > 0) return t('topbar.timeRemaining.hours', { h: hours, m: minutes })
+    return t('topbar.timeRemaining.minutes', { m: minutes })
   }
 
   const formatLastUpdated = () => formatRelativeTimeI18n(lastUpdated, locale)
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-border bg-background/80 px-6 backdrop-blur-sm">
-      {/* Left: Title */}
-      <div className="flex flex-col">
-        <h1 className="text-lg font-semibold text-foreground">{title}</h1>
-        {subtitle && (
-          <p className="text-xs text-muted-foreground">{subtitle}</p>
-        )}
+    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-border bg-background/80 px-4 backdrop-blur-sm md:px-6">
+      {/* Left: mobile hamburger + Title */}
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {/* Mobile menu toggle — dispatches the `sidebar:toggle` window event
+            that AppSidebar listens for, so TopBar stays decoupled from the
+            sidebar implementation (no prop drilling, no shared store). */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-9 w-9 shrink-0 md:hidden"
+          aria-label={t('topbar.openMenu')}
+          onClick={() => {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('sidebar:toggle'))
+            }
+          }}
+        >
+          <Menu className="h-5 w-5" />
+        </Button>
+        <div className="flex min-w-0 flex-col">
+          <h1 className="truncate text-lg font-semibold text-foreground">{title}</h1>
+          {subtitle && (
+            <p className="truncate text-xs text-muted-foreground">{subtitle}</p>
+          )}
+        </div>
       </div>
 
       {/* Right: Actions */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2 md:gap-3">
         {/* Last updated */}
-        <div className="hidden md:flex items-center gap-1.5 text-xs text-muted-foreground">
+        <div className="hidden lg:flex items-center gap-1.5 text-xs text-muted-foreground">
           <Clock className="h-3.5 w-3.5" />
           <span>{t('topbar.updated', { time: formatLastUpdated() })}</span>
         </div>
@@ -190,6 +210,9 @@ export function TopBar({ title, subtitle }: TopBarProps) {
 
         {/* Language */}
         <LanguageSwitcher />
+
+        {/* Theme (light/dark/system) */}
+        <ThemeToggle />
 
         {/* Connection Status — reflects live /api/health polling */}
         <Button

@@ -739,6 +739,20 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimSpace(h[len("Bearer "):])
 }
 
+// tokenFromRequest extracts the session token from the same locations the
+// authMiddleware consults (Bearer header → session cookie → ?token= query), so
+// handlers that need to re-resolve the session (e.g. /api/auth/session echoing
+// identity back to the SPA) read the same token the middleware validated.
+func tokenFromRequest(r *http.Request) string {
+	if tok := bearerToken(r); tok != "" {
+		return tok
+	}
+	if c, err := r.Cookie("session"); err == nil {
+		return c.Value
+	}
+	return r.URL.Query().Get("token")
+}
+
 // --- helpers ---------------------------------------------------------------
 
 // writeJSON encodes v as JSON with the given status.

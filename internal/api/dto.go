@@ -5,6 +5,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/sub"
 )
 
 // nodeDTO is the JSON shape for a proxy node (API_CONTRACT.md §3). Field names
@@ -40,11 +41,20 @@ type nodeDTO struct {
 	ASN                 int     `json:"asn"`
 	ASOrg               string  `json:"asOrg"`
 	Raw                 string  `json:"raw"`
+	// URI is the canonical v2ray share-link for this node (ss://, vmess://,
+	// trojan://, vless://, …), built server-side from the stored model.Proxy
+	// credentials + transport by internal/sub.URI. It is empty for schemes
+	// that have no share-link form. The frontend "copy URI" control copies this
+	// verbatim instead of reconstructing a broken scheme://host:port, which
+	// dropped credentials and transport for ss/vmess/trojan and so never
+	// imported back into a v2ray client.
+	URI string `json:"uri"`
 }
 
 // toNodeDTO converts a model.Proxy to the contract DTO. Protocol is the
 // upper-cased scheme (HTTP/HTTPS/SOCKS5/SS/VMess/Trojan).
 func toNodeDTO(p model.Proxy) nodeDTO {
+	uri, _ := sub.URI(p)
 	return nodeDTO{
 		ID:             p.ID,
 		Name:           p.DisplayName(),
@@ -73,6 +83,7 @@ func toNodeDTO(p model.Proxy) nodeDTO {
 		ASN:            p.ASN,
 		ASOrg:          p.ASOrg,
 		Raw:            p.Raw,
+		URI:            uri,
 	}
 }
 

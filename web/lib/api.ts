@@ -204,8 +204,14 @@ export const auth = {
     }),
   logout: () =>
     request<{ ok: true }>('auth/logout', { method: 'POST' }),
+  // session() rehydrates the SPA. The backend (handleSession) echoes the
+  // authenticator's per-token SessionInfo: username + role + real expiry. The
+  // username/role let the UI gate admin-only affordances (Users nav, backup
+  // buttons) without a second round-trip. role is "admin" | "operator" |
+  // "viewer" (the backend defaults an empty role to admin for backward
+  // compatibility with the legacy password-only path).
   session: () =>
-    request<{ authenticated: true; expires_at: string }>('auth/session'),
+    request<{ authenticated: true; expires_at: string; username?: string; role?: string }>('auth/session'),
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +455,23 @@ export class WSClient {
   private maxReconnectDelay = 15000
   private shouldReconnect = true
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  // Consecutive reconnect attempts since the last successful onopen. After
+  // maxReconnectAttempts we give up (shouldReconnect=false) so a permanently
+  // unreachable backend does not spin the tab forever; a fresh subscribe()
+  // resets it.
+  private reconnectAttempts = 0
+  private maxReconnectAttempts = 20
+  // True once onopen fired for the current socket. A close that happens before
+  // onopen means the handshake itself failed — almost always a 401 from
+  // authMiddleware (expired/revoked token) or a backend that is down. We use
+  // it to fire onAuthStale so the auth layer can refresh/logout; the REST
+  // 401 path (lib/api.ts handle401) is the authoritative signal, this is a
+  // belt-and-braces fallback for the WS socket specifically.
+  private everOpened = false
+  /** Optional hook fired when the WS rejects the handshake (likely auth). */
+  onAuthStale?: () => void
+  /** Optional hook fired once reconnects are exhausted (backend gone). */
+  onDisconnect?: () => void
 
   constructor(path = '/api/ws') {
     if (typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_BASE) {
@@ -470,8 +493,15 @@ export class WSClient {
     }
     // Browsers cannot set custom headers on WebSocket, so the session token is
     // passed as a ?token= query param (the backend authMiddleware accepts it).
+    // getToken() is re-read on every connect so a refreshed session token
+    // (e.g. after a silent re-login) is used on the next reconnect rather than
+    // a stale one that would keep failing the handshake.
     const token = getToken()
     const url = token ? `${this.url}?token=${encodeURIComponent(token)}` : this.url
+    // A new socket attempt means we did not yet see onopen for it. everOpened
+    // is flipped to true in onopen and used in onclose to tell a handshake
+    // failure (close before open) from a normal dropped connection.
+    this.everOpened = false
     try {
       this.socket = new WebSocket(url)
     } catch {
@@ -479,7 +509,11 @@ export class WSClient {
       return
     }
     this.socket.onopen = () => {
+      this.everOpened = true
+      // Successful handshake: reset the backoff base and the consecutive-failure
+      // counter so the next drop starts fresh rather than from an inflated delay.
       this.reconnectDelay = 1000
+      this.reconnectAttempts = 0
     }
     this.socket.onmessage = (ev) => {
       try {
@@ -495,6 +529,16 @@ export class WSClient {
     }
     this.socket.onclose = () => {
       this.socket = null
+      // Handshake failure: the socket closed before onopen ever fired. When a
+      // session token is present this is almost always a 401 from authMiddleware
+      // (the backend rejects the upgrade and returns HTTP 401 before
+      // websocket.Accept, which the browser surfaces as an immediate close with
+      // no onopen). Fire onAuthStale so the auth layer can refresh/logout — the
+      // REST handle401 path is authoritative, this covers the WS socket. With
+      // no token the close is a plain backend-down, handled by reconnect below.
+      if (!this.everOpened && token && this.onAuthStale) {
+        this.onAuthStale()
+      }
       if (this.shouldReconnect) this.scheduleReconnect()
     }
     this.socket.onerror = () => {
@@ -504,16 +548,39 @@ export class WSClient {
 
   private scheduleReconnect() {
     if (this.reconnectTimer) return
+    if (!this.shouldReconnect) return
+    this.reconnectAttempts += 1
+    // Cap consecutive reconnect attempts: a backend that has been down for many
+    // minutes should not spin the tab forever. After the cap we stop trying and
+    // fire onDisconnect so the UI can surface "connection lost" instead of
+    // silently retrying in the background. A fresh subscribe() re-arms.
+    if (this.reconnectAttempts > this.maxReconnectAttempts) {
+      this.shouldReconnect = false
+      if (this.onDisconnect) this.onDisconnect()
+      return
+    }
+    // Exponential backoff with ±50% jitter (full jitter over [base/2, base)) to
+    // avoid the thundering-herd reconnect storm when many tabs reconnect after
+    // a shared backend blip. The base (this.reconnectDelay) keeps doubling so
+    // the average delay still grows exponentially across attempts.
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay)
+    const jitter = this.reconnectDelay * (0.5 + Math.random() * 0.5)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
-      this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay)
       this.connect()
-    }, this.reconnectDelay)
+    }, jitter)
   }
 
   subscribe(handler: WSEventHandler): () => void {
     this.handlers.add(handler)
-    if (this.handlers.size === 1) this.connect()
+    if (this.handlers.size === 1) {
+      // A new subscriber (handlers went 0→1) re-arms the client in case a
+      // previous run exhausted reconnects and flipped shouldReconnect=false.
+      this.shouldReconnect = true
+      this.reconnectAttempts = 0
+      this.reconnectDelay = 1000
+      this.connect()
+    }
     return () => {
       this.handlers.delete(handler)
       if (this.handlers.size === 0) this.disconnect()
@@ -522,6 +589,7 @@ export class WSClient {
 
   disconnect(): void {
     this.shouldReconnect = false
+    this.reconnectAttempts = 0
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

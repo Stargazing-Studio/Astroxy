@@ -13,11 +13,12 @@ export function AppShell({ children, title, subtitle }: AppShellProps) {
   return (
     <div className="min-h-screen bg-background">
       <AppSidebar />
-      <div className="ml-[240px] flex min-h-screen flex-col">
+      {/* On < md the sidebar is a slide-in Sheet, so the main column is
+          full-width; the 240px gutter only applies from md up where the fixed
+          aside is visible. */}
+      <div className="flex min-h-screen flex-col md:ml-[240px]">
         <TopBar title={title} subtitle={subtitle} />
-        <main className="flex-1 p-6 animate-page-enter">
-          {children}
-        </main>
+        <main className="flex-1 p-4 animate-page-enter md:p-6">{children}</main>
       </div>
     </div>
   )
