@@ -393,17 +393,32 @@ func basePath(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-// filterByGroup narrows the proxy list to a single group label.
+// filterByGroup narrows the proxy list to a single group label. A group label
+// is one of "country-<cc>", "tier-<tier>", or "protocol-<scheme>": the prefix
+// selects which proxy field is matched, and the suffix is compared
+// case-insensitively. Unknown prefixes (no matching field) match nothing so a
+// typo in a group name degrades to an empty group rather than leaking the
+// entire unfiltered list.
 func filterByGroup(ps []model.Proxy, group string) []model.Proxy {
 	var out []model.Proxy
 	target := strings.TrimPrefix(group, "country-")
 	target = strings.TrimPrefix(target, "tier-")
+	// D1: also handle the protocol- prefix, matching p.Scheme (the on-the-wire
+	// protocol) case-insensitively. TrimPrefix is safe to chain because the
+	// earlier trims only strip their own prefix (a label cannot start with two
+	// different prefixes at once).
+	isProtocolGroup := strings.HasPrefix(group, "protocol-")
+	target = strings.TrimPrefix(target, "protocol-")
 	for _, p := range ps {
 		c := p.Country
 		if c == "" {
 			c = "unknown"
 		}
 		if strings.EqualFold(c, target) || model.SpeedTier(p.LatencyMs) == target {
+			out = append(out, p)
+			continue
+		}
+		if isProtocolGroup && strings.EqualFold(p.Scheme, target) {
 			out = append(out, p)
 		}
 	}
