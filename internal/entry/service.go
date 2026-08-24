@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,22 @@ type Config struct {
 	// addresses. Reserved for trusted intranet deployments that deliberately
 	// proxy to internal services. Defaults to false (filter on).
 	AllowPrivateTargets bool
+
+	// IdleTimeout caps how long a bidirectional pipe waits for data on either
+	// side before tearing the connection down. Without it a half-open peer
+	// (e.g. a dead upstream that never closes) leaves the pipe goroutines
+	// blocked in io.Copy forever, leaking goroutines and holding the client
+	// open. Defaults applied in New/UpdateConfig via defaultIdleTimeout when
+	// zero. See pipe().
+	IdleTimeout time.Duration
+
+	// HandshakeTimeout caps how long the client-side upstream handshake
+	// (HTTP CONNECT reply, SOCKS5 method/rep reads) may take. A non-responsive
+	// upstream that accepts the TCP dial but never speaks the proxy protocol
+	// would otherwise hang the handshake until the dialer's context deadline.
+	// Defaults applied in New/UpdateConfig via defaultHandshakeTimeout when
+	// zero. See readHTTPConnectReply / socks5ClientHandshake.
+	HandshakeTimeout time.Duration
 }
 
 // APIKey is a named per-client entry authentication key. The Name is a
@@ -142,6 +159,10 @@ type Recorder interface {
 	ResetFailStreak(nodeID string)
 	IncActive(nodeID string)
 	DecActive(nodeID string)
+	// Active returns the current in-flight connection count for a node. The
+	// least-connections selector uses this to balance load on live data
+	// instead of the stale model.Proxy.ActiveConnections snapshot.
+	Active(nodeID string) int64
 }
 
 // Service is the entry listener service. It is safe to construct even when
@@ -586,6 +607,25 @@ func (s *Service) pinnedNodeID(target string) string {
 	return id
 }
 
+// writeExhaustedReply writes the protocol-appropriate "pool exhausted"
+// response to the client when no healthy node can serve the target. The
+// responder is protocol-specific because HTTP and SOCKS5 signal failure with
+// different bytes, but handleConnection itself is protocol-agnostic (it just
+// selects + forwards). The caller (serveHTTPConn / serveSOCKSConn) supplies
+// the right responder so the shared path stays generic.
+func (s *Service) writeExhaustedReply(client net.Conn, protocol string, target string) {
+	switch protocol {
+	case "http":
+		_, _ = client.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"))
+	case "socks":
+		_ = writeSocksReply(client, 0x01) // general failure
+	}
+	s.logger.Warnf("entry: pool exhausted for target=%q (no healthy node)", target)
+	if s.bus != nil {
+		s.bus.Publish(eventbus.LogEvent("warn", fmt.Sprintf("pool exhausted for target=%q", target)))
+	}
+}
+
 // handleConnection is the shared per-connection logic: select a node, forward,
 // record traffic + outcome, auto-blacklist on threshold. It is the unit the
 // tests drive directly (with stub forwarders) without opening a real socket.
@@ -595,7 +635,13 @@ func (s *Service) pinnedNodeID(target string) string {
 // and used directly instead of running the selector over the healthy pool. A
 // missing / disabled / unhealthy pinned node falls back to the default selector
 // path rather than failing the connection, matching the NodeByID contract.
-func (s *Service) handleConnection(ctx context.Context, client net.Conn, target string) {
+//
+// exhaustedResponder, when non-nil, is invoked once if the pool is empty (no
+// healthy node and no pinned node) so the client gets an explicit failure
+// instead of hanging on a bare close. It is supplied by the protocol-specific
+// caller (serveHTTPConn / serveSOCKSConn); handleConnection itself stays
+// protocol-agnostic. When nil (tests, pinned path), exhaustion is silent.
+func (s *Service) handleConnection(ctx context.Context, client net.Conn, target string, exhaustedResponder func()) {
 	defer func() { _ = client.Close() }()
 
 	var node model.Proxy
@@ -607,7 +653,19 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	if node.ID == "" {
 		nodes, err := s.source.HealthyNodes(ctx)
 		if err != nil || len(nodes) == 0 {
+			if exhaustedResponder != nil {
+				exhaustedResponder()
+			}
 			return
+		}
+		// Stamp the live in-flight count onto each candidate so the
+		// least-connections selector picks from real data. model.Proxy's
+		// ActiveConnections field is a snapshot that the metrics package never
+		// writes back, so without this it is always 0 and least-connections
+		// degenerates to "always first". We mutate a copy of the slice, not the
+		// source's nodes, so nothing persists.
+		for i := range nodes {
+			nodes[i].ActiveConnections = int(s.recorder.Active(nodes[i].ID))
 		}
 		// Snapshot the selector once under cfgMu.RLock so a concurrent
 		// UpdateConfig (which rebuilds NewSelector on a strategy change) can't
@@ -616,14 +674,70 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 		sel := s.snapshotSelector()
 		selected, ok := sel.Select(nodes)
 		if !ok {
+			if exhaustedResponder != nil {
+				exhaustedResponder()
+			}
 			return
 		}
 		node = selected
 	}
+	// Thread the hot-path timeouts through the context so the default
+	// forwarder (which the Service does not hold a back-reference to) can apply
+	// the same idle / handshake deadlines the direct path uses. This keeps the
+	// forwarder interface free of Service-specific parameters.
+	ctx = context.WithValue(ctx, idleTimeoutKey{}, s.idleTimeout())
+	ctx = context.WithValue(ctx, handshakeTimeoutKey{}, s.handshakeTimeout())
+
+	cfg := s.snapshotConfig()
+	maxRetries := cfg.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	retryDelay := time.Duration(cfg.RetryDelayMs) * time.Millisecond
+
 	s.recorder.IncActive(node.ID)
 	defer s.recorder.DecActive(node.ID)
 
-	up, down, ferr := s.forwarder.Forward(ctx, client, node, target)
+	var up, down uint64
+	var ferr error
+	retry:
+	for attempt := 0; ; attempt++ {
+		up, down, ferr = s.forwarder.Forward(ctx, client, node, target)
+		if ferr == nil {
+			break
+		}
+		// No more retries: record the final failure below.
+		if attempt >= maxRetries {
+			break
+		}
+		// Retry: rotate to a fresh healthy node. If the pool is now empty
+		// (everything went unhealthy between selection and retry) we stop
+		// retrying rather than hammering a dead pool.
+		nodes, err := s.source.HealthyNodes(ctx)
+		if err != nil || len(nodes) == 0 {
+			break
+		}
+		for i := range nodes {
+			nodes[i].ActiveConnections = int(s.recorder.Active(nodes[i].ID))
+		}
+		sel := s.snapshotSelector()
+		next, ok := sel.Select(nodes)
+		if !ok || next.ID == node.ID {
+			break
+		}
+		// Rotate the active marker off the old node onto the next candidate.
+		s.recorder.DecActive(node.ID)
+		node = next
+		s.recorder.IncActive(node.ID)
+		if retryDelay > 0 {
+			select {
+			case <-time.After(retryDelay):
+			case <-ctx.Done():
+				ferr = ctx.Err()
+				break retry
+			}
+		}
+	}
 	s.recorder.RecordTraffic(node.ID, up, down)
 	if ferr != nil {
 		streak := s.recorder.RecordFailure(node.ID)
@@ -679,16 +793,29 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 		return
 	}
 	defer upstream.Close()
-	_, _, _ = pipe(client, upstream)
+	_, _, _ = pipe(client, upstream, s.idleTimeout())
 }
 
 // serveHTTP accepts connections and serves HTTP CONNECT proxying.
 func (s *Service) serveHTTP(ctx context.Context, ln net.Listener) {
+	backoff := initialAcceptBackoff
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.logger.Warnf("entry: http accept: %v", err)
+			// Transient errors (EMFILE, EAGAIN, resource exhaustion) must not
+			// kill the listener permanently. Sleep briefly and keep accepting;
+			// the backoff is capped so a sustained error storm doesn't spin.
+			sleepAccept(backoff)
+			if backoff < maxAcceptBackoff {
+				backoff *= 2
+			}
+			continue
 		}
+		backoff = initialAcceptBackoff
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
@@ -775,16 +902,28 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	}
 	// The bufConn yields any bytes the handshake buffered beyond the request
 	// before reading the socket again.
-	s.handleConnection(ctx, &drainConn{r: br, Conn: client}, target)
+	s.handleConnection(ctx, &drainConn{r: br, Conn: client}, target, func() {
+		s.writeExhaustedReply(client, "http", target)
+	})
 }
 
 // serveSOCKS accepts connections and serves SOCKS5.
 func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
+	backoff := initialAcceptBackoff
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.logger.Warnf("entry: socks accept: %v", err)
+			sleepAccept(backoff)
+			if backoff < maxAcceptBackoff {
+				backoff *= 2
+			}
+			continue
 		}
+		backoff = initialAcceptBackoff
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
@@ -838,7 +977,9 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		s.handleConnectionDirect(ctx, client, target)
 		return
 	}
-	s.handleConnection(ctx, client, target)
+	s.handleConnection(ctx, client, target, func() {
+		s.writeExhaustedReply(client, "socks", target)
+	})
 }
 
 // authForSocks returns the marker the SOCKS5 handshake should use to decide
@@ -905,6 +1046,7 @@ func (noopRecorder) RecordFailure(string) int64           { return 0 }
 func (noopRecorder) ResetFailStreak(string)               {}
 func (noopRecorder) IncActive(string)                     {}
 func (noopRecorder) DecActive(string)                     {}
+func (noopRecorder) Active(string) int64                  { return 0 }
 
 // --- default dialer --------------------------------------------------------
 
@@ -919,6 +1061,34 @@ type netDialer struct{}
 // handshake yet short enough that a black-hole host is retired within one tick.
 const dialTimeout = 30 * time.Second
 
+// defaultIdleTimeout / defaultHandshakeTimeout back Config.IdleTimeout /
+// HandshakeTimeout when the operator leaves them zero. Idle is long (5m) so a
+// legitimately idle but live tunnel (long-poll, slow download) is not killed;
+// handshake is short (30s) so a black-hole upstream fails fast and the retry
+// loop can move to the next node.
+const (
+	defaultIdleTimeout      = 5 * time.Minute
+	defaultHandshakeTimeout = 30 * time.Second
+)
+
+// idleTimeout returns the configured IdleTimeout, falling back to the default.
+func (s *Service) idleTimeout() time.Duration {
+	cfg := s.snapshotConfig()
+	if cfg.IdleTimeout > 0 {
+		return cfg.IdleTimeout
+	}
+	return defaultIdleTimeout
+}
+
+// handshakeTimeout returns the configured HandshakeTimeout, falling back to the default.
+func (s *Service) handshakeTimeout() time.Duration {
+	cfg := s.snapshotConfig()
+	if cfg.HandshakeTimeout > 0 {
+		return cfg.HandshakeTimeout
+	}
+	return defaultHandshakeTimeout
+}
+
 func (netDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	d := net.Dialer{Timeout: dialTimeout}
 	return d.DialContext(ctx, network, address)
@@ -929,20 +1099,51 @@ var ErrNoHealthy = errors.New("no healthy node available")
 
 // pipe bridges two connections bidirectionally, returning bytes read from a
 // (up) and bytes read from b (down). It returns when either side closes or
-// errors.
-func pipe(a, b net.Conn) (up, down uint64, err error) {
+// errors. Each direction runs in its own goroutine; an idle read deadline
+// (idleTimeout) is applied to the reader and refreshed on every successful
+// read, so a half-open peer that never sends EOF (a dead upstream that the
+// kernel still considers connected) tears the tunnel down within the idle
+// window instead of stranding the goroutines forever.
+func pipe(a, b net.Conn, idleTimeout time.Duration) (up, down uint64, err error) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	var upN, downN uint64
 	var firstErr error
 	var once sync.Once
 
-	copyTo := func(dst io.Writer, src io.Reader, counter *uint64) {
+	// copyTo bridges src -> dst with a refreshable read deadline. Each Read
+	// resets the deadline to now+idle; if no data arrives within that window
+	// the read returns a timeout error and we tear the tunnel down. We can't
+	// use io.Copy here because it doesn't let us refresh the deadline between
+	// reads, so a stuck peer would block forever.
+	copyTo := func(dst io.Writer, src net.Conn, counter *uint64) {
 		defer wg.Done()
-		n, err := io.Copy(dst, src)
-		atomic.AddUint64(counter, uint64(n))
-		if err != nil {
-			once.Do(func() { firstErr = err })
+		buf := make([]byte, 32*1024)
+		_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+		for {
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					once.Do(func() { firstErr = werr })
+					break
+				}
+				atomic.AddUint64(counter, uint64(n))
+			}
+			if rerr != nil {
+				// A clean close (io.EOF) is the normal end of a tunnel and must
+				// NOT surface as an error — io.Copy treats EOF as success, and
+				// handleConnection uses a non-nil err to record a failure +
+				// auto-blacklist, so surfacing EOF would blacklist every node
+				// on every normal client disconnect. A read deadline timeout is
+				// likewise a normal idle tear-down, not a node failure. Other
+				// read errors (reset, refused) are surfaced so the failure path
+				// can attribute them.
+				if !errors.Is(rerr, os.ErrDeadlineExceeded) && !errors.Is(rerr, io.EOF) {
+					once.Do(func() { firstErr = rerr })
+				}
+				break
+			}
 		}
 		// Closing the dst signals EOF to the other direction.
 		if c, ok := dst.(closeWriter); ok {
@@ -952,12 +1153,38 @@ func pipe(a, b net.Conn) (up, down uint64, err error) {
 	go copyTo(b, a, &upN)
 	go copyTo(a, b, &downN)
 	wg.Wait()
+	// Clear deadlines so a reused conn (tests) doesn't inherit them.
+	_ = a.SetReadDeadline(time.Time{})
+	_ = b.SetReadDeadline(time.Time{})
 	return upN, downN, firstErr
 }
 
 // closeWriter is implemented by TCP connections to allow half-close.
 type closeWriter interface {
 	CloseWrite() error
+}
+
+// initialAcceptBackoff is the first pause after a transient Accept error
+// (EMFILE, EAGAIN, resource exhaustion). It doubles on each successive error
+// up to maxAcceptBackoff so a sustained error storm doesn't spin the loop,
+// but a single hiccup resumes almost immediately after a successful Accept.
+const (
+	initialAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff     = 1 * time.Second
+)
+
+// sleepAccept pauses the Accept loop after a transient error. It respects ctx
+// so a shutdown during the backoff window still unblocks: Stop cancels the
+// listener context, and a concurrent net.ErrClosed from a closed listener
+// wakes the next Accept immediately regardless of the sleep. We don't keep a
+// context here because serveHTTP/serveSOCKS don't thread one into the loop — a
+// plain time.Sleep is enough since a closed listener returns net.ErrClosed
+// on the very next Accept, ending the loop before the sleep matters.
+func sleepAccept(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	time.Sleep(d)
 }
 
 // nowE is a small indirection so tests can override timing if needed.

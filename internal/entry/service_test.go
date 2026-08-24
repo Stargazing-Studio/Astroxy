@@ -130,6 +130,11 @@ func (r *stubRecorder) DecActive(id string) {
 	r.actives[id]--
 	r.mu.Unlock()
 }
+func (r *stubRecorder) Active(id string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return int64(r.actives[id])
+}
 
 // Snapshot accessors read the recorder's maps under the mutex. The service
 // updates these maps from connection-handling goroutines, so a test that polls
@@ -275,7 +280,7 @@ func TestHandleConnectionSuccess(t *testing.T) {
 	bl := &stubBlacklister{}
 	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
 	assert.Equal(t, [2]uint64{100, 200}, rec.Traffic("n1"))
 	assert.Equal(t, 1, rec.Successes("n1"))
 	assert.Equal(t, 0, rec.Failures("n1"))
@@ -293,7 +298,7 @@ func TestHandleConnectionFailure(t *testing.T) {
 	svc := newTestService(t, cfg, src, fw, rec, bl)
 
 	for i := 0; i < 3; i++ {
-		svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+		svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
 	}
 	assert.Equal(t, 3, rec.Failures("n1"))
 	require.Contains(t, bl.hits, "n1")
@@ -310,7 +315,7 @@ func TestHandleConnectionNoBlacklistBelowThreshold(t *testing.T) {
 	svc := newTestService(t, cfg, src, fw, rec, bl)
 
 	for i := 0; i < 4; i++ {
-		svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+		svc.handleConnection(context.Background(), &fakeConn{}, "x:443", nil)
 	}
 	assert.Empty(t, bl.hits, "no blacklist below threshold")
 }
@@ -323,7 +328,7 @@ func TestHandleConnectionAutoBlacklistDisabled(t *testing.T) {
 	bl := &stubBlacklister{}
 	cfg := Config{Strategy: StrategyRoundRobin, AutoBlacklist: false, UnhealthyThreshold: 1}
 	svc := newTestService(t, cfg, src, fw, rec, bl)
-	svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+	svc.handleConnection(context.Background(), &fakeConn{}, "x:443", nil)
 	assert.Empty(t, bl.hits)
 }
 
@@ -334,7 +339,7 @@ func TestHandleConnectionNoNodes(t *testing.T) {
 	rec := newStubRecorder()
 	bl := &stubBlacklister{}
 	svc := newTestService(t, Config{}, src, fw, rec, bl)
-	svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+	svc.handleConnection(context.Background(), &fakeConn{}, "x:443", nil)
 	assert.Equal(t, 0, rec.TrafficLen())
 	assert.Equal(t, 0, fw.calls)
 }
@@ -410,7 +415,7 @@ func TestHandleConnectionPinnedByRule(t *testing.T) {
 	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
 	svc.UpdateRules([]RuleConfig{{Match: "example.com", Action: RuleActionProxy, Target: "pinned"}})
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
 	assert.Equal(t, 1, fw.calls)
 	assert.Equal(t, [2]uint64{1, 2}, rec.Traffic("pinned"), "traffic attributed to the pinned node")
 	assert.Equal(t, 0, rec.Successes("n1"), "pool node not used while a pin is active")
@@ -432,7 +437,7 @@ func TestHandleConnectionPinnedNodeMissingFallsBack(t *testing.T) {
 	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
 	svc.UpdateRules([]RuleConfig{{Match: "example.com", Action: RuleActionProxy, Target: "missing"}})
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443")
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
 	assert.Equal(t, 1, fw.calls, "fallback to the selector still forwards the connection")
 	assert.Equal(t, [2]uint64{5, 6}, rec.Traffic("n1"), "fallback selected the pool node")
 }

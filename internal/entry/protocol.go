@@ -9,6 +9,7 @@ package entry
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
@@ -312,8 +314,35 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 		return 0, 0, err
 	}
 	defer upstream.Close()
-	return pipe(client, upstream)
+	return pipe(client, upstream, forwardIdleTimeout(ctx))
 }
+
+// forwardIdleTimeout extracts the idle timeout threaded through the context by
+// the entry Service. The Service stashes it before calling Forward so the
+// default forwarder can apply the same idle deadline the direct path uses,
+// without the forwarder holding a back-reference to the Service. Defaults to
+// 5m when unset (matching defaultIdleTimeout).
+func forwardIdleTimeout(ctx context.Context) time.Duration {
+	if v, ok := ctx.Value(idleTimeoutKey{}).(time.Duration); ok && v > 0 {
+		return v
+	}
+	return 5 * time.Minute
+}
+
+// forwardHandshakeTimeout extracts the handshake timeout threaded through the
+// context by the entry Service. Defaults to 30s when unset.
+func forwardHandshakeTimeout(ctx context.Context) time.Duration {
+	if v, ok := ctx.Value(handshakeTimeoutKey{}).(time.Duration); ok && v > 0 {
+		return v
+	}
+	return 30 * time.Second
+}
+
+// idleTimeoutKey is the context key for the pipe idle timeout.
+type idleTimeoutKey struct{}
+
+// handshakeTimeoutKey is the context key for the upstream handshake timeout.
+type handshakeTimeoutKey struct{}
 
 // dialNode dials the upstream proxy and prepares it to reach target. For
 // ss/vmess/trojan/socks4/hysteria2/anytls it uses the shared proxydial package
@@ -341,10 +370,24 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 	if err != nil {
 		return nil, err
 	}
+	// Cap the upstream handshake reads so a black-hole upstream (accepts the
+	// TCP dial but never speaks the proxy protocol) fails fast instead of
+	// hanging until the dialer's context deadline. Cleared on success so the
+	// pipe idle deadline takes over for the bulk transfer.
+	hsto := forwardHandshakeTimeout(ctx)
+	_ = upstream.SetReadDeadline(time.Now().Add(hsto))
+	defer func() { _ = upstream.SetReadDeadline(time.Time{}) }()
 	switch node.Scheme {
 	case model.SchemeHTTP, model.SchemeHTTPS:
-		// Issue CONNECT through the HTTP proxy.
-		req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+		// Issue CONNECT through the HTTP proxy. When the node carries
+		// credentials, send Proxy-Authorization (RFC 7235) so authenticating
+		// upstreams accept the tunnel instead of replying 407.
+		req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
+		if node.Username != "" {
+			creds := node.Username + ":" + node.Password
+			req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(creds)) + "\r\n"
+		}
+		req += "\r\n"
 		if _, err := upstream.Write([]byte(req)); err != nil {
 			_ = upstream.Close()
 			return nil, err
@@ -354,7 +397,7 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 			return nil, err
 		}
 	case model.SchemeSocks5:
-		if err := socks5ClientHandshake(upstream, target); err != nil {
+		if err := socks5ClientHandshake(upstream, target, node.Username, node.Password); err != nil {
 			_ = upstream.Close()
 			return nil, err
 		}
@@ -384,9 +427,11 @@ func readHTTPConnectReply(r io.Reader) error {
 	}
 }
 
-// socks5ClientHandshake performs the client side of a SOCKS5 no-auth CONNECT to
-// target (host:port) over the upstream connection.
-func socks5ClientHandshake(upstream net.Conn, target string) error {
+// socks5ClientHandshake performs the client side of a SOCKS5 CONNECT to target
+// (host:port) over the upstream connection. When username is non-empty it
+// offers no-auth + RFC 1929 user/pass methods and performs the sub-negotiation
+// when the server selects user/pass; otherwise it uses the no-auth-only path.
+func socks5ClientHandshake(upstream net.Conn, target, username, password string) error {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
 		return err
@@ -395,16 +440,50 @@ func socks5ClientHandshake(upstream net.Conn, target string) error {
 	if err != nil || port <= 0 || port > 65535 {
 		return fmt.Errorf("bad port: %s", portStr)
 	}
-	// Greeting: no-auth.
-	if _, err := upstream.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		return err
+	// Greeting: offer no-auth, plus user/pass (0x02) when credentials are set.
+	if username != "" {
+		if _, err := upstream.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
+			return err
+		}
+	} else {
+		if _, err := upstream.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return err
+		}
 	}
 	resp := make([]byte, 2)
 	if _, err := io.ReadFull(upstream, resp); err != nil {
 		return err
 	}
-	if resp[0] != 0x05 || resp[1] != 0x00 {
-		return errors.New("socks5: greeting rejected")
+	if resp[0] != 0x05 {
+		return errors.New("socks5: bad version")
+	}
+	switch resp[1] {
+	case 0x00:
+		// no-auth selected (server may pick this even when we offered 0x02)
+	case 0x02:
+		// RFC 1929 username/password sub-negotiation.
+		if username == "" {
+			return errors.New("socks5: server requested auth but no credentials")
+		}
+		if len(username) > 255 || len(password) > 255 {
+			return errors.New("socks5: credential too long")
+		}
+		sub := []byte{0x01, byte(len(username))}
+		sub = append(sub, username...)
+		sub = append(sub, byte(len(password)))
+		sub = append(sub, password...)
+		if _, err := upstream.Write(sub); err != nil {
+			return err
+		}
+		ack := make([]byte, 2)
+		if _, err := io.ReadFull(upstream, ack); err != nil {
+			return err
+		}
+		if ack[0] != 0x01 || ack[1] != 0x00 {
+			return errors.New("socks5: auth rejected")
+		}
+	default:
+		return fmt.Errorf("socks5: greeting rejected 0x%02x", resp[1])
 	}
 	// Request.
 	req := []byte{0x05, 0x01, 0x00}

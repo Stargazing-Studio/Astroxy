@@ -85,7 +85,7 @@ func httpUpstream(t *testing.T) (addr string) {
 					_, _ = br.Read(buf)
 					_, _ = up.Write(buf)
 				}
-				pipe(c, up)
+				pipe(c, up, 5*time.Minute)
 			}(c)
 		}
 	}()
@@ -115,7 +115,7 @@ func socksUpstream(t *testing.T) (addr string) {
 					return
 				}
 				defer up.Close()
-				pipe(c, up)
+				pipe(c, up, 5*time.Minute)
 			}(c)
 		}
 	}()
@@ -200,7 +200,7 @@ func TestServeSOCKSReal(t *testing.T) {
 	conn, err := net.Dial("tcp", "127.0.0.1:"+itoaE(svc.cfg.SOCKSPort))
 	require.NoError(t, err)
 	defer conn.Close()
-	require.NoError(t, socks5ClientHandshake(conn, target))
+	require.NoError(t, socks5ClientHandshake(conn, target, "", ""))
 	_, err = conn.Write([]byte("hello"))
 	require.NoError(t, err)
 	conn.SetDeadline(time.Now().Add(2 * time.Second))

@@ -345,7 +345,7 @@ func TestSocks5HandshakeNoAuthTokenNoAuth(t *testing.T) {
 		errCh <- err
 	}()
 	// Client offers only no-auth.
-	require.NoError(t, socks5ClientHandshake(client, "example.com:443"))
+	require.NoError(t, socks5ClientHandshake(client, "example.com:443", "", ""))
 	require.NoError(t, <-errCh)
 }
 
@@ -522,7 +522,7 @@ func TestServeSOCKSConnSSRFBlock(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	// Client SOCKS5 handshake targeting 169.254.169.254:80.
-	require.NoError(t, socks5ClientHandshake(conn, "169.254.169.254:80"))
+	require.NoError(t, socks5ClientHandshake(conn, "169.254.169.254:80", "", ""))
 	// The server's success reply is written BEFORE the SSRF check (which runs
 	// after the handshake returns). The connection is then closed by the server
 	// once the filter rejects the target. A subsequent write/read should fail or

@@ -58,7 +58,7 @@ func TestSocks5HandshakeEndToEnd(t *testing.T) {
 		errCh <- err
 	}()
 
-	require.NoError(t, socks5ClientHandshake(client, "example.com:443"))
+	require.NoError(t, socks5ClientHandshake(client, "example.com:443", "", ""))
 	require.NoError(t, <-errCh)
 }
 
@@ -74,7 +74,7 @@ func TestSocks5HandshakeIPv4(t *testing.T) {
 		errCh <- err
 	}()
 
-	require.NoError(t, socks5ClientHandshake(client, "1.2.3.4:80"))
+	require.NoError(t, socks5ClientHandshake(client, "1.2.3.4:80", "", ""))
 	require.NoError(t, <-errCh)
 }
 

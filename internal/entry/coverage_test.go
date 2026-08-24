@@ -69,7 +69,7 @@ func TestSocks5ClientHandshakeBadPort(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	err := socks5ClientHandshake(client, "example.com:notaport")
+	err := socks5ClientHandshake(client, "example.com:notaport", "", "")
 	assert.Error(t, err)
 }
 
@@ -92,7 +92,7 @@ func TestServiceNilRecorderSafe(t *testing.T) {
 	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
 	fw := &stubForwarder{up: 1, down: 2}
 	svc := New(Config{}, src, WithForwarder(fw)) // no WithRecorder
-	svc.handleConnection(context.Background(), &fakeConn{}, "x:443")
+	svc.handleConnection(context.Background(), &fakeConn{}, "x:443", nil)
 	// No panic; forwarder was still called.
 	assert.Equal(t, 1, fw.calls)
 }
