@@ -69,10 +69,16 @@ EXPOSE 8090
 # The entry listener ports (HTTP CONNECT + SOCKS5). Override via config.
 EXPOSE 8081 1080
 
-# healthcheck: hit the public /api/health endpoint. wget --spider checks the
-# HTTP status without saving the body; a 2xx means the API is up.
+# healthcheck: probe the public /api/health endpoint. Try HTTPS first (with
+# --no-check-certificate, since a standalone-TLS deployment uses an operator/
+# self-signed cert wget won't trust by name) then fall back to HTTP. The
+# default/recommended deployment serves HTTP-internal behind a reverse proxy
+# (cert_file/key_file empty); standalone TLS (both set) is the only path to
+# the Secure cookie flag and would otherwise report unhealthy forever. wget
+# --spider checks the HTTP status without saving the body; a 2xx on either
+# scheme means the API is up.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- --spider http://127.0.0.1:8090/api/health || exit 1
+    CMD wget -qO- --no-check-certificate --spider https://127.0.0.1:8090/api/health 2>/dev/null || wget -qO- --spider http://127.0.0.1:8090/api/health || exit 1
 
 ENTRYPOINT ["/app/astroxy"]
 CMD ["-config", "/app/configs/config.yaml"]
