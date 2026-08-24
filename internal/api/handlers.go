@@ -128,7 +128,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.RUnlock()
 	}
 	draining := s.draining.Load()
-	writeJSON(w, http.StatusOK, map[string]any{
+	// While draining (graceful shutdown in progress) return HTTP 503 so an
+	// external probe / load balancer / Docker healthcheck stops sending
+	// traffic. The body is unchanged (ok:true, ready:false, draining:true) so
+	// a human reading the JSON can still see the diagnostic fields; only the
+	// status code flips. Non-draining stays 200.
+	status := http.StatusOK
+	if draining {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, map[string]any{
 		"ok":       true,
 		"ready":    !draining,
 		"draining": draining,

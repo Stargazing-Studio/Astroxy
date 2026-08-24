@@ -99,9 +99,10 @@ func TestDrainTogglesReadiness(t *testing.T) {
 	assert.Equal(t, true, resp["ok"])
 	assert.Equal(t, true, resp["draining"])
 
-	// Health now reports not-ready.
+	// Health now reports not-ready AND returns 503 so probes/lb/Docker
+	// healthcheck stop sending traffic during the drain.
 	hw = do(s, "GET", "/api/health", "")
-	require.Equal(t, http.StatusOK, hw.Code)
+	require.Equal(t, http.StatusServiceUnavailable, hw.Code)
 	require.NoError(t, json.NewDecoder(hw.Body).Decode(&h))
 	assert.Equal(t, true, h["draining"])
 	assert.Equal(t, false, h["ready"])

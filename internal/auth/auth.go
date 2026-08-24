@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // defaultTTL is the session lifetime when remember is false (a browser tab).
@@ -66,6 +68,10 @@ type TokenStore interface {
 	Save(token string, expiry time.Time) error
 	Lookup(token string) (time.Time, bool)
 	Delete(token string) error
+	// DeleteAll removes every persisted token. Used by SetPassword to
+	// invalidate all sessions across restarts. Returning ErrNotSupported is
+	// allowed for stores that cannot enumerate (treated as a no-op).
+	DeleteAll() error
 }
 
 // ipFailure tracks a single IP's consecutive login failures.
@@ -140,12 +146,24 @@ func normalizePassword(p string) string {
 // to detect changes.
 func (a *Authenticator) Password() string { return a.password }
 
-// SetPassword updates the configured password (used by config reload). It
-// does NOT invalidate existing sessions.
+// SetPassword updates the configured password (used by config reload) and
+// invalidates every outstanding session — both the in-memory token map and the
+// persistent TokenStore — so rotating the password kicks out anyone still
+// holding an old token.
 func (a *Authenticator) SetPassword(p string) {
 	a.mu.Lock()
 	a.password = normalizePassword(p)
+	a.invalidateAllLocked()
+	persist := a.persist
 	a.mu.Unlock()
+	if persist != nil {
+		_ = persist.DeleteAll()
+	}
+}
+
+// invalidateAllLocked clears the in-memory session map. Caller must hold a.mu.
+func (a *Authenticator) invalidateAllLocked() {
+	a.tokens = make(map[string]time.Time)
 }
 
 // Login validates the password and, on success, issues a new opaque token with
@@ -281,9 +299,19 @@ func (a *Authenticator) gcFailuresLocked(now time.Time) {
 	}
 }
 
-// equalPassword reports whether pw matches the configured password using a
-// constant-time comparison. Caller must hold a.mu.
+// equalPassword reports whether pw matches the configured password. When the
+// configured password is a bcrypt hash (prefixed "$2") it is verified with
+// bcrypt.CompareHashAndPassword (which is itself constant-time); otherwise the
+// literal password is compared in constant time. Caller must hold a.mu.
 func (a *Authenticator) equalPassword(pw string) bool {
+	if strings.HasPrefix(a.password, "$2") {
+		// bcrypt.CompareHashAndPassword returns nil on a match. It is safe to
+		// call with an empty/garbage candidate and never panics on well-formed
+		// hashes; a malformed hash yields a non-nil error which we treat as a
+		// failed comparison rather than a server error, matching the legacy
+		// plain-compare semantics.
+		return bcrypt.CompareHashAndPassword([]byte(a.password), []byte(pw)) == nil
+	}
 	got := []byte(strings.TrimSpace(pw))
 	want := []byte(a.password)
 	// subtle.ConstantTimeCompare requires equal-length slices and returns 0 for

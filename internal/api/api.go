@@ -495,8 +495,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// configured per-client entry key, the request is authenticated. This
 		// runs before the session/bearer check so a distributor client with no
 		// session token can still reach the protected /api/distribute endpoints.
+		// C1: an API key is a distributor-only credential — it must NOT unlock
+		// the console's admin surface (/api/config, /api/entry/keys, /api/users,
+		// …). Restrict it to the /api/distribute* read paths; anything else is a
+		// 403 so a leaked distribution key cannot pivot into admin actions.
 		if apiKey := r.Header.Get("X-API-Key"); apiKey != "" && s.keyManager != nil {
 			if name, ok := s.keyManager.ValidateAPIKey(apiKey); ok {
+				if !strings.HasPrefix(r.URL.Path, "/api/distribute") {
+					writeError(w, http.StatusForbidden, errors.New("API key is restricted to /api/distribute*"))
+					return
+				}
 				ctx := context.WithValue(r.Context(), ctxActor, "key:"+name)
 				ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
 				next.ServeHTTP(w, r.WithContext(ctx))
@@ -532,18 +540,24 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 // auditMiddleware records a level="audit" log entry for mutating requests
-// (POST/PUT/DELETE) after the handler runs. The entry captures method, path,
-// status, and the actor + client IP populated by authMiddleware, giving an
-// accountability trail for every write operation. GETs are not audited (they
-// do not change state); login success/failure is audited separately in
-// handleLogin because the actor is not yet established when the middleware
+// (POST/PUT/DELETE) after the handler runs, plus a curated set of sensitive
+// GETs that read secrets or config (/api/config, /api/entry/keys, /api/backup).
+// The entry captures method, path, status, and the actor + client IP populated
+// by authMiddleware, giving an accountability trail for every write operation
+// and every secret-reading read. Other GETs are not audited (they do not change
+// state and would flood the log); login success/failure is audited separately
+// in handleLogin because the actor is not yet established when the middleware
 // runs (login *establishes* the session).
 func (s *Server) auditMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Non-mutating methods pass through unaudited.
-		if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodDelete {
-			next.ServeHTTP(w, r)
-			return
+		// Non-mutating methods pass through unaudited unless they hit one of the
+		// sensitive read prefixes (secrets/config/backup).
+		auditable := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete
+		if !auditable {
+			if !sensitiveReadPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(ww, r)
@@ -555,6 +569,28 @@ func (s *Server) auditMiddleware(next http.Handler) http.Handler {
 		s.logs.AppendWith("audit", fmt.Sprintf("%s %s -> %d (%s)",
 			r.Method, r.URL.Path, ww.Status(), actor), actor, ip, s.nowT())
 	})
+}
+
+// sensitiveReadPath reports whether a GET path reads material the operator
+// would want audited even though it is not a mutation: the live config (which
+// echoes auth/entry secrets), the entry API keys list (key material), and the
+// backup download (full data snapshot). Prefix match keeps it cheap and
+// future-proof as sub-routes are added.
+func sensitiveReadPath(p string) bool {
+	for _, prefix := range sensitiveReadPrefixes {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// sensitiveReadPrefixes is the curated set of GET paths audited by
+// auditMiddleware in addition to all mutations.
+var sensitiveReadPrefixes = []string{
+	"/api/config",
+	"/api/entry/keys",
+	"/api/backup",
 }
 
 // bearerToken extracts the token from the Authorization: Bearer header.

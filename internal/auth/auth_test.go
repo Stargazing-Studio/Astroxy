@@ -83,7 +83,8 @@ func TestValidateEmptyAndUnknown(t *testing.T) {
 	assert.False(t, a.Validate("nope"))
 }
 
-// TestSetPassword verifies password rotation takes effect.
+// TestSetPassword verifies password rotation takes effect AND invalidates
+// existing sessions: the old token must no longer validate after SetPassword.
 func TestSetPassword(t *testing.T) {
 	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	a := newTestAuth("old", clk)
@@ -94,8 +95,8 @@ func TestSetPassword(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidPassword)
 	tok2, _, _ := a.Login("new", false, "1.2.3.4")
 	assert.True(t, a.Validate(tok2))
-	// Existing session remains valid after rotation.
-	assert.True(t, a.Validate(tok))
+	// Existing session is invalidated on password rotation.
+	assert.False(t, a.Validate(tok))
 }
 
 // TestTokenStorePersistence verifies a TokenStore is consulted on validate.

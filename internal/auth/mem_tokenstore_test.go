@@ -32,3 +32,10 @@ func (m *memTokenStore) Delete(token string) error {
 	m.mu.Unlock()
 	return nil
 }
+
+func (m *memTokenStore) DeleteAll() error {
+	m.mu.Lock()
+	m.tokens = make(map[string]time.Time)
+	m.mu.Unlock()
+	return nil
+}

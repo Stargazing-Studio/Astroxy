@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,11 +14,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.etcd.io/bbolt"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/api"
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
@@ -230,7 +233,15 @@ func run(args []string) int {
 	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.
 	bus := eventbus.New()
 	mtr := metrics.New(24) // 24-bucket traffic time-series.
-	logs := logbuf.New(logbuf.DefaultCapacity)
+
+	// C6: durable audit log. Append every audit/sensitive entry to a rolling
+	// JSONL file under the data dir so a restart cannot erase the audit trail.
+	// Best-effort: the in-memory ring stays the source of truth for /api/logs
+	// and the file write runs on a bounded background goroutine that drops
+	// entries when full rather than blocking the hot audit path. An empty or
+	// unwritable path disables persistence (the buffer degrades to the pure
+	// in-memory ring) so a read-only data dir never aborts startup.
+	logs := newAuditBuffer(cfg.Store.Path)
 
 	// Bridge bus log events into the log buffer so /api/logs surfaces runtime
 	// messages (fetch/check failures emitted by the scheduler).
@@ -241,7 +252,25 @@ func run(args []string) int {
 	// (explicitly set to "" in config disables auth).
 	var authenticator *auth.Authenticator
 	if cfg.Auth.Password != "" {
-		authenticator = auth.New(cfg.Auth.Password)
+		// Persist sessions in the same bbolt file so logins survive restarts
+		// (auth.WithTokenStore). The "sessions" bucket is created by
+		// NewBoltStore; the concrete store exposes the shared *bbolt.DB handle
+		// via DB() so we attach the adapter without opening a second file.
+		var tokenStore auth.TokenStore
+		type dbBacked interface{ DB() *bbolt.DB }
+		if dbb, ok := st.(dbBacked); ok {
+			tokenStore = store.NewBoltTokenStore(dbb.DB())
+		}
+		opts := []auth.Option{}
+		if tokenStore != nil {
+			opts = append(opts, auth.WithTokenStore(tokenStore))
+		}
+		authenticator = auth.New(cfg.Auth.Password, opts...)
+		// C4: warn loudly when the operator is still on the well-known default
+		// password so first-run deployments are not silently wide open.
+		if cfg.Auth.Password == auth.DefaultPassword {
+			appLog.Warnf("SECURITY: using default password %q — change it via the settings page or config.yaml before exposing the API", auth.DefaultPassword)
+		}
 	}
 
 	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the
@@ -626,6 +655,36 @@ func bridgeLogs(bus *eventbus.Bus, logs *logbuf.Buffer) {
 			logs.Append(level, ev.Message, ev.Timestamp)
 		}
 	}
+}
+
+// newAuditBuffer builds the shared log buffer and, when possible, attaches a
+// JSONL-on-disk persister so the audit trail survives restarts (C6). The file
+// lives next to the bbolt store (data/audit.log by default) and is opened in
+// append mode so each process run extends it. Persistence is best-effort: the
+// in-memory ring stays the source of truth for /api/logs and the file write
+// runs on a bounded background goroutine inside logbuf; a full queue drops
+// entries rather than blocking the hot audit path. When the data dir is not
+// writable (or the path is empty) we fall back to a pure in-memory ring and
+// log a warning — a read-only data dir must never abort startup.
+func newAuditBuffer(storePath string) *logbuf.Buffer {
+	dir := filepath.Dir(storePath)
+	if dir == "" || dir == "." {
+		dir = "data"
+	}
+	path := filepath.Join(dir, "audit.log")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "audit: disabled, cannot create data dir %q: %v\n", dir, err)
+		return logbuf.New(logbuf.DefaultCapacity)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "audit: disabled, cannot open %q: %v\n", path, err)
+		return logbuf.New(logbuf.DefaultCapacity)
+	}
+	enc := json.NewEncoder(f)
+	return logbuf.NewWithPersister(logbuf.DefaultCapacity, func(e logbuf.Entry) error {
+		return enc.Encode(e)
+	})
 }
 
 // mountSPA wires the embedded SPA as the catch-all for non-/api paths.

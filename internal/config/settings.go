@@ -61,6 +61,12 @@ type Settings struct {
 	// configured (the password itself is never returned).
 	HasPassword bool `json:"hasPassword,omitempty"`
 
+	// PasswordIsDefault is set on GET responses when the configured password is
+	// still the well-known default ("admin"). The UI shows a prominent warning
+	// banner so first-run operators change it before exposing the API. It is
+	// never set when HasPassword is false.
+	PasswordIsDefault bool `json:"passwordIsDefault,omitempty"`
+
 	// EntryAPIKeys is the per-client entry authentication key list. The keys are
 	// surfaced to the settings page so an operator can review/rotate them. The
 	// Key field is included (these are operational secrets, not the admin login
@@ -101,6 +107,13 @@ func ToSettings(c *Config) Settings {
 		GeoIPDatabase:      c.GeoIPDatabase,
 		PreferredRegions:   c.PreferredRegions,
 		HasPassword:        c.Auth.Password != "",
+		// PasswordIsDefault flags that the configured password is still the
+		// well-known bootstrap default so the UI can show a "change it before
+		// exposing the API" banner. We compare against this package's
+		// DefaultPassword constant (which mirrors auth.DefaultPassword) rather
+		// than importing auth — the config package must not depend on auth
+		// (that would be an import cycle). Only set when a password is present.
+		PasswordIsDefault: c.Auth.Password != "" && c.Auth.Password == DefaultPassword,
 		EntryAPIKeys:       append([]APIKeyConfig(nil), c.Entry.APIKeys...),
 		EntryRules:         append([]RuleConfig(nil), c.Entry.Rules...),
 	}

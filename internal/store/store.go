@@ -101,6 +101,11 @@ type bboltStore struct {
 	sourceBucket []byte
 }
 
+// sessionBucket is the bbolt bucket used by BoltTokenStore to persist auth
+// session tokens → expiry, so logins survive restarts. The raw *bbolt.DB is
+// shared with the proxy/source buckets.
+var sessionBucket = []byte("sessions")
+
 // NewBoltStore opens (or creates) the bbolt database at path and ensures the
 // proxies and sources buckets exist.
 func NewBoltStore(path string) (Store, error) {
@@ -122,6 +127,9 @@ func NewBoltStore(path string) (Store, error) {
 		if _, err := tx.CreateBucketIfNotExists([]byte("sources")); err != nil {
 			return err
 		}
+		if _, err := tx.CreateBucketIfNotExists(sessionBucket); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -130,6 +138,11 @@ func NewBoltStore(path string) (Store, error) {
 	}
 	return &bboltStore{db: db, bucket: []byte("proxies"), sourceBucket: []byte("sources")}, nil
 }
+
+// DB returns the underlying bbolt handle. It is exported so callers in other
+// packages can attach additional buckets/adapters (e.g. a TokenStore) to the
+// same database file rather than opening a second handle.
+func (s *bboltStore) DB() *bbolt.DB { return s.db }
 
 // Save upserts a single proxy.
 func (s *bboltStore) Save(_ context.Context, p model.Proxy) error {

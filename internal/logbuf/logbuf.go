@@ -39,6 +39,19 @@ type Buffer struct {
 	head     int // index of the oldest entry
 	count    int // number of entries currently stored
 	nextID   atomic.Int64
+
+	// --- optional durable persistence (C6) ---------------------------------
+	// persist is the on-disk persistence hook. When nil (the default) the
+	// buffer is a pure in-memory ring and Append/AppendWith are the only
+	// writes. When set via WithPersister, every appended entry is also
+	// dispatched to a bounded background queue and written by a single
+	// drain goroutine — best-effort, non-blocking, so a slow or failing
+	// sink never stalls the hot audit path or the in-memory ring.
+	persist      func(Entry) error
+	persistQueue chan Entry
+	persistStop  chan struct{}
+	persistDone  chan struct{}
+	closeOnce    sync.Once
 }
 
 // New creates a buffer with the given capacity. A capacity <= 0 uses the
@@ -48,6 +61,71 @@ func New(capacity int) *Buffer {
 		capacity = DefaultCapacity
 	}
 	return &Buffer{capacity: capacity, entries: make([]Entry, capacity)}
+}
+
+// NewWithPersister is the convenience constructor used by callers (e.g. main)
+// that want a buffer plus a persister attached in one call. It is equivalent
+// to New(capacity) followed by WithPersister(fn)(&b). A nil fn yields a pure
+// in-memory ring (the persister goroutine is never started).
+func NewWithPersister(capacity int, fn func(Entry) error) *Buffer {
+	b := New(capacity)
+	if fn != nil {
+		WithPersister(fn)(b)
+	}
+	return b
+}
+
+// WithPersister attaches an asynchronous, bounded durability hook to the
+// buffer. Every Append/AppendWith dispatches the entry to a background
+// goroutine that calls fn(entry); if the bounded queue is full the entry is
+// dropped rather than blocking the caller — the in-memory ring stays the
+// source of truth for /api/logs and the on-disk copy is durable best-effort.
+// A nil fn is a no-op. The drain goroutine runs until Close is called (or the
+// process exits). Use this to append audit entries to a rolling JSONL file
+// or a bbolt "audit" bucket so they survive restarts.
+func WithPersister(fn func(Entry) error) func(*Buffer) {
+	return func(b *Buffer) {
+		if fn == nil {
+			return
+		}
+		b.persist = fn
+		b.persistQueue = make(chan Entry, 1024)
+		b.persistStop = make(chan struct{})
+		b.persistDone = make(chan struct{})
+		go b.drainPersist()
+	}
+}
+
+// drainPersist runs in a background goroutine started by WithPersister. It
+// writes each queued entry via persist until Close signals stop, then exits.
+// A persist error is ignored (best-effort); the in-memory ring already holds
+// the entry for /api/logs, so a disk-write failure does not lose it from the
+// live view — only from the durable copy.
+func (b *Buffer) drainPersist() {
+	defer close(b.persistDone)
+	for {
+		select {
+		case <-b.persistStop:
+			return
+		case e := <-b.persistQueue:
+			_ = b.persist(e)
+		}
+	}
+}
+
+// Close stops the background persistence goroutine started by WithPersister.
+// It is a no-op (and safe to call multiple times, and on a buffer with no
+// persister). After Close returns, further Append calls stop dispatching to
+// the persister (the in-memory ring keeps working). Entries already queued
+// but not yet written are dropped — durability is best-effort by design.
+func (b *Buffer) Close() {
+	b.closeOnce.Do(func() {
+		if b.persistStop == nil {
+			return
+		}
+		close(b.persistStop)
+		<-b.persistDone
+	})
 }
 
 // Append adds a log entry and returns its assigned id. The timestamp defaults
@@ -88,6 +166,16 @@ func (b *Buffer) AppendWith(level, message, actor, ip string, ts ...time.Time) E
 		b.count++
 	}
 	b.mu.Unlock()
+	// C6: durable best-effort persistence. Dispatch to the bounded background
+	// queue; a full queue drops the entry rather than blocking the hot audit
+	// path (the in-memory ring already holds it for /api/logs). No queue means
+	// no persister is wired and this is a pure in-memory append.
+	if b.persistQueue != nil {
+		select {
+		case b.persistQueue <- e:
+		default:
+		}
+	}
 	return e
 }
 
