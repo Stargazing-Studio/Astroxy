@@ -270,6 +270,82 @@ entry:
 
 持久化 YAML 后经 `KeyManager.UpdateAPIKeys` + `UpdateRules` 热加载,无需重启 listener。
 
+## 8c. 存储后端 (Storage Backends)
+
+Astroxy 的存储层支持 4 种后端,通过 `config.yaml` 的 `store.driver` 字段选择。此节为运维配置契约;运行时查询语义见 [ARCHITECTURE.md · 存储后端](ARCHITECTURE.md#存储后端-storage-backends)。
+
+### `store.driver` 枚举
+
+| `store.driver` | 后端 | Go 驱动 | `store.path` / `store.dsn` 要求 |
+|---|---|---|---|
+| `""`(空) 或 `bbolt`(默认) | bbolt 嵌入式文件 | `go.etcd.io/bbolt` | 需要 `store.path`(默认 `data/astroxy.db`) |
+| `sqlite` | SQLite | `modernc.org/sqlite`(纯 Go,无 CGO) | 需要 `store.dsn`;`dsn` 为空时回退到 `data/astroxy.db` |
+| `mysql` | MySQL | `github.com/go-sql-driver/mysql` | 需要 `store.dsn` |
+| `postgres` | PostgreSQL | `github.com/jackc/pgx/v5/stdlib`(驱动名 `pgx`) | 需要 `store.dsn` |
+
+- `store.path` 是 bbolt 专用(单文件路径);`store.dsn` 是 SQL 后端专用(数据库连接串)。两者互不通用。
+- 未识别的 `store.driver` 值在启动时被 `config.Validate()` 拒绝。
+- 空或 `bbolt` driver 要求 `store.path` 非空;`sqlite`/`mysql`/`postgres` 要求 `store.dsn` 非空(`sqlite` 例外:空时回退默认路径)。
+
+### DSN 示例
+
+```yaml
+# bbolt(默认)
+store:
+  driver: ""        # 或 "bbolt"
+  path: data/astroxy.db
+
+# sqlite(纯 Go,无 CGO)
+store:
+  driver: sqlite
+  dsn: file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)
+  # 或简单的文件路径:dsn: data/astroxy-sqlite.db
+
+# mysql
+store:
+  driver: mysql
+  dsn: astroxy:pass@tcp(127.0.0.1:3306)/astroxy?parseTime=true&loc=Local
+
+# postgres
+store:
+  driver: postgres
+  dsn: postgres://astroxy:pass@127.0.0.1:5432/astroxy?sslmode=disable
+```
+
+### Schema 概要(JSON 文档列)
+
+SQL 后端用 4 张表,每张表把整条聚合对象 JSON 序列化进 `data` 列(MySQL/SQLite 用 `JSON`,PostgreSQL 用 `JSONB`):
+
+| 表 | 主键 | 其他 |
+|---|---|---|
+| `proxies(id TEXT PK, data JSON/JSONB NOT NULL, expires_at TIMESTAMPTZ)` | `id` | `expires_at` 镜像 `Proxy.ExpiresAt`(零值 NULL)+ 索引 `idx_proxies_expires` |
+| `sources(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | — |
+| `users(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | — |
+| `sessions(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | — |
+
+`List` 走 `SELECT data → unmarshal → Go 端 matches()` 过滤,**无 SQL filter pushdown**,故过滤语义跨 bbolt/mem/SQL 一致。`BulkSave` 是方言特定的 upsert;`DeleteStale` 下推 `WHERE expires_at IS NOT NULL AND expires_at < $1` 后在 Go 侧排除 `Source=="manual"`。
+
+### 备份快照 JSON 形状
+
+`POST /api/backup`(admin,见 §12)在 SQL 与内存后端下产出 JSON 快照:
+
+```json
+{
+  "proxies":  { "<id>": { /* Proxy 记录 */ }, ... },
+  "sources":  { "<id>": { /* Source 记录 */ }, ... },
+  "users":    { "<id>": { /* User 记录 */ },  ... },
+  "sessions": { "<id>": { /* Session 记录 */ }, ... }
+}
+```
+
+每个字段是 `map[id]→record`。bbolt 后端则产出原始 bbolt 文件镜像(`Tx.WriteTo`)。
+
+**跨后端还原**:JSON 快照(SQL/mem)可被 SQL 或 mem 后端还原;bbolt 的原始文件镜像**仅**可被 bbolt 还原(既有限制)。`sessions` 字段在 memStore 还原时被忽略。详见 §12。
+
+### 离线 IP 质量数据库与后端无关
+
+**重要**:离线 IP 质量数据库(MMDB / `asn.mmdb` / `vpn.txt` / `tor.txt` / ip2proxy BIN)与存储后端**完全无关**,始终为文件形式。选择 `sqlite`/`mysql`/`postgres` **不会**移动这些文件或改变它们的行为——它们仍从 `internal/ipquality/`、`internal/geo/`(`mmdb_dir`)等原路径加载。存储后端只决定 proxies/sources/users/sessions 落在哪里。
+
 ## 9. Subscriptions / Clash
 
 后端生成六格式订阅(Clash YAML / V2ray base64 / Plain share-link / Surge / QuantumultX / Loon),支持过滤 + token gate;另有 `/api/sub/merge` 外部订阅合并端点。Clash 分组按 country 与 tier 两维(非矩阵)+ 复合组。

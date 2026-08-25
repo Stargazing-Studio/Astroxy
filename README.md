@@ -121,6 +121,32 @@ docker compose down              # 停止
 
 > 顶层 `refresh_on_startup: true` 时,启动先 `fetch` 再 `check`(顺序执行),避免校验仍在拉取中的旧节点。
 
+### 选择存储后端 / Choosing a storage backend
+
+Astroxy 的存储层支持 4 种后端,由 `config.yaml` 的 `store.driver` 选择。默认 `bbolt` 单文件嵌入式,零外部依赖、零迁移;需要更高并发或多实例共享时可选 SQL 后端(SQLite / MySQL / PostgreSQL)。过滤语义在所有后端上一致(`List` 走 `SELECT data → unmarshal → Go 端 matches()`,无 SQL filter pushdown)。
+
+**bbolt(默认)**:
+
+```yaml
+store:
+  driver: ""        # 或 "bbolt";留空即默认
+  path: data/astroxy.db
+  backup_dir: data/backups
+```
+
+**SQLite(纯 Go,无 CGO)** 示例:
+
+```yaml
+store:
+  driver: sqlite
+  dsn: file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)
+  backup_dir: data/backups
+```
+
+其它后端:`store.driver: mysql`(DSN 如 `astroxy:pass@tcp(127.0.0.1:3306)/astroxy?parseTime=true&loc=Local`),`store.driver: postgres`(DSN 如 `postgres://astroxy:pass@127.0.0.1:5432/astroxy?sslmode=disable`),均用 `store.dsn` 给连接串而非 `store.path`。未识别的 `driver` 启动时被拒绝。SQL 后端的备份产出 JSON 快照 `{proxies, sources, users, sessions}`,bbolt 产出原始 bbolt 文件镜像;跨后端还原限制见 [docs/API_CONTRACT.md · §8c](docs/API_CONTRACT.md)。
+
+> 离线 IP 质量数据库(MMDB/asn/vpn/tor/ip2proxy)与存储后端无关,始终为文件形式,切换后端不影响它们。这些文件仍从 `internal/ipquality/`、`internal/geo/`(`mmdb_dir`)等原路径加载——原来是什么文件就什么文件。
+
 ## 架构概览
 
 Astroxy 支持两种运行模式(由 `config.mode` 决定):**代理模式**(完整正向代理,入口监听器活跃,转发流量)与**分发模式**(仅节点分发,无入口监听器,客户端通过 `GET /api/distribute` 等端点获取节点)。两种模式共享节点抓取、测活、订阅等核心能力;分发模式跳过入口监听器启动,暴露分发专用 API。

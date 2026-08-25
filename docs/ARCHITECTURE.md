@@ -22,7 +22,7 @@
 |---|---|---|
 | 后端 | Go 1.26 | |
 | HTTP 路由 | `net/http` + `chi` v5 | 轻量、惯用 |
-| 存储 | bbolt | 单文件嵌入式,无外部依赖 |
+| 存储 | bbolt(默认)/SQLite/MySQL/PostgreSQL | 可切换后端,默认 bbolt 单文件嵌入式,无外部依赖;可选 SQL 后端 |
 | 调度 | 内建 `time.Ticker` + 手动触发 | 简单 |
 | 配置 | YAML(`gopkg.in/yaml.v3`) | 可读 |
 | Clash 输出 | 生成 YAML | 兼容 Clash/Mihomo |
@@ -48,7 +48,7 @@ Astroxy/
     proxydial/     # ss/vmess/vless/trojan/socks4/hy2/anytls/tuic 真协议握手
     geo/           # 多源 MMDB 联邦 + region 映射 + MMDBUpdater
     ipquality/     # 离线 IP 质量评分(ASN + VPN + Tor + IP2)
-    store/         # bbolt 存储层 + Filter
+    store/         # 存储层 + Filter(bbolt 默认 + SQLite/MySQL/PostgreSQL SQL 后端)
     scheduler/     # 定时 fetch/check + 去重 + 孤儿清理 + WS 事件
     clash/         # 生成 Clash 订阅 YAML
     sub/           # 生成 V2ray base64 / Plain share-link URI
@@ -80,7 +80,7 @@ flowchart TD
   MAIN --> LOG[internal/logbuf]
   MAIN --> AUTH[internal/auth]
   SCH --> SRC[internal/source]
-  SCH --> STR[(internal/store)]
+  SCH --> STR[(internal/store<br/>bbolt 或 SQL:SQLite/MySQL/PostgreSQL)]
   SCH --> CHK
   CHK --> STR
   CHK --> GEO
@@ -297,6 +297,51 @@ subconverter 风格:拉取一个或多个外部订阅 + 本地池节点,合并�
 4. `by-country` / `by-tier` — `select` 复合,proxies 是上面组名列表(仅当有对应组时发)。
 
 `url-test` 的 `URL`(默认 `http://www.gstatic.com/generate_204`)与 `Interval`(默认 300)来自 `clash.Options`。
+
+## 存储后端 (Storage Backends)
+
+Astroxy 的存储层支持 4 种后端,通过 `config.yaml` 的 `store.driver` 字段选择:
+
+| `store.driver` | 后端 | 依赖 | 说明 |
+|---|---|---|---|
+| `""` 或 `bbolt`(默认) | bbolt | `go.etcd.io/bbolt` | 单个嵌入式文件 `store.path`(`data/astroxy.db`),无外部依赖,零迁移,向后兼容 |
+| `sqlite` | SQLite | `modernc.org/sqlite`(纯 Go,无 CGO) | DSN 为文件路径或 `file:...` URI,例如 `file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)` |
+| `mysql` | MySQL | `github.com/go-sql-driver/mysql` | DSN 例如 `astroxy:pass@tcp(127.0.0.1:3306)/astroxy?parseTime=true&loc=Local` |
+| `postgres` | PostgreSQL | `github.com/jackc/pgx/v5/stdlib`(驱动名 `pgx`) | DSN 例如 `postgres://astroxy:pass@127.0.0.1:5432/astroxy?sslmode=disable` |
+
+### 配置键与校验
+
+- `store.path` — bbolt 专用,单文件路径(默认 `data/astroxy.db`)。`driver` 为空/`bbolt` 时必填。
+- `store.dsn` — SQL 后端专用,数据库连接串。`driver` 为 `sqlite`/`mysql`/`postgres` 时必填;`sqlite` 在 `dsn` 为空时回退到 `data/astroxy.db`。
+- 未识别的 `driver` 在启动时被拒绝。
+
+### Schema(JSON 文档列)
+
+SQL 后端用"JSON 文档列"模型——每个聚合对象整条 `JSON` marshal 进 `data` 列,不拆字段,跨方言一致。4 张表:
+
+| 表 | 主键 | data 列 | 其他列 |
+|---|---|---|---|
+| `proxies` | `id TEXT` | `data JSON`(MySQL/SQLite)/ `JSONB`(PostgreSQL)NOT NULL | `expires_at TIMESTAMPTZ`(镜像 `Proxy.ExpiresAt`,零值时 NULL)+ 索引 `idx_proxies_expires` |
+| `sources` | `id TEXT` | `data JSON/JSONB NOT NULL` | — |
+| `users` | `id TEXT` | `data JSON/JSONB NOT NULL` | — |
+| `sessions` | `id TEXT` | `data JSON/JSONB NOT NULL` | — |
+
+整个 `model.Proxy`(含 `Transport` 元数据)被 JSON 序列化进 `data`;`expires_at` 仅镜像 `Proxy.ExpiresAt` 用于过期下推。
+
+### 查询语义(Go 端 matches(),无 SQL 过滤下推)
+
+`List` 执行 `SELECT data → unmarshal → 复用 Go 端 store.matches()` 过滤,**不做 SQL filter pushdown**。这样 bbolt / 内存 / SQL 三类后端的过滤语义完全一致——过滤逻辑只有一份实现,不会因方言差异而漂移。`BulkSave` 是方言特定的 upsert(ON CONFLICT / INSERT ... ON DUPLICATE KEY / INSERT ... ON CONFLICT)。`DeleteStale` 下推 `WHERE expires_at IS NOT NULL AND expires_at < $1` 做粗筛,再在 Go 侧排除 `Source=="manual"`(手动节点不过期)。
+
+### 备份快照格式
+
+- **SQL 与内存后端** 产出 JSON 快照 `{proxies, sources, users, sessions}`,每个是 `map[id]→record`。
+- **bbolt 后端** 产出原始 bbolt 文件镜像(`Tx.WriteTo`)。
+
+**跨后端还原注意**:JSON 快照(SQL/mem)可被 SQL 或 mem 后端还原;bbolt 的原始文件镜像**仅**可被 bbolt 还原(这是既有限制)。`sessions` 字段在 memStore 还原时被忽略。
+
+### 离线 IP 质量数据库与后端无关(重要)
+
+**离线 IP 质量数据库与存储后端完全无关,始终为文件形式**——`internal/ipquality/`、`internal/geo/`(MMDB 联邦,`mmdb_dir`)、`asn.mmdb`、`vpn.txt`、`tor.txt`、ip2proxy BIN 这些文件**原来是什么文件就什么文件**,选择 `sqlite`/`mysql`/`postgres` 不会移动它们或改变它们的行为。存储后端只决定代理池元数据(proxies/sources/users/sessions)落在哪里,IP 质量 / GeoIP 数据库始终从各自的文件路径加载。
 
 ## 12. 入口转发(`internal/entry`)
 
