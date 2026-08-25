@@ -7,10 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
+	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
@@ -124,4 +130,76 @@ func TestBackupOnDiskCopy(t *testing.T) {
 	}
 	require.NotEmpty(t, onDisk, "on-disk backup copy should be readable")
 	assert.True(t, bytes.Equal(onDisk, w.Body.Bytes()), "streamed and on-disk backup should be byte-identical")
+}
+
+// TestBackupRestore_SQLite proves the SQL (sqlite) backend works end-to-end
+// through the backup/restore HTTP handlers: it builds a sqlite-backed API
+// server, seeds two proxies and an admin user, downloads a snapshot via
+// POST /api/backup, then restores the bytes into a fresh sqlite store
+// (pre-seeded with junk that the restore must wipe) and asserts the seeded
+// nodes + user survive. It mirrors TestBackupDownloadRoundTrip but swaps the
+// memStore for a real sqlite store so the JSON snapshot path of sqlStore
+// (Backup/Restore over the {proxies,sources,users,sessions} shape) is
+// exercised through the same HTTP surface an operator uses.
+func TestBackupRestore_SQLite(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Open a sqlite store backing the source server.
+	st, err := store.NewSQLStore("sqlite", filepath.Join(t.TempDir(), "backup-sqlite.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	// 2) Seed two proxies with distinct IPs and a user.
+	require.NoError(t, st.BulkSave(ctx, []model.Proxy{
+		{ID: model.ProxyID("30.30.30.30", 8080, "http"), Host: "30.30.30.30", Port: 8080, Scheme: "http", Alive: true},
+		{ID: model.ProxyID("40.40.40.40", 3128, "http"), Host: "40.40.40.40", Port: 3128, Scheme: "http", Alive: true},
+	}))
+	require.NoError(t, st.SaveUser(ctx, store.User{ID: "u-sql", Username: "sqluser", Role: store.RoleAdmin}))
+
+	// 3) Build an API server backed by THIS sqlite store, replicating
+	// newServer's option list exactly. We cannot call newServer(t) because it
+	// backs the API with a memStore; instead we wire the same options against
+	// our sqlite store directly.
+	sched := &fakeScheduler{jobID: "job-123"}
+	cfg := &config.Config{}
+	cfg.ApplyDefaults()
+	cfg.Auth.Password = "admin"
+	a := auth.New("admin", auth.WithTTL(time.Hour))
+	s := New(st, sched, cfg, filepath.Join(t.TempDir(), "config.yaml"),
+		WithAuth(a),
+		WithEventBus(eventbus.New()),
+		WithLogBuffer(logbuf.New(logbuf.DefaultCapacity)),
+		WithMetrics(metrics.New(24)),
+		WithEntry(fakeEntry{httpOn: true, socksOn: false}),
+		WithSubToken(testSubToken),
+		WithSSRFCheck(func(string) error { return nil }),
+	)
+
+	// 4) Log in to obtain an admin token.
+	tok := loginOK(t, s)
+
+	// 5) Download the backup snapshot via the HTTP handler.
+	w := do(s, "POST", "/api/backup", tok)
+	require.Equal(t, http.StatusOK, w.Code, "backup body: %s", w.Body.String())
+	require.NotEmpty(t, w.Body.Bytes(), "backup must produce bytes")
+	snapshot := w.Body.Bytes()
+
+	// 6) Restore into a FRESH sqlite store, pre-seeded with junk that restore
+	// must wipe. Restoring directly through Store.Restore exercises the same
+	// code path the POST /api/restore handler invokes.
+	dstStore, err := store.NewSQLStore("sqlite", filepath.Join(t.TempDir(), "restore-sqlite.db"))
+	require.NoError(t, err)
+	defer dstStore.Close()
+	require.NoError(t, dstStore.Save(ctx, model.Proxy{
+		ID: model.ProxyID("1.2.3.4", 80, "http"), Host: "1.2.3.4", Port: 80, Scheme: "http",
+	}))
+	require.NoError(t, dstStore.Restore(ctx, bytes.NewReader(snapshot)))
+
+	// 7) Assert: 2 seeded proxies survive (junk wiped), and the user round-trips.
+	all, err := dstStore.List(ctx, store.Filter{})
+	require.NoError(t, err)
+	assert.Len(t, all, 2, "restored sqlite store should have the 2 seeded proxies (junk wiped)")
+	u, err := dstStore.GetUser(ctx, "u-sql")
+	require.NoError(t, err)
+	assert.Equal(t, "sqluser", u.Username)
 }

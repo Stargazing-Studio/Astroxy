@@ -1,0 +1,316 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+)
+
+// sqliteTempDSN returns a fresh sqlite database path inside the test's temp
+// directory. t.TempDir is unique per test so two tests never clash over the
+// same file. A bare path is used (no "file:" URI) so the modernc.org/sqlite
+// driver treats it as a plain file DSN and NewSQLStore's ensureSQLiteParentDir
+// creates the parent directory.
+func sqliteTempDSN(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "test.db")
+}
+
+// tokenStoreProvider is the interface sqlStore implements to expose its
+// TokenStore. Declared locally so tests do not need to import the concrete
+// sqlStore type (the Store interface does not carry TokenStore).
+type tokenStoreProvider interface {
+	TokenStore() auth.TokenStore
+}
+
+// newSQLTokenStore opens a fresh sqlite store at a temp path, extracts its
+// SQLTokenStore, and returns it together with the dbPath (so a test can
+// simulate a restart by re-opening the same file via openSQLTokenStoreAt) and
+// a close_ func that closes the underlying Store handle.
+func newSQLTokenStore(t *testing.T) (ts *SQLTokenStore, dbPath string, close_ func()) {
+	t.Helper()
+	dbPath = filepath.Join(t.TempDir(), "tokens.db")
+	st, err := NewSQLStore(driverSQLite, dbPath)
+	require.NoError(t, err)
+	tsp, ok := st.(tokenStoreProvider)
+	require.True(t, ok, "sqlStore must expose TokenStore()")
+	ts, ok = tsp.TokenStore().(*SQLTokenStore)
+	require.True(t, ok, "TokenStore() must return *SQLTokenStore")
+	return ts, dbPath, func() { _ = st.Close() }
+}
+
+// openSQLTokenStoreAt re-opens an existing sqlite file (simulating a restart)
+// and returns the SQLTokenStore backed by it. The sessions table created by
+// NewSQLStore is recreated idempotently, so previously persisted tokens are
+// visible. The underlying Store handle is closed via t.Cleanup.
+func openSQLTokenStoreAt(t *testing.T, dbPath string) *SQLTokenStore {
+	t.Helper()
+	st, err := NewSQLStore(driverSQLite, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	tsp, ok := st.(tokenStoreProvider)
+	require.True(t, ok, "sqlStore must expose TokenStore()")
+	ts, ok := tsp.TokenStore().(*SQLTokenStore)
+	require.True(t, ok, "TokenStore() must return *SQLTokenStore")
+	return ts
+}
+
+// TestSQLStore_SQLite runs the shared Store suite against a sqlite-backed
+// store. It is the regression guard for the full proxy CRUD + filter +
+// save-update + delete surface on the SQL backend using the pure-Go modernc
+// driver (no CGO, no external service).
+func TestSQLStore_SQLite(t *testing.T) {
+	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer s.Close()
+	runStoreTests(t, s)
+}
+
+// TestSQLStore_SQLiteBackupRestore runs the Backup → wipe → Restore round-trip
+// against a sqlite-backed store. It guards the JSON-snapshot path used by the
+// SQL backend and ensures a backup produced on the same handle restores
+// cleanly back into the live database.
+func TestSQLStore_SQLiteBackupRestore(t *testing.T) {
+	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer s.Close()
+	runBackupRestoreTests(t, s)
+}
+
+// TestSQLStore_SQLiteSources runs Source CRUD against a sqlite-backed store.
+// It is the SQL-backend counterpart to TestBoltStoreSources and guards the
+// sources table upsert/scan/delete paths.
+func TestSQLStore_SQLiteSources(t *testing.T) {
+	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer s.Close()
+	runSourceTests(t, s)
+}
+
+// TestSQLStore_DeleteStaleSkipsManual verifies DeleteStale on the SQL backend
+// removes only expired non-manual proxies and retains manual ones even when
+// their ExpiresAt is in the past. This guards the Go-side manual-source
+// exemption layered on top of the expires_at pushdown.
+func TestSQLStore_DeleteStaleSkipsManual(t *testing.T) {
+	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer s.Close()
+
+	ctx := context.Background()
+	past := time.Now().Add(-time.Hour)
+
+	manual := model.Proxy{
+		ID:        model.ProxyID("10.0.0.1", 8080, "http"),
+		Host:      "10.0.0.1",
+		Port:      8080,
+		Scheme:    "http",
+		Source:    "manual",
+		ExpiresAt: past,
+	}
+	other := model.Proxy{
+		ID:        model.ProxyID("10.0.0.2", 8080, "http"),
+		Host:      "10.0.0.2",
+		Port:      8080,
+		Scheme:    "http",
+		Source:    "other",
+		ExpiresAt: past,
+	}
+	require.NoError(t, s.BulkSave(ctx, []model.Proxy{manual, other}))
+
+	removed, err := s.DeleteStale(ctx, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed, "only the non-manual expired proxy is removed")
+
+	// Manual proxy is retained even though its ExpiresAt is in the past.
+	got, err := s.Get(ctx, manual.ID)
+	require.NoError(t, err)
+	assert.Equal(t, manual.Host, got.Host, "manual proxy survives DeleteStale")
+
+	// Non-manual proxy is gone.
+	_, err = s.Get(ctx, other.ID)
+	assert.ErrorIs(t, err, ErrNotFound, "non-manual expired proxy is deleted")
+}
+
+// TestSQLStoreBackupMatchesMemFormat proves SQL→mem cross-backend backup
+// portability: a backup produced by the SQL backend restores cleanly into a
+// memStore, because memStore.Restore ignores the extra sessions field carried
+// by sqlSnapshot. This guards the isomorphic snapshot shape shared by the two
+// backends.
+func TestSQLStoreBackupMatchesMemFormat(t *testing.T) {
+	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer s.Close()
+
+	ctx := context.Background()
+	require.NoError(t, s.BulkSave(ctx, sampleProxies()))
+
+	src := sampleSources()[0]
+	require.NoError(t, s.SaveSource(ctx, src))
+
+	user := User{
+		ID:       "u1",
+		Username: "admin",
+		Role:     RoleAdmin,
+	}
+	require.NoError(t, s.SaveUser(ctx, user))
+
+	var buf bytes.Buffer
+	require.NoError(t, s.Backup(ctx, &buf))
+	require.NotEmpty(t, buf.Bytes())
+
+	dst := NewMemStore()
+	require.NoError(t, dst.Restore(ctx, bytes.NewReader(buf.Bytes())))
+
+	all, err := dst.List(ctx, Filter{})
+	require.NoError(t, err)
+	assert.Len(t, all, 3, "proxies restored into mem store")
+
+	gotSrcs, err := dst.ListSources(ctx)
+	require.NoError(t, err)
+	assert.Len(t, gotSrcs, 1, "source restored into mem store")
+
+	gotUser, err := dst.GetUser(ctx, user.ID)
+	require.NoError(t, err)
+	assert.Equal(t, user.Username, gotUser.Username, "user restored into mem store")
+}
+
+// TestSQLTokenStorePersistsAcrossRestart is the regression guard for session
+// persistence across restarts on the SQL backend: a token saved before the db
+// is closed must still be present (with the correct expiry) after the db is
+// re-opened from the same file. Before the SQLTokenStore existed, a restart
+// dropped every live session and forced re-login.
+func TestSQLTokenStorePersistsAcrossRestart(t *testing.T) {
+	ts, dbPath, close_ := newSQLTokenStore(t)
+
+	const tok = "session-abc"
+	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, ts.Save(tok, exp))
+	got, ok := ts.Lookup(tok)
+	require.True(t, ok, "token present before restart")
+	assert.True(t, got.Equal(exp), "expiry round-trips before restart: %s != %s", got, exp)
+
+	_, ok = ts.Lookup("never-saved")
+	assert.False(t, ok, "unsaved token absent before restart")
+
+	close_()
+	ts2 := openSQLTokenStoreAt(t, dbPath)
+
+	got, ok = ts2.Lookup(tok)
+	require.True(t, ok, "token survives restart")
+	assert.True(t, got.Equal(exp), "expiry survives restart: %s != %s", got, exp)
+	_, ok = ts2.Lookup("never-saved")
+	assert.False(t, ok, "unsaved token still absent after restart")
+}
+
+// TestSQLTokenStoreSessionPersistsAcrossRestart verifies the SessionStore
+// (RBAC) path on the SQL backend: a full session (identity + expiry) saved
+// before a restart is fully reconstructed after the db is re-opened, so the
+// live token keeps its username + role and the user is not silently
+// downgraded to the bootstrap admin.
+func TestSQLTokenStoreSessionPersistsAcrossRestart(t *testing.T) {
+	ts, dbPath, close_ := newSQLTokenStore(t)
+
+	const tok = "rbac-session"
+	info := auth.SessionInfo{
+		Expiry:   time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second),
+		Username: "alice",
+		Role:     "operator",
+	}
+	require.NoError(t, ts.SaveSession(tok, info))
+	got, ok := ts.LookupSession(tok)
+	require.True(t, ok, "session present before restart")
+	assert.Equal(t, info, got, "full session round-trips before restart")
+
+	close_()
+	ts2 := openSQLTokenStoreAt(t, dbPath)
+
+	got, ok = ts2.LookupSession(tok)
+	require.True(t, ok, "session survives restart")
+	assert.Equal(t, info.Username, got.Username, "username survives restart")
+	assert.Equal(t, info.Role, got.Role, "role survives restart")
+	assert.True(t, got.Expiry.Equal(info.Expiry), "expiry survives restart")
+}
+
+// TestSQLTokenStoreDeleteAndDeleteAll verifies per-token and bulk deletion
+// both clear the sessions table on the SQL backend, and that the deletions
+// themselves persist across a restart (a deleted token does not resurrect).
+func TestSQLTokenStoreDeleteAndDeleteAll(t *testing.T) {
+	ts, dbPath, close_ := newSQLTokenStore(t)
+
+	exp := time.Now().Add(time.Hour)
+	require.NoError(t, ts.Save("keep", exp))
+	require.NoError(t, ts.Save("drop", exp))
+
+	require.NoError(t, ts.Delete("drop"))
+	_, ok := ts.Lookup("drop")
+	assert.False(t, ok, "deleted token absent")
+	_, ok = ts.Lookup("keep")
+	assert.True(t, ok, "unrelated token still present")
+
+	require.NoError(t, ts.DeleteAll())
+	_, ok = ts.Lookup("keep")
+	assert.False(t, ok, "DeleteAll cleared the table")
+
+	close_()
+	ts2 := openSQLTokenStoreAt(t, dbPath)
+	_, ok = ts2.Lookup("keep")
+	assert.False(t, ok, "deleted token stays gone after restart")
+	_, ok = ts2.Lookup("drop")
+	assert.False(t, ok, "deleted token stays gone after restart")
+}
+
+// TestSQLTokenStoreNilDBGuarded verifies a nil underlying db (misconfiguration
+// — e.g. NewSQLTokenStore(nil, "sqlite")) surfaces the documented sentinel
+// error rather than panicking, and that Lookups return false rather than
+// crashing.
+func TestSQLTokenStoreNilDBGuarded(t *testing.T) {
+	ts := NewSQLTokenStore(nil, driverSQLite)
+	assert.ErrorIs(t, ts.Save("x", time.Now()), ErrTokenStoreUnsupported)
+	_, ok := ts.Lookup("x")
+	assert.False(t, ok)
+	assert.ErrorIs(t, ts.Delete("x"), ErrTokenStoreUnsupported)
+	assert.ErrorIs(t, ts.DeleteAll(), ErrTokenStoreUnsupported)
+	assert.ErrorIs(t, ts.SaveSession("x", auth.SessionInfo{}), ErrTokenStoreUnsupported)
+	_, ok = ts.LookupSession("x")
+	assert.False(t, ok)
+}
+
+// TestSQLStore_MySQL runs the shared Store suite against a MySQL backend when
+// the ASTROXY_TEST_MYSQL_DSN env var is set. It is gated so the normal test
+// run does not require a live MySQL instance; the sqlite suite already covers
+// the shared code paths. This proves the mysql driver path compiles and runs.
+func TestSQLStore_MySQL(t *testing.T) {
+	dsn := os.Getenv("ASTROXY_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("set ASTROXY_TEST_MYSQL_DSN to run mysql integration")
+	}
+	s, err := NewSQLStore(driverMySQL, dsn)
+	require.NoError(t, err)
+	defer s.Close()
+	runStoreTests(t, s)
+}
+
+// TestSQLStore_Postgres runs the shared Store suite against a PostgreSQL
+// backend when the ASTROXY_TEST_PG_DSN env var is set. It is gated so the
+// normal test run does not require a live Postgres instance; the sqlite suite
+// already covers the shared code paths. This proves the postgres driver path
+// compiles and runs.
+func TestSQLStore_Postgres(t *testing.T) {
+	dsn := os.Getenv("ASTROXY_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("set ASTROXY_TEST_PG_DSN to run postgres integration")
+	}
+	s, err := NewSQLStore(driverPostgres, dsn)
+	require.NoError(t, err)
+	defer s.Close()
+	runStoreTests(t, s)
+}
