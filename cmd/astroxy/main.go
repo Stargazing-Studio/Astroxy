@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"go.etcd.io/bbolt"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/api"
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
@@ -131,7 +130,7 @@ func run(args []string) int {
 	appLog.Infof("Astroxy %s — mode=%s, %d sources, api=%s", version, cfg.Mode, len(cfg.Sources), cfg.API.Addr)
 
 	// Store.
-	st, err := store.NewBoltStore(cfg.Store.Path)
+	st, err := store.Open(cfg.Store)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open store: %v\n", err)
 		return 1
@@ -254,7 +253,7 @@ func run(args []string) int {
 	// entries when full rather than blocking the hot audit path. An empty or
 	// unwritable path disables persistence (the buffer degrades to the pure
 	// in-memory ring) so a read-only data dir never aborts startup.
-	logs := newAuditBuffer(cfg.Store.Path)
+	logs := newAuditBuffer(cfg.Store.Path, cfg.Store.Driver, cfg.Store.DSN)
 
 	// Bridge bus log events into the log buffer so /api/logs surfaces runtime
 	// messages (fetch/check failures emitted by the scheduler).
@@ -265,14 +264,15 @@ func run(args []string) int {
 	// (explicitly set to "" in config disables auth).
 	var authenticator *auth.Authenticator
 	if cfg.Auth.Password != "" {
-		// Persist sessions in the same bbolt file so logins survive restarts
-		// (auth.WithTokenStore). The "sessions" bucket is created by
-		// NewBoltStore; the concrete store exposes the shared *bbolt.DB handle
-		// via DB() so we attach the adapter without opening a second file.
+		// Persist sessions so logins survive restarts (auth.WithTokenStore).
+		// The concrete store exposes a TokenStore() adapter over its backing
+		// database (bbolt's sessions bucket or the SQL "sessions" table) so
+		// we attach it through a backend-agnostic interface without the caller
+		// knowing whether bbolt or SQL is in use.
 		var tokenStore auth.TokenStore
-		type dbBacked interface{ DB() *bbolt.DB }
-		if dbb, ok := st.(dbBacked); ok {
-			tokenStore = store.NewBoltTokenStore(dbb.DB())
+		type tokenStoreProvider interface{ TokenStore() auth.TokenStore }
+		if tsp, ok := st.(tokenStoreProvider); ok {
+			tokenStore = tsp.TokenStore()
 		}
 		opts := []auth.Option{}
 		if tokenStore != nil {
@@ -746,15 +746,32 @@ func bridgeLogs(bus *eventbus.Bus, logs *logbuf.Buffer) {
 
 // newAuditBuffer builds the shared log buffer and, when possible, attaches a
 // JSONL-on-disk persister so the audit trail survives restarts (C6). The file
-// lives next to the bbolt store (data/audit.log by default) and is opened in
+// lives under the data dir (data/audit.log by default) and is opened in
 // append mode so each process run extends it. Persistence is best-effort: the
 // in-memory ring stays the source of truth for /api/logs and the file write
 // runs on a bounded background goroutine inside logbuf; a full queue drops
 // entries rather than blocking the hot audit path. When the data dir is not
 // writable (or the path is empty) we fall back to a pure in-memory ring and
 // log a warning — a read-only data dir must never abort startup.
-func newAuditBuffer(storePath string) *logbuf.Buffer {
-	dir := filepath.Dir(storePath)
+func newAuditBuffer(storePath, driver, dsn string) *logbuf.Buffer {
+	// Resolve the directory for the audit log. Under bbolt storePath is the db
+	// file path, so its parent is the data dir. Under a SQL backend storePath is
+	// usually empty (the connection lives in dsn), so fall back to "data".
+	// For sqlite the DSN may be a bare file path or a "file:" URI; extract the
+	// dir from a bare path, and for "file:" URIs / non-bbolt backends default to
+	// "data".
+	dir := ""
+	if storePath != "" {
+		dir = filepath.Dir(storePath)
+	}
+	if dir == "" || dir == "." {
+		// Try to infer a local dir from the sqlite DSN when it is a bare path.
+		if driver != "" && driver != "bbolt" && dsn != "" && !strings.HasPrefix(dsn, "file:") && dsn != ":memory:" {
+			if d := filepath.Dir(dsn); d != "" && d != "." {
+				dir = d
+			}
+		}
+	}
 	if dir == "" || dir == "." {
 		dir = "data"
 	}

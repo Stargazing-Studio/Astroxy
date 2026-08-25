@@ -216,7 +216,19 @@ scheduler:
     # so it never spins in a tight loop. Only matters when node_ttl_s > 0.
     reaper_interval_s: 3600
 store:
+    # Storage backend driver: "" or "bbolt" (default, single embedded file at
+    # path) | "sqlite" | "mysql" | "postgres". Leave empty for the zero-migration
+    # bbolt default. Selecting sqlite/mysql/postgres requires a dsn; path is
+    # then unused. The offline IP-quality databases (mmdb_dir, ip_quality, asn,
+    # vpn/tor lists, ip2proxy) are independent of this setting and are always
+    # file-based.
+    driver: ""
     path: data/astroxy.db
+    # Connection string for the SQL backends. Ignored for bbolt. Examples:
+    #   sqlite:   "file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)"
+    #   mysql:    "astroxy:pass@tcp(127.0.0.1:3306)/astroxy?parseTime=true&loc=Local"
+    #   postgres: "postgres://astroxy:pass@127.0.0.1:5432/astroxy?sslmode=disable"
+    dsn: ""
     # Directory where POST /api/backup tees a copy of each downloaded snapshot
     # (astroxy-<ts>.db) and where POST /api/restore writes its pre-restore safety
     # copy (pre-restore-<ts>.db). Both writes are best-effort. Empty (default via
