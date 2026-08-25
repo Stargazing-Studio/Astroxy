@@ -5,6 +5,9 @@
 // Bucket layout: a single "proxies" bucket maps Proxy.ID → JSON-encoded Proxy,
 // and a "sources" bucket maps Source.ID → JSON-encoded Source (config + runtime
 // state) so CRUD survives restarts.
+//
+// A SQL backend (SQLite/MySQL/PostgreSQL) is also available via NewSQLStore /
+// Open, using a JSON-document-column schema; bbolt remains the default.
 package store
 
 import (
@@ -21,6 +24,7 @@ import (
 
 	"go.etcd.io/bbolt"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
@@ -170,6 +174,13 @@ func NewBoltStore(path string) (Store, error) {
 // packages can attach additional buckets/adapters (e.g. a TokenStore) to the
 // same database file rather than opening a second handle.
 func (s *bboltStore) DB() *bbolt.DB { return s.db }
+
+// TokenStore returns an auth.TokenStore backed by the sessions bbolt bucket,
+// sharing this store's *bbolt.DB handle. main.go uses it to persist auth
+// sessions across restarts. This decouples main.go from the concrete bbolt
+// handle so non-bbolt backends can provide their own token store through the
+// same interface (see sqlStore.TokenStore).
+func (s *bboltStore) TokenStore() auth.TokenStore { return NewBoltTokenStore(s.db) }
 
 // Save upserts a single proxy.
 func (s *bboltStore) Save(_ context.Context, p model.Proxy) error {
