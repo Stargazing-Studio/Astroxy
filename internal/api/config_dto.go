@@ -123,9 +123,10 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 
 // handleConfigExport streams the live configuration as a YAML download. By
 // default it redacts secret fields (auth.password, auth.sub_token,
-// entry.auth_token, and every entry.api_keys[].key) to "<redacted>" so a
-// downloaded file is safe to share or stash in version control without leaking
-// credentials. Passing ?include_secrets=true returns the full secrets verbatim.
+// entry.auth_token, every entry.api_keys[].key, and store.dsn for the
+// mysql/postgres drivers) to "<redacted>" so a downloaded file is safe to share
+// or stash in version control without leaking credentials. Passing
+// ?include_secrets=true returns the full secrets verbatim.
 //
 // The entire GET /api/config/export path is admin-only: rbacAllowed gates it
 // to admin in the GET branch (alongside /api/users and /api/entry/keys) — a
@@ -223,6 +224,9 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 			redacted = append(redacted, fmt.Sprintf("entry.api_keys[%d].key", i))
 		}
 	}
+	if (imported.Store.Driver == "mysql" || imported.Store.Driver == "postgres") && imported.Store.DSN == placeholder {
+		redacted = append(redacted, "store.dsn")
+	}
 	if len(redacted) > 0 {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("import refused: secret fields are the export placeholder %q: %s", placeholder, strings.Join(redacted, ", ")))
 		return
@@ -259,6 +263,9 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 // the read lock, never the live config. A re-import of a redacted file would
 // leave "<redacted>" in those slots, which Validate tolerates (they are just
 // strings); operators who import a redacted file back must re-fill the secrets.
+// store.dsn is also redacted for the mysql/postgres drivers (it embeds the DB
+// password); the sqlite DSN is a file path without credentials and is left
+// intact.
 func redactConfigSecrets(c *config.Config) {
 	const placeholder = "<redacted>"
 	if c.Auth.Password != "" {
@@ -274,6 +281,13 @@ func redactConfigSecrets(c *config.Config) {
 		if c.Entry.APIKeys[i].Key != "" {
 			c.Entry.APIKeys[i].Key = placeholder
 		}
+	}
+	// store.dsn carries the DB password for the mysql/postgres backends
+	// (e.g. "user:pass@tcp(...)" or "postgres://user:pass@..."). Redact it for
+	// those drivers so a shared export does not leak the DB password. The
+	// sqlite DSN is a file path without credentials and is left intact.
+	if (c.Store.Driver == "mysql" || c.Store.Driver == "postgres") && c.Store.DSN != "" {
+		c.Store.DSN = placeholder
 	}
 }
 
