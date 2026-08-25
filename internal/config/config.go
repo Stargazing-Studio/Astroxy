@@ -199,9 +199,25 @@ type SchedulerConfig struct {
 	ReaperIntervalS int `yaml:"reaper_interval_s"`
 }
 
-// StoreConfig points at the on-disk bbolt database file.
+// StoreConfig selects the storage backend. The default backend is bbolt (a
+// single embedded file at Path); Driver may instead be "sqlite", "mysql", or
+// "postgres", in which case DSN holds the connection string and Path is unused.
+// An empty Driver means bbolt (backward compatible — existing deployments need
+// no migration).
 type StoreConfig struct {
+	// Driver selects the storage backend: "" or "bbolt" (default, single
+	// embedded file) | "sqlite" | "mysql" | "postgres".
+	Driver string `yaml:"driver"`
+	// Path is the bbolt database file path. Used only when Driver is "" or
+	// "bbolt". Defaults to "data/astroxy.db".
 	Path string `yaml:"path"`
+	// DSN is the connection string for the SQL backends (sqlite/mysql/postgres).
+	// For sqlite it is a file path or "file:..." URI; for mysql a DSN like
+	// "user:pass@tcp(host:3306)/db?parseTime=true&loc=Local"; for postgres a
+	// standard PG URL like "postgres://user:pass@host:5432/db?sslmode=disable".
+	// Required when Driver is sqlite/mysql/postgres; ignored for bbolt. sqlite
+	// defaults to "data/astroxy.db" when empty.
+	DSN string `yaml:"dsn"`
 	// BackupDir is where automated on-disk backup snapshots are written before
 	// a restore (a pre-restore safety copy of the live database) and where the
 	// API writes on-demand backups when an operator downloads via /api/backup
@@ -430,8 +446,23 @@ func (c *Config) ApplyDefaults() {
 	if c.Scheduler.ReaperIntervalS <= 0 {
 		c.Scheduler.ReaperIntervalS = 3600 // 1h
 	}
-	if c.Store.Path == "" {
-		c.Store.Path = "data/astroxy.db"
+	// Storage backend defaults. An empty Driver means bbolt (the default,
+	// backward-compatible single-file backend); keep the existing Path default.
+	// For the SQL backends, Path is unused — only sqlite gets a default DSN
+	// (a local file); mysql/postgres require an explicit DSN and are left empty
+	// here so Validate surfaces the missing connection string.
+	switch c.Store.Driver {
+	case "", "bbolt":
+		if c.Store.Path == "" {
+			c.Store.Path = "data/astroxy.db"
+		}
+	case "sqlite":
+		if c.Store.DSN == "" {
+			c.Store.DSN = "data/astroxy.db"
+		}
+		// Path stays empty for SQL backends.
+	case "mysql", "postgres":
+		// No default DSN — Validate requires one.
 	}
 	// BackupDir defaults alongside the database file. Empty is allowed (the
 	// on-disk pre-restore copy is skipped) but a sensible default keeps the
@@ -602,8 +633,19 @@ func (c *Config) Validate() error {
 	if c.Scheduler.CheckIntervalS <= 0 {
 		return fmt.Errorf("scheduler.check_interval_s must be > 0")
 	}
-	if c.Store.Path == "" {
-		return fmt.Errorf("store.path must be set")
+	// Storage backend validation. Empty/bbolt require a Path; the SQL backends
+	// require a DSN. An unrecognized driver is rejected.
+	switch c.Store.Driver {
+	case "", "bbolt":
+		if c.Store.Path == "" {
+			return fmt.Errorf("store.path must be set")
+		}
+	case "sqlite", "mysql", "postgres":
+		if c.Store.DSN == "" {
+			return fmt.Errorf("store.dsn must be set for driver %q", c.Store.Driver)
+		}
+	default:
+		return fmt.Errorf("store.driver %q is not supported (use bbolt, sqlite, mysql, or postgres)", c.Store.Driver)
 	}
 	if c.API.Addr == "" {
 		return fmt.Errorf("api.addr must be set")

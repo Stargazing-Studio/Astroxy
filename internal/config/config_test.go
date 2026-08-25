@@ -382,3 +382,65 @@ func TestValidateDoesNotRejectDefaultPassword(t *testing.T) {
 	// ApplyDefaults sets password to "admin"; Validate must not error.
 	assert.NoError(t, cfg.Validate())
 }
+
+// TestStoreBackendDefaults verifies the SQL backend defaults: sqlite gets a
+// local-file DSN default when none is provided, and a fully-specified postgres
+// config validates. The bbolt default (empty driver → data/astroxy.db) is
+// already covered by TestLoadDefaults.
+func TestStoreBackendDefaults(t *testing.T) {
+	t.Run("sqlite default dsn", func(t *testing.T) {
+		p := writeConfig(t, "store:\n  driver: sqlite\n")
+		cfg, err := Load(p)
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+		assert.Equal(t, "sqlite", cfg.Store.Driver)
+		assert.Equal(t, "data/astroxy.db", cfg.Store.DSN, "sqlite should default DSN to a local file")
+		assert.Empty(t, cfg.Store.Path, "path is unused for SQL backends")
+		require.NoError(t, cfg.Validate(), "sqlite with default DSN must validate")
+	})
+
+	t.Run("postgres with dsn", func(t *testing.T) {
+		p := writeConfig(t, "store:\n  driver: postgres\n  dsn: \"postgres://u:p@h:5432/db\"\n")
+		cfg, err := Load(p)
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+		assert.Equal(t, "postgres", cfg.Store.Driver)
+		assert.Equal(t, "postgres://u:p@h:5432/db", cfg.Store.DSN)
+		require.NoError(t, cfg.Validate(), "postgres with explicit DSN must validate")
+	})
+}
+
+// TestStoreBackendValidateErrors verifies the SQL backend validation rules:
+// mysql/postgres require a DSN, and an unrecognized driver is rejected. Load
+// calls ApplyDefaults then Validate, so these surface as Load errors.
+func TestStoreBackendValidateErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		yaml   string
+		errSub string
+	}{
+		{
+			name:   "mysql missing dsn",
+			yaml:   "store:\n  driver: mysql\n",
+			errSub: `store.dsn must be set for driver "mysql"`,
+		},
+		{
+			name:   "postgres missing dsn",
+			yaml:   "store:\n  driver: postgres\n",
+			errSub: `store.dsn must be set for driver "postgres"`,
+		},
+		{
+			name:   "unsupported driver",
+			yaml:   "store:\n  driver: cassandra\n",
+			errSub: `store.driver "cassandra" is not supported`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeConfig(t, tc.yaml)
+			_, err := Load(p)
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tc.errSub)
+		})
+	}
+}
