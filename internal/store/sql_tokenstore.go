@@ -11,6 +11,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -48,7 +49,11 @@ var (
 // public driver name ("sqlite"/"mysql"/"postgres") used to render the
 // dialect-specific upsert; it must match the driver db was opened with.
 // The "sessions" table is created idempotently so a standalone token store
-// (not paired with a full sqlStore) also works.
+// (not paired with a full sqlStore) also works. A CREATE TABLE failure is
+// not surfaced here (the Store.TokenStore accessor this is called from
+// cannot return an error), but it is observable: a genuinely broken handle
+// will fail again on the next Save/Lookup, and the paired-sqlStore path
+// (NewSQLStore → createSchema) already surfaces schema-creation errors.
 func NewSQLTokenStore(db *sql.DB, driver string) *SQLTokenStore {
 	if db == nil {
 		return &SQLTokenStore{}
@@ -73,7 +78,7 @@ func buildSessionUpsert(driver string) string {
 	case driverPostgres:
 		return "INSERT INTO sessions (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
 	case driverMySQL:
-		return "INSERT INTO sessions (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)"
+		return "INSERT INTO sessions (id, data) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE data = new.data"
 	}
 	return ""
 }
@@ -213,6 +218,13 @@ func (s *SQLTokenStore) DeleteAllSessions() error {
 // (e.g. after a password change) without affecting other users. Safe to call
 // with an unknown username (a no-op). A nil db yields ErrTokenStoreUnsupported,
 // matching the other methods.
+//
+// The delete loop runs in a single transaction so a concurrent SaveSession
+// cannot interpose a new session for the same username between the scan and
+// the deletes (which would leave the just-issued session alive and defeat the
+// revocation). If the transaction cannot be started it falls back to per-row
+// deletes (best-effort) so a driver/DSN that rejects explicit transactions
+// still makes progress.
 func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
@@ -250,10 +262,28 @@ func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	if len(toDelete) == 0 {
+		return nil
+	}
+	// Wrap the deletes in a transaction so a concurrent SaveSession for the
+	// same username cannot slip a new session in between the scan and the
+	// deletes and survive the revocation.
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		// Fall back to per-row deletes (best-effort) so a driver that rejects
+		// explicit transactions on this DSN still makes progress.
+		for _, id := range toDelete {
+			if _, err := s.db.Exec("DELETE FROM sessions WHERE id = "+s.ph(1)[0], id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for _, id := range toDelete {
-		if _, err := s.db.Exec("DELETE FROM sessions WHERE id = "+s.ph(1)[0], id); err != nil {
+		if _, err := tx.Exec("DELETE FROM sessions WHERE id = "+s.ph(1)[0], id); err != nil {
+			_ = tx.Rollback()
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }

@@ -140,6 +140,164 @@ func TestSQLStore_DeleteStaleSkipsManual(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNotFound, "non-manual expired proxy is deleted")
 }
 
+// TestSQLStore_DeleteStaleMixedTimezone verifies the UTC normalization fix for
+// the sqlite expires_at column. sqlite (modernc.org/sqlite) stores time.Time as
+// Go's String() form preserving the zone (e.g. "2030-01-01 12:00:00 +0000 UTC"
+// vs "2030-01-01 20:00:00 +0800 CST") and string-compares the stored text, so a
+// proxy stored in one zone and queried with a cutoff in another zone produces
+// wrong results: a proxy expiring 7h in the FUTURE (stored UTC) is incorrectly
+// selected for deletion by a +08:00 local cutoff, and a truly-expired proxy
+// stored in +08 is missed by a UTC cutoff. This reproduces the mixed-zone
+// scenario that arises in practice when a backup produced on a UTC server is
+// restored into a +08 server (or the host TZ changes): the stored ExpiresAt
+// values are UTC while the reaper's cutoff is local. Without UTC normalization
+// the reaper deletes non-expired proxies (data loss) or leaves expired ones
+// (reaper ineffective). With UTC normalization on both store and query sides
+// the string compare agrees with the instant compare for all zones.
+func TestSQLStore_DeleteStaleMixedTimezone(t *testing.T) {
+	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer s.Close()
+
+	ctx := context.Background()
+	cst := time.FixedZone("CST", 8*3600)
+
+	// nowUTC is the reaper's "now". The reaper runs in the server's local zone;
+	// simulate a +08 server by using a CST cutoff.
+	nowUTC := time.Date(2026, 8, 25, 10, 0, 0, 0, time.UTC)
+	nowCST := nowUTC.In(cst) // same instant, +08 label
+
+	// expiredCST: 08:00 UTC (== 16:00 +08). Instant < nowUTC → MUST be deleted.
+	expiredCST := time.Date(2026, 8, 25, 16, 0, 0, 0, cst) // 08:00 UTC
+	// futureUTC: 17:00 UTC. Instant > nowUTC → MUST survive (7h in the future).
+	futureUTC := time.Date(2026, 8, 25, 17, 0, 0, 0, time.UTC)
+
+	// Store one proxy with a +08 ExpiresAt and one with a UTC ExpiresAt, then
+	// run DeleteStale with a +08 cutoff. This is the exact shape of a UTC
+	// backup restored into a +08 server: stored values are mixed/UTC, the
+	// reaper's cutoff is local.
+	proxies := []model.Proxy{
+		{
+			ID:        model.ProxyID("10.0.0.1", 8080, "http"),
+			Host:      "10.0.0.1", Port: 8080, Scheme: "http", Source: "other",
+			ExpiresAt: expiredCST,
+		},
+		{
+			ID:        model.ProxyID("10.0.0.2", 8080, "http"),
+			Host:      "10.0.0.2", Port: 8080, Scheme: "http", Source: "other",
+			ExpiresAt: futureUTC,
+		},
+	}
+	require.NoError(t, s.BulkSave(ctx, proxies))
+
+	removed, err := s.DeleteStale(ctx, nowCST)
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed, "only the truly-expired proxy is removed; the future one survives")
+
+	// The expired proxy is gone.
+	_, err = s.Get(ctx, proxies[0].ID)
+	assert.ErrorIs(t, err, ErrNotFound, "expired (08:00 UTC < 10:00 UTC) proxy is deleted")
+
+	// The future proxy survives — this is the data-loss the fix prevents.
+	// Without UTC normalization, the +08 cutoff string-compares LESS than the
+	// UTC 17:00 stored value and the proxy would be wrongly deleted.
+	got, err := s.Get(ctx, proxies[1].ID)
+	require.NoError(t, err, "future (17:00 UTC > 10:00 UTC) proxy must survive")
+	assert.Equal(t, "10.0.0.2", got.Host)
+}
+
+// TestSQLStore_RestorePreservesExpiryAcrossTimezone verifies that a backup
+// produced in one timezone and restored in another preserves the expiry
+// semantics (the UTC normalization on the Restore write path). This is the
+// restore-half of the mixed-zone scenario: a UTC snapshot restored into a +08
+// server must still expire/reap correctly when the +08 reaper runs.
+func TestSQLStore_RestorePreservesExpiryAcrossTimezone(t *testing.T) {
+	src, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer src.Close()
+
+	ctx := context.Background()
+	cst := time.FixedZone("CST", 8*3600)
+	nowUTC := time.Date(2026, 8, 25, 10, 0, 0, 0, time.UTC)
+
+	// Seed one expired (in +08 representation) and one future (in UTC) proxy.
+	// They are stored UTC-normalized regardless of input zone.
+	require.NoError(t, src.BulkSave(ctx, []model.Proxy{
+		{
+			ID: model.ProxyID("10.0.0.1", 8080, "http"), Host: "10.0.0.1", Port: 8080,
+			Scheme: "http", Source: "other",
+			ExpiresAt: time.Date(2026, 8, 25, 16, 0, 0, 0, cst), // 08:00 UTC, expired
+		},
+		{
+			ID: model.ProxyID("10.0.0.2", 8080, "http"), Host: "10.0.0.2", Port: 8080,
+			Scheme: "http", Source: "other",
+			ExpiresAt: time.Date(2026, 8, 25, 17, 0, 0, 0, time.UTC), // 17:00 UTC, future
+		},
+	}))
+
+	var buf bytes.Buffer
+	require.NoError(t, src.Backup(ctx, &buf))
+
+	// Restore into a fresh store. The Restore write path UTC-normalizes the
+	// expires_at column, so the restored values behave identically to a
+	// fresh save.
+	dst, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	require.NoError(t, err)
+	defer dst.Close()
+	require.NoError(t, dst.Restore(ctx, bytes.NewReader(buf.Bytes())))
+
+	// Run the reaper with a +08 cutoff (as a +08 server would). The expired
+	// proxy is reaped; the future one survives.
+	removed, err := dst.DeleteStale(ctx, nowUTC.In(cst))
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed, "restored expired proxy is reaped; future proxy survives")
+	expiredID := model.ProxyID("10.0.0.1", 8080, "http")
+	futureID := model.ProxyID("10.0.0.2", 8080, "http")
+	_, err = dst.Get(ctx, expiredID)
+	assert.ErrorIs(t, err, ErrNotFound, "expired proxy gone after restore+reap")
+	got, err := dst.Get(ctx, futureID)
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.0.2", got.Host, "future proxy survives restore+reap")
+}
+
+// TestSQLStore_EnsureSQLiteParentDirError verifies ensureSQLiteParentDir
+// returns a wrapped error when os.MkdirAll fails, rather than silently
+// swallowing it. This guards the error-surfacing fix without relying on
+// platform-specific file permissions (Windows ignores 0o555): the mkdir is
+// forced to fail by pointing at a path whose parent collides with an existing
+// file.
+func TestSQLStore_EnsureSQLiteParentDirError(t *testing.T) {
+	// Create a regular file; asking MkdirAll to create a directory whose name
+	// collides with this file fails with "not a directory" on every platform.
+	root := t.TempDir()
+	fileAsDir := filepath.Join(root, "not-a-dir")
+	require.NoError(t, os.WriteFile(fileAsDir, []byte("x"), 0o644))
+
+	// A DSN whose parent is the file above cannot have its parent dir created.
+	dsn := filepath.Join(fileAsDir, "child", "test.db")
+	err := ensureSQLiteParentDir(dsn)
+	require.Error(t, err, "mkdir colliding with an existing file must error")
+	assert.ErrorContains(t, err, "sqlite parent dir", "error must be wrapped with context")
+}
+
+// TestSQLStore_EnsureSQLiteParentDirNoop verifies ensureSQLiteParentDir returns
+// nil for DSNs that are not bare file paths (URI, memory) and for a bare file
+// whose parent already exists — the happy path must not error.
+func TestSQLStore_EnsureSQLiteParentDirNoop(t *testing.T) {
+	assert.NoError(t, ensureSQLiteParentDir(""))
+	assert.NoError(t, ensureSQLiteParentDir(":memory:"))
+	assert.NoError(t, ensureSQLiteParentDir("file::memory:?cache=shared"))
+	assert.NoError(t, ensureSQLiteParentDir("file:/tmp/x.db"))
+
+	// Bare path under an existing dir: no error.
+	dir := t.TempDir()
+	assert.NoError(t, ensureSQLiteParentDir(filepath.Join(dir, "subdir", "test.db")))
+	// subdir was created.
+	info, err := os.Stat(filepath.Join(dir, "subdir"))
+	require.NoError(t, err)
+	assert.True(t, info.IsDir())
+}
+
 // TestSQLStoreBackupMatchesMemFormat proves SQL→mem cross-backend backup
 // portability: a backup produced by the SQL backend restores cleanly into a
 // memStore, because memStore.Restore ignores the extra sessions field carried

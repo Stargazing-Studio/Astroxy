@@ -55,8 +55,8 @@ type sqlStore struct {
 	// (postgres).
 	jsonType string
 	// expiresAtType is the DDL type for the proxies.expires_at column:
-	// "TIMESTAMPTZ" for sqlite/postgres, "TIMESTAMP NULL" for mysql (mysql has
-	// no TIMESTAMPTZ).
+	// "TIMESTAMPTZ" for sqlite/postgres, "DATETIME NULL" for mysql (mysql has no
+	// TIMESTAMPTZ; DATETIME avoids TIMESTAMP's Y2038 saturation).
 	expiresAtType string
 }
 
@@ -96,7 +96,9 @@ func NewSQLStore(driver, dsn string) (Store, error) {
 	// the DSN is a bare file path (mirrors NewBoltStore's mkdir). Guard against
 	// "file:" URIs and ":memory:" which are not plain paths.
 	if driver == driverSQLite {
-		ensureSQLiteParentDir(dsn)
+		if err := ensureSQLiteParentDir(dsn); err != nil {
+			return nil, fmt.Errorf("prepare sqlite path: %w", err)
+		}
 	}
 
 	db, err := sql.Open(driverNameFor(driver), dsn)
@@ -176,25 +178,35 @@ func jsonColumnType(driver string) string {
 }
 
 // expiresAtColumnType returns the DDL type for the proxies.expires_at column:
-// "TIMESTAMPTZ" for sqlite and postgres, "TIMESTAMP NULL" for mysql (mysql has
-// no TIMESTAMPTZ type; TIMESTAMP NULL allows the column to be nullable).
+// "TIMESTAMPTZ" for sqlite and postgres, "DATETIME NULL" for mysql. mysql's
+// native TIMESTAMP is a 32-bit signed seconds-since-epoch and saturates at
+// 2038-01-19 03:14:07 UTC, which would silently corrupt post-Y2038 expiry
+// values (and the codebase already writes times well beyond that in tests);
+// DATETIME is a 64-bit year 1..10000 field with the same nullable semantics, so
+// it is the correct column type for an unbounded expiry timestamp. mysql has no
+// TIMESTAMPTZ type.
 func expiresAtColumnType(driver string) string {
 	if driver == driverMySQL {
-		return "TIMESTAMP NULL"
+		return "DATETIME NULL"
 	}
 	return "TIMESTAMPTZ"
 }
 
 // ensureSQLiteParentDir creates the parent directory of the sqlite file when
-// dsn is a bare file path (no "file:" scheme, not ":memory:"). Errors are
-// ignored — a failure here surfaces as a clearer error from sql.Open/Ping.
-func ensureSQLiteParentDir(dsn string) {
+// dsn is a bare file path (no "file:" scheme, not ":memory:"). A mkdir failure
+// is returned so a misconfigured read-only parent surfaces here with a clear
+// message rather than as an opaque "unable to open database file" from the
+// driver's Ping. Returns nil for non-path DSNs (URI / memory).
+func ensureSQLiteParentDir(dsn string) error {
 	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, "file:") {
-		return
+		return nil
 	}
 	if dir := filepath.Dir(dsn); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create sqlite parent dir %q: %w", dir, err)
+		}
 	}
+	return nil
 }
 
 // createSchema runs the idempotent CREATE TABLE / CREATE INDEX statements for
@@ -292,14 +304,32 @@ func (s *sqlStore) buildUpsert(table string, withExpiry bool) string {
 	case driverMySQL:
 		if withExpiry {
 			return fmt.Sprintf(
-				"INSERT INTO %s (id, data, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data), expires_at = VALUES(expires_at)",
+				"INSERT INTO %s (id, data, expires_at) VALUES (?, ?, ?) AS new ON DUPLICATE KEY UPDATE data = new.data, expires_at = new.expires_at",
 				table)
 		}
 		return fmt.Sprintf(
-			"INSERT INTO %s (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)",
+			"INSERT INTO %s (id, data) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE data = new.data",
 			table)
 	}
 	return ""
+}
+
+// utcExpiresAt normalizes a time to UTC for the proxies.expires_at column.
+// sqlite stores time.Time as Go's String() (e.g. "2030-01-01 12:00:00 +0000
+// UTC" vs "2030-01-01 20:00:00 +0800 CST") and string-compares the stored text,
+// so a stored +08 value and a UTC cutoff compare lexically by their zone
+// suffixes rather than by instant — a proxy expiring 7h in the future can be
+// incorrectly selected for deletion (or a truly-expired one missed) once the
+// server's zone changes (e.g. a UTC backup restored into a +08 host). Normalizing
+// to UTC on both the write (Save/BulkSave/Restore) and the query (DeleteStale)
+// sides makes the string compare agree with the instant compare for all zones.
+// A zero time is returned unchanged (its UTC form is still the zero time, and
+// callers pass Valid:false so the column stays NULL).
+func utcExpiresAt(t time.Time) time.Time {
+	if t.IsZero() {
+		return t
+	}
+	return t.UTC()
 }
 
 // --- Proxy CRUD -----------------------------------------------------------
@@ -313,7 +343,7 @@ func (s *sqlStore) Save(_ context.Context, p model.Proxy) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: p.ExpiresAt, Valid: !p.ExpiresAt.IsZero()})
+	_, err = s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()})
 	return err
 }
 
@@ -333,7 +363,7 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 			if mErr != nil {
 				return mErr
 			}
-			if _, eErr := s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: p.ExpiresAt, Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
+			if _, eErr := s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
 				return eErr
 			}
 		}
@@ -349,7 +379,7 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 			_ = tx.Rollback()
 			return mErr
 		}
-		if _, eErr := tx.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: p.ExpiresAt, Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
+		if _, eErr := tx.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
 			_ = tx.Rollback()
 			return eErr
 		}
@@ -424,8 +454,10 @@ func (s *sqlStore) Delete(_ context.Context, id string) error {
 // semantics. Returns the count of removed proxies.
 func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error) {
 	// Select candidate rows (non-NULL expires_at < before); the manual-source
-	// exemption is applied Go-side.
-	rows, err := s.db.Query("SELECT id, data FROM proxies WHERE expires_at IS NOT NULL AND expires_at < "+s.ph(1)[0], before)
+	// exemption is applied Go-side. Normalize the cutoff to UTC so the
+	// string-compare against the UTC-normalized stored values agrees with the
+	// instant compare (see utcExpiresAt).
+	rows, err := s.db.Query("SELECT id, data FROM proxies WHERE expires_at IS NOT NULL AND expires_at < "+s.ph(1)[0], before.UTC())
 	if err != nil {
 		return 0, err
 	}
@@ -683,6 +715,12 @@ type sqlSnapshot struct {
 // users are unmarshaled into their typed values so the snapshot shape matches
 // memStore's memSnapshot (and a memStore can restore it); sessions are kept
 // as raw JSON keyed by token so the sessionRecord envelope survives verbatim.
+// The four reads run inside a single read transaction so a concurrent writer
+// (proxy save, session issue, user update) cannot interpose a partial mutation
+// between the table scans and produce a torn snapshot (e.g. a session whose
+// user has already been deleted, or a proxy saved after the proxies scan but
+// before the users scan). On sqlite/postgres the read transaction is a
+// consistent point-in-time snapshot; on mysql it is a REPEATABLE READ snapshot.
 func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	snap := sqlSnapshot{
 		Proxies:  make(map[string]model.Proxy),
@@ -691,8 +729,16 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 		Sessions: make(map[string]json.RawMessage),
 	}
 
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return fmt.Errorf("begin backup tx: %w", err)
+	}
+	// A read-only tx would be ideal, but we only ever Query inside it; keep the
+	// default isolation and Rollback at the end (no writes to commit).
+	defer func() { _ = tx.Rollback() }()
+
 	// proxies
-	pRows, err := s.db.Query("SELECT id, data FROM proxies")
+	pRows, err := tx.Query("SELECT id, data FROM proxies")
 	if err != nil {
 		return err
 	}
@@ -716,7 +762,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	_ = pRows.Close()
 
 	// sources
-	if err := backupTable(s.db, "sources", func(id string, raw []byte) {
+	if err := backupTableTx(tx, "sources", func(id string, raw []byte) {
 		var src Source
 		if json.Unmarshal(raw, &src) == nil {
 			snap.Sources[id] = src
@@ -726,7 +772,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	}
 
 	// users
-	if err := backupTable(s.db, "users", func(id string, raw []byte) {
+	if err := backupTableTx(tx, "users", func(id string, raw []byte) {
 		var u User
 		if json.Unmarshal(raw, &u) == nil {
 			snap.Users[id] = u
@@ -736,7 +782,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	}
 
 	// sessions — keep raw JSON so the sessionRecord envelope round-trips.
-	if err := backupTable(s.db, "sessions", func(id string, raw []byte) {
+	if err := backupTableTx(tx, "sessions", func(id string, raw []byte) {
 		// Copy raw so the map does not alias the driver's scan buffer.
 		snap.Sessions[id] = append(json.RawMessage(nil), raw...)
 	}); err != nil {
@@ -747,10 +793,10 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	return enc.Encode(snap)
 }
 
-// backupTable scans (id, data) rows from table and calls fn for each. It
-// closes the rows and surfaces any row/iteration error.
-func backupTable(db *sql.DB, table string, fn func(id string, raw []byte)) error {
-	rows, err := db.Query(fmt.Sprintf("SELECT id, data FROM %s", table))
+// backupTableTx scans (id, data) rows from table within tx and calls fn for
+// each. It closes the rows and surfaces any row/iteration error.
+func backupTableTx(tx *sql.Tx, table string, fn func(id string, raw []byte)) error {
+	rows, err := tx.Query(fmt.Sprintf("SELECT id, data FROM %s", table))
 	if err != nil {
 		return err
 	}
@@ -814,7 +860,7 @@ func (s *sqlStore) Restore(_ context.Context, r io.Reader) error {
 			_ = tx.Rollback()
 			return err
 		}
-		if _, err := tx.Exec(s.upsertProxy, id, data, sql.NullTime{Time: p.ExpiresAt, Valid: !p.ExpiresAt.IsZero()}); err != nil {
+		if _, err := tx.Exec(s.upsertProxy, id, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); err != nil {
 			_ = tx.Rollback()
 			return err
 		}

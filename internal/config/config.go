@@ -383,10 +383,51 @@ func (c *Config) applyDefaults() {
 	c.ApplyDefaults()
 }
 
+// applyMySQLDSNDefaults ensures the mysql DSN carries parseTime=true so
+// DATETIME/TIMESTAMP columns scan into time.Time (sql.NullTime). Without it the
+// go-sql-driver returns DATETIME as []byte, and the expires_at column round-trip
+// breaks silently (Save writes a time.Time, DeleteStale's range scan never
+// matches, Backup's typed decode fails). The operator may already include
+// parseTime=true (the documented DSN shape — see StoreConfig.DSN comment); in
+// that case this is a no-op. Other query params are preserved. sqlite and
+// postgres are untouched (sqlite's modernc driver handles time.Time natively;
+// pgx maps timestamptz without DSN flags).
+func (c *Config) applyMySQLDSNDefaults() {
+	if c.Store.Driver != "mysql" || c.Store.DSN == "" {
+		return
+	}
+	if dsnHasParseTime(c.Store.DSN) {
+		return
+	}
+	sep := "?"
+	if strings.Contains(c.Store.DSN, "?") {
+		sep = "&"
+	}
+	c.Store.DSN += sep + "parseTime=true"
+}
+
+// dsnHasParseTime reports whether the mysql DSN's query string already carries
+// a parseTime parameter (any value), so applyMySQLDSNDefaults does not append a
+// duplicate.
+func dsnHasParseTime(dsn string) bool {
+	q := strings.IndexByte(dsn, '?')
+	if q < 0 {
+		return false
+	}
+	for _, kv := range strings.Split(dsn[q+1:], "&") {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "parseTime" {
+			return true
+		}
+	}
+	return false
+}
+
 // ApplyDefaults fills in zero values with sensible defaults and is the exported
 // form of applyDefaults, so the API layer (and other external callers) can
 // normalize a config received over the wire before validating it.
 func (c *Config) ApplyDefaults() {
+	c.applyMySQLDSNDefaults()
 	if c.UserAgent == "" {
 		c.UserAgent = "Astroxy/1.0"
 	}

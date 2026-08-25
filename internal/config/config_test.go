@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -444,3 +445,69 @@ func TestStoreBackendValidateErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestStoreMySQLDSNParseTime verifies ApplyDefaults injects parseTime=true into
+// a mysql DSN that lacks it (without it the go-sql-driver returns DATETIME as
+// []byte and the expires_at column round-trip breaks), while leaving a DSN that
+// already carries parseTime untouched. Other drivers (sqlite/postgres) are not
+// modified.
+func TestStoreMySQLDSNParseTime(t *testing.T) {
+	t.Run("injects parseTime when missing", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Store.Driver = "mysql"
+		cfg.Store.DSN = "user:pass@tcp(host:3306)/db"
+		cfg.ApplyDefaults()
+		assert.Contains(t, cfg.Store.DSN, "parseTime=true",
+			"mysql DSN without parseTime must gain it after ApplyDefaults")
+		assert.True(t, dsnHasParseTime(cfg.Store.DSN),
+			"dsnHasParseTime must detect the injected param")
+	})
+
+	t.Run("preserves existing query params and parseTime", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Store.Driver = "mysql"
+		cfg.Store.DSN = "user:pass@tcp(host:3306)/db?loc=Local&parseTime=true"
+		orig := cfg.Store.DSN
+		cfg.ApplyDefaults()
+		assert.Equal(t, orig, cfg.Store.DSN,
+			"DSN already carrying parseTime must not be modified or duplicated")
+	})
+
+	t.Run("appends parseTime alongside existing params", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Store.Driver = "mysql"
+		cfg.Store.DSN = "user:pass@tcp(host:3306)/db?loc=Local"
+		cfg.ApplyDefaults()
+		assert.Contains(t, cfg.Store.DSN, "loc=Local",
+			"existing query params must be preserved")
+		assert.Contains(t, cfg.Store.DSN, "parseTime=true",
+			"parseTime must be appended with & when other params exist")
+		assert.Equal(t, 1, strings.Count(cfg.Store.DSN, "parseTime"),
+			"parseTime must appear exactly once")
+	})
+
+	t.Run("sqlite and postgres DSNs are untouched", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Store.Driver = "sqlite"
+		cfg.Store.DSN = "data/astroxy.db"
+		cfg.ApplyDefaults()
+		assert.Equal(t, "data/astroxy.db", cfg.Store.DSN,
+			"sqlite DSN must not receive mysql params")
+
+		cfg = &Config{}
+		cfg.Store.Driver = "postgres"
+		cfg.Store.DSN = "postgres://u:p@h:5432/db?sslmode=disable"
+		cfg.ApplyDefaults()
+		assert.Equal(t, "postgres://u:p@h:5432/db?sslmode=disable", cfg.Store.DSN,
+			"postgres DSN must not receive mysql params")
+	})
+
+	t.Run("empty mysql DSN is left for Validate to reject", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Store.Driver = "mysql"
+		cfg.ApplyDefaults()
+		assert.Empty(t, cfg.Store.DSN,
+			"empty mysql DSN must not gain a lone parseTime; Validate rejects it")
+	})
+}
+
