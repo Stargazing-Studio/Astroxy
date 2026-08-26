@@ -393,6 +393,94 @@ func TestEnsureMySQLParseTime(t *testing.T) {
 	}
 }
 
+// TestEnsureSQLitePragmas verifies the sqlite DSN normalization behind the
+// per-connection PRAGMA fix: WAL + busy_timeout are injected in modernc's
+// _pragma= DSN form (a db.Exec'd PRAGMA lands on one pooled connection only),
+// for BOTH accepted DSN shapes (bare path — modernc accepts query parameters
+// there too — and file: URI), an existing query string is preserved with the
+// append landing after it exactly once, a user-configured _pragma for the same
+// setting is respected rather than shadowed or duplicated, unrelated pragmas
+// do not suppress injection, and an empty DSN is left untouched.
+func TestEnsureSQLitePragmas(t *testing.T) {
+	const walAndBusy = "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	cases := []struct {
+		name string
+		dsn  string
+		want string // expected output; "" means unchanged input
+	}{
+		{"empty dsn untouched", "", ""},
+		{"bare path gets ? separator", "data/astroxy.db", "data/astroxy.db" + walAndBusy},
+		{"file: uri without query gets ? separator", "file:data/astroxy.db", "file:data/astroxy.db" + walAndBusy},
+		{
+			"appends alongside existing params exactly once",
+			"file:data/astroxy.db?mode=ro",
+			"file:data/astroxy.db?mode=ro&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		},
+		{
+			// The README-recommended shape already carries journal_mode.
+			"existing journal_mode wins; only busy_timeout appended",
+			"file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)",
+			"file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		},
+		{
+			// Missing pragmas are appended in sqliteDSNPragmas order, after
+			// whatever the DSN already carries.
+			"existing busy_timeout wins; only WAL appended",
+			"data/x.db?_pragma=busy_timeout(30000)",
+			"data/x.db?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)",
+		},
+		{
+			"no double append when both present",
+			"file:data/x.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+			"",
+		},
+		{
+			"unrelated pragma does not suppress injection",
+			"file:data/x.db?_pragma=foreign_keys(1)",
+			"file:data/x.db?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.want
+			if want == "" {
+				want = tc.dsn
+			}
+			got := ensureSQLitePragmas(tc.dsn)
+			assert.Equal(t, want, got)
+			if tc.dsn != "" {
+				// Each default pragma must survive at least once in some form
+				// (either ours or the caller-configured equivalent).
+				assert.Contains(t, got, "journal_mode(")
+				assert.Contains(t, got, "busy_timeout(")
+			}
+		})
+	}
+
+	t.Run("trailing question mark does not double the separator", func(t *testing.T) {
+		assert.Equal(t, "data/x.db"+walAndBusy, ensureSQLitePragmas("data/x.db?"))
+	})
+}
+
+// TestSQLStore_SQLiteRespectsConfiguredBusyTimeout is the end-to-end guard for
+// ensureSQLitePragmas' "caller-configured pragma wins" behavior: NewSQLStore on
+// a file: URI that already carries a custom busy_timeout must still open
+// cleanly (the augmented DSN remains valid for modernc.org/sqlite) and serve
+// reads/writes.
+func TestSQLStore_SQLiteRespectsConfiguredBusyTimeout(t *testing.T) {
+	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "tuned.db")) +
+		"?_pragma=busy_timeout(2000)"
+	s, err := NewSQLStore(driverSQLite, dsn)
+	require.NoError(t, err)
+	defer s.Close()
+
+	ctx := context.Background()
+	require.NoError(t, s.BulkSave(ctx, sampleProxies()[:1]))
+	got, err := s.List(ctx, Filter{})
+	require.NoError(t, err)
+	assert.Len(t, got, 1, "store behind a caller-tuned busy_timeout DSN is usable")
+}
+
 // TestSQLStoreBackupMatchesMemFormat proves SQL→mem cross-backend backup
 // portability: a backup produced by the SQL backend restores cleanly into a
 // memStore, because memStore.Restore ignores the extra sessions field carried

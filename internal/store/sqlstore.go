@@ -33,9 +33,11 @@ import (
 	_ "modernc.org/sqlite"             // registers driver "sqlite" (pure Go, no CGO)
 )
 
-// sqlSupportedDrivers is the set of database/sql driver names this package
-// understands. The names match the registration names of the blank-imported
-// driver packages above.
+// sqlSupportedDrivers is the set of public, config-facing SQL driver names
+// this package understands. They are NOT necessarily the database/sql
+// registration names: driverNameFor maps them at open time ("postgres" →
+// "pgx", since pgx/v5's stdlib subpackage registers under that name), while
+// sqlite and mysql register under their own names.
 const (
 	driverSQLite   = "sqlite"
 	driverMySQL    = "mysql"
@@ -83,10 +85,11 @@ func Open(sc config.StoreConfig) (Store, error) {
 // the connection string dsn, ensures the four tables (proxies/sources/users/
 // sessions) exist, and returns a Store. driver must be one of sqlite, mysql,
 // postgres; dsn is passed verbatim to database/sql except that mysql DSNs are
-// normalized to carry parseTime=true (see ensureMySQLParseTime). For sqlite a
-// bare file path or "file:" URI is accepted (the parent directory is created,
-// mirroring NewBoltStore) and WAL + busy_timeout PRAGMAs are applied
-// best-effort.
+// normalized to carry parseTime=true (see ensureMySQLParseTime) and sqlite
+// DSNs get the WAL + busy_timeout PRAGMAs injected in modernc's _pragma= DSN
+// form so they apply to every pooled connection (see ensureSQLitePragmas).
+// For sqlite a bare file path or "file:" URI is accepted (the parent directory
+// is created, mirroring NewBoltStore).
 func NewSQLStore(driver, dsn string) (Store, error) {
 	switch driver {
 	case driverSQLite, driverMySQL, driverPostgres:
@@ -95,13 +98,15 @@ func NewSQLStore(driver, dsn string) (Store, error) {
 	}
 
 	// Normalize the DSN before opening: sqlite gets parent-dir creation (see
-	// ensureSQLiteParentDir), mysql gets a guaranteed parseTime=true (see
-	// ensureMySQLParseTime). Both run here — at the store layer — so every
+	// ensureSQLiteParentDir) and per-connection PRAGMAs (see
+	// ensureSQLitePragmas), mysql gets a guaranteed parseTime=true (see
+	// ensureMySQLParseTime). All run here — at the store layer — so every
 	// caller gets them, including ones that bypass config.
 	if driver == driverSQLite {
 		if err := ensureSQLiteParentDir(dsn); err != nil {
 			return nil, fmt.Errorf("prepare sqlite path: %w", err)
 		}
+		dsn = ensureSQLitePragmas(dsn)
 	}
 	dsn = ensureMySQLParseTime(driver, dsn)
 
@@ -123,23 +128,12 @@ func NewSQLStore(driver, dsn string) (Store, error) {
 	switch driver {
 	case driverSQLite:
 		// Cap at 4 to avoid "database is locked" under concurrent writes; WAL
-		// lets readers proceed alongside the single writer, and modernc
-		// serializes internally, so a small pool is plenty.
+		// lets readers proceed alongside the single writer, modernc
+		// serializes internally, and every connection carries the DSN-level
+		// busy_timeout (see ensureSQLitePragmas), so a small pool is plenty.
 		db.SetMaxOpenConns(4)
 	case driverMySQL, driverPostgres:
 		db.SetMaxOpenConns(16)
-	}
-
-	// Apply sqlite PRAGMAs best-effort. Errors are ignored: a read-only
-	// database or an in-memory DB may reject them, and we do not want to fail
-	// Open over a non-fatal tuning step.
-	if driver == driverSQLite {
-		for _, p := range []string{
-			"PRAGMA journal_mode=WAL",
-			"PRAGMA busy_timeout=5000",
-		} {
-			_, _ = db.Exec(p)
-		}
 	}
 
 	s := &sqlStore{
@@ -148,10 +142,10 @@ func NewSQLStore(driver, dsn string) (Store, error) {
 		jsonType:      jsonColumnType(driver),
 		expiresAtType: expiresAtColumnType(driver),
 	}
-	s.upsertProxy = s.buildUpsert("proxies", true)
-	s.upsertSource = s.buildUpsert("sources", false)
-	s.upsertUser = s.buildUpsert("users", false)
-	s.upsertSession = s.buildUpsert("sessions", false)
+	s.upsertProxy = sqlUpsert(driver, "proxies", true)
+	s.upsertSource = sqlUpsert(driver, "sources", false)
+	s.upsertUser = sqlUpsert(driver, "users", false)
+	s.upsertSession = sqlUpsert(driver, "sessions", false)
 
 	if err := s.createSchema(); err != nil {
 		_ = db.Close()
@@ -274,6 +268,59 @@ func dsnHasParseTime(dsn string) bool {
 	return false
 }
 
+// sqliteDSNPragmas are the connection PRAGMAs every sqlite connection in the
+// pool needs, expressed in modernc.org/sqlite DSN form (_pragma=name(value)):
+// WAL journalling and a 5-second busy timeout. busy_timeout is strictly
+// per-connection state, so it must ride the DSN — a db.Exec("PRAGMA ...")
+// lands on one pooled connection only and leaves the rest of the pool at
+// timeout 0 ("database is locked" under concurrent writes). WAL is
+// database-persistent but harmless (a no-op) to re-apply per connection.
+var sqliteDSNPragmas = []string{"journal_mode(WAL)", "busy_timeout(5000)"}
+
+// ensureSQLitePragmas returns dsn with every missing entry of sqliteDSNPragmas
+// appended as a _pragma query parameter. An empty DSN is returned untouched.
+// Both accepted DSN shapes get the parameters: bare paths (modernc accepts
+// query parameters after "?" on a bare path too) and file:-style URIs. A
+// _pragma already carried by the DSN wins for that setting — e.g. an operator
+// configured _pragma=busy_timeout(30000) is respected rather than shadowed by
+// our default — so each pragma is only injected when no existing _pragma with
+// the same name is present.
+func ensureSQLitePragmas(dsn string) string {
+	if dsn == "" {
+		return dsn
+	}
+	query := dsn
+	sep := "?"
+	if q := strings.IndexByte(dsn, '?'); q >= 0 {
+		query = dsn[q+1:]
+		sep = "&"
+		if query == "" {
+			// DSN already ends with "?": append straight onto the empty
+			// query rather than doubling the separator.
+			sep = ""
+		}
+	}
+	var missing []string
+	for _, p := range sqliteDSNPragmas {
+		name := p[:strings.IndexByte(p, '(')]
+		present := false
+		for _, kv := range strings.Split(query, "&") {
+			k, v, _ := strings.Cut(kv, "=")
+			if k == "_pragma" && strings.HasPrefix(strings.ToLower(v), strings.ToLower(name)+"(") {
+				present = true
+				break
+			}
+		}
+		if !present {
+			missing = append(missing, "_pragma="+p)
+		}
+	}
+	if len(missing) == 0 {
+		return dsn
+	}
+	return dsn + sep + strings.Join(missing, "&")
+}
+
 // createSchema runs the idempotent CREATE TABLE / CREATE INDEX statements for
 // the four tables. It is safe to call on an already-initialized database.
 func (s *sqlStore) createSchema() error {
@@ -328,26 +375,25 @@ func (s *sqlStore) createIndexIfMissing(name, table, column string) error {
 	}
 }
 
-// ph returns n positional placeholders for the configured driver. sqlite and
-// postgres use $N; mysql uses ?. modernc.org/sqlite accepts both, but we use
-// $N so the sqlite and postgres code paths share the same rendered SQL.
-func (s *sqlStore) ph(n int) []string {
-	out := make([]string, n)
-	for i := 0; i < n; i++ {
-		if s.driver == driverMySQL {
-			out[i] = "?"
-		} else {
-			out[i] = fmt.Sprintf("$%d", i+1)
-		}
+// sqlPlaceholder returns the positional placeholder for the given 1-based
+// argument position and driver: $N for sqlite/postgres, ? for mysql.
+// modernc.org/sqlite accepts both forms, but we use $N so the sqlite and
+// postgres code paths share the same rendered SQL. Shared by sqlStore and
+// SQLTokenStore, which both carry a public driver name.
+func sqlPlaceholder(driver string, pos int) string {
+	if driver == driverMySQL {
+		return "?"
 	}
-	return out
+	return fmt.Sprintf("$%d", pos)
 }
 
-// buildUpsert renders the dialect-specific upsert statement for the given
-// table. withExpiry selects the proxies shape (id, data, expires_at) from the
-// plain (id, data) shape used by sources/users/sessions.
-func (s *sqlStore) buildUpsert(table string, withExpiry bool) string {
-	switch s.driver {
+// sqlUpsert renders the dialect-specific upsert statement for the given table
+// and public driver name. withExpiry selects the proxies shape (id, data,
+// expires_at) from the plain (id, data) shape used by sources/users/sessions.
+// Package-level (rather than a sqlStore method) so SQLTokenStore reuses the
+// exact same rendering for its sessions upsert instead of duplicating it.
+func sqlUpsert(driver, table string, withExpiry bool) string {
+	switch driver {
 	case driverSQLite:
 		if withExpiry {
 			return fmt.Sprintf(
@@ -421,22 +467,29 @@ func (s *sqlStore) Save(_ context.Context, p model.Proxy) error {
 
 // BulkSave upserts many proxies in a single transaction so a partial batch
 // never half-applies. If the transaction cannot be started it falls back to
-// per-row execs (best-effort) so a driver that does not support explicit
-// transactions on a particular DSN still makes progress.
+// per-row execs so a driver/DSN that rejects explicit transactions still makes
+// progress. That fallback trades away atomicity: rows written before a failure
+// stay applied (no rollback is possible outside a transaction). The fallback
+// is therefore loud rather than silent — a per-row failure surfaces wrapped
+// with the underlying BeginTx error, and a fully-successful fallback run still
+// reports success.
 func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
-		// Fall back to per-row execs.
+		// Fall back to per-row execs. Atomicity is degraded (see above); any
+		// failure here is reported with the BeginTx cause attached so the
+		// degraded mode is observable instead of silently swallowed.
+		begin := fmt.Errorf("BeginTx failed: %w", err)
 		for _, p := range ps {
 			if p.ID == "" {
-				return fmt.Errorf("proxy has empty ID")
+				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: proxy has empty ID", begin)
 			}
 			data, mErr := json.Marshal(p)
 			if mErr != nil {
-				return mErr
+				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: %w", begin, mErr)
 			}
 			if _, eErr := s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
-				return eErr
+				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: %w", begin, eErr)
 			}
 		}
 		return nil
@@ -463,7 +516,7 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 // mirroring memStore/bbolt.
 func (s *sqlStore) Get(_ context.Context, id string) (model.Proxy, error) {
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM proxies WHERE id = "+s.ph(1)[0], id).Scan(&raw)
+	err := s.db.QueryRow("SELECT data FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Proxy{}, ErrNotFound
 	}
@@ -513,7 +566,7 @@ func (s *sqlStore) List(_ context.Context, f Filter) ([]model.Proxy, error) {
 // Delete removes a proxy by ID. A missing ID is a no-op (DELETE on a missing
 // row returns success).
 func (s *sqlStore) Delete(_ context.Context, id string) error {
-	_, err := s.db.Exec("DELETE FROM proxies WHERE id = "+s.ph(1)[0], id)
+	_, err := s.db.Exec("DELETE FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id)
 	return err
 }
 
@@ -524,13 +577,26 @@ func (s *sqlStore) Delete(_ context.Context, id string) error {
 // i.e. "never expires"), so the scan only touches rows that could possibly
 // expire; the manual-source exemption is applied Go-side to match memStore
 // semantics. Returns the count of removed proxies.
+//
+// The candidate scan AND every delete run inside one write transaction,
+// mirroring bboltStore.DeleteStale's single-Update shape: without it, a
+// checker that re-saves a candidate node between the scan and the deletes
+// (extending its ExpiresAt into the future) would lose its fresh row to an
+// unconditional delete keyed on stale scan output — silent data loss. Batch
+// sizes are small, so per-row Exec inside the transaction is fine and keeps
+// the SQL dialect-neutral.
 func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error) {
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin stale sweep tx: %w", err)
+	}
 	// Select candidate rows (non-NULL expires_at < before); the manual-source
 	// exemption is applied Go-side. Normalize the cutoff to UTC so the
 	// string-compare against the UTC-normalized stored values agrees with the
 	// instant compare (see utcExpiresAt).
-	rows, err := s.db.Query("SELECT id, data FROM proxies WHERE expires_at IS NOT NULL AND expires_at < "+s.ph(1)[0], before.UTC())
+	rows, err := tx.Query("SELECT id, data FROM proxies WHERE expires_at IS NOT NULL AND expires_at < "+sqlPlaceholder(s.driver, 1), before.UTC())
 	if err != nil {
+		_ = tx.Rollback()
 		return 0, err
 	}
 	var toDelete []string
@@ -539,6 +605,7 @@ func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 		var raw []byte
 		if err := rows.Scan(&id, &raw); err != nil {
 			_ = rows.Close()
+			_ = tx.Rollback()
 			return 0, err
 		}
 		var p model.Proxy
@@ -553,17 +620,23 @@ func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
+		_ = tx.Rollback()
 		return 0, err
 	}
 	if err := rows.Close(); err != nil {
+		_ = tx.Rollback()
 		return 0, err
 	}
 	removed := 0
 	for _, id := range toDelete {
-		if _, err := s.db.Exec("DELETE FROM proxies WHERE id = "+s.ph(1)[0], id); err != nil {
+		if _, err := tx.Exec("DELETE FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id); err != nil {
+			_ = tx.Rollback()
 			return removed, err
 		}
 		removed++
+	}
+	if err := tx.Commit(); err != nil {
+		return removed, err
 	}
 	return removed, nil
 }
@@ -590,7 +663,7 @@ func (s *sqlStore) SaveSource(_ context.Context, src Source) error {
 // ErrSourceNotFound, mirroring memStore/bbolt.
 func (s *sqlStore) GetSource(_ context.Context, id string) (Source, error) {
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM sources WHERE id = "+s.ph(1)[0], id).Scan(&raw)
+	err := s.db.QueryRow("SELECT data FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Source{}, ErrSourceNotFound
 	}
@@ -632,7 +705,7 @@ func (s *sqlStore) ListSources(_ context.Context) ([]Source, error) {
 
 // DeleteSource removes a source by ID. A missing ID is a no-op.
 func (s *sqlStore) DeleteSource(_ context.Context, id string) error {
-	_, err := s.db.Exec("DELETE FROM sources WHERE id = "+s.ph(1)[0], id)
+	_, err := s.db.Exec("DELETE FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id)
 	return err
 }
 
@@ -643,6 +716,14 @@ func (s *sqlStore) DeleteSource(_ context.Context, id string) error {
 // ErrUsernameTaken before any write. Same-ID/same-username updates are
 // allowed. The uniqueness scan is a full-table scan — the user set is small
 // (a handful of operators) so an index is not warranted, mirroring memStore.
+//
+// The uniqueness scan AND the upsert run inside one transaction: run
+// separately, two pooled writers could both scan before either writes and both
+// succeed, pointing two IDs at one username. DELIBERATE LIMITATION: this tx
+// closes the interleaving window for writers sharing this *sql.DB pool; strict
+// cross-process/multi-instance enforcement would need a DB-level UNIQUE index
+// on a generated column extracted from the JSON data, which is deliberately
+// avoided to keep the schema portable across sqlite/mysql/postgres.
 func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 	if u.ID == "" {
 		return fmt.Errorf("user has empty ID")
@@ -650,11 +731,21 @@ func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 	if u.Username == "" {
 		return fmt.Errorf("user has empty username")
 	}
-	// Enforce username uniqueness across all records except the one we are
-	// about to overwrite (same ID). The scan runs before the write so a
-	// collision aborts without mutating, matching memStore.
-	rows, err := s.db.Query("SELECT id, data FROM users")
+	data, err := json.Marshal(u)
 	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return fmt.Errorf("begin user-save tx: %w", err)
+	}
+	// Enforce username uniqueness across all records except the one we are
+	// about to overwrite (same ID). The scan runs inside the same transaction
+	// as the write so a concurrent pooled writer cannot claim the username in
+	// between. On a collision we abort without mutating, matching memStore.
+	rows, err := tx.Query("SELECT id, data FROM users")
+	if err != nil {
+		_ = tx.Rollback()
 		return err
 	}
 	for rows.Next() {
@@ -662,6 +753,7 @@ func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 		var raw []byte
 		if err := rows.Scan(&id, &raw); err != nil {
 			_ = rows.Close()
+			_ = tx.Rollback()
 			return err
 		}
 		if id == u.ID {
@@ -673,29 +765,31 @@ func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 		}
 		if existing.Username == u.Username {
 			_ = rows.Close()
+			_ = tx.Rollback()
 			return ErrUsernameTaken
 		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
+		_ = tx.Rollback()
 		return err
 	}
 	if err := rows.Close(); err != nil {
+		_ = tx.Rollback()
 		return err
 	}
-	data, err := json.Marshal(u)
-	if err != nil {
+	if _, err := tx.Exec(s.upsertUser, u.ID, data); err != nil {
+		_ = tx.Rollback()
 		return err
 	}
-	_, err = s.db.Exec(s.upsertUser, u.ID, data)
-	return err
+	return tx.Commit()
 }
 
 // GetUser reads a single user by ID. On a missing row it returns
 // ErrUserNotFound, mirroring memStore/bbolt.
 func (s *sqlStore) GetUser(_ context.Context, id string) (User, error) {
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM users WHERE id = "+s.ph(1)[0], id).Scan(&raw)
+	err := s.db.QueryRow("SELECT data FROM users WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrUserNotFound
 	}
@@ -765,7 +859,7 @@ func (s *sqlStore) ListUsers(_ context.Context) ([]User, error) {
 
 // DeleteUser removes a user by ID. Deleting a non-existent user is a no-op.
 func (s *sqlStore) DeleteUser(_ context.Context, id string) error {
-	_, err := s.db.Exec("DELETE FROM users WHERE id = "+s.ph(1)[0], id)
+	_, err := s.db.Exec("DELETE FROM users WHERE id = "+sqlPlaceholder(s.driver, 1), id)
 	return err
 }
 

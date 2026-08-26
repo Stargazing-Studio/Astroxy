@@ -58,7 +58,7 @@ func NewSQLTokenStore(db *sql.DB, driver string) *SQLTokenStore {
 	if db == nil {
 		return &SQLTokenStore{}
 	}
-	s := &SQLTokenStore{db: db, driver: driver, upsertSession: buildSessionUpsert(driver)}
+	s := &SQLTokenStore{db: db, driver: driver, upsertSession: sqlUpsert(driver, "sessions", false)}
 	// Defensive CREATE TABLE IF NOT EXISTS so this constructor also works
 	// when the token store is instantiated without a full sqlStore (e.g. in a
 	// test). When paired with a sqlStore the table already exists and this is
@@ -66,38 +66,6 @@ func NewSQLTokenStore(db *sql.DB, driver string) *SQLTokenStore {
 	jsonType := jsonColumnType(driver)
 	_, _ = db.Exec(fmt.Sprintf("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data %s NOT NULL)", jsonType))
 	return s
-}
-
-// buildSessionUpsert renders the dialect-specific (id, data) upsert for the
-// sessions table. It mirrors sqlStore.buildUpsert's plain (no-expiry) shape
-// so the two stay in lockstep.
-func buildSessionUpsert(driver string) string {
-	switch driver {
-	case driverSQLite:
-		return "INSERT INTO sessions (id, data) VALUES ($1, $2) ON CONFLICT(id) DO UPDATE SET data=excluded.data"
-	case driverPostgres:
-		return "INSERT INTO sessions (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
-	case driverMySQL:
-		// DELIBERATE: classic VALUES() form (same compatibility rationale as
-		// buildUpsert) — supported by MariaDB and every MySQL version, unlike
-		// the MySQL 8.0.19+ AS-new row alias, which hard-breaks both.
-		return "INSERT INTO sessions (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)"
-	}
-	return ""
-}
-
-// ph returns n positional placeholders for the configured driver. sqlite and
-// postgres use $N; mysql uses ?. Mirrors sqlStore.ph.
-func (s *SQLTokenStore) ph(n int) []string {
-	out := make([]string, n)
-	for i := 0; i < n; i++ {
-		if s.driver == driverMySQL {
-			out[i] = "?"
-		} else {
-			out[i] = fmt.Sprintf("$%d", i+1)
-		}
-	}
-	return out
 }
 
 // Save persists token → expiry (validity-only), overwriting any prior value.
@@ -124,7 +92,7 @@ func (s *SQLTokenStore) Lookup(token string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM sessions WHERE id = "+s.ph(1)[0], token).Scan(&raw)
+	err := s.db.QueryRow("SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false
 	}
@@ -144,7 +112,7 @@ func (s *SQLTokenStore) Delete(token string) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
-	_, err := s.db.Exec("DELETE FROM sessions WHERE id = "+s.ph(1)[0], token)
+	_, err := s.db.Exec("DELETE FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token)
 	return err
 }
 
@@ -189,7 +157,7 @@ func (s *SQLTokenStore) LookupSession(token string) (auth.SessionInfo, bool) {
 		return auth.SessionInfo{}, false
 	}
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM sessions WHERE id = "+s.ph(1)[0], token).Scan(&raw)
+	err := s.db.QueryRow("SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return auth.SessionInfo{}, false
 	}
@@ -222,12 +190,15 @@ func (s *SQLTokenStore) DeleteAllSessions() error {
 // with an unknown username (a no-op). A nil db yields ErrTokenStoreUnsupported,
 // matching the other methods.
 //
-// The delete loop runs in a single transaction so a concurrent SaveSession
-// cannot interpose a new session for the same username between the scan and
-// the deletes (which would leave the just-issued session alive and defeat the
-// revocation). If the transaction cannot be started it falls back to per-row
-// deletes (best-effort) so a driver/DSN that rejects explicit transactions
-// still makes progress.
+// The scan AND the deletes run inside ONE transaction — mirroring
+// BoltTokenStore's single-Update shape — so a concurrent SaveSession for the
+// same username cannot slip a new session in between the scan and the deletes
+// and survive the revocation. If the transaction cannot even be started the
+// method degrades to a non-atomic best-effort sweep on the raw pool: in that
+// mode there is no atomicity guarantee at all (a racing SaveSession may escape
+// revocation, matching the pre-transaction behavior of this method), but
+// per-row deletes still make progress on a driver/DSN that rejects explicit
+// transactions.
 func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
@@ -235,7 +206,32 @@ func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	if username == "" {
 		return nil
 	}
-	rows, err := s.db.Query("SELECT id, data FROM sessions")
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		// Degraded best-effort path (no atomicity); see doc comment above.
+		return s.deleteSessionsByUsername(s.db, username)
+	}
+	if err := s.deleteSessionsByUsername(tx, username); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// sqlQuerier is satisfied by both *sql.DB and *sql.Tx, letting the sweep body
+// below run on either handle: inside a transaction for atomicity, or directly
+// on the pool only as the degraded fallback when BeginTx itself fails.
+type sqlQuerier interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+// deleteSessionsByUsername scans the sessions table via q and deletes every
+// row bound to username, all on that single handle. Matching IDs are fully
+// collected and the rows closed before any delete runs — required on a
+// *sql.Tx, which multiplexes a single connection.
+func (s *SQLTokenStore) deleteSessionsByUsername(q sqlQuerier, username string) error {
+	rows, err := q.Query("SELECT id, data FROM sessions")
 	if err != nil {
 		return err
 	}
@@ -265,28 +261,10 @@ func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if len(toDelete) == 0 {
-		return nil
-	}
-	// Wrap the deletes in a transaction so a concurrent SaveSession for the
-	// same username cannot slip a new session in between the scan and the
-	// deletes and survive the revocation.
-	tx, err := s.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		// Fall back to per-row deletes (best-effort) so a driver that rejects
-		// explicit transactions on this DSN still makes progress.
-		for _, id := range toDelete {
-			if _, err := s.db.Exec("DELETE FROM sessions WHERE id = "+s.ph(1)[0], id); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	for _, id := range toDelete {
-		if _, err := tx.Exec("DELETE FROM sessions WHERE id = "+s.ph(1)[0], id); err != nil {
-			_ = tx.Rollback()
+		if _, err := q.Exec("DELETE FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }

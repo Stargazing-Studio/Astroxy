@@ -13,10 +13,13 @@ import (
 	"go.etcd.io/bbolt"
 )
 
-// ErrTokenStoreUnsupported is returned by BoltTokenStore.DeleteAll only if the
-// underlying database handle is nil (misconfiguration); under normal operation
-// the bucket always exists.
-var ErrTokenStoreUnsupported = errors.New("bolt token store: no database")
+// ErrTokenStoreUnsupported is returned by the token stores when the underlying
+// database handle is nil (misconfiguration): BoltTokenStore additionally
+// returns it when the "sessions" bucket/table is missing. Under normal
+// operation neither occurs — the bucket exists from NewBoltStore and the SQL
+// token store shares a live *sql.DB. The message is deliberately backend-
+// neutral because both BoltTokenStore and SQLTokenStore return it.
+var ErrTokenStoreUnsupported = errors.New("token store: underlying database unavailable")
 
 // BoltTokenStore persists auth session tokens in a bbolt "sessions" bucket.
 // It shares the *bbolt.DB opened by NewBoltStore so proxies, sources, and
