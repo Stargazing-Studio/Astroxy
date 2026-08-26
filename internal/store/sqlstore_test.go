@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -178,13 +179,13 @@ func TestSQLStore_DeleteStaleMixedTimezone(t *testing.T) {
 	// reaper's cutoff is local.
 	proxies := []model.Proxy{
 		{
-			ID:        model.ProxyID("10.0.0.1", 8080, "http"),
-			Host:      "10.0.0.1", Port: 8080, Scheme: "http", Source: "other",
+			ID:   model.ProxyID("10.0.0.1", 8080, "http"),
+			Host: "10.0.0.1", Port: 8080, Scheme: "http", Source: "other",
 			ExpiresAt: expiredCST,
 		},
 		{
-			ID:        model.ProxyID("10.0.0.2", 8080, "http"),
-			Host:      "10.0.0.2", Port: 8080, Scheme: "http", Source: "other",
+			ID:   model.ProxyID("10.0.0.2", 8080, "http"),
+			Host: "10.0.0.2", Port: 8080, Scheme: "http", Source: "other",
 			ExpiresAt: futureUTC,
 		},
 	}
@@ -281,13 +282,15 @@ func TestSQLStore_EnsureSQLiteParentDirError(t *testing.T) {
 }
 
 // TestSQLStore_EnsureSQLiteParentDirNoop verifies ensureSQLiteParentDir returns
-// nil for DSNs that are not bare file paths (URI, memory) and for a bare file
-// whose parent already exists — the happy path must not error.
+// nil for DSNs that have no backing file path (memory shapes) and for a bare
+// file whose parent already exists — the happy path must not error. Memory
+// DSNs must create nothing.
 func TestSQLStore_EnsureSQLiteParentDirNoop(t *testing.T) {
 	assert.NoError(t, ensureSQLiteParentDir(""))
 	assert.NoError(t, ensureSQLiteParentDir(":memory:"))
-	assert.NoError(t, ensureSQLiteParentDir("file::memory:?cache=shared"))
-	assert.NoError(t, ensureSQLiteParentDir("file:/tmp/x.db"))
+	for _, dsn := range []string{"file::memory:", "file::memory:?cache=shared"} {
+		assert.NoError(t, ensureSQLiteParentDir(dsn), "memory URI %q must be a no-op", dsn)
+	}
 
 	// Bare path under an existing dir: no error.
 	dir := t.TempDir()
@@ -296,6 +299,98 @@ func TestSQLStore_EnsureSQLiteParentDirNoop(t *testing.T) {
 	info, err := os.Stat(filepath.Join(dir, "subdir"))
 	require.NoError(t, err)
 	assert.True(t, info.IsDir())
+}
+
+// TestSQLStore_EnsureSQLiteParentDirFileURI is the regression guard for the
+// file:-URI branch of ensureSQLiteParentDir: the README-recommended sqlite DSN
+// IS a file: URI (`file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)`), and
+// the old code skipped parent-dir creation for every file:-prefixed DSN, so a
+// fresh checkout (no data/ dir) failed db.Ping with an opaque "unable to open
+// database file". The fix strips the scheme + query and MkdirAll's the parent,
+// exactly like the bare-path branch, while memory URIs stay a no-op.
+func TestSQLStore_EnsureSQLiteParentDirFileURI(t *testing.T) {
+	t.Run("nested missing parents are created", func(t *testing.T) {
+		root := t.TempDir()
+		dsn := "file:" + filepath.ToSlash(filepath.Join(root, "nested", "deep", "test.db")) +
+			"?_pragma=journal_mode(WAL)"
+		require.NoError(t, ensureSQLiteParentDir(dsn))
+		info, err := os.Stat(filepath.Join(root, "nested", "deep"))
+		require.NoError(t, err)
+		assert.True(t, info.IsDir(), "file: URI parent dirs must be created")
+	})
+
+	t.Run("absolute path under temp dir works", func(t *testing.T) {
+		root := t.TempDir()
+		dsn := "file:" + filepath.ToSlash(filepath.Join(root, "abs", "x.db"))
+		require.NoError(t, ensureSQLiteParentDir(dsn))
+		info, err := os.Stat(filepath.Join(root, "abs"))
+		require.NoError(t, err)
+		assert.True(t, info.IsDir())
+	})
+
+	t.Run("memory URIs are a no-op", func(t *testing.T) {
+		assert.NoError(t, ensureSQLiteParentDir("file::memory:"))
+		assert.NoError(t, ensureSQLiteParentDir("file::memory:?cache=shared"))
+	})
+}
+
+// TestSQLStore_SQLiteFileURICreatesParents is the end-to-end version of the
+// file:-URI fix: NewSQLStore with the exact README-recommended DSN shape (a
+// file: URI whose parent directories do not exist yet) must open cleanly and
+// serve reads/writes, not fail db.Ping with "unable to open database file".
+func TestSQLStore_SQLiteFileURICreatesParents(t *testing.T) {
+	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "fresh", "astroxy-sqlite.db")) +
+		"?_pragma=journal_mode(WAL)"
+	s, err := NewSQLStore(driverSQLite, dsn)
+	require.NoError(t, err)
+	defer s.Close()
+
+	ctx := context.Background()
+	proxies := sampleProxies()[:1]
+	require.NoError(t, s.BulkSave(ctx, proxies))
+	got, err := s.List(ctx, Filter{})
+	require.NoError(t, err)
+	assert.Len(t, got, 1, "store behind a freshly-created file: URI parent is usable")
+}
+
+// TestEnsureMySQLParseTime verifies the store-layer mysql DSN normalization:
+// parseTime=true is injected when missing, a DSN already carrying it (any
+// value) is untouched, existing query params are preserved with the append
+// landing after them exactly once, non-mysql drivers are returned verbatim,
+// and an empty DSN is left for Validate to reject upstream.
+func TestEnsureMySQLParseTime(t *testing.T) {
+	cases := []struct {
+		name   string
+		driver string
+		dsn    string
+		want   string // expected output; "" means unchanged input
+	}{
+		{"injects when missing", "mysql", "u:p@tcp(h:3306)/db", "u:p@tcp(h:3306)/db?parseTime=true"},
+		{"preserves existing parseTime", "mysql", "u:p@tcp(h:3306)/db?loc=Local&parseTime=true", ""},
+		{"preserves parseTime=false", "mysql", "u:p@tcp(h:3306)/db?parseTime=false", ""},
+		{
+			"appends alongside existing params exactly once",
+			"mysql",
+			"u:p@tcp(h:3306)/db?loc=Local",
+			"u:p@tcp(h:3306)/db?loc=Local&parseTime=true",
+		},
+		{"postgres untouched", "postgres", "postgres://u:p@h:5432/db", ""},
+		{"sqlite untouched", "sqlite", "data/astroxy.db", ""},
+		{"empty mysql DSN untouched", "mysql", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.want
+			if want == "" {
+				want = tc.dsn
+			}
+			got := ensureMySQLParseTime(tc.driver, tc.dsn)
+			assert.Equal(t, want, got)
+			if tc.driver == "mysql" && tc.dsn != "" {
+				assert.Equal(t, 1, strings.Count(got, "parseTime"), "parseTime must appear exactly once")
+			}
+		})
+	}
 }
 
 // TestSQLStoreBackupMatchesMemFormat proves SQL→mem cross-backend backup

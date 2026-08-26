@@ -224,7 +224,13 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 			redacted = append(redacted, fmt.Sprintf("entry.api_keys[%d].key", i))
 		}
 	}
-	if (imported.Store.Driver == "mysql" || imported.Store.Driver == "postgres") && imported.Store.DSN == placeholder {
+	// store.dsn: reject the exact placeholder AND any value derived from it
+	// (prefix match). A normalization pass used to append query params to a
+	// mysql DSN before this check ran, turning "<redacted>" into
+	// "<redacted>?parseTime=true" which slipped past plain equality; the
+	// prefix check closes that whole class of bypass.
+	if (imported.Store.Driver == "mysql" || imported.Store.Driver == "postgres") &&
+		(imported.Store.DSN == placeholder || strings.HasPrefix(imported.Store.DSN, placeholder)) {
 		redacted = append(redacted, "store.dsn")
 	}
 	if len(redacted) > 0 {

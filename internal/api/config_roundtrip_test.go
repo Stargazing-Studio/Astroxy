@@ -80,6 +80,81 @@ func TestConfigImportRejectsRedactedDSN(t *testing.T) {
 	assert.Equal(t, liveBefore, after.Body.String(), "live config must be untouched after a refused import")
 }
 
+// setMySQLDSN sets the live config's store driver/dsn to a mysql backend for
+// the DSN redaction tests. It locks s.cfgMu for the caller. The DSN
+// deliberately omits parseTime — parseTime injection is the store layer's job
+// (NewSQLStore), and the config must keep the operator's value byte-literal.
+func setMySQLDSN(t *testing.T, s *Server) {
+	t.Helper()
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.cfg.Store.Driver = "mysql"
+	s.cfg.Store.DSN = "astroxy:supersecret@tcp(127.0.0.1:3306)/astroxy"
+}
+
+// TestConfigExportRedactsMySQLDSN is the mysql twin of
+// TestConfigExportRedactsStoreDSN: the DEFAULT export must redact a mysql DSN
+// (which embeds the DB password) to "<redacted>", while the
+// include_secrets=true admin-only export carries it verbatim.
+func TestConfigExportRedactsMySQLDSN(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+	setMySQLDSN(t, s)
+
+	// Default export (no include_secrets) must redact the DSN.
+	w := do(s, "GET", "/api/config/export", tok)
+	require.Equal(t, http.StatusOK, w.Code, "export body: %s", w.Body.String())
+	require.Contains(t, w.Header().Get("Content-Type"), "text/yaml")
+	assert.NotContains(t, w.Body.String(), "supersecret", "default export must not leak the DB password")
+	assert.Contains(t, w.Body.String(), "dsn: <redacted>", "mysql DSN is redacted in the safe export")
+
+	// include_secrets=true admin-only export must carry the password verbatim.
+	w2 := do(s, "GET", "/api/config/export?include_secrets=true", tok)
+	require.Equal(t, http.StatusOK, w2.Code, "secrets export body: %s", w2.Body.String())
+	assert.Contains(t, w2.Body.String(), "supersecret", "include_secrets export carries the DSN verbatim")
+}
+
+// TestConfigImportRejectsRedactedMySQLDSN is the mysql twin of
+// TestConfigImportRejectsRedactedDSN and the regression guard for the exact
+// previously-unguarded scenario: ApplyDefaults used to append parseTime=true
+// to a non-empty mysql DSN BEFORE the import handler's placeholder check ran,
+// so an imported redacted DSN became "<redacted>?parseTime=true" — equality
+// with "<redacted>" missed, the import succeeded, and the literal garbage was
+// persisted as the live DB DSN (the service could no longer start on next
+// boot). The import of a redacted mysql export must now be refused with 400
+// naming store.dsn, and the live config left untouched. This test fails
+// against the old code path: there the import returned 200 and clobbered the
+// live config.
+func TestConfigImportRejectsRedactedMySQLDSN(t *testing.T) {
+	s, _, _, _ := newServer(t)
+	tok := loginOK(t, s)
+	setMySQLDSN(t, s)
+
+	// Capture the live (pre-import) redacted export so we can diff afterwards.
+	before := do(s, "GET", "/api/config/export", tok)
+	require.Equal(t, http.StatusOK, before.Code)
+	liveBefore := before.Body.String()
+
+	// The redacted export carries dsn: <redacted> (and password: <redacted>).
+	redactedBody := liveBefore
+	require.Contains(t, redactedBody, "dsn: <redacted>")
+	require.Contains(t, redactedBody, "password: <redacted>")
+
+	// Importing the redacted file must be refused with 400, not 200.
+	w := do(s, "POST", "/api/config/import", tok, []byte(redactedBody))
+	require.Equal(t, http.StatusBadRequest, w.Code, "redacted import must be rejected; body: %s", w.Body.String())
+	body := w.Body.String()
+	assert.Contains(t, body, "import refused")
+	assert.Contains(t, body, "store.dsn")
+
+	// The live config must be unchanged: a fresh export must match the
+	// pre-import snapshot byte-for-byte (proving the refused import did not
+	// persist).
+	after := do(s, "GET", "/api/config/export", tok)
+	require.Equal(t, http.StatusOK, after.Code)
+	assert.Equal(t, liveBefore, after.Body.String(), "live config must be untouched after a refused import")
+}
+
 // TestConfigImportExportRoundTrip is the regression guard for the config
 // export/import pair: an admin export (with secrets) POSTed straight back to
 // import must succeed ({ok:true, reloadRequired:true}), and the re-imported
@@ -106,8 +181,8 @@ func TestConfigImportExportRoundTrip(t *testing.T) {
 	w = do(s, "POST", "/api/config/import", tok, []byte(exported))
 	require.Equal(t, http.StatusOK, w.Code, "import body: %s", w.Body.String())
 	var resp struct {
-		OK              bool `json:"ok"`
-		ReloadRequired  bool `json:"reloadRequired"`
+		OK             bool `json:"ok"`
+		ReloadRequired bool `json:"reloadRequired"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.True(t, resp.OK, "import ok")

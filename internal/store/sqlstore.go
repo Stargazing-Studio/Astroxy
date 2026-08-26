@@ -29,8 +29,8 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 
 	_ "github.com/go-sql-driver/mysql" // registers driver "mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"  // registers driver "pgx"
-	_ "modernc.org/sqlite"              // registers driver "sqlite" (pure Go, no CGO)
+	_ "github.com/jackc/pgx/v5/stdlib" // registers driver "pgx"
+	_ "modernc.org/sqlite"             // registers driver "sqlite" (pure Go, no CGO)
 )
 
 // sqlSupportedDrivers is the set of database/sql driver names this package
@@ -82,9 +82,11 @@ func Open(sc config.StoreConfig) (Store, error) {
 // NewSQLStore opens (or creates) a SQL database for driver named by driver at
 // the connection string dsn, ensures the four tables (proxies/sources/users/
 // sessions) exist, and returns a Store. driver must be one of sqlite, mysql,
-// postgres; dsn is passed verbatim to database/sql. For sqlite a bare file
-// path is accepted (the parent directory is created, mirroring NewBoltStore)
-// and WAL + busy_timeout PRAGMAs are applied best-effort.
+// postgres; dsn is passed verbatim to database/sql except that mysql DSNs are
+// normalized to carry parseTime=true (see ensureMySQLParseTime). For sqlite a
+// bare file path or "file:" URI is accepted (the parent directory is created,
+// mirroring NewBoltStore) and WAL + busy_timeout PRAGMAs are applied
+// best-effort.
 func NewSQLStore(driver, dsn string) (Store, error) {
 	switch driver {
 	case driverSQLite, driverMySQL, driverPostgres:
@@ -92,14 +94,16 @@ func NewSQLStore(driver, dsn string) (Store, error) {
 		return nil, fmt.Errorf("store: unsupported sql driver %q", driver)
 	}
 
-	// For sqlite, ensure the parent directory of the database file exists when
-	// the DSN is a bare file path (mirrors NewBoltStore's mkdir). Guard against
-	// "file:" URIs and ":memory:" which are not plain paths.
+	// Normalize the DSN before opening: sqlite gets parent-dir creation (see
+	// ensureSQLiteParentDir), mysql gets a guaranteed parseTime=true (see
+	// ensureMySQLParseTime). Both run here — at the store layer — so every
+	// caller gets them, including ones that bypass config.
 	if driver == driverSQLite {
 		if err := ensureSQLiteParentDir(dsn); err != nil {
 			return nil, fmt.Errorf("prepare sqlite path: %w", err)
 		}
 	}
+	dsn = ensureMySQLParseTime(driver, dsn)
 
 	db, err := sql.Open(driverNameFor(driver), dsn)
 	if err != nil {
@@ -192,21 +196,82 @@ func expiresAtColumnType(driver string) string {
 	return "TIMESTAMPTZ"
 }
 
-// ensureSQLiteParentDir creates the parent directory of the sqlite file when
-// dsn is a bare file path (no "file:" scheme, not ":memory:"). A mkdir failure
-// is returned so a misconfigured read-only parent surfaces here with a clear
-// message rather than as an opaque "unable to open database file" from the
-// driver's Ping. Returns nil for non-path DSNs (URI / memory).
+// ensureSQLiteParentDir creates the parent directory of the sqlite file so a
+// fresh deployment does not die on the driver's opaque "unable to open
+// database file" Ping error. Both accepted DSN shapes are handled: bare file
+// paths (data/astroxy.db) and file:-style URIs (file:data/x.db?_pragma=...) —
+// the URI shape is the one the README recommends, and modernc.org/sqlite does
+// NOT create missing parent directories for it either. Memory DSNs have no
+// backing path and are skipped (":memory:", "file::memory:", with or without a
+// query such as ?cache=shared). A mkdir failure is returned so a misconfigured
+// read-only parent surfaces here with a clear message rather than as an opaque
+// Ping error.
 func ensureSQLiteParentDir(dsn string) error {
-	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, "file:") {
+	if dsn == "" || dsn == ":memory:" {
 		return nil
 	}
-	if dir := filepath.Dir(dsn); dir != "" && dir != "." {
+	path := dsn
+	if strings.HasPrefix(path, "file:") {
+		// Strip the scheme and drop any query/options after "?", then treat the
+		// remainder like a plain path. An empty remainder or ":memory:" is an
+		// in-memory database with nothing to create.
+		path = strings.TrimPrefix(path, "file:")
+		if q := strings.IndexByte(path, '?'); q >= 0 {
+			path = path[:q]
+		}
+		if path == "" || path == ":memory:" {
+			return nil
+		}
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create sqlite parent dir %q: %w", dir, err)
 		}
 	}
 	return nil
+}
+
+// ensureMySQLParseTime returns dsn guaranteed to carry a parseTime query
+// parameter for mysql connections; non-mysql drivers are returned untouched,
+// as is an empty mysql DSN (Validate rejects that upstream).
+//
+// WHY parseTime matters: without it the go-sql-driver scans DATETIME/TIMESTAMP
+// columns as []byte instead of time.Time, which silently breaks the
+// proxies.expires_at round-trip — Save writes a time.Time, DeleteStale's range
+// compare never matches the stored text, and Backup's typed decode fails.
+//
+// WHY this lives at the store layer rather than config.ApplyDefaults: opening
+// through NewSQLStore guarantees every caller gets the flag, including ones
+// that bypass config (tests, embedders), while the operator's configured DSN
+// stays byte-literal — the API export/import placeholder guard compares the
+// raw value, and a config-layer rewrite used to turn "<redacted>" into
+// "<redacted>?parseTime=true" and slip past the import rejection.
+func ensureMySQLParseTime(driver, dsn string) string {
+	if driver != driverMySQL || dsn == "" || dsnHasParseTime(dsn) {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + "parseTime=true"
+}
+
+// dsnHasParseTime reports whether the mysql DSN's query string already carries
+// a parseTime parameter (any value), so ensureMySQLParseTime does not append a
+// duplicate.
+func dsnHasParseTime(dsn string) bool {
+	q := strings.IndexByte(dsn, '?')
+	if q < 0 {
+		return false
+	}
+	for _, kv := range strings.Split(dsn[q+1:], "&") {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "parseTime" {
+			return true
+		}
+	}
+	return false
 }
 
 // createSchema runs the idempotent CREATE TABLE / CREATE INDEX statements for
@@ -302,13 +367,20 @@ func (s *sqlStore) buildUpsert(table string, withExpiry bool) string {
 			"INSERT INTO %s (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data",
 			table)
 	case driverMySQL:
+		// DELIBERATE: the classic VALUES() upsert form, not the MySQL 8.0.19+
+		// row alias (`... AS new ON DUPLICATE KEY UPDATE data = new.data`).
+		// VALUES() is deprecated-but-functional in MySQL 8.0.20+ (warning only)
+		// and universally supported including MariaDB, whereas the AS-new alias
+		// hard-breaks MariaDB and MySQL < 8.0.19 (prepare-time syntax error,
+		// storage layer unusable). Maximum compatibility wins over silencing a
+		// deprecation warning.
 		if withExpiry {
 			return fmt.Sprintf(
-				"INSERT INTO %s (id, data, expires_at) VALUES (?, ?, ?) AS new ON DUPLICATE KEY UPDATE data = new.data, expires_at = new.expires_at",
+				"INSERT INTO %s (id, data, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data), expires_at = VALUES(expires_at)",
 				table)
 		}
 		return fmt.Sprintf(
-			"INSERT INTO %s (id, data) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE data = new.data",
+			"INSERT INTO %s (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)",
 			table)
 	}
 	return ""

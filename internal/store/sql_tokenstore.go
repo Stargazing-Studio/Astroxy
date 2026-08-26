@@ -78,7 +78,10 @@ func buildSessionUpsert(driver string) string {
 	case driverPostgres:
 		return "INSERT INTO sessions (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
 	case driverMySQL:
-		return "INSERT INTO sessions (id, data) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE data = new.data"
+		// DELIBERATE: classic VALUES() form (same compatibility rationale as
+		// buildUpsert) — supported by MariaDB and every MySQL version, unlike
+		// the MySQL 8.0.19+ AS-new row alias, which hard-breaks both.
+		return "INSERT INTO sessions (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)"
 	}
 	return ""
 }
