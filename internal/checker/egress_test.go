@@ -135,3 +135,113 @@ func hostPortOf(rawURL string) (string, int) {
 
 // Ensure echoStub satisfies EgressProber.
 var _ EgressProber = (*echoStub)(nil)
+
+// --- Worktree 4: checker persists EgressIP onto the Proxy -------------------
+//
+// The checker must write the captured exit IP back onto p.EgressIP so the field
+// is no longer always empty in the store. The chosen scheme: p.EgressIP is set
+// ONLY when echo succeeded (egressIP != ""); when echo fails (no echoURLs, or
+// the node can't reach any), egressIP is "" and p.EgressIP stays empty, meaning
+// "exit IP unknown" — attributeCountry then falls back to the node's host IP
+// for geo attribution only, and the empty EgressIP is what callers see.
+//
+// These tests drive the full public Check path with a stub doer (Probe succeeds,
+// Measure returns bytes) and a stub EgressProber, so the echo capture runs and
+// the EgressIP assignment is observable on the returned Proxy.
+
+// egressProberDoer wraps a stubDoer so it satisfies Prober, Measurer AND
+// EgressProber. The checker's echo path type-asserts the per-scheme prober to
+// EgressProber; for http/https/socks5 the prober IS c.prober, so wiring the
+// wrapper as c.prober (via WithDoer) routes both Probe/Measure to the stub doer
+// and Egress to the stub echo prober.
+type egressProberDoer struct {
+	doer  *stubDoer
+	egress EgressProber
+}
+
+func (e *egressProberDoer) Probe(ctx context.Context, p model.Proxy, target string, timeout time.Duration) (Result, error) {
+	return e.doer.Probe(ctx, p, target, timeout)
+}
+
+func (e *egressProberDoer) Measure(ctx context.Context, p model.Proxy, target string, dlBytes int, timeout time.Duration) (int, error) {
+	return e.doer.Measure(ctx, p, target, dlBytes, timeout)
+}
+
+func (e *egressProberDoer) Egress(ctx context.Context, p model.Proxy, echoURL string, timeout time.Duration) (string, error) {
+	return e.egress.Egress(ctx, p, echoURL, timeout)
+}
+
+// Ensure egressProberDoer satisfies all three interfaces.
+var _ Prober = (*egressProberDoer)(nil)
+var _ Measurer = (*egressProberDoer)(nil)
+var _ EgressProber = (*egressProberDoer)(nil)
+
+// TestCheckerPersistsEgressIP_OnEchoSuccess verifies the check path stamps
+// p.EgressIP with the echo-captured exit IP when echo succeeds. The probe
+// succeeds (Result.EgressIP empty so the echo path runs), and the echo stub
+// returns a known exit IP — that IP must land on the returned Proxy.EgressIP.
+func TestCheckerPersistsEgressIP_OnEchoSuccess(t *testing.T) {
+	p := mkProxy("egress-host", 8080, model.SchemeHTTP)
+	doer := &stubDoer{
+		results: map[string]Result{"egress-host": {LatencyMs: 50, Headers: http.Header{}}},
+		dlBytes: map[string]int{"egress-host": 4096},
+	}
+	echo := &echoStub{ips: map[string]string{"http://echo/": "203.0.113.77"}}
+	c := New(2, 5, "http://probe/", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&egressProberDoer{doer: doer, egress: echo}),
+		WithEchoURLs([]string{"http://echo/"}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive, "probe succeeded -> node alive")
+	assert.Equal(t, "203.0.113.77", out[0].EgressIP,
+		"checker must stamp p.EgressIP with the echo-captured IP when echo succeeds")
+}
+
+// TestCheckerPersistsEgressIP_EmptyOnEchoFailure verifies the check path leaves
+// p.EgressIP empty when echo fails (the echo endpoint returns no IP), so the
+// host-IP fallback in attributeCountry is the only geo source and downstream
+// callers see "exit IP unknown".
+func TestCheckerPersistsEgressIP_EmptyOnEchoFailure(t *testing.T) {
+	p := mkProxy("egress-host", 8080, model.SchemeHTTP)
+	doer := &stubDoer{
+		results: map[string]Result{"egress-host": {LatencyMs: 50, Headers: http.Header{}}},
+		dlBytes: map[string]int{"egress-host": 4096},
+	}
+	echo := &echoStub{ips: map[string]string{"http://echo/": ""}} // echo returns no IP
+	c := New(2, 5, "http://probe/", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&egressProberDoer{doer: doer, egress: echo}),
+		WithEchoURLs([]string{"http://echo/"}),
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive, "probe succeeded -> node alive")
+	assert.Equal(t, "", out[0].EgressIP,
+		"checker must leave p.EgressIP empty when echo fails (exit IP unknown)")
+}
+
+// TestCheckerPersistsEgressIP_EmptyWhenNoEchoURLs verifies that with no echo
+// endpoints configured, p.EgressIP stays empty even for a live node (the pool
+// operator did not enable echo capture, so the exit IP is simply unknown).
+func TestCheckerPersistsEgressIP_EmptyWhenNoEchoURLs(t *testing.T) {
+	p := mkProxy("egress-host", 8080, model.SchemeHTTP)
+	doer := &stubDoer{
+		results: map[string]Result{"egress-host": {LatencyMs: 50, Headers: http.Header{}}},
+		dlBytes: map[string]int{"egress-host": 4096},
+	}
+	echo := &echoStub{ips: map[string]string{"http://echo/": "203.0.113.77"}}
+	c := New(2, 5, "http://probe/", 1024,
+		WithDialer(&stubDialer{}),
+		WithDoer(&egressProberDoer{doer: doer, egress: echo}),
+		// no WithEchoURLs -> c.echoURLs stays nil
+	)
+	out := c.Check(context.Background(), []model.Proxy{p})
+	require.Len(t, out, 1)
+	assert.True(t, out[0].Alive, "probe succeeded -> node alive")
+	assert.Equal(t, "", out[0].EgressIP,
+		"checker must leave p.EgressIP empty when no echo endpoints are configured")
+}
+
+

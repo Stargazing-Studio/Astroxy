@@ -640,6 +640,98 @@ func TestSaveFetchedConcurrentResolvesCrossProtocol(t *testing.T) {
 	assert.Equal(t, model.SchemeSocks5, all[0].Scheme, "highest-priority scheme wins")
 }
 
+// --- Worktree 4: ConfigHash-based dedup -------------------------------------
+//
+// dedupByHostPort now keys on ConfigHash (SHA-256 over Host, Port, Username,
+// Password, Transport; Scheme excluded) instead of raw host:port. This fixes
+// the correctness bug where two nodes on the same host:port with DIFFERENT
+// credentials were collapsed into one, losing a credential set. Cross-protocol
+// siblings (same endpoint, different scheme, same creds) still collapse because
+// Scheme is intentionally excluded from the hash and schemePriority breaks ties.
+
+// TestDedupByHostPort_ConfigHash_DifferentPasswordsKeptBoth verifies the core
+// correctness fix: two nodes on the SAME host:port with DIFFERENT passwords
+// have different ConfigHashes, so dedupByHostPort keeps BOTH (the old host:port
+// key would have collapsed them into one, losing a credential set).
+func TestDedupByHostPort_ConfigHash_DifferentPasswordsKeptBoth(t *testing.T) {
+	in := []model.Proxy{
+		{Host: "10.0.0.5", Port: 8080, Scheme: model.SchemeSocks5, Username: "u", Password: "alpha", Source: "srcA"},
+		{Host: "10.0.0.5", Port: 8080, Scheme: model.SchemeSocks5, Username: "u", Password: "beta", Source: "srcB"},
+	}
+	out := dedupByHostPort(in)
+	require.Len(t, out, 2, "same host:port different password -> two distinct configs -> both kept")
+	// Both kept nodes must have their ConfigHash stamped.
+	for i := range out {
+		assert.NotEmpty(t, out[i].ConfigHash, "kept nodes must have ConfigHash stamped")
+	}
+	// The two hashes must be distinct.
+	assert.NotEqual(t, out[0].ConfigHash, out[1].ConfigHash,
+		"different passwords must yield different ConfigHashes")
+	// Input order preserved (srcA first).
+	assert.Equal(t, "srcA", out[0].Source)
+	assert.Equal(t, "srcB", out[1].Source)
+}
+
+// TestDedupByHostPort_ConfigHash_SameConfigDifferentNameDedupsToOne verifies
+// that two nodes with the SAME config but different display Name/Raw/Tags
+// collapse to a single record (display fields are excluded from ConfigHash),
+// keeping the first occurrence for source-order stability.
+func TestDedupByHostPort_ConfigHash_SameConfigDifferentNameDedupsToOne(t *testing.T) {
+	in := []model.Proxy{
+		{Host: "10.0.0.6", Port: 3128, Scheme: model.SchemeHTTP, Username: "u", Password: "pw", Name: "node-a", Source: "srcA"},
+		{Host: "10.0.0.6", Port: 3128, Scheme: model.SchemeHTTP, Username: "u", Password: "pw", Name: "node-b", Source: "srcB"},
+	}
+	out := dedupByHostPort(in)
+	require.Len(t, out, 1, "same config different display name -> dedup to one")
+	assert.Equal(t, "node-a", out[0].Name, "first occurrence wins on tie")
+	assert.NotEmpty(t, out[0].ConfigHash, "kept node has ConfigHash stamped")
+}
+
+// TestDedupByHostPort_ConfigHash_OrderStability verifies that the dedup output
+// preserves the ORIGINAL input order of the KEPT nodes (stable source
+// attribution): the output is sorted by the winning node's original index, so
+// when a later higher-priority duplicate supersedes an earlier one, it appears
+// at its OWN position in the output (not the first occurrence's). This keeps
+// source attribution deterministic across runs.
+func TestDedupByHostPort_ConfigHash_OrderStability(t *testing.T) {
+	// Three distinct configs in a known order; the middle one is duplicated
+	// with a higher-priority scheme that should win and appear at its own
+	// later position (index 3), not the first occurrence's position (index 1).
+	in := []model.Proxy{
+		{Host: "a.a.a.a", Port: 1, Scheme: model.SchemeHTTP, Password: "p1", Source: "A"}, // config 1, index 0
+		{Host: "b.b.b.b", Port: 2, Scheme: model.SchemeHTTP, Password: "p2", Source: "B"}, // config 2 low-pri, index 1
+		{Host: "c.c.c.c", Port: 3, Scheme: model.SchemeHTTP, Password: "p3", Source: "C"}, // config 3, index 2
+		{Host: "b.b.b.b", Port: 2, Scheme: model.SchemeSocks5, Password: "p2", Source: "D"}, // config 2 high-pri, index 3
+	}
+	out := dedupByHostPort(in)
+	require.Len(t, out, 3, "three distinct configs -> three kept nodes")
+	// The kept config-2 node is the socks5 one (higher priority wins the tie),
+	// and it appears at its own original index (3), so the output order is
+	// A(0), C(2), D(3) — NOT A, B, C.
+	assert.Equal(t, "A", out[0].Source)
+	assert.Equal(t, "C", out[1].Source, "config 3 (index 2) comes before the winning config-2 node (index 3)")
+	assert.Equal(t, "D", out[2].Source, "higher-priority config-2 duplicate kept, at its own index")
+	assert.Equal(t, model.SchemeSocks5, out[2].Scheme,
+		"on a config tie the higher-priority scheme is kept")
+}
+
+// TestDedupByHostPort_ConfigHash_StampsConfigHash verifies that dedupByHostPort
+// fills the ConfigHash field on every kept node so saveFetched can group by
+// p.ConfigHash without recomputing the SHA-256.
+func TestDedupByHostPort_ConfigHash_StampsConfigHash(t *testing.T) {
+	in := []model.Proxy{
+		{Host: "1.1.1.1", Port: 80, Scheme: model.SchemeHTTP, Password: "x"},
+		{Host: "2.2.2.2", Port: 80, Scheme: model.SchemeHTTP, Password: "y"},
+	}
+	out := dedupByHostPort(in)
+	for i := range out {
+		assert.NotEmpty(t, out[i].ConfigHash, "kept node must have ConfigHash stamped")
+		assert.Equal(t, model.ConfigHashOf(out[i]), out[i].ConfigHash,
+			"stamped ConfigHash must match ConfigHashOf")
+	}
+}
+
+
 // TestRefreshSourceError verifies a failing fetch updates the source error.
 func TestRefreshSourceError(t *testing.T) {
 	bus := eventbus.New()

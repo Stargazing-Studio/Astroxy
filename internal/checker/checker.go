@@ -453,6 +453,14 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		egressIP = captureEgressIP(echoCtx, prober, p, c.echoURLs, c.echoTimeout)
 		echoCancel()
 	}
+	// Persist the captured EXIT IP onto the node so the pool survives a restart
+	// without re-probing every node and so same-IP rotation has data to work on.
+	// This is ONLY set when echo succeeded (egressIP != "") — when echo failed
+	// (no echoURLs configured, or the node couldn't reach any), egressIP is ""
+	// and p.EgressIP stays empty, signalling "exit IP unknown"; attributeCountry
+	// then falls back to the node's host IP for geo attribution only, and the
+	// empty EgressIP is what callers (rotation, IP-quality re-score) see.
+	p.EgressIP = egressIP
 	c.attributeCountry(ctx, &p, egressIP)
 
 	// Step 5: IP-quality scoring (offline only). Run only on the EXIT IP (the

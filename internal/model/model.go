@@ -5,7 +5,9 @@ package model
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -238,6 +240,29 @@ type Proxy struct {
 	ASN int
 	// ASOrg is the exit IP's AS organization name ("" when unknown).
 	ASOrg string
+
+	// --- Node identity / config fingerprint --------------------------------
+
+	// EgressIP is the EXIT IP the proxy actually egresses with, captured by
+	// the checker after liveness by tunnelling a GET to an echo endpoint
+	// through the node. Empty means the exit IP has not been captured yet
+	// (e.g. the node is dead, or no echo endpoint is configured). This is the
+	// data basis for same-IP rotation and for the IP-quality scoring that runs
+	// on the exit IP rather than the node's host IP. Persisted so the pool
+	// survives a restart without re-probing every node.
+	EgressIP string `json:"egress_ip,omitempty"`
+
+	// ConfigHash is the canonical SHA-256 hash of the node's CONFIG-semantic
+	// fields (Host, Port, Username, Password, Transport), computed by
+	// ConfigHashOf. Scheme is intentionally EXCLUDED so the scheduler's
+	// schemePriority tie-break can collapse cross-protocol siblings on the same
+	// endpoint (socks5 vs http on the same IP:port share a ConfigHash, and the
+	// higher-priority scheme wins). It is used as the dedup key in the scheduler
+	// so that two nodes sharing the same host:port but different credentials (or
+	// different transport options) are treated as distinct nodes, while two
+	// nodes with the same config but different display Name/Raw/Tags collapse
+	// to one. Persisted so the scheduler does not recompute it on every cycle.
+	ConfigHash string `json:"config_hash,omitempty"`
 }
 
 // Health is a compact summary of a proxy's last check result, suitable for
@@ -303,6 +328,70 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// ConfigHashOf returns the canonical SHA-256 hash of a proxy's CONFIG-semantic
+// fields, hex-encoded. The hash is computed over a fixed-shape anonymous struct
+// containing exactly the fields that define WHAT the node is — Host, Port,
+// Username, Password, and Transport — so it is stable across restarts and
+// independent of display/runtime state (Name, Raw, Tags, Source, check results,
+// traffic counters, IP-quality, lifecycle status, etc.).
+//
+// Scheme is INTENTIONALLY EXCLUDED from the hash so that the scheduler's
+// schemePriority tie-break still works: two nodes on the same host:port with
+// the same credentials but different schemes (e.g. socks5 vs http on the same
+// endpoint) share a ConfigHash and are collapsed to the higher-priority scheme
+// by dedupByHostPort, preserving the pool's cross-protocol dedup guarantee
+// (same IP:port tested once). If Scheme were in the hash, socks5 and http on
+// the same port would never collide and both would be persisted and re-checked
+// every cycle, which is the redundancy the dedup gate exists to prevent.
+//
+// Invariants:
+//   - Same host:port:creds:transport → same hash (deterministic), regardless of
+//     scheme (cross-protocol siblings collapse via schemePriority).
+//   - Same config but different Name/Raw/Tags/Source → same hash (display fields
+//     are excluded), so cross-source duplicates of the same node collapse.
+//   - Same host:port:transport but different password → different hash, so the
+//     two are kept as distinct nodes (the core dedup correctness fix: the old
+//     host:port key collapsed them, losing one credential set).
+//   - Transport participates (ws-path, cipher, sni, reality, …), so nodes that
+//     differ only in transport options are distinct.
+//   - A nil Transport marshals to `null` while a non-nil (even zero-value)
+//     Transport marshals to `{"…":…}` — the two are distinct, which matches the
+//     intent: "no transport metadata" and "empty transport metadata" are not the
+//     same thing.
+//
+// json.Marshal of a struct with fixed field order is deterministic (the Go
+// encoding/json package emits struct fields in declaration order), so there is
+// no need to sort keys. The hash is independent of ProxyID (which covers
+// host:port:scheme) and the two functions are kept separate for backward
+// compatibility with the existing store's primary keys.
+func ConfigHashOf(p Proxy) string {
+	type configView struct {
+		Host      string
+		Port      int
+		Username  string
+		Password  string
+		Transport *Transport
+	}
+	cv := configView{
+		Host:      p.Host,
+		Port:      p.Port,
+		Username:  p.Username,
+		Password:  p.Password,
+		Transport: p.Transport,
+	}
+	data, err := json.Marshal(cv)
+	if err != nil {
+		// A configView is a plain struct of primitives + a pointer; json.Marshal
+		// only errors on unsupported types (chan/func), none of which can appear
+		// here. Fall back to a stable-but-unique encoding so the pool keeps working
+		// (the node is still hashed, just not canonical) — this path is never hit
+		// in practice, but returning "" would silently break dedup.
+		data = []byte(p.Host + ":" + itoa(p.Port) + ":" + p.Username + ":" + p.Password)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // --- Status / region / rate helpers ----------------------------------------

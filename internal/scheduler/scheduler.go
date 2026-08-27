@@ -27,8 +27,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -394,14 +392,31 @@ func schemePriority(scheme string) int {
 	}
 }
 
-// dedupByHostPort collapses fresh so each host:port appears at most once,
-// keeping the highest-priority scheme per endpoint (see schemePriority). When
-// two entries share both host:port and scheme, the first one wins so source
+// dedupByHostPort collapses fresh so each distinct node CONFIG appears at most
+// once, keeping the highest-priority scheme per config (see schemePriority). The
+// dedup key is the node's ConfigHash (SHA-256 over Host, Port, Scheme, Username,
+// Password, Transport) rather than the raw host:port, so two nodes that share
+// the same IP:port but differ in credentials or transport options are kept as
+// distinct entries, while two nodes with the same config but different display
+// Name/Raw/Tags/Source collapse to one. When two entries share the same
+// ConfigHash (same scheme by construction), the first one wins so source
 // ordering stays stable. This is the pool's cross-protocol dedup gate: it runs
 // before saveFetched so the store never accumulates redundant records for the
-// same IP:port that would each be re-checked every cycle.
+// same config that would each be re-checked every cycle.
+//
+// As a side effect, each kept node's ConfigHash field is stamped with the
+// computed hash so saveFetched (and any later consumer) can reuse it without
+// recomputing. Dropped nodes are left untouched (their ConfigHash is whatever it
+// was before).
 func dedupByHostPort(fresh []model.Proxy) []model.Proxy {
 	if len(fresh) <= 1 {
+		// Even for the trivial case, fill ConfigHash so downstream code never
+		// sees an empty hash on a node that went through the dedup gate.
+		for i := range fresh {
+			if fresh[i].ConfigHash == "" {
+				fresh[i].ConfigHash = model.ConfigHashOf(fresh[i])
+			}
+		}
 		return fresh
 	}
 	type pick struct {
@@ -409,12 +424,16 @@ func dedupByHostPort(fresh []model.Proxy) []model.Proxy {
 		prio  int
 	}
 	best := make(map[string]pick, len(fresh))
-	for i, p := range fresh {
-		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
+	for i := range fresh {
+		p := &fresh[i]
+		h := p.ConfigHash
+		if h == "" {
+			h = model.ConfigHashOf(*p)
+		}
 		pr := schemePriority(p.Scheme)
-		cur, ok := best[key]
+		cur, ok := best[h]
 		if !ok || pr > cur.prio {
-			best[key] = pick{index: i, prio: pr}
+			best[h] = pick{index: i, prio: pr}
 		}
 	}
 	out := make([]model.Proxy, 0, len(best))
@@ -425,6 +444,11 @@ func dedupByHostPort(fresh []model.Proxy) []model.Proxy {
 	}
 	sort.Ints(idxByIDx)
 	for _, i := range idxByIDx {
+		// Stamp the config hash onto the kept node so saveFetched can group by
+		// p.ConfigHash without recomputing the SHA-256 for every fresh node.
+		if fresh[i].ConfigHash == "" {
+			fresh[i].ConfigHash = model.ConfigHashOf(fresh[i])
+		}
 		out = append(out, fresh[i])
 	}
 	return out
@@ -453,25 +477,36 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	for _, p := range existing {
 		idx[p.ID] = p
 	}
-	// Cross-protocol dedup against the store. dedupByHostPort collapsed fresh
-	// to one scheme per host:port, but a source fetched earlier this cycle (or
-	// a previous cycle) may already hold the same endpoint under a different
-	// scheme. We resolve the cross-source collision here so each host:port has
-	// exactly one stored record:
-	//   - If a fresh node's endpoint already has a HIGHER-priority stored node
-	//     (a sibling not in this fresh batch), the fresh node is superseded →
-	//     skip it (don't persist). This is the case the orphan-deletion step
-	//     can't handle: a low-priority fetch must not evict a known-good
-	//     high-priority node, and it must not add a redundant low-priority
-	//     record next to it either, so the only correct action is to drop the
-	//     fresh low-priority node.
+	// Cross-source dedup against the store. dedupByHostPort collapsed fresh
+	// to one node per distinct CONFIG (ConfigHash), but a source fetched earlier
+	// this cycle (or a previous cycle) may already hold the SAME config under a
+	// different stored record (e.g. the same node re-advertised by a second
+	// source with a different Name). We resolve the cross-source collision here
+	// so each ConfigHash has exactly one stored record:
+	//   - If a fresh node's config already has a HIGHER-priority stored node
+	//     (a sibling not in this fresh batch — only possible when the stored
+	//     record was written by an older code path that did not set ConfigHash,
+	//     so we recompute on read), the fresh node is superseded → skip it
+	//     (don't persist). This is the case the orphan-deletion step can't
+	//     handle: a low-priority fetch must not evict a known-good high-priority
+	//     node, and it must not add a redundant low-priority record next to it
+	//     either, so the only correct action is to drop the fresh low-priority
+	//     node.
 	//   - If the fresh node's scheme is higher-or-equal priority than a stored
 	//     sibling not in this batch, the stored sibling is an orphan → delete
 	//     it, and keep the fresh node.
-	byHostPort := make(map[string][]model.Proxy, len(existing))
+	// Note: under ConfigHash dedup, siblings (same hash) share the same scheme
+	// by construction (Scheme is part of the hash), so sprio == fprio is the
+	// common case — the stored node's preserved check/lifecycle state wins on a
+	// tie (skip the fresh duplicate), and orphans arise only from legacy
+	// records whose ConfigHash was not stamped on write.
+	byConfigHash := make(map[string][]model.Proxy, len(existing))
 	for _, p := range existing {
-		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
-		byHostPort[key] = append(byHostPort[key], p)
+		h := p.ConfigHash
+		if h == "" {
+			h = model.ConfigHashOf(p)
+		}
+		byConfigHash[h] = append(byConfigHash[h], p)
 	}
 	var orphans []string
 	kept := make(map[string]struct{}, len(fresh))
@@ -481,9 +516,12 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	skip := make(map[string]struct{}, len(fresh))
 	for i := range fresh {
 		f := &fresh[i]
-		key := strings.ToLower(f.Host) + ":" + strconv.Itoa(f.Port)
+		h := f.ConfigHash
+		if h == "" {
+			h = model.ConfigHashOf(*f)
+		}
 		fprio := schemePriority(f.Scheme)
-		for _, sib := range byHostPort[key] {
+		for _, sib := range byConfigHash[h] {
 			if sib.ID == f.ID {
 				continue
 			}
@@ -492,13 +530,13 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 			}
 			sprio := schemePriority(sib.Scheme)
 			if sprio > fprio {
-				// A higher-priority stored node already owns this endpoint;
+				// A higher-priority stored node already owns this config;
 				// don't add the lower-priority fresh node alongside it.
 				skip[f.ID] = struct{}{}
 			} else if sprio < fprio {
 				// The fresh node supersedes this strictly-lower-priority stored
 				// sibling → it is an orphan to delete, and the fresh node
-				// takes over the endpoint.
+				// takes over the config.
 				orphans = append(orphans, sib.ID)
 			}
 			// On a TIE (sprio == fprio) the stored sibling and the fresh node
