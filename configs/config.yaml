@@ -352,6 +352,17 @@ entry:
     #       - name: laptop
     #         key: "k-9z8y7x6w5v4u3t2s1r0q"
     api_keys: []
+    # Sticky session: when enabled, each authenticated account (API key name,
+    # "token", or "anon") is pinned to the same egress IP for ttl_seconds.
+    # On node failure the lease rotates to another node sharing the same
+    # egress IP before falling back to a fresh pick. TTL defaults to 300s
+    # when enabled but unset. load_balance_strategy picks the P2C scoring
+    # formula for new leases: balanced (default) | prefer-low-latency |
+    # prefer-idle-ip. Disabled by default — no behavior change unless opted in.
+    sticky:
+        enabled: false
+        ttl_seconds: 300
+        load_balance_strategy: balanced   # balanced|prefer-low-latency|prefer-idle-ip
     # Domain-routing rules consulted before forwarding. Each rule matches a
     # target domain (exact or wildcard `*.suffix`) and selects an action:
     #   proxy  : forward through the pool (default). When Target is non-empty,

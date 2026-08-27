@@ -121,6 +121,28 @@ type EntryConfig struct {
 	// deployments that deliberately proxy to internal services. Defaults to
 	// false (filter on); the entry service logs a warning when it is enabled.
 	AllowPrivateTargets bool `yaml:"allow_private_targets"`
+
+	// Sticky configures per-account sticky sessions. When Enabled, a client
+	// (identified by its auth account name) is pinned to the same egress IP
+	// for TTLSeconds, so its traffic exits through a stable IP across
+	// reconnects. See internal/sticky for the lease state machine.
+	Sticky StickyConfig `yaml:"sticky" json:"sticky"`
+}
+
+// StickyConfig configures per-account sticky-proxy sessions. When Enabled,
+// the entry listener pins each authenticated account to one egress IP for
+// TTLSeconds (Resin-style sticky lease). On node failure the lease rotates
+// to another node sharing the same egress IP (same-IP rotation) before
+// falling back to a fresh P2C pick.
+//
+// LoadBalanceStrategy selects the P2C scoring formula used when a new lease
+// must be created: "balanced" (default, (load+1)*latency), "prefer-low-latency"
+// (latency only), or "prefer-idle-ip" (IP load only). Empty resolves to
+// "balanced" in the entry integration layer.
+type StickyConfig struct {
+	Enabled             bool   `yaml:"enabled" json:"enabled"`
+	TTLSeconds          int    `yaml:"ttl_seconds" json:"ttl_seconds"`
+	LoadBalanceStrategy string `yaml:"load_balance_strategy" json:"load_balance_strategy"`
 }
 
 // APIKeyConfig is a named per-client entry authentication key. The Name is a
@@ -470,6 +492,12 @@ func (c *Config) ApplyDefaults() {
 	case "mysql", "postgres":
 		// No default DSN — Validate requires one.
 	}
+	// Sticky session TTL: default 300s when enabled but unset. Zero/negative
+	// is treated as "use the default" so a bare `sticky: { enabled: true }`
+	// config works without an explicit ttl.
+	if c.Entry.Sticky.Enabled && c.Entry.Sticky.TTLSeconds <= 0 {
+		c.Entry.Sticky.TTLSeconds = 300
+	}
 	// BackupDir defaults alongside the database file. Empty is allowed (the
 	// on-disk pre-restore copy is skipped) but a sensible default keeps the
 	// safety copy on for fresh deployments.
@@ -686,6 +714,13 @@ func (c *Config) Validate() error {
 		if c.Entry.PortRangeStart > c.Entry.PortRangeEnd {
 			return fmt.Errorf("entry.port_range_start > port_range_end")
 		}
+	}
+	// Sticky load-balance strategy: must be one of the supported P2C scoring
+	// formulas (or empty, which the entry layer treats as "balanced").
+	switch c.Entry.Sticky.LoadBalanceStrategy {
+	case "", "balanced", "prefer-low-latency", "prefer-idle-ip":
+	default:
+		return fmt.Errorf("entry.sticky.load_balance_strategy %q is not supported (use balanced|prefer-low-latency|prefer-idle-ip)", c.Entry.Sticky.LoadBalanceStrategy)
 	}
 	// Per-client entry API keys: names must be non-empty + unique so they can be
 	// surfaced in metrics and revoked by name. Keys must be non-empty so an
