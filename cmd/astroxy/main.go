@@ -311,6 +311,11 @@ func run(args []string) int {
 		AllowPrivateTargets: cfg.Entry.AllowPrivateTargets,
 		APIKeys:             toEntryAPIKeys(cfg.Entry.APIKeys),
 		Rules:               toEntryRules(cfg.Entry.Rules),
+		Sticky: entry.StickyConfig{
+			Enabled:             cfg.Entry.Sticky.Enabled,
+			TTLSeconds:          cfg.Entry.Sticky.TTLSeconds,
+			LoadBalanceStrategy: cfg.Entry.Sticky.LoadBalanceStrategy,
+		},
 	}, storeNodeSource{st: st},
 		entry.WithRecorder(mtr),
 		entry.WithBlacklister(storeBlacklister{st: st}),
@@ -397,6 +402,11 @@ func run(args []string) int {
 				AllowPrivateTargets: updated.Entry.AllowPrivateTargets,
 				APIKeys:             toEntryAPIKeys(updated.Entry.APIKeys),
 				Rules:               toEntryRules(updated.Entry.Rules),
+				Sticky: entry.StickyConfig{
+					Enabled:             updated.Entry.Sticky.Enabled,
+					TTLSeconds:          updated.Entry.Sticky.TTLSeconds,
+					LoadBalanceStrategy: updated.Entry.Sticky.LoadBalanceStrategy,
+				},
 			})
 			if err := mgr.Rebuild(updated, fetcher); err != nil {
 				appLog.Errorf("config save: source rebuild failed: %v", err)

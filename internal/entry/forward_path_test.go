@@ -175,7 +175,7 @@ func TestHandleConnectionMultiNodeRetryRotation(t *testing.T) {
 	// through New + WithForwarder (which accepts the interface) instead.
 	svc := New(cfg, src, WithForwarder(fw), WithRecorder(rec), WithBlacklister(bl))
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", "", nil)
 
 	// b (the last candidate) should be the one that succeeded.
 	assert.Equal(t, 1, rec.Successes("b"), "last node succeeded")
@@ -205,7 +205,7 @@ func TestHandleConnectionSingleNodeRetry(t *testing.T) {
 	cfg := Config{Strategy: StrategyRoundRobin, MaxRetries: 2}
 	svc := New(cfg, src, WithForwarder(fw), WithRecorder(rec), WithBlacklister(bl))
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", "", nil)
 
 	// Three calls, all on the same node.
 	assert.Equal(t, 3, fw.callsFor("solo"), "single node retried up to 3 times")
@@ -228,7 +228,7 @@ func TestHandleConnectionSingleNodeExhaustsRetry(t *testing.T) {
 	cfg := Config{Strategy: StrategyRoundRobin, MaxRetries: 2, AutoBlacklist: true, UnhealthyThreshold: 5}
 	svc := newTestService(t, cfg, src, fw, rec, bl)
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", "", nil)
 
 	// Exactly MaxRetries+1 = 3 calls, all on the same node.
 	assert.Equal(t, 3, fw.calls, "single node retried up to MaxRetries+1 times")
@@ -257,7 +257,7 @@ func TestHandleConnectionAbandonedNodeRecordFailure(t *testing.T) {
 	cfg := Config{Strategy: StrategyRoundRobin, MaxRetries: 1}
 	svc := New(cfg, src, WithForwarder(fw), WithRecorder(rec), WithBlacklister(bl))
 
-	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", nil)
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", "", nil)
 
 	// b succeeded and carries the traffic.
 	assert.Equal(t, 1, rec.Successes("b"))

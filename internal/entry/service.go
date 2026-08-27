@@ -24,8 +24,10 @@ import (
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/latency"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
 )
 
 // Strategy names matching API_CONTRACT.md §8.
@@ -94,6 +96,27 @@ type Config struct {
 	// Defaults applied in New/UpdateConfig via defaultHandshakeTimeout when
 	// zero. See readHTTPConnectReply / socks5ClientHandshake.
 	HandshakeTimeout time.Duration
+
+	// Sticky configures per-account egress-IP affinity. When Enabled, each
+	// authenticated account (APIKey name / "token" / "anon") pins to the same
+	// egress IP for TTLSeconds, rotating to another node sharing that IP on
+	// failure and falling back to a fresh P2C pick only when no same-IP node
+	// is live. LoadBalanceStrategy selects the P2C scoring formula
+	// ("balanced" / "prefer-low-latency" / "prefer-idle-ip"). See
+	// internal/sticky for the state machine; this is a mirror of
+	// config.StickyConfig kept entry-local so this package does not import
+	// internal/config.
+	Sticky StickyConfig
+}
+
+// StickyConfig mirrors config.StickyConfig for the entry layer. It is kept
+// here (rather than importing internal/config) so the entry package stays
+// decoupled from the config package — the entry layer owns its own surface
+// and the cmd/astroxy main performs the field-by-field copy.
+type StickyConfig struct {
+	Enabled              bool
+	TTLSeconds           int
+	LoadBalanceStrategy  string
 }
 
 // APIKey is a named per-client entry authentication key. The Name is a
@@ -175,6 +198,22 @@ type Service struct {
 	recorder  Recorder
 	blacklist Blacklister
 	filter    targetFilterConfig
+
+	// sticky is the per-account lease table. It is long-lived across config
+	// reloads (a reload only updates stickyCfg, not this table) so existing
+	// leases survive a Sticky toggle cycle without being dropped.
+	sticky *sticky.LeaseTable
+
+	// latency is the single global TD-EWMA latency table shared by all
+	// nodes. routing.LatencyLookup has no node dimension, so one table serves
+	// every P2C scoring call. Long-lived across reloads for the same reason
+	// as sticky: samples remain useful after a config change.
+	latency *latency.Table
+
+	// stickyCfg is the hot-reloadable mirror of Config.Sticky. Updated under
+	// cfgMu by UpdateConfig; read in the hot path to decide whether the
+	// sticky path runs and to compute ttlNs / strategy.
+	stickyCfg StickyConfig
 
 	// cfgMu guards the hot-reloadable config surface: s.cfg, s.selector, and
 	// s.filter.allowPrivate. It is a separate lock from s.mu (which guards the
@@ -324,6 +363,10 @@ func (s *Service) UpdateConfig(cfg Config) {
 		allowPrivate: cfg.AllowPrivateTargets,
 		resolveHost:  s.filter.resolveHost, // preserve a test-injected resolver
 	}
+	// The sticky table and latency table are long-lived; only stickyCfg
+	// reflects the new config so existing leases and latency samples survive
+	// a reload.
+	s.stickyCfg = cfg.Sticky
 	s.cfgMu.Unlock()
 }
 
@@ -356,6 +399,16 @@ func (s *Service) snapshotFilter() targetFilterConfig {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return s.filter
+}
+
+// snapshotStickyCfg returns a copy of the hot-reloadable sticky config under
+// cfgMu.RLock. handleConnection reads it once per connection so a concurrent
+// UpdateConfig that flips Enabled mid-decision cannot half-apply (the table is
+// long-lived; only stickyCfg reflects the new config).
+func (s *Service) snapshotStickyCfg() StickyConfig {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.stickyCfg
 }
 
 // ValidateAPIKey reports whether the given key matches any configured per-client
@@ -402,6 +455,9 @@ func New(cfg Config, source NodeSource, opts ...Option) *Service {
 		apiKeys:      append([]APIKey(nil), cfg.APIKeys...),
 		rules:        newRuleEngine(cfg.Rules),
 		directDialer: netDialer{},
+		sticky:       sticky.NewLeaseTable(),
+		latency:      latency.NewTable(0, 0),
+		stickyCfg:    cfg.Sticky,
 	}
 	for _, o := range opts {
 		o(s)
@@ -663,7 +719,7 @@ func (s *Service) writeExhaustedReply(client net.Conn, protocol string, target s
 // instead of hanging on a bare close. It is supplied by the protocol-specific
 // caller (serveHTTPConn / serveSOCKSConn); handleConnection itself stays
 // protocol-agnostic. When nil (tests, pinned path), exhaustion is silent.
-func (s *Service) handleConnection(ctx context.Context, client net.Conn, target string, exhaustedResponder func()) {
+func (s *Service) handleConnection(ctx context.Context, client net.Conn, target string, account string, exhaustedResponder func()) {
 	defer func() { _ = client.Close() }()
 
 	var node model.Proxy
@@ -689,19 +745,53 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 		for i := range nodes {
 			nodes[i].ActiveConnections = int(s.recorder.Active(nodes[i].ID))
 		}
-		// Snapshot the selector once under cfgMu.RLock so a concurrent
-		// UpdateConfig (which rebuilds NewSelector on a strategy change) can't
-		// tear the read mid-Select. The selector is individually thread-safe,
-		// so we release the lock before calling Select on it.
-		sel := s.snapshotSelector()
-		selected, ok := sel.Select(nodes)
-		if !ok {
-			if exhaustedResponder != nil {
-				exhaustedResponder()
+		// Sticky path: when enabled and we have an account, let the lease
+		// table drive selection. DecideStickyLease picks the same egress IP
+		// the account already holds (hit), rotates to another node sharing
+		// that IP on expiry/failure, or creates a fresh lease via the
+		// injected P2C picker. The view is built from the already-filtered
+		// healthy nodes so the sticky decision sees exactly the candidates
+		// the default selector would have seen — a second HealthyNodes call
+		// would bypass the filter and race the pool snapshot. On any sticky
+		// error (e.g. ErrNoLiveNodes), fall through to the default selector
+		// so the connection still has a chance to be served.
+		sc := s.snapshotStickyCfg()
+		if sc.Enabled && account != "" && len(nodes) > 0 {
+			view := newEntryNodeViewFromProxies(nodes)
+			nowNs := time.Now().UnixNano()
+			ttlNs := int64(sc.TTLSeconds) * int64(time.Second)
+			picker := wrapP2C(targetDomainForLatency(target), s.latency, stickyLoadAsRouting{s.sticky.Stats()}, routingStrategy(sc.LoadBalanceStrategy), nowNs, nil)
+			if res, err := s.sticky.DecideStickyLease(view, account, targetDomainForLatency(target), nowNs, ttlNs, picker); err == nil {
+				if n, ok := view.NodeByID(res.Lease.NodeID); ok {
+					// Reconstruct a model.Proxy carrying the sticky node's
+					// identity so the existing forward/record path works
+					// unchanged. We look it up in the filtered slice (not the
+					// view) so model.Proxy fields beyond ID/EgressIP/LatencyMs
+					// are preserved.
+					for _, p := range nodes {
+						if p.ID == n.ID {
+							node = p
+							break
+						}
+					}
+				}
 			}
-			return
 		}
-		node = selected
+		if node.ID == "" {
+			// Snapshot the selector once under cfgMu.RLock so a concurrent
+			// UpdateConfig (which rebuilds NewSelector on a strategy change) can't
+			// tear the read mid-Select. The selector is individually thread-safe,
+			// so we release the lock before calling Select on it.
+			sel := s.snapshotSelector()
+			selected, ok := sel.Select(nodes)
+			if !ok {
+				if exhaustedResponder != nil {
+					exhaustedResponder()
+				}
+				return
+			}
+			node = selected
+		}
 	}
 	// Thread the hot-path timeouts through the context so the default
 	// forwarder (which the Service does not hold a back-reference to) can apply
@@ -727,8 +817,10 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	// could rotate back onto a node that just failed, and a single-node pool
 	// broke immediately because next.ID == node.ID was always true (M2).
 	failed := make(map[string]struct{})
+	var start time.Time
 	retry:
 	for attempt := 0; ; attempt++ {
+		start = time.Now()
 		up, down, ferr = s.forwarder.Forward(ctx, client, node, target)
 		if ferr == nil {
 			break
@@ -820,6 +912,18 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 		return
 	}
 	s.recorder.RecordSuccess(node.ID)
+	// Passive latency writeback: a successful forward is a free sample of
+	// how long this node takes for this target domain. We record it
+	// unconditionally (whenever a latency table is present) rather than only
+	// under Sticky because the P2C scorer benefits from latency data even
+	// when sticky is disabled — and the table is cheap (eTLD+1 aggregation
+	// + LRU). The domain is the eTLD+1-normalized host so subdomains share
+	// one record; an IP-literal target has no domain and is skipped.
+	if s.latency != nil {
+		if dom := targetDomainForLatency(target); dom != "" {
+			s.latency.Record(dom, int(time.Since(start).Milliseconds()), time.Now().UnixNano())
+		}
+	}
 }
 
 // handleConnectionDirect bypasses the pool and dials the target locally. It
@@ -898,10 +1002,11 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	// Auth check: when any auth is configured (global token OR per-client keys),
-	// require Proxy-Authorization matching one of them. A missing/wrong header
-	// yields 407 (proxy auth required) so a well-behaved client can retry with
-	// credentials.
+	// account is the authenticated identity (APIKey name / "token" / "anon")
+	// threaded through to handleConnection for per-account sticky lease
+	// keying. It stays "" when no auth is configured, which disables the
+	// sticky path for that connection (sticky requires an account id).
+	var account string
 	if s.HasAuth() {
 		name, ok := s.checkAuth(proxyAuth)
 		if !ok {
@@ -909,7 +1014,7 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 			_ = client.Close()
 			return
 		}
-		_ = name // surfaced via log if needed; not stored per-request
+		account = name
 	}
 	// SSRF check: refuse to tunnel to private / loopback / link-local /
 	// cloud-metadata addresses before acknowledging the tunnel. The host part
@@ -970,7 +1075,7 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	}
 	// The bufConn yields any bytes the handshake buffered beyond the request
 	// before reading the socket again.
-	s.handleConnection(ctx, &drainConn{r: br, Conn: client}, target, func() {
+	s.handleConnection(ctx, &drainConn{r: br, Conn: client}, target, account, func() {
 		s.writeExhaustedReply(client, "http", target)
 	})
 }
@@ -1013,7 +1118,7 @@ func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
 // ruleset rejection, 0x01 for pool exhaustion) without racing the success frame
 // on the wire.
 func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
-	target, successReply, err := socks5HandshakeWithAuth(client, s.authForSocks(), s.checkAuth)
+	target, successReply, account, err := socks5HandshakeWithAuth(client, s.authForSocks(), s.checkAuth)
 	if err != nil {
 		_ = client.Close()
 		return
@@ -1073,7 +1178,7 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	s.handleConnection(ctx, client, target, func() {
+	s.handleConnection(ctx, client, target, account, func() {
 		s.writeExhaustedReply(client, "socks", target)
 	})
 }

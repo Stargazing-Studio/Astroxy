@@ -3,6 +3,7 @@ package entry
 import (
 	"context"
 	"math/rand"
+	"net"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/latency"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
@@ -31,6 +32,16 @@ func newEntryNodeView(ctx context.Context, src NodeSource) (entryNodeView, error
 	if err != nil {
 		return entryNodeView{}, err
 	}
+	return newEntryNodeViewFromProxies(proxies), nil
+}
+
+// newEntryNodeViewFromProxies builds an entryNodeView from an already-fetched
+// slice of proxies. handleConnection reuses the nodes it already pulled
+// through the healthy+enabled path instead of calling newEntryNodeView, which
+// would re-issue HealthyNodes and bypass the filter a second time (the sticky
+// decision must see the same filtered snapshot the default selection path
+// would have used).
+func newEntryNodeViewFromProxies(proxies []model.Proxy) entryNodeView {
 	nodes := make([]sticky.Node, len(proxies))
 	byID := make(map[string]sticky.Node, len(proxies))
 	for i, p := range proxies {
@@ -38,7 +49,7 @@ func newEntryNodeView(ctx context.Context, src NodeSource) (entryNodeView, error
 		nodes[i] = n
 		byID[n.ID] = n
 	}
-	return entryNodeView{nodes: nodes, byID: byID}, nil
+	return entryNodeView{nodes: nodes, byID: byID}
 }
 
 // LiveNodes returns the snapshot taken at construction time.
@@ -122,4 +133,17 @@ func routingStrategy(s string) routing.Strategy {
 	default:
 		return routing.StrategyBalanced
 	}
+}
+
+// targetDomainForLatency extracts the host part of target and returns it for
+// latency-table keying. The latency table normalizes to eTLD+1 internally, so
+// passing the bare host keeps IP-literal targets (no domain) distinguishable
+// — callers skip recording/scoring when this returns "". An unparseable
+// target (no port) is treated as host-only so the caller still gets a domain.
+func targetDomainForLatency(target string) string {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return target
+	}
+	return host
 }

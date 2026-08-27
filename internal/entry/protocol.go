@@ -86,7 +86,7 @@ func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 // until after the SSRF + routing + pool-preflight checks, keeping an
 // exhaustion 0x01 reply from racing the success frame on the wire.
 func socks5Handshake(client net.Conn, authToken string) (string, error) {
-	target, successReply, err := socks5HandshakeWithAuth(client, authToken, nil)
+	target, successReply, _, err := socks5HandshakeWithAuth(client, authToken, nil)
 	if err != nil {
 		return "", err
 	}
@@ -113,23 +113,23 @@ var socks5SuccessReply = []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 // checks first and then write either the success reply (tunnel up) or the
 // appropriate failure reply (0x02 ruleset / 0x01 exhaustion). A failure leaves
 // the connection in a state the caller should close.
-func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (string, []byte, error) {
+func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (target string, successReply []byte, account string, err error) {
 	br := bufio.NewReader(client)
 	// Greeting: version, nmethods, methods.
 	var ver [1]byte
 	if _, err := io.ReadFull(br, ver[:]); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	if ver[0] != 0x05 {
-		return "", nil, errors.New("socks: not v5")
+		return "", nil, "", errors.New("socks: not v5")
 	}
 	var nmethods [1]byte
 	if _, err := io.ReadFull(br, nmethods[:]); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	methods := make([]byte, nmethods[0])
 	if _, err := io.ReadFull(br, methods); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	// Negotiate auth. When a token is configured we require user/pass (0x02);
 	// otherwise we select no-auth (0x00). If the client offers neither the
@@ -137,76 +137,78 @@ func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword fun
 	if authToken != "" {
 		if !byteIn(methods, 0x02) {
 			_, _ = client.Write([]byte{0x05, 0xFF}) // no acceptable methods
-			return "", nil, errors.New("socks: client refused username/password auth")
+			return "", nil, "", errors.New("socks: client refused username/password auth")
 		}
 		if _, err := client.Write([]byte{0x05, 0x02}); err != nil { // select user/pass
-			return "", nil, err
+			return "", nil, "", err
 		}
-		if err := socks5ServerAuth(br, client, authToken, authPassword); err != nil {
-			return "", nil, err
+		name, authErr := socks5ServerAuth(br, client, authToken, authPassword)
+		if authErr != nil {
+			return "", nil, "", authErr
 		}
+		account = name
 	} else {
 		if !byteIn(methods, 0x00) {
 			_, _ = client.Write([]byte{0x05, 0xFF})
-			return "", nil, errors.New("socks: client offered no acceptable auth")
+			return "", nil, "", errors.New("socks: client offered no acceptable auth")
 		}
 		if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
-			return "", nil, err
+			return "", nil, "", err
 		}
 	}
 
 	// Request: ver, cmd, rsv, atyp, addr, port.
 	var hdr [4]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	if hdr[0] != 0x05 {
-		return "", nil, errors.New("socks: bad request version")
+		return "", nil, "", errors.New("socks: bad request version")
 	}
 	if hdr[1] != 0x01 { // only CONNECT
 		_ = writeSocksReply(client, 0x07) // command not supported
-		return "", nil, errors.New("socks: only CONNECT supported")
+		return "", nil, "", errors.New("socks: only CONNECT supported")
 	}
 	var host string
 	switch hdr[3] {
 	case 0x01: // IPv4
 		var ip [4]byte
 		if _, err := io.ReadFull(br, ip[:]); err != nil {
-			return "", nil, err
+			return "", nil, "", err
 		}
 		host = net.IP(ip[:]).String()
 	case 0x03: // domain
 		var ln [1]byte
 		if _, err := io.ReadFull(br, ln[:]); err != nil {
-			return "", nil, err
+			return "", nil, "", err
 		}
 		dom := make([]byte, ln[0])
 		if _, err := io.ReadFull(br, dom); err != nil {
-			return "", nil, err
+			return "", nil, "", err
 		}
 		host = string(dom)
 	case 0x04: // IPv6
 		var ip [16]byte
 		if _, err := io.ReadFull(br, ip[:]); err != nil {
-			return "", nil, err
+			return "", nil, "", err
 		}
 		host = net.IP(ip[:]).String()
 	default:
 		_ = writeSocksReply(client, 0x08) // address type not supported
-		return "", nil, errors.New("socks: bad address type")
+		return "", nil, "", errors.New("socks: bad address type")
 	}
 	var portBuf [2]byte
 	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
-	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	target = net.JoinHostPort(host, strconv.Itoa(int(port)))
 
 	// Return the success reply for the caller to write AFTER its SSRF / routing /
 	// pool-preflight checks pass (see socks5SuccessReply). Returning it instead
 	// of writing it eagerly is what keeps a refusal reply from racing the success
 	// frame on the wire.
-	return target, socks5SuccessReply, nil
+	return target, socks5SuccessReply, account, nil
 }
 
 // socks5ServerAuth performs the RFC 1929 username/password sub-negotiation on
@@ -215,49 +217,51 @@ func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword fun
 // the service can check per-client keys). On mismatch it replies 0x01 (failure)
 // and returns an error so the caller closes the connection; the client MUST
 // close on 0x01 per the RFC.
-func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string, authPassword func(password string) (string, bool)) error {
+func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string, authPassword func(password string) (string, bool)) (account string, err error) {
 	// Sub-negotiation version (0x01), username length, username, password
 	// length, password.
 	var ver [1]byte
 	if _, err := io.ReadFull(br, ver[:]); err != nil {
-		return err
+		return "", err
 	}
 	if ver[0] != 0x01 {
-		return errors.New("socks: bad auth subnegotiation version")
+		return "", errors.New("socks: bad auth subnegotiation version")
 	}
 	var ulen [1]byte
 	if _, err := io.ReadFull(br, ulen[:]); err != nil {
-		return err
+		return "", err
 	}
 	user := make([]byte, ulen[0])
 	if _, err := io.ReadFull(br, user); err != nil {
-		return err
+		return "", err
 	}
 	var plen [1]byte
 	if _, err := io.ReadFull(br, plen[:]); err != nil {
-		return err
+		return "", err
 	}
 	pass := make([]byte, plen[0])
 	if _, err := io.ReadFull(br, pass); err != nil {
-		return err
+		return "", err
 	}
 	// The username is not used for auth (single shared token); it is still
 	// consumed so the request framing stays aligned. Only the password must
 	// match. When a custom authPassword hook is provided (per-client keys),
 	// delegate to it; otherwise constant-time compare against authToken.
 	if authPassword != nil {
-		if _, ok := authPassword(string(pass)); !ok {
+		name, ok := authPassword(string(pass))
+		if !ok {
 			_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
-			return errors.New("socks: auth failed")
+			return "", errors.New("socks: auth failed")
 		}
+		account = name
 	} else if !constTimeEq([]byte(authToken), pass) {
 		_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
-		return errors.New("socks: auth failed")
+		return "", errors.New("socks: auth failed")
 	}
 	if _, err := client.Write([]byte{0x01, 0x00}); err != nil { // v1, success
-		return err
+		return "", err
 	}
-	return nil
+	return account, nil
 }
 
 // constTimeEq reports whether a and b are byte-equal in constant time. It does

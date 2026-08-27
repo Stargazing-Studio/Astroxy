@@ -92,7 +92,7 @@ func TestServiceNilRecorderSafe(t *testing.T) {
 	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
 	fw := &stubForwarder{up: 1, down: 2}
 	svc := New(Config{}, src, WithForwarder(fw)) // no WithRecorder
-	svc.handleConnection(context.Background(), &fakeConn{}, "x:443", nil)
+	svc.handleConnection(context.Background(), &fakeConn{}, "x:443", "", nil)
 	// No panic; forwarder was still called.
 	assert.Equal(t, 1, fw.calls)
 }
