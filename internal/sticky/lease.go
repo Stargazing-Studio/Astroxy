@@ -18,23 +18,43 @@
 // only the standard library and defines its own Node / NodeView / LoadStats
 // interfaces. The real implementations are supplied by the integration layer
 // (entry/routing) via duck typing.
+//
+// Optional persistence: a LeaseTable constructed via NewLeaseTableWithStore
+// can snapshot its leases to a LeaseStore (see lease_store.go) and reload them
+// after a restart via Persist/Restore. The bbolt backend is in
+// bolt_leasestore.go. NewLeaseTable (the original constructor) is unchanged
+// and remains pure in-memory; its Persist/Restore are no-ops.
 package sticky
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Lease is the sticky lease for one account. It is a value type: it is stored
 // by value in the LeaseTable to avoid pointer-alias races between concurrent
 // readers and the single writer (the mutex-guarded decision path).
+//
+// Account is populated only by Persist (it is stamped from the LeaseTable's
+// map key before snapshotting) and consumed only by Restore (it becomes the
+// map key when rebuilding the table). The in-memory decision path leaves
+// Account empty — the authoritative account key lives in the LeaseTable's
+// sync.Map, not on the Lease value. Persist/Restore are the only paths that
+// read or write this field.
 type Lease struct {
 	NodeID         string
 	EgressIP       string
 	CreatedAtNs    int64
 	ExpiryNs       int64
 	LastAccessedNs int64
+	// Account is the LeaseTable map key for this lease. It is serialized by
+	// Persist so a snapshot can round-trip through a LeaseStore and be rebuilt
+	// by Restore without losing the account->lease association. In-memory
+	// leases created by the decision path have Account="".
+	Account string `json:",omitempty"`
 }
 
 // Node is a snapshot of a node as seen from the routing layer. Only the fields
@@ -157,11 +177,33 @@ type LeaseTable struct {
 	mu    sync.Mutex
 	loads *IPLoadStats
 	table sync.Map // account -> Lease
+
+	// store is the optional persistence backend. When non-nil, Persist writes
+	// a full lease snapshot to it and Restore reads one back. When nil,
+	// Persist/Restore are no-ops that return nil (pure in-memory mode, the
+	// default from NewLeaseTable). The field is immutable after construction
+	// (set only by NewLeaseTableWithStore), so it is read without the mutex.
+	store LeaseStore
 }
 
-// NewLeaseTable returns an empty LeaseTable with a fresh IPLoadStats.
+// NewLeaseTable returns an empty LeaseTable with a fresh IPLoadStats and no
+// persistence backend (pure in-memory). It is the original constructor and
+// keeps its exact behavior: Persist/Restore on the returned table are no-ops.
 func NewLeaseTable() *LeaseTable {
 	return &LeaseTable{loads: NewIPLoadStats()}
+}
+
+// NewLeaseTableWithStore returns a LeaseTable whose Persist/Restore methods
+// are backed by ls. If ls is nil, the table behaves exactly like one from
+// NewLeaseTable (pure in-memory, Persist/Restore are no-ops). The store is
+// immutable for the lifetime of the table; callers must not Close or reuse
+// the underlying store while the table is alive.
+//
+// The table does NOT take a snapshot at construction; call Restore explicitly
+// to load persisted leases back into the table. The integration layer decides
+// when (e.g. once at startup, after the node view is ready).
+func NewLeaseTableWithStore(ls LeaseStore) *LeaseTable {
+	return &LeaseTable{loads: NewIPLoadStats(), store: ls}
 }
 
 // Stats returns the embedded IPLoadStats. Callers (e.g. the routing layer's
@@ -235,6 +277,107 @@ func (t *LeaseTable) AllLeases() []Lease {
 		return true
 	})
 	return out
+}
+
+// allLeasesWithAccounts returns a snapshot of all leases alongside their
+// account keys. The order is unspecified. It is the Persist path's source of
+// truth: the account key lives in the sync.Map, not on the Lease value, so it
+// must be captured here and stamped onto Lease.Account before serialization.
+func (t *LeaseTable) allLeasesWithAccounts() []Lease {
+	out := make([]Lease, 0)
+	t.table.Range(func(k, v any) bool {
+		l := v.(Lease)
+		l.Account = k.(string)
+		out = append(out, l)
+		return true
+	})
+	return out
+}
+
+// Persist writes a full snapshot of the current lease table to the configured
+// LeaseStore. It is a best-effort, full-snapshot replace (SaveLeases): the
+// store is cleared and repopulated with exactly the live leases. Calling
+// Persist on a table with no store (NewLeaseTable) is a no-op that returns
+// nil, so the in-memory default remains a zero-cost path.
+//
+// Persist is safe for concurrent use with the decision path. It snapshots
+// the sync.Map via allLeasesWithAccounts (which uses Range, lock-free like
+// AllLeases) and then calls SaveLeases outside any lock. A concurrent
+// CreateLease/decideStickyLease therefore races Persist only at the snapshot
+// boundary — the snapshot is a consistent point-in-time view, and the next
+// Persist picks up any changes that landed after it. Persist never blocks
+// the decision path on I/O.
+//
+// Persistence is a weak cache: a Persist failure is surfaced to the caller
+// but never corrupts the in-memory table. The integration layer may retry on
+// transient errors.
+func (t *LeaseTable) Persist(ctx context.Context) error {
+	if t.store == nil {
+		return nil
+	}
+	snapshot := t.allLeasesWithAccounts()
+	return t.store.SaveLeases(ctx, snapshot)
+}
+
+// Restore loads the persisted lease snapshot from the configured LeaseStore
+// and rebuilds the in-memory table. Expired leases (ExpiryNs <= now, where
+// now is time.Now().UnixNano()) are dropped and not rebuilt — they are stale
+// state and re-selecting a fresh node on the next request is the correct
+// behavior. The IP counters (IPLoadStats) are rebuilt from the restored
+// leases so Count matches the set of live leases exactly (the same invariant
+// createLeaseLocked maintains).
+//
+// Restore runs the entire rebuild under the table mutex: it clears the
+// sync.Map and the IPLoadStats, then for each unexpired persisted lease it
+// stores the lease (stamping its Account back as the map key) and Increments
+// the EgressIP counter. The mutex makes the clear+rebuild atomic with respect
+// to the decision path — a concurrent DecideStickyLease sees either the old
+// table or the fully restored table, never a half-rebuilt one.
+//
+// Calling Restore on a table with no store (NewLeaseTable) is a no-op that
+// returns nil. Calling Restore on a non-empty table clears it first, so
+// Restore is idempotent and safe to call repeatedly (e.g. on retry).
+func (t *LeaseTable) Restore(ctx context.Context) error {
+	if t.store == nil {
+		return nil
+	}
+	loaded, err := t.store.LoadLeases(ctx)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixNano()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Clear the existing map and counters so Restore is a clean rebuild, not
+	// an additive merge. A stale entry from a prior in-memory state would
+	// otherwise double-count its IP or resurrect an account that was deleted.
+	t.table.Range(func(k, _ any) bool {
+		t.table.Delete(k)
+		return true
+	})
+	t.loads = NewIPLoadStats()
+	for _, l := range loaded {
+		// Drop expired leases. ExpiryNs is a UnixNano deadline; a lease with
+		// ExpiryNs == 0 (unset) is treated as expired so a corrupt snapshot
+		// cannot pin a counter forever.
+		if l.ExpiryNs <= now {
+			continue
+		}
+		account := l.Account
+		if account == "" {
+			// No account key -> cannot rebuild the map entry. Skip rather
+			// than synthesize a key; a counter for an anonymous lease would
+			// never be reachable by DecideStickyLease and never decremented.
+			continue
+		}
+		// Stamp the account key back onto the in-memory lease and store it.
+		// The Account field is not used by the decision path, but keeping it
+		// set makes a subsequent Persist a no-op snapshot transformation.
+		l.Account = account
+		t.loads.Inc(l.EgressIP)
+		t.table.Store(account, l)
+	}
+	return nil
 }
 
 // decideStickyLease performs the three-branch sticky decision under one
