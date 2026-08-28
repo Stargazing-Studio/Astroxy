@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -68,17 +69,26 @@ const (
 	TierAuto      = "auto"      // fallback / unknown
 )
 
+// Latency tier thresholds (milliseconds) used by SpeedTier. These match the
+// bands documented in API_CONTRACT.md §2; changing them changes the API
+// contract for the `tier` filter and `byTier` aggregate.
+const (
+	latencyUltraFastMs = 200
+	latencyFastMs      = 500
+	latencyMediumMs    = 1500
+)
+
 // SpeedTier maps a latency in milliseconds to a symbolic speed tier. Latencies
 // of 0 or less (unmeasured) collapse to the "auto" fallback tier.
 func SpeedTier(latencyMs int) string {
 	switch {
 	case latencyMs <= 0:
 		return TierAuto
-	case latencyMs < 200:
+	case latencyMs < latencyUltraFastMs:
 		return TierUltraFast
-	case latencyMs < 500:
+	case latencyMs < latencyFastMs:
 		return TierFast
-	case latencyMs < 1500:
+	case latencyMs < latencyMediumMs:
 		return TierMedium
 	default:
 		return TierSlow
@@ -301,33 +311,9 @@ type Stats struct {
 func ProxyID(host string, port int, scheme string) string {
 	// Normalize the scheme to lower-case so http/HTTP collide as expected.
 	scheme = strings.ToLower(strings.TrimSpace(scheme))
-	key := strings.ToLower(strings.TrimSpace(host)) + ":" + itoa(port) + ":" + scheme
+	key := strings.ToLower(strings.TrimSpace(host)) + ":" + strconv.Itoa(port) + ":" + scheme
 	sum := sha1.Sum([]byte(key))
 	return hex.EncodeToString(sum[:])
-}
-
-// itoa is a tiny dependency-free int → string helper.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	negative := false
-	if n < 0 {
-		negative = true
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if negative {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }
 
 // ConfigHashOf returns the canonical SHA-256 hash of a proxy's CONFIG-semantic
@@ -383,12 +369,12 @@ func ConfigHashOf(p Proxy) string {
 	}
 	data, err := json.Marshal(cv)
 	if err != nil {
-		// A configView is a plain struct of primitives + a pointer; json.Marshal
-		// only errors on unsupported types (chan/func), none of which can appear
-		// here. Fall back to a stable-but-unique encoding so the pool keeps working
-		// (the node is still hashed, just not canonical) — this path is never hit
-		// in practice, but returning "" would silently break dedup.
-		data = []byte(p.Host + ":" + itoa(p.Port) + ":" + p.Username + ":" + p.Password)
+		// Defensive: configView is a struct of primitives + a *Transport whose
+		// fields are all strings/bools/maps/slices, so json.Marshal cannot fail
+		// on it (only chan/func/NaN would, none of which the parser produces).
+		// Fall back to a stable-but-unique encoding rather than "" so dedup
+		// keeps working if this is ever reached.
+		data = []byte(p.Host + ":" + strconv.Itoa(p.Port) + ":" + p.Username + ":" + p.Password)
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -450,7 +436,7 @@ func (p Proxy) DisplayName() string {
 	if p.Raw != "" {
 		return p.Raw
 	}
-	return p.Host + ":" + itoa(p.Port)
+	return p.Host + ":" + strconv.Itoa(p.Port)
 }
 
 // AnonymityOrUnknown returns the anonymity classification, defaulting to
