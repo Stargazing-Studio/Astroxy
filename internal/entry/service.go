@@ -1321,20 +1321,20 @@ func (noopRecorder) Active(string) int64                  { return 0 }
 // netDialer is the default Dialer backed by net.Dialer.
 type netDialer struct{}
 
-// dialTimeout caps how long a single dial may take before we give up and let the
-// selector retry the next node. Without it a dead/unresponsive upstream hangs the
-// dial on the OS default (~2+ minutes on Linux), during which the client connection
-// sits idle, the active-connection counter stays pinned, and a whole round of
-// selection slots can stall on one slow node. 30s is long enough for a slow remote
-// handshake yet short enough that a black-hole host is retired within one tick.
-const dialTimeout = 30 * time.Second
-
-// defaultIdleTimeout / defaultHandshakeTimeout back Config.IdleTimeout /
-// HandshakeTimeout when the operator leaves them zero. Idle is long (5m) so a
-// legitimately idle but live tunnel (long-poll, slow download) is not killed;
-// handshake is short (30s) so a black-hole upstream fails fast and the retry
-// loop can move to the next node.
 const (
+	// dialTimeout caps how long a single dial may take before we give up and let the
+	// selector retry the next node. Without it a dead/unresponsive upstream hangs the
+	// dial on the OS default (~2+ minutes on Linux), during which the client connection
+	// sits idle, the active-connection counter stays pinned, and a whole round of
+	// selection slots can stall on one slow node. 30s is long enough for a slow remote
+	// handshake yet short enough that a black-hole host is retired within one tick.
+	dialTimeout = 30 * time.Second
+
+	// defaultIdleTimeout / defaultHandshakeTimeout back Config.IdleTimeout /
+	// HandshakeTimeout when the operator leaves them zero. Idle is long (5m) so a
+	// legitimately idle but live tunnel (long-poll, slow download) is not killed;
+	// handshake is short (30s) so a black-hole upstream fails fast and the retry
+	// loop can move to the next node.
 	defaultIdleTimeout      = 5 * time.Minute
 	defaultHandshakeTimeout = 30 * time.Second
 )
