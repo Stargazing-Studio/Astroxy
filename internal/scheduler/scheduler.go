@@ -133,7 +133,7 @@ type Scheduler struct {
 	cfg     Config
 	clock   Clock
 
-	// mu guards s.cfg (hot-reload via UpdateConfig) and the activeJob/stopped
+	// mu guards s.cfg (hot-reload via UpdateConfig) and the activeJob
 	// bookkeeping. It is a plain Mutex (not RWMutex): every access is either a
 	// brief read (fetchInterval/checkInterval/reaperInterval on a loop tick, the
 	// NodeTTL snapshot at the top of saveFetched) or a brief write
@@ -141,7 +141,6 @@ type Scheduler struct {
 	// across a blocking operation, so a writer is never starved by a reader.
 	mu        sync.Mutex
 	activeJob string // job id of an in-flight check, "" when idle
-	stopped   bool
 
 	// saveMu serializes saveFetched's read-modify-write of the store.
 	// RefreshAll refreshes sources concurrently, and each calls saveFetched
@@ -172,6 +171,10 @@ type Scheduler struct {
 	// context.Background() on first trigger when Start was never called (tests).
 	rootCtx   context.Context
 	rootCtxMu sync.Mutex
+
+	// jobWg tracks TriggerCheck-spawned runCheckWithJob goroutines so Start's
+	// shutdown path waits for any in-flight manual check before returning.
+	jobWg sync.WaitGroup
 
 	// rawToProxy converts a RawProxy to an unchecked model.Proxy with a stable
 	// ID and source attribution. Defaults to DefaultRawToProxy.
@@ -806,6 +809,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	go func() { defer wg.Done(); s.fetchLoop(ctx, fetchTick) }()
 	go func() { defer wg.Done(); s.checkLoop(ctx, checkTick) }()
 	wg.Wait()
+	s.jobWg.Wait()
 	return ctx.Err()
 }
 
@@ -819,6 +823,7 @@ func (s *Scheduler) fetchLoop(ctx context.Context, tk Ticker) {
 	for {
 		select {
 		case <-ctx.Done():
+			tk.Stop()
 			return
 		case <-tk.C():
 			_ = s.runFetch(ctx)
@@ -838,6 +843,7 @@ func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
 	for {
 		select {
 		case <-ctx.Done():
+			tk.Stop()
 			return
 		case <-tk.C():
 			_ = s.runCheck(ctx)
@@ -1021,7 +1027,11 @@ func (s *Scheduler) TriggerCheck(_ context.Context) (string, error) {
 	// Run in the background under the long-lived context. Progress is published
 	// as batches complete (see runCheckWithJob), so the caller never blocks —
 	// and the probes outlive the originating HTTP request.
-	go s.runCheckWithJob(s.backgroundCtx(), jobID)
+	s.jobWg.Add(1)
+	go func() {
+		defer s.jobWg.Done()
+		s.runCheckWithJob(s.backgroundCtx(), jobID)
+	}()
 	return jobID, nil
 }
 
@@ -1127,18 +1137,18 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 				JobID: jobID,
 				Type:  "check.progress",
 				Total: total,
-				Done:  s.progDone,
+				Done:  s.progressDone(),
 				Alive: alive,
 			})
 			return nil
 		}
 		_ = pc.CheckWithProgress(ctx, ps, progress, batchSize)
 		if streamErr != nil {
-			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone, Err: streamErr.Error()})
+			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progressDone(), Err: streamErr.Error()})
 			s.logger.Errorf("check: batch persist failed: %v", streamErr)
 			s.publishLog("error", "check persist failed: "+streamErr.Error())
 		} else {
-			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progDone})
+			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progressDone()})
 		}
 		if pm, ok := s.metrics.(promSchedulerMetrics); ok {
 			pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, total)
@@ -1202,6 +1212,12 @@ func (s *Scheduler) setProgress(done, alive int) {
 	s.progAlive = alive
 	s.progUnhealthy = done - alive
 	s.progMu.Unlock()
+}
+
+func (s *Scheduler) progressDone() int {
+	s.progMu.Lock()
+	defer s.progMu.Unlock()
+	return s.progDone
 }
 
 // Progress returns the in-flight check job's progress, computed from the live
