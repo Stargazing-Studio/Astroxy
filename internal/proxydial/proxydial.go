@@ -54,7 +54,7 @@ package proxydial
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
@@ -73,7 +73,7 @@ type Dialer interface {
 // implement (e.g. vmess/vless over grpc/h2, or QUIC-based hy2/tuic without a
 // QUIC stack). Callers treat this as a soft failure — the node fails the probe
 // with a clear reason rather than a false-alive verdict.
-var ErrUnsupported = fmt.Errorf("proxydial: scheme/transport not supported")
+var ErrUnsupported = errors.New("proxydial: scheme/transport not supported")
 
 // New returns the per-scheme dialer for p. It returns (nil, ErrUnsupported) for
 // schemes handled elsewhere (http/socks) or for transports this package does

@@ -382,11 +382,6 @@ func (a *Authenticator) IssueChallenge(username, role string, remember bool) str
 // is unknown, expired, or already consumed.
 var ErrChallengeInvalid = errors.New("invalid or expired 2FA challenge")
 
-// ErrTotpRequired is returned by the RBAC login helper when the resolved user
-// has 2FA enabled; the caller should issue a challenge and branch to the TOTP
-// step instead of issuing a session.
-var ErrTotpRequired = errors.New("2FA required")
-
 // ExchangeChallenge validates a 2FA challenge token. When valid, the challenge
 // is consumed (deleted) and the bound identity is returned so the caller can
 // issue a real session via IssueSession. On any failure (unknown/expired/

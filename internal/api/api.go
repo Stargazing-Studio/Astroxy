@@ -293,7 +293,7 @@ func New(st store.Store, sched Scheduler, cfg *config.Config, cfgPath string, op
 }
 
 // Router builds the chi router with all middleware and the /api routes. The
-// SPA fallback is mounted via MountSPA by the caller (main).
+// SPA fallback is mounted by the caller (main) via SPAHandler.
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	s.mountAPI(r)

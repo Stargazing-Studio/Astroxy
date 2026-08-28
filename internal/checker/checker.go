@@ -17,7 +17,6 @@ package checker
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -698,6 +697,3 @@ type noopGeo struct{}
 func (noopGeo) Country(context.Context, string) (string, string, error) {
 	return "", "", nil
 }
-
-// errGeo is returned when no resolver is configured; unused but kept for clarity.
-var _ = errors.New

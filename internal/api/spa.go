@@ -4,8 +4,6 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
-
-	"github.com/go-chi/chi/v5"
 )
 
 // SPAHandler returns an http.Handler that serves the embedded SPA. Asset
@@ -23,10 +21,4 @@ func SPAHandler(assets fs.FS) http.Handler {
 		}
 		fsrv.ServeHTTP(w, r)
 	})
-}
-
-// MountSPA mounts the SPA handler on the given router for the non-/api paths.
-func MountSPA(r chi.Router, assets fs.FS) {
-	r.NotFound(SPAHandler(assets).ServeHTTP)
-	r.MethodNotAllowed(SPAHandler(assets).ServeHTTP)
 }
