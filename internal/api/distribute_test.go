@@ -431,8 +431,8 @@ func TestDistributeRefreshWithChecker(t *testing.T) {
 	// Wire a real checker with stub dialer + prober so the probe succeeds and
 	// returns a fixed latency.
 	s.checker = checker.New(1, 5, "http://probe.test", 1024,
-		checker.WithDialer(&distStubDialer{}),
-		checker.WithDoer(&distStubDoer{latencyMs: 42}),
+		checker.WithDialer(&stubDialer{}),
+		checker.WithDoer(&stubDoer{latencyMs: 42}),
 	)
 
 	tok := loginOK(t, s)
@@ -691,38 +691,38 @@ func TestDistributeAPIKeyAntiPivot(t *testing.T) {
 
 // --- checker stubs (for refresh-with-checker test) --------------------------
 
-// distStubDialer is a checker.Dialer that always succeeds (the proxy host is
+// stubDialer is a checker.Dialer that always succeeds (the proxy host is
 // TCP-reachable).
-type distStubDialer struct{}
+type stubDialer struct{}
 
-func (distStubDialer) DialContext(_ context.Context, _ string, _ string, _ time.Duration) (net.Conn, error) {
-	return &distPipeConn{}, nil
+func (stubDialer) DialContext(_ context.Context, _ string, _ string, _ time.Duration) (net.Conn, error) {
+	return &noopConn{}, nil
 }
 
-// distPipeConn is a trivial net.Conn that satisfies the interface without a real
+// noopConn is a trivial net.Conn that satisfies the interface without a real
 // socket.
-type distPipeConn struct{}
+type noopConn struct{}
 
-func (*distPipeConn) Read(b []byte) (int, error)  { return 0, nil }
-func (*distPipeConn) Write(b []byte) (int, error) { return len(b), nil }
-func (*distPipeConn) Close() error                 { return nil }
-func (*distPipeConn) LocalAddr() net.Addr          { return nil }
-func (*distPipeConn) RemoteAddr() net.Addr         { return nil }
-func (*distPipeConn) SetDeadline(time.Time) error      { return nil }
-func (*distPipeConn) SetReadDeadline(time.Time) error  { return nil }
-func (*distPipeConn) SetWriteDeadline(time.Time) error { return nil }
+func (*noopConn) Read(b []byte) (int, error)  { return 0, nil }
+func (*noopConn) Write(b []byte) (int, error) { return len(b), nil }
+func (*noopConn) Close() error                 { return nil }
+func (*noopConn) LocalAddr() net.Addr          { return nil }
+func (*noopConn) RemoteAddr() net.Addr         { return nil }
+func (*noopConn) SetDeadline(time.Time) error      { return nil }
+func (*noopConn) SetReadDeadline(time.Time) error  { return nil }
+func (*noopConn) SetWriteDeadline(time.Time) error { return nil }
 
-// distStubDoer is a checker.Prober + Measurer that returns a fixed latency for
+// stubDoer is a checker.Prober + Measurer that returns a fixed latency for
 // every probe and a fixed byte count for every measure. It implements both
 // interfaces so it can be wired via checker.WithDoer.
-type distStubDoer struct {
+type stubDoer struct {
 	latencyMs int
 }
 
-func (d *distStubDoer) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (checker.Result, error) {
-	return checker.Result{LatencyMs: d.latencyMs, Headers: http.Header{}}, nil
+func (s *stubDoer) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (checker.Result, error) {
+	return checker.Result{LatencyMs: s.latencyMs, Headers: http.Header{}}, nil
 }
 
-func (d *distStubDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
+func (s *stubDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
 	return 4096, nil
 }

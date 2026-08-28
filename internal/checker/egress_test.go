@@ -88,7 +88,7 @@ func TestCaptureEgressIPEmptyWhenNoEchoURLs(t *testing.T) {
 // returns the second's IP and stops after a success.
 func TestCaptureEgressIPFallbacksThroughEndpoints(t *testing.T) {
 	p := mkProxy("h", 80, model.SchemeHTTP)
-	ep := &echoStub{ips: map[string]string{
+	ep := &fakeEgressProber{ips: map[string]string{
 		"http://first/":  "",
 		"http://second/": "203.0.113.55",
 	}}
@@ -97,23 +97,23 @@ func TestCaptureEgressIPFallbacksThroughEndpoints(t *testing.T) {
 	assert.Equal(t, 2, ep.calls) // tried first (fail), then second (success).
 }
 
-// echoStub is a minimal EgressProber for captureEgressIP tests.
-type echoStub struct {
+// fakeEgressProber is a minimal EgressProber for captureEgressIP tests.
+type fakeEgressProber struct {
 	ips   map[string]string
 	calls int
 }
 
-func (e *echoStub) Egress(_ context.Context, _ model.Proxy, echoURL string, _ time.Duration) (string, error) {
-	e.calls++
-	if ip, ok := e.ips[echoURL]; ok && ip != "" {
+func (f *fakeEgressProber) Egress(_ context.Context, _ model.Proxy, echoURL string, _ time.Duration) (string, error) {
+	f.calls++
+	if ip, ok := f.ips[echoURL]; ok && ip != "" {
 		return ip, nil
 	}
 	return "", fmt.Errorf("no ip")
 }
 
-// Probe satisfies Prober so echoStub can be passed to captureEgressIP (which
+// Probe satisfies Prober so fakeEgressProber can be passed to captureEgressIP (which
 // accepts a Prober and type-asserts EgressProber). Unused in the egress path.
-func (e *echoStub) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (Result, error) {
+func (f *fakeEgressProber) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (Result, error) {
 	return Result{}, fmt.Errorf("not used")
 }
 
@@ -133,8 +133,8 @@ func hostPortOf(rawURL string) (string, int) {
 	return u.Hostname(), port
 }
 
-// Ensure echoStub satisfies EgressProber.
-var _ EgressProber = (*echoStub)(nil)
+// Ensure fakeEgressProber satisfies EgressProber.
+var _ EgressProber = (*fakeEgressProber)(nil)
 
 // --- Worktree 4: checker persists EgressIP onto the Proxy -------------------
 //
@@ -186,7 +186,7 @@ func TestCheckerPersistsEgressIP_OnEchoSuccess(t *testing.T) {
 		results: map[string]Result{"egress-host": {LatencyMs: 50, Headers: http.Header{}}},
 		dlBytes: map[string]int{"egress-host": 4096},
 	}
-	echo := &echoStub{ips: map[string]string{"http://echo/": "203.0.113.77"}}
+	echo := &fakeEgressProber{ips: map[string]string{"http://echo/": "203.0.113.77"}}
 	c := New(2, 5, "http://probe/", 1024,
 		WithDialer(&stubDialer{}),
 		WithDoer(&egressProberDoer{doer: doer, egress: echo}),
@@ -209,7 +209,7 @@ func TestCheckerPersistsEgressIP_EmptyOnEchoFailure(t *testing.T) {
 		results: map[string]Result{"egress-host": {LatencyMs: 50, Headers: http.Header{}}},
 		dlBytes: map[string]int{"egress-host": 4096},
 	}
-	echo := &echoStub{ips: map[string]string{"http://echo/": ""}} // echo returns no IP
+	echo := &fakeEgressProber{ips: map[string]string{"http://echo/": ""}} // echo returns no IP
 	c := New(2, 5, "http://probe/", 1024,
 		WithDialer(&stubDialer{}),
 		WithDoer(&egressProberDoer{doer: doer, egress: echo}),
@@ -231,7 +231,7 @@ func TestCheckerPersistsEgressIP_EmptyWhenNoEchoURLs(t *testing.T) {
 		results: map[string]Result{"egress-host": {LatencyMs: 50, Headers: http.Header{}}},
 		dlBytes: map[string]int{"egress-host": 4096},
 	}
-	echo := &echoStub{ips: map[string]string{"http://echo/": "203.0.113.77"}}
+	echo := &fakeEgressProber{ips: map[string]string{"http://echo/": "203.0.113.77"}}
 	c := New(2, 5, "http://probe/", 1024,
 		WithDialer(&stubDialer{}),
 		WithDoer(&egressProberDoer{doer: doer, egress: echo}),

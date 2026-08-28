@@ -137,7 +137,7 @@ func TestCheckDeadTCP(t *testing.T) {
 	p := mkProxy("dead.example", 8080, model.SchemeHTTP)
 	dialer := &stubDialer{fail: map[string]error{"dead.example:8080": errors.New("refused")}}
 	doerCalls := int32(0)
-	doer := &countingDoer{n: &doerCalls}
+	doer := &fakeDoer{n: &doerCalls}
 	c := New(2, 5, "http://speedtest", 1024, WithDialer(dialer), WithDoer(doer))
 	out := c.Check(context.Background(), []model.Proxy{p})
 	require.Len(t, out, 1)
@@ -145,19 +145,19 @@ func TestCheckDeadTCP(t *testing.T) {
 	assert.Equal(t, int32(0), atomic.LoadInt32(&doerCalls))
 }
 
-// countingDoer records how many times Probe/Measure were invoked. It implements
+// fakeDoer records how many times Probe/Measure were invoked. It implements
 // both Prober and Measurer so it can be wired via WithDoer.
-type countingDoer struct {
+type fakeDoer struct {
 	n *int32
 }
 
-func (c *countingDoer) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (Result, error) {
-	atomic.AddInt32(c.n, 1)
+func (f *fakeDoer) Probe(_ context.Context, _ model.Proxy, _ string, _ time.Duration) (Result, error) {
+	atomic.AddInt32(f.n, 1)
 	return Result{LatencyMs: 10, Headers: http.Header{}}, nil
 }
 
-func (c *countingDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
-	atomic.AddInt32(c.n, 1)
+func (f *fakeDoer) Measure(_ context.Context, _ model.Proxy, _ string, _ int, _ time.Duration) (int, error) {
+	atomic.AddInt32(f.n, 1)
 	return 1024, nil
 }
 
@@ -503,7 +503,7 @@ func itoaT(n int) string {
 // TCP-dial-only false-alive path is gone.
 func TestNonHTTPSchemeUsesProxyDial(t *testing.T) {
 	calls := int32(0)
-	doer := &countingDoer{n: &calls}
+	doer := &fakeDoer{n: &calls}
 	c := New(1, 2, "http://x", 1024,
 		// Step-1 TCP reachability uses the stub (succeeds). Step-2 proxydial
 		// dials for real; 127.0.0.1:1 is closed so the handshake fails fast.

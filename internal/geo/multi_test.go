@@ -43,8 +43,8 @@ func (s *stubResolver) Close() error {
 // valid result and never consults later sources when the first succeeds.
 func TestMultiResolverFirstWins(t *testing.T) {
 	calls := 0
-	primary := &countingResolver{code: "US", name: "United States", n: &calls}
-	backup := &countingResolver{code: "GB", name: "United Kingdom", n: &calls}
+	primary := &fakeResolver{code: "US", name: "United States", n: &calls}
+	backup := &fakeResolver{code: "GB", name: "United Kingdom", n: &calls}
 	m := NewMultiResolver(primary, backup)
 
 	code, name, err := m.Country(context.Background(), "1.2.3.4")
@@ -186,15 +186,15 @@ func TestMMDBUpdaterLoadAllFromDiskDedups(t *testing.T) {
 
 // --- helpers --------------------------------------------------------------
 
-type countingResolver struct {
+type fakeResolver struct {
 	code, name string
 	err        error
 	n          *int
 }
 
-func (c *countingResolver) Country(context.Context, string) (string, string, error) {
-	*c.n++
-	return c.code, c.name, c.err
+func (f *fakeResolver) Country(context.Context, string) (string, string, error) {
+	*f.n++
+	return f.code, f.name, f.err
 }
 
 // isoGuardResolver wraps a stub to apply mmdbResolver's ISO guard, so tests can
