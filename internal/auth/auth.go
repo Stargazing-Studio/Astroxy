@@ -30,9 +30,6 @@ const rememberedTTL = 30 * 24 * time.Hour
 // ErrInvalidPassword is returned by Login when the password does not match.
 var ErrInvalidPassword = errors.New("invalid password")
 
-// ErrInvalidToken is returned by Validate when the token is unknown / expired.
-var ErrInvalidToken = errors.New("invalid or expired token")
-
 // ErrLoginLocked is returned by Login or CheckLoginLocked when the calling IP
 // is temporarily locked out after too many consecutive failed attempts.
 var ErrLoginLocked = errors.New("too many failed login attempts, try again later")
