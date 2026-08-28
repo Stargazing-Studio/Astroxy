@@ -76,18 +76,18 @@ type Filter struct {
 // sources page (API_CONTRACT.md §4) survives restarts. The ID is a stable hash
 // of name+url so re-adding the same source is idempotent.
 type Source struct {
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	URL            string    `json:"url"`
-	Type           string    `json:"type"`           // subscription|manual|list|geonode|clash|base64
-	Format         string    `json:"format"`        // auto|base64|clash|json|raw|csv
-	Enabled        bool      `json:"enabled"`
-	RefreshInterval string  `json:"refresh_interval"` // e.g. "6h"
-	LastRefresh    time.Time `json:"last_refresh"`
-	NextRefresh    time.Time `json:"next_refresh"`
-	NodeCount      int       `json:"node_count"`
-	Quality        string    `json:"quality"` // excellent|good|fair|poor
-	LastError      string    `json:"last_error"`
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	URL             string    `json:"url"`
+	Type            string    `json:"type"`   // subscription|manual|list|geonode|clash|base64
+	Format          string    `json:"format"` // auto|base64|clash|json|raw|csv
+	Enabled         bool      `json:"enabled"`
+	RefreshInterval string    `json:"refresh_interval"` // e.g. "6h"
+	LastRefresh     time.Time `json:"last_refresh"`
+	NextRefresh     time.Time `json:"next_refresh"`
+	NodeCount       int       `json:"node_count"`
+	Quality         string    `json:"quality"` // excellent|good|fair|poor
+	LastError       string    `json:"last_error"`
 }
 
 // Store is the proxy + source + user persistence interface.
@@ -136,6 +136,8 @@ type bboltStore struct {
 	bucket       []byte
 	sourceBucket []byte
 }
+
+var _ Store = (*bboltStore)(nil)
 
 // sessionBucket is the bbolt bucket used by BoltTokenStore to persist auth
 // session tokens → expiry, so logins survive restarts. The raw *bbolt.DB is
@@ -255,6 +257,15 @@ func (s *bboltStore) Delete(_ context.Context, id string) error {
 	})
 }
 
+// IsStale reports whether p is an expired non-manual node as of before.
+// A manual node (Source=="manual") never expires; a zero ExpiresAt means
+// "never expires". This is the single source of truth for the stale-proxy
+// predicate shared by bboltStore.DeleteStale, memStore.DeleteStale, and
+// scheduler.reapExpired (which layers lease-pinned retention on top).
+func IsStale(p model.Proxy, before time.Time) bool {
+	return p.Source != "manual" && !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(before)
+}
+
 // DeleteStale removes every expired proxy (ExpiresAt non-zero and before the
 // cutoff), except manually-added nodes (Source == "manual"), which are
 // retained regardless of age. The scan and all deletes run inside a single
@@ -271,13 +282,7 @@ func (s *bboltStore) DeleteStale(_ context.Context, before time.Time) (int, erro
 				// Skip unparseable rows rather than aborting the whole sweep.
 				return nil
 			}
-			if p.Source == "manual" {
-				return nil
-			}
-			if p.ExpiresAt.IsZero() {
-				return nil
-			}
-			if !p.ExpiresAt.Before(before) {
+			if !IsStale(p, before) {
 				return nil
 			}
 			if err := b.Delete(k); err != nil {

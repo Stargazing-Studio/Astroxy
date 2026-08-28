@@ -21,6 +21,8 @@ type memStore struct {
 	users   map[string]User
 }
 
+var _ Store = (*memStore)(nil)
+
 // NewMemStore returns a new in-memory store.
 func NewMemStore() Store {
 	return &memStore{
@@ -95,13 +97,7 @@ func (s *memStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 	removed := 0
 	s.mu.Lock()
 	for id, p := range s.proxies {
-		if p.Source == "manual" {
-			continue
-		}
-		if p.ExpiresAt.IsZero() {
-			continue
-		}
-		if !p.ExpiresAt.Before(before) {
+		if !IsStale(p, before) {
 			continue
 		}
 		delete(s.proxies, id)
@@ -284,9 +280,3 @@ func (s *memStore) DeleteUser(_ context.Context, id string) error {
 	s.mu.Unlock()
 	return nil
 }
-
-// Compile-time interface checks.
-var (
-	_ Store = (*bboltStore)(nil)
-	_ Store = (*memStore)(nil)
-)

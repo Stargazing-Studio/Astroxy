@@ -935,15 +935,9 @@ func (s *Scheduler) reapExpired(ctx context.Context) (int, error) {
 	}
 	removed := 0
 	for _, p := range nodes {
-		// Mirror store.DeleteStale's expiry predicate exactly so the only
-		// behavioral delta vs the blunt sweep is the lease-pinned retention.
-		if p.Source == "manual" {
-			continue
-		}
-		if p.ExpiresAt.IsZero() {
-			continue
-		}
-		if !p.ExpiresAt.Before(now) {
+		// Delegate the stale test to store.IsStale so this loop's only
+		// behavioral delta vs DeleteStale is the lease-pinned retention.
+		if !store.IsStale(p, now) {
 			continue
 		}
 		// Expired and non-manual: keep it only if a live sticky lease is

@@ -35,6 +35,11 @@ type BoltTokenStore struct {
 	db *bbolt.DB
 }
 
+var (
+	_ auth.TokenStore   = (*BoltTokenStore)(nil)
+	_ auth.SessionStore = (*BoltTokenStore)(nil)
+)
+
 // NewBoltTokenStore wraps db as a TokenStore/SessionStore. The "sessions"
 // bucket must already exist (NewBoltStore creates it); if it does not, the
 // first Save/Lookup call returns bbolt's bucket-missing error.
@@ -139,15 +144,6 @@ func (s *BoltTokenStore) DeleteAll() error {
 }
 
 // --- SessionStore (RBAC full-identity persistence) -------------------------
-
-// Compile-time check: BoltTokenStore implements both auth.TokenStore and
-// auth.SessionStore. The TokenStore side is exercised by the password-only
-// path and tests; the SessionStore side is picked up by auth.New when RBAC is
-// in play so a restart preserves the username + role on a live token.
-var (
-	_ auth.TokenStore   = (*BoltTokenStore)(nil)
-	_ auth.SessionStore = (*BoltTokenStore)(nil)
-)
 
 // SaveSession persists the full session (token → identity + expiry). It
 // overwrites any validity-only record written by Save, so the richer record
