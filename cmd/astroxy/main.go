@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -254,7 +255,7 @@ func run(args []string) int {
 	// entries when full rather than blocking the hot audit path. An empty or
 	// unwritable path disables persistence (the buffer degrades to the pure
 	// in-memory ring) so a read-only data dir never aborts startup.
-	logs := newAuditBuffer(cfg.Store.Path, cfg.Store.Driver, cfg.Store.DSN)
+	logs, auditFile := newAuditBuffer(cfg.Store.Path, cfg.Store.Driver, cfg.Store.DSN)
 
 	// Bridge bus log events into the log buffer so /api/logs surfaces runtime
 	// messages (fetch/check failures emitted by the scheduler).
@@ -563,6 +564,17 @@ func run(args []string) int {
 	defer cancel()
 	_ = httpServer.Shutdown(shutCtx)
 	wg.Wait()
+	// Drain the audit log buffer's background persister before closing the
+	// underlying file handle: logbuf.Buffer.Close() stops the drain goroutine
+	// and waits for it to exit, so any queued JSONL writes are flushed to the
+	// file before we close it. Closing the file first would lose buffered
+	// entries; closing it at all stops the audit.log handle leak (one *os.File
+	// per process) and, on Windows, releases the lock that blocked external
+	// rotation of audit.log. No-op when persistence is disabled (auditFile nil).
+	logs.Close()
+	if auditFile != nil {
+		_ = auditFile.Close()
+	}
 	return 0
 }
 
@@ -828,7 +840,12 @@ func bridgeLogs(bus *eventbus.Bus, logs *logbuf.Buffer) {
 // entries rather than blocking the hot audit path. When the data dir is not
 // writable (or the path is empty) we fall back to a pure in-memory ring and
 // log a warning — a read-only data dir must never abort startup.
-func newAuditBuffer(storePath, driver, dsn string) *logbuf.Buffer {
+//
+// The returned io.Closer is the audit log file handle (or nil when persistence
+// is disabled). The caller MUST NOT close it until after the returned buffer
+// has been Close()d (which drains the background persister goroutine that
+// writes through the handle); closing earlier would lose buffered writes.
+func newAuditBuffer(storePath, driver, dsn string) (*logbuf.Buffer, io.Closer) {
 	// Resolve the directory for the audit log. Under bbolt storePath is the db
 	// file path, so its parent is the data dir. Under a SQL backend storePath is
 	// usually empty (the connection lives in dsn), so fall back to "data".
@@ -853,17 +870,17 @@ func newAuditBuffer(storePath, driver, dsn string) *logbuf.Buffer {
 	path := filepath.Join(dir, "audit.log")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "audit: disabled, cannot create data dir %q: %v\n", dir, err)
-		return logbuf.New(logbuf.DefaultCapacity)
+		return logbuf.New(logbuf.DefaultCapacity), nil
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "audit: disabled, cannot open %q: %v\n", path, err)
-		return logbuf.New(logbuf.DefaultCapacity)
+		return logbuf.New(logbuf.DefaultCapacity), nil
 	}
 	enc := json.NewEncoder(f)
 	return logbuf.NewWithPersister(logbuf.DefaultCapacity, func(e logbuf.Entry) error {
 		return enc.Encode(e)
-	})
+	}), f
 }
 
 // mountSPA wires the embedded SPA as the catch-all for non-/api paths.
