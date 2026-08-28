@@ -74,7 +74,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if s.logs != nil {
 			s.logs.AppendWith("audit", "POST /api/auth/login -> 429 (login:locked-out)", "login:locked-out", ip, s.nowT())
 		}
-		writeError(w, http.StatusTooManyRequests, errors.New("too many failed login attempts, try again later"))
+		writeError(w, http.StatusTooManyRequests, auth.ErrLoginLocked)
 		return
 	}
 
@@ -255,7 +255,7 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		if s.logs != nil {
 			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 429 (login:locked-out)", "login:2fa", ip, s.nowT())
 		}
-		writeError(w, http.StatusTooManyRequests, errors.New("too many failed login attempts, try again later"))
+		writeError(w, http.StatusTooManyRequests, auth.ErrLoginLocked)
 		return
 	}
 	challenge := strings.TrimSpace(body.ChallengeToken)
@@ -289,7 +289,7 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		if s.logs != nil {
 			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (user gone)", username, ip, s.nowT())
 		}
-		writeError(w, http.StatusUnauthorized, errors.New("user not found"))
+		writeError(w, http.StatusUnauthorized, store.ErrUserNotFound)
 		return
 	}
 	// Verify the 2FA code (TOTP first, then backup codes). A backup code is
