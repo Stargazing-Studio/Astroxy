@@ -133,7 +133,7 @@ func run(args []string) int {
 	// Store.
 	st, err := store.Open(cfg.Store)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "open store: %v\n", err)
+		appLog.Errorf("open store: %v", err)
 		return 1
 	}
 	defer st.Close()
@@ -209,7 +209,7 @@ func run(args []string) int {
 	fetcher := source.NewHTTPFetcher(cfg.UserAgent)
 	mgr, err := source.NewManager(cfg, fetcher)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "source manager: %v\n", err)
+		appLog.Errorf("source manager: %v", err)
 		return 1
 	}
 	mf := &multiFetcher{mgr: mgr, logger: appLog}
@@ -218,7 +218,7 @@ func run(args []string) int {
 	// per-source refresh (RefreshSource) can resolve them by id. Idempotent:
 	// existing records (matched by SourceID) keep their runtime state.
 	if err := seedSources(st, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "seed sources: %v\n", err)
+		appLog.Errorf("seed sources: %v", err)
 		return 1
 	}
 
@@ -230,7 +230,7 @@ func run(args []string) int {
 	// store is left untouched so an operator who has added/removed accounts
 	// never has their set clobbered on restart.
 	if err := seedUsers(st, cfg, appLog); err != nil {
-		fmt.Fprintf(os.Stderr, "seed users: %v\n", err)
+		appLog.Errorf("seed users: %v", err)
 		return 1
 	}
 
