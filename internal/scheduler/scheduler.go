@@ -192,6 +192,17 @@ type Scheduler struct {
 	// lifecycle notices. A nil logger is safe (logx drops everything) so tests
 	// and callers that opt out of logging can pass nil via WithLogger(nil).
 	logger *logx.Logger
+
+	// leaseLookup returns the active sticky-lease count for an egress IP. When
+	// non-nil, reaperLoop walks the store via List and skips evicting expired
+	// non-manual nodes whose egress IP still serves one or more active sticky
+	// leases, instead of store.DeleteStale's blunt expiry sweep. When nil
+	// (sticky disabled, or unwired), reaperLoop delegates to store.DeleteStale
+	// unchanged — zero regression. Duck-typed so the scheduler does not import
+	// internal/sticky. A node whose EgressIP was never captured ("") reports a
+	// lease count of 0 and is reaped normally; only actively-pinned nodes are
+	// retained.
+	leaseLookup func(egressIP string) int64
 }
 
 // SourceStore is the subset of the store the scheduler uses to persist source
@@ -258,6 +269,17 @@ func WithMetrics(m SchedulerMetrics) Option { return func(s *Scheduler) { s.metr
 // (logx is nil-safe) — useful for tests that do not want scheduler diagnostics
 // polluting their output.
 func WithLogger(l *logx.Logger) Option { return func(s *Scheduler) { s.logger = l } }
+
+// WithLeaseLookup injects the sticky-lease active-count reader used by
+// reaperLoop to retain expired nodes that still serve live sticky leases. Pass
+// nil (or omit the option) to keep the original store.DeleteStale sweep — this
+// is the default when sticky is disabled or unwired, so unwired callers see no
+// behavior change. The function is duck-typed as a plain func(string) int64 so
+// the scheduler does not import internal/sticky; entry wires it to the sticky
+// lease table's per-IP load counter.
+func WithLeaseLookup(fn func(egressIP string) int64) Option {
+	return func(s *Scheduler) { s.leaseLookup = fn }
+}
 
 // New builds a scheduler.
 func New(fetcher Fetcher, chk Checker, store Store, cfg Config, opts ...Option) *Scheduler {
@@ -828,12 +850,25 @@ func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
 	}
 }
 
-// reaperLoop periodically drops nodes whose ExpiresAt is in the past via
-// store.DeleteStale. It is the age-based complement to the streak-based auto
-// blacklist: a node that simply stops being re-advertised by its source (so
-// saveFetched never refreshes its ExpiresAt) ages out here instead of lingering
-// as a dead record forever. Manual nodes never get an ExpiresAt, so they are
-// immune. A nil/zero-interval ticker means Start never launched this loop.
+// reaperLoop periodically drops nodes whose ExpiresAt is in the past. It is
+// the age-based complement to the streak-based auto blacklist: a node that
+// simply stops being re-advertised by its source (so saveFetched never
+// refreshes its ExpiresAt) ages out here instead of lingering as a dead record
+// forever. Manual nodes never get an ExpiresAt, so they are immune. A
+// nil/zero-interval ticker means Start never launched this loop.
+//
+// When s.leaseLookup is nil, the loop delegates to store.DeleteStale — the
+// original blunt expiry sweep — so callers that do not wire a lease lookup see
+// zero behavior change. When s.leaseLookup is set (sticky enabled), the loop
+// instead walks the store via List and reaps expired non-manual nodes one by
+// one, but skips any node whose EgressIP still serves one or more active
+// sticky leases (leaseLookup reports > 0). This keeps a pinned node alive for
+// the remainder of its in-flight sticky session even after its source TTL has
+// lapsed, instead of yanking the egress IP out from under a live client. The
+// per-node expiry test mirrors store.DeleteStale exactly (manual → skip,
+// ExpiresAt.IsZero → skip, !ExpiresAt.Before(now) → skip) so the only
+// behavioral delta is the lease-pinned retention. A node whose EgressIP was
+// never captured ("") reports lease count 0 and is reaped normally.
 //
 // Hot-reload: a ReaperInterval change is detected on each tick. Setting the
 // interval to 0 (disable the reaper) makes the loop exit; a positive change
@@ -845,7 +880,7 @@ func (s *Scheduler) reaperLoop(ctx context.Context, tk Ticker) {
 		case <-ctx.Done():
 			return
 		case <-tk.C():
-			removed, err := s.store.DeleteStale(ctx, s.clock.Now())
+			removed, err := s.reapExpired(ctx)
 			if err != nil {
 				s.logger.Errorf("reaper: delete stale failed: %v", err)
 				s.publishLog("error", "reaper: delete stale failed: "+err.Error())
@@ -868,6 +903,55 @@ func (s *Scheduler) reaperLoop(ctx context.Context, tk Ticker) {
 			}
 		}
 	}
+}
+
+// reapExpired runs one expiry sweep. When leaseLookup is unset it is a thin
+// wrapper over store.DeleteStale (the original blunt sweep) so unwired callers
+// see no behavior change. When leaseLookup is set, it walks the store via List
+// and applies the same expiry predicate as store.DeleteStale (manual → skip,
+// ExpiresAt.IsZero → skip, !ExpiresAt.Before(now) → skip), but additionally
+// retains an expired non-manual node whose EgressIP still serves one or more
+// active sticky leases — those are left in place and not counted as removed.
+// The retained set ages out naturally on a later tick once its leases drain.
+// A List or Delete error aborts the sweep and surfaces to the loop's logger;
+// the loop tolerates a store that cannot List by falling back to DeleteStale.
+func (s *Scheduler) reapExpired(ctx context.Context) (int, error) {
+	if s.leaseLookup == nil {
+		return s.store.DeleteStale(ctx, s.clock.Now())
+	}
+	now := s.clock.Now()
+	nodes, err := s.store.List(ctx, allFilter())
+	if err != nil {
+		// Fall back to the blunt sweep so a store that cannot List still
+		// reaps expired nodes (the lease-pinned retention is a refinement,
+		// not a correctness gate).
+		return s.store.DeleteStale(ctx, now)
+	}
+	removed := 0
+	for _, p := range nodes {
+		// Mirror store.DeleteStale's expiry predicate exactly so the only
+		// behavioral delta vs the blunt sweep is the lease-pinned retention.
+		if p.Source == "manual" {
+			continue
+		}
+		if p.ExpiresAt.IsZero() {
+			continue
+		}
+		if !p.ExpiresAt.Before(now) {
+			continue
+		}
+		// Expired and non-manual: keep it only if a live sticky lease is
+		// still pinned to its egress IP. An empty EgressIP (never captured)
+		// reports lease count 0 and is reaped normally.
+		if s.leaseLookup(p.EgressIP) > 0 {
+			continue
+		}
+		if err := s.store.Delete(ctx, p.ID); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 // TriggerFetch runs a fetch immediately. It is safe to call concurrently. The

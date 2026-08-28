@@ -337,6 +337,16 @@ func (s *Service) PersistLeases(ctx context.Context) error {
 	return s.sticky.Persist(ctx)
 }
 
+// LeaseLoadStats returns the per-egress-IP active-lease counter, used by the
+// scheduler's lease-aware reaper to retain expired nodes that still serve live
+// sticky leases. Returns nil when sticky is disabled (the lease table is still
+// constructed, but callers should treat nil as "no retention" and wire
+// scheduler.WithLeaseLookup(nil) so the reaper falls back to DeleteStale). The
+// returned sticky.LoadStats is safe to call concurrently with lease mutations.
+func (s *Service) LeaseLoadStats() sticky.LoadStats {
+	return s.sticky.Stats()
+}
+
 // UpdateAPIKeys replaces the per-client API key set at runtime (called by the
 // API layer when keys are added/removed). A connection that already fetched
 // the old snapshot keeps using it; the next connection sees the new keys.

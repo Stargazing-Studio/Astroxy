@@ -919,3 +919,117 @@ func (c *selectiveChecker) Check(_ context.Context, ps []model.Proxy) []model.Pr
 	}
 	return out
 }
+
+// leaseCountMap is a deterministic, controllable lease-lookup function for the
+// lease-aware reaper tests. It returns the configured count for an egress IP,
+// defaulting to 0.
+type leaseCountMap struct {
+	mu sync.Mutex
+	m  map[string]int64
+}
+
+func (l *leaseCountMap) count(ip string) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.m[ip]
+}
+
+// TestReaper_NilLookupFallsBackToDeleteStale verifies that when no lease lookup
+// is wired (sticky disabled), reapExpired delegates to store.DeleteStale and
+// reaps every expired non-manual node — zero behavioral regression. This is
+// the path main.go takes when cfg.Entry.Sticky.Enabled is false.
+//
+// The test calls reapExpired directly instead of driving reaperLoop through
+// Start + fakeClock.tick. The reaperLoop→reapExpired delegation is a one-line
+// call (verified by reading reaperLoop); the expiry predicate itself is what
+// §11 introduces, so exercising it deterministically is the right level.
+func TestReaper_NilLookupFallsBackToDeleteStale(t *testing.T) {
+	clk := newFakeClock()
+	st := store.NewMemStore()
+	now := clk.Now()
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
+		{ID: "expired", Host: "h", Port: 80, Scheme: "http", ExpiresAt: now.Add(-time.Second)},
+		{ID: "fresh", Host: "h2", Port: 80, Scheme: "http", ExpiresAt: now.Add(time.Hour)},
+		{ID: "manual", Host: "h3", Port: 80, Scheme: "http", Source: "manual", ExpiresAt: now.Add(-time.Second)},
+	}))
+	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{
+		FetchInterval:  time.Hour,
+		CheckInterval:  time.Hour,
+		ReaperInterval: time.Second,
+	}, WithClock(clk)) // no WithLeaseLookup → leaseLookup stays nil
+
+	removed, err := s.reapExpired(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed, "only the expired non-manual node is reaped")
+
+	_, err = st.Get(context.Background(), "expired")
+	assert.ErrorIs(t, err, store.ErrNotFound, "expired node reaped")
+	_, err = st.Get(context.Background(), "fresh")
+	assert.NoError(t, err, "fresh node retained")
+	_, err = st.Get(context.Background(), "manual")
+	assert.NoError(t, err, "manual node exempt even when expired")
+}
+
+// TestReaper_SkipsExpiredNodeWithActiveLease verifies the lease-aware path: an
+// expired non-manual node whose EgressIP serves an active sticky lease is
+// retained, while an expired node on an idle EgressIP is reaped. It then
+// drains the leases and re-runs the sweep to confirm the pinned node ages out
+// on the next pass.
+func TestReaper_SkipsExpiredNodeWithActiveLease(t *testing.T) {
+	clk := newFakeClock()
+	st := store.NewMemStore()
+	now := clk.Now()
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
+		{ID: "pinned", Host: "h", Port: 80, Scheme: "http", EgressIP: "203.0.113.1", ExpiresAt: now.Add(-time.Second)},
+		{ID: "free", Host: "h2", Port: 80, Scheme: "http", EgressIP: "203.0.113.2", ExpiresAt: now.Add(-time.Second)},
+	}))
+	leases := &leaseCountMap{m: map[string]int64{"203.0.113.1": 3}} // pinned node serves 3 leases
+	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{
+		FetchInterval:  time.Hour,
+		CheckInterval:  time.Hour,
+		ReaperInterval: time.Second,
+	}, WithClock(clk), WithLeaseLookup(leases.count))
+
+	removed, err := s.reapExpired(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed, "only the idle-IP expired node is reaped")
+
+	_, err = st.Get(context.Background(), "free")
+	assert.ErrorIs(t, err, store.ErrNotFound, "idle-IP expired node reaped")
+	_, err = st.Get(context.Background(), "pinned")
+	assert.NoError(t, err, "expired node with active sticky lease retained")
+
+	// Once leases drain, the next sweep reaps the pinned node too.
+	leases.mu.Lock()
+	leases.m["203.0.113.1"] = 0
+	leases.mu.Unlock()
+	removed, err = s.reapExpired(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed, "pinned node reaped once its leases drain")
+	_, err = st.Get(context.Background(), "pinned")
+	assert.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestReaper_ManualStillExempt verifies manual nodes are never reaped even under
+// the lease-aware path, matching store.DeleteStale's manual exemption.
+func TestReaper_ManualStillExempt(t *testing.T) {
+	clk := newFakeClock()
+	st := store.NewMemStore()
+	now := clk.Now()
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
+		{ID: "manual", Host: "h", Port: 80, Scheme: "http", Source: "manual", EgressIP: "203.0.113.9", ExpiresAt: now.Add(-time.Second)},
+	}))
+	leases := &leaseCountMap{m: map[string]int64{"203.0.113.9": 5}}
+	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{
+		FetchInterval:  time.Hour,
+		CheckInterval:  time.Hour,
+		ReaperInterval: time.Second,
+	}, WithClock(clk), WithLeaseLookup(leases.count))
+
+	removed, err := s.reapExpired(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, removed, "manual nodes are exempt regardless of lease state")
+
+	_, err = st.Get(context.Background(), "manual")
+	assert.NoError(t, err, "manual node retained")
+}

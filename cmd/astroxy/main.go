@@ -342,6 +342,16 @@ func run(args []string) int {
 	)
 
 	// Scheduler.
+	// Lease-aware reaping: when sticky is enabled, hand the scheduler a live
+	// per-egress-IP lease counter so reaperLoop retains expired nodes still
+	// serving active sticky leases instead of yanking them out from under
+	// live clients. When sticky is disabled the counter is nil and the reaper
+	// falls back to store.DeleteStale unchanged. Gated on Enabled so an
+	// operator who disabled sticky never pays the per-tick List+walk cost.
+	var leaseLookup func(egressIP string) int64
+	if cfg.Entry.Sticky.Enabled {
+		leaseLookup = entrySvc.LeaseLoadStats().Count
+	}
 	sched := scheduler.New(mf, chk, st, scheduler.Config{
 		FetchInterval:    cfg.FetchInterval(),
 		CheckInterval:    cfg.CheckInterval(),
@@ -352,7 +362,8 @@ func run(args []string) int {
 		scheduler.WithSourceStore(st),
 		scheduler.WithSourceManager(mgr),
 		scheduler.WithMetrics(mtr),
-		scheduler.WithLogger(appLog))
+		scheduler.WithLogger(appLog),
+		scheduler.WithLeaseLookup(leaseLookup))
 
 	// API server. The per-IP rate limiter protecting the /distribute read
 	// surface is constructed inside the api package via WithDistributeRateLimit
