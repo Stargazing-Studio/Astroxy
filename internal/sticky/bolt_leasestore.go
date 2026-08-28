@@ -19,6 +19,7 @@ package sticky
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,13 @@ import (
 // account (string) -> JSON-encoded Lease. The bucket is created in
 // NewBoltLeaseStore and recreated on every SaveLeases (full-snapshot replace).
 var leasesBucket = []byte("leases")
+
+// ErrLeaseStoreClosed is returned by SaveLeases/LoadLeases/SaveDirtyLeases
+// after Close has been called on the store.
+var ErrLeaseStoreClosed = errors.New("sticky: lease store closed")
+
+// ErrEmptyLeaseStorePath is returned by NewBoltLeaseStore when path is "".
+var ErrEmptyLeaseStorePath = errors.New("sticky: empty lease store path")
 
 // BoltLeaseStore is a LeaseStore backed by a single bbolt file. It owns the
 // *bbolt.DB handle it opens and closes it in Close. It is safe for concurrent
@@ -55,7 +63,7 @@ type BoltLeaseStore struct {
 // is the only one that knows the right place for state.
 func NewBoltLeaseStore(path string) (*BoltLeaseStore, error) {
 	if path == "" {
-		return nil, fmt.Errorf("sticky: empty lease store path")
+		return nil, ErrEmptyLeaseStorePath
 	}
 	// bbolt does not create the parent directory; mirror NewBoltStore so a
 	// configured path like data/leases.db works on a fresh checkout.
@@ -103,7 +111,7 @@ func (s *BoltLeaseStore) Close() error {
 // for it. This matches Restore's account check.
 func (s *BoltLeaseStore) SaveLeases(_ context.Context, leases []Lease) error {
 	if s == nil || s.db == nil {
-		return fmt.Errorf("sticky: lease store closed")
+		return ErrLeaseStoreClosed
 	}
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		// Full-snapshot replace: drop the bucket and recreate it so no stale
@@ -144,7 +152,7 @@ func (s *BoltLeaseStore) SaveLeases(_ context.Context, leases []Lease) error {
 // leases, so a stale corrupt row cannot pin an IP counter forever.
 func (s *BoltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 	if s == nil || s.db == nil {
-		return nil, fmt.Errorf("sticky: lease store closed")
+		return nil, ErrLeaseStoreClosed
 	}
 	out := make([]Lease, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
@@ -181,7 +189,7 @@ func (s *BoltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 // guarantee as SaveLeases.
 func (s *BoltLeaseStore) SaveDirtyLeases(_ context.Context, upserts []Lease, deletes []string) error {
 	if s == nil || s.db == nil {
-		return fmt.Errorf("sticky: lease store closed")
+		return ErrLeaseStoreClosed
 	}
 	if len(upserts) == 0 && len(deletes) == 0 {
 		return nil
