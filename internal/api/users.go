@@ -369,7 +369,7 @@ func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.Validate(u.TotpSecret, code) {
-		writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
+		writeError(w, http.StatusUnauthorized, errInvalid2FACode)
 		return
 	}
 	// Finalize: enable 2FA + mint one-time backup codes. The codes are bcrypt-

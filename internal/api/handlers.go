@@ -21,6 +21,10 @@ const maxRequestBody = 1 << 20 // 1 MiB
 
 // --- Auth (§1) -------------------------------------------------------------
 
+// errInvalid2FACode is the stable 401 error for a wrong TOTP/backup code at
+// the 2FA step; the text is documented in API_CONTRACT.md.
+var errInvalid2FACode = errors.New("invalid 2FA code")
+
 // loginBody is the POST /api/auth/login body. Username is optional: when
 // omitted (the legacy form used by every existing test + the bootstrap admin),
 // the request authenticates against the configured bootstrap-admin password via
@@ -316,7 +320,7 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 			if s.logs != nil {
 				s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (bad code)", username, ip, s.nowT())
 			}
-			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
+			writeError(w, http.StatusUnauthorized, errInvalid2FACode)
 			return
 		}
 		// Re-read the user under the per-user lock before revoking so a concurrent
@@ -335,7 +339,7 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 			if s.logs != nil {
 				s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (backup code already used)", username, ip, s.nowT())
 			}
-			writeError(w, http.StatusUnauthorized, errors.New("invalid 2FA code"))
+			writeError(w, http.StatusUnauthorized, errInvalid2FACode)
 			return
 		}
 	}
