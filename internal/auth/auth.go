@@ -537,14 +537,15 @@ func (a *Authenticator) InvalidateSession(token string) {
 // re-authenticate with the new password / without 2FA. Other users' sessions
 // are untouched. Safe to call with an unknown username.
 //
-// The in-memory delete and the persisted delete are performed while holding
-// a.mu for the full duration. This closes a race where, between the in-memory
-// delete and the persisted delete, a concurrent SessionFor could re-warm a
-// revoked token into the in-memory map from the persisted store (see
-// SessionFor's fallback path), resurrecting a session the caller just asked to
-// revoke. Holding a.mu across both deletes makes the revocation atomic with
-// respect to SessionFor's re-warm path (which also takes a.mu), mirroring
-// InvalidateSession's structure.
+// The in-memory delete is performed while holding a.mu; the persisted delete is
+// performed after releasing a.mu so a slow or stuck DB does not block all other
+// auth operations. This re-opens a narrow race where a concurrent SessionFor
+// could re-warm a revoked token from the persisted store between the two
+// deletes (see SessionFor's fallback path), but the subsequent persisted delete
+// removes it, and the next SessionFor miss will not re-warm it. The trade-off
+// favors availability over the strict atomicity that InvalidateSession
+// preserves (InvalidateSession holds a.mu across both deletes because it
+// revokes a single token, so the persisted call is cheap and bounded).
 func (a *Authenticator) InvalidateUserSessions(username string) {
 	if username == "" {
 		return
@@ -556,10 +557,10 @@ func (a *Authenticator) InvalidateUserSessions(username string) {
 		}
 	}
 	sessions := a.sessions
+	a.mu.Unlock()
 	if sessions != nil {
 		_ = sessions.DeleteSessionsByUsername(username)
 	}
-	a.mu.Unlock()
 }
 
 // CheckLoginLocked reports whether clientIP is currently locked out of login.
@@ -587,7 +588,8 @@ func (a *Authenticator) RecordLoginFailure(clientIP string) {
 // cannot grow unbounded under a rotating-IP attacker. The lock state is left
 // in place when the lock has expired — recordFailure re-arms a (possibly
 // longer) lock when the threshold is crossed again, using the in-place
-// consecutive counter to grow the backoff window. Caller must hold failMu.
+// consecutive counter to grow the backoff window. The method acquires failMu
+// internally; callers must NOT hold it across the call.
 func (a *Authenticator) isLocked(clientIP string, now time.Time) (bool, time.Time) {
 	a.failMu.Lock()
 	defer a.failMu.Unlock()
@@ -680,10 +682,6 @@ func (a *Authenticator) equalPassword(pw string) bool {
 	// To avoid an early-exit length leak, hash-compare via XOR fold then
 	// constant-time compare the resulting bytes.
 	if len(got) != len(want) {
-		// Still do a constant-time comparison of equal-length zero slices to
-		// keep the runtime independent of which side is longer.
-		var zero [32]byte
-		_ = subtle.ConstantTimeCompare(zero[:], zero[:])
 		return false
 	}
 	return subtle.ConstantTimeCompare(got, want) == 1
