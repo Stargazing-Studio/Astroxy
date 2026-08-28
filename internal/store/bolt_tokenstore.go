@@ -1,7 +1,7 @@
 // Package store (bolt_tokenstore.go) adapts the shared bbolt database to the
 // auth.TokenStore + auth.SessionStore interfaces so session tokens (and, under
 // RBAC, their bound username + role) survive restarts. The token → record
-// mapping lives in the "sessions" bucket created by NewBoltStore.
+// mapping lives in the "sessions" bucket created by OpenBoltStore.
 package store
 
 import (
@@ -16,13 +16,13 @@ import (
 // ErrTokenStoreUnsupported is returned by the token stores when the underlying
 // database handle is nil (misconfiguration): BoltTokenStore additionally
 // returns it when the "sessions" bucket/table is missing. Under normal
-// operation neither occurs — the bucket exists from NewBoltStore and the SQL
+// operation neither occurs — the bucket exists from OpenBoltStore and the SQL
 // token store shares a live *sql.DB. The message is deliberately backend-
 // neutral because both BoltTokenStore and SQLTokenStore return it.
 var ErrTokenStoreUnsupported = errors.New("token store: underlying database unavailable")
 
 // BoltTokenStore persists auth session tokens in a bbolt "sessions" bucket.
-// It shares the *bbolt.DB opened by NewBoltStore so proxies, sources, and
+// It shares the *bbolt.DB opened by OpenBoltStore so proxies, sources, and
 // sessions live in one file. It is safe for concurrent use (bbolt serializes
 // transactions).
 //
@@ -41,7 +41,7 @@ var (
 )
 
 // NewBoltTokenStore wraps db as a TokenStore/SessionStore. The "sessions"
-// bucket must already exist (NewBoltStore creates it); if it does not, the
+// bucket must already exist (OpenBoltStore creates it); if it does not, the
 // first Save/Lookup call returns bbolt's bucket-missing error.
 func NewBoltTokenStore(db *bbolt.DB) *BoltTokenStore {
 	if db == nil {

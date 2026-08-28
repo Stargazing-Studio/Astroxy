@@ -6,7 +6,7 @@
 // and a "sources" bucket maps Source.ID → JSON-encoded Source (config + runtime
 // state) so CRUD survives restarts.
 //
-// A SQL backend (SQLite/MySQL/PostgreSQL) is also available via NewSQLStore /
+// A SQL backend (SQLite/MySQL/PostgreSQL) is also available via OpenSQLStore /
 // Open, using a JSON-document-column schema; bbolt remains the default.
 package store
 
@@ -145,12 +145,12 @@ var _ Store = (*bboltStore)(nil)
 var sessionBucket = []byte("sessions")
 
 // userBucket is the bbolt bucket mapping User.ID → JSON-encoded User (RBAC
-// managed accounts, C9). Created in NewBoltStore alongside the other buckets.
+// managed accounts, C9). Created in OpenBoltStore alongside the other buckets.
 var userBucket = []byte("users")
 
-// NewBoltStore opens (or creates) the bbolt database at path and ensures the
+// OpenBoltStore opens (or creates) the bbolt database at path and ensures the
 // proxies and sources buckets exist.
-func NewBoltStore(path string) (Store, error) {
+func OpenBoltStore(path string) (Store, error) {
 	// bbolt does not create the parent directory; create it so the configured
 	// store path (e.g. data/astroxy.db) works on a fresh checkout.
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
@@ -393,7 +393,7 @@ func (s *bboltStore) Restore(_ context.Context, r io.Reader) error {
 		for _, name := range buckets {
 			dst := tx.Bucket(name)
 			if dst == nil {
-				// Should not happen — NewBoltStore creates all four — but be
+				// Should not happen — OpenBoltStore creates all four — but be
 				// defensive: recreate so Restore is idempotent.
 				dst, err = tx.CreateBucketIfNotExists(name)
 				if err != nil {

@@ -1,8 +1,8 @@
 // Package store (sql_tokenstore.go) adapts the shared *sql.DB opened by
-// NewSQLStore to the auth.TokenStore + auth.SessionStore interfaces so session
+// OpenSQLStore to the auth.TokenStore + auth.SessionStore interfaces so session
 // tokens (and, under RBAC, their bound username + role) survive restarts when
 // the SQL backend is selected. The token → record mapping lives in the
-// "sessions" table created by NewSQLStore; this adapter wraps the same handle.
+// "sessions" table created by OpenSQLStore; this adapter wraps the same handle.
 //
 // It mirrors BoltTokenStore (bolt_tokenstore.go) method-for-method and reuses
 // the package-scope sessionRecord struct so records written by either the
@@ -22,7 +22,7 @@ import (
 )
 
 // SQLTokenStore persists auth session tokens in the "sessions" table of a SQL
-// database. It shares the *sql.DB opened by NewSQLStore so proxies, sources,
+// database. It shares the *sql.DB opened by OpenSQLStore so proxies, sources,
 // users, and sessions live in one database. It is safe for concurrent use
 // (database/sql serializes access to the pool).
 //
@@ -53,7 +53,7 @@ var (
 // not surfaced here (the Store.TokenStore accessor this is called from
 // cannot return an error), but it is observable: a genuinely broken handle
 // will fail again on the next Save/Lookup, and the paired-sqlStore path
-// (NewSQLStore → createSchema) already surfaces schema-creation errors.
+// (OpenSQLStore → createSchema) already surfaces schema-creation errors.
 func NewSQLTokenStore(db *sql.DB, driver string) *SQLTokenStore {
 	if db == nil {
 		return &SQLTokenStore{}

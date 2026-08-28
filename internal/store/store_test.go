@@ -159,7 +159,7 @@ func TestMemStoreBackupRestore(t *testing.T) {
 // TestBoltStore runs the shared suite against the bbolt store in a temp file.
 func TestBoltStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
-	s, err := NewBoltStore(path)
+	s, err := OpenBoltStore(path)
 	require.NoError(t, err)
 	defer s.Close()
 	runStoreTests(t, s)
@@ -170,13 +170,13 @@ func TestBoltStore(t *testing.T) {
 // live *bbolt.DB handle stays open across restore.
 func TestBoltStoreBackupRestore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restore.db")
-	s, err := NewBoltStore(path)
+	s, err := OpenBoltStore(path)
 	require.NoError(t, err)
 	defer s.Close()
 	runBackupRestoreTests(t, s)
 }
 
-// TestBoltStoreCreatesParentDir verifies NewBoltStore creates the parent
+// TestBoltStoreCreatesParentDir verifies OpenBoltStore creates the parent
 // directory of the configured path when it does not yet exist.
 func TestBoltStoreCreatesParentDir(t *testing.T) {
 	root := t.TempDir()
@@ -187,7 +187,7 @@ func TestBoltStoreCreatesParentDir(t *testing.T) {
 	_, err := os.Stat(nested)
 	require.True(t, os.IsNotExist(err))
 
-	s, err := NewBoltStore(path)
+	s, err := OpenBoltStore(path)
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -255,7 +255,7 @@ func TestMemStoreSources(t *testing.T) {
 // TestBoltStoreSources runs Source CRUD against the bbolt store.
 func TestBoltStoreSources(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "src.db")
-	s, err := NewBoltStore(path)
+	s, err := OpenBoltStore(path)
 	require.NoError(t, err)
 	defer s.Close()
 	runSourceTests(t, s)

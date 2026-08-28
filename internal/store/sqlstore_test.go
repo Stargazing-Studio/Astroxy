@@ -19,7 +19,7 @@ import (
 // sqliteTempDSN returns a fresh sqlite database path inside the test's temp
 // directory. t.TempDir is unique per test so two tests never clash over the
 // same file. A bare path is used (no "file:" URI) so the modernc.org/sqlite
-// driver treats it as a plain file DSN and NewSQLStore's ensureSQLiteParentDir
+// driver treats it as a plain file DSN and OpenSQLStore's ensureSQLiteParentDir
 // creates the parent directory.
 func sqliteTempDSN(t *testing.T) string {
 	t.Helper()
@@ -40,7 +40,7 @@ type tokenStoreProvider interface {
 func newSQLTokenStore(t *testing.T) (ts *SQLTokenStore, dbPath string, close_ func()) {
 	t.Helper()
 	dbPath = filepath.Join(t.TempDir(), "tokens.db")
-	st, err := NewSQLStore(driverSQLite, dbPath)
+	st, err := OpenSQLStore(driverSQLite, dbPath)
 	require.NoError(t, err)
 	tsp, ok := st.(tokenStoreProvider)
 	require.True(t, ok, "sqlStore must expose TokenStore()")
@@ -51,11 +51,11 @@ func newSQLTokenStore(t *testing.T) (ts *SQLTokenStore, dbPath string, close_ fu
 
 // openSQLTokenStoreAt re-opens an existing sqlite file (simulating a restart)
 // and returns the SQLTokenStore backed by it. The sessions table created by
-// NewSQLStore is recreated idempotently, so previously persisted tokens are
+// OpenSQLStore is recreated idempotently, so previously persisted tokens are
 // visible. The underlying Store handle is closed via t.Cleanup.
 func openSQLTokenStoreAt(t *testing.T, dbPath string) *SQLTokenStore {
 	t.Helper()
-	st, err := NewSQLStore(driverSQLite, dbPath)
+	st, err := OpenSQLStore(driverSQLite, dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	tsp, ok := st.(tokenStoreProvider)
@@ -70,7 +70,7 @@ func openSQLTokenStoreAt(t *testing.T, dbPath string) *SQLTokenStore {
 // save-update + delete surface on the SQL backend using the pure-Go modernc
 // driver (no CGO, no external service).
 func TestSQLStore_SQLite(t *testing.T) {
-	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	s, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer s.Close()
 	runStoreTests(t, s)
@@ -81,7 +81,7 @@ func TestSQLStore_SQLite(t *testing.T) {
 // SQL backend and ensures a backup produced on the same handle restores
 // cleanly back into the live database.
 func TestSQLStore_SQLiteBackupRestore(t *testing.T) {
-	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	s, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer s.Close()
 	runBackupRestoreTests(t, s)
@@ -91,7 +91,7 @@ func TestSQLStore_SQLiteBackupRestore(t *testing.T) {
 // It is the SQL-backend counterpart to TestBoltStoreSources and guards the
 // sources table upsert/scan/delete paths.
 func TestSQLStore_SQLiteSources(t *testing.T) {
-	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	s, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer s.Close()
 	runSourceTests(t, s)
@@ -102,7 +102,7 @@ func TestSQLStore_SQLiteSources(t *testing.T) {
 // their ExpiresAt is in the past. This guards the Go-side manual-source
 // exemption layered on top of the expires_at pushdown.
 func TestSQLStore_DeleteStaleSkipsManual(t *testing.T) {
-	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	s, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -156,7 +156,7 @@ func TestSQLStore_DeleteStaleSkipsManual(t *testing.T) {
 // (reaper ineffective). With UTC normalization on both store and query sides
 // the string compare agrees with the instant compare for all zones.
 func TestSQLStore_DeleteStaleMixedTimezone(t *testing.T) {
-	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	s, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -213,7 +213,7 @@ func TestSQLStore_DeleteStaleMixedTimezone(t *testing.T) {
 // restore-half of the mixed-zone scenario: a UTC snapshot restored into a +08
 // server must still expire/reap correctly when the +08 reaper runs.
 func TestSQLStore_RestorePreservesExpiryAcrossTimezone(t *testing.T) {
-	src, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	src, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer src.Close()
 
@@ -242,7 +242,7 @@ func TestSQLStore_RestorePreservesExpiryAcrossTimezone(t *testing.T) {
 	// Restore into a fresh store. The Restore write path UTC-normalizes the
 	// expires_at column, so the restored values behave identically to a
 	// fresh save.
-	dst, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	dst, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer dst.Close()
 	require.NoError(t, dst.Restore(ctx, bytes.NewReader(buf.Bytes())))
@@ -335,13 +335,13 @@ func TestSQLStore_EnsureSQLiteParentDirFileURI(t *testing.T) {
 }
 
 // TestSQLStore_SQLiteFileURICreatesParents is the end-to-end version of the
-// file:-URI fix: NewSQLStore with the exact README-recommended DSN shape (a
+// file:-URI fix: OpenSQLStore with the exact README-recommended DSN shape (a
 // file: URI whose parent directories do not exist yet) must open cleanly and
 // serve reads/writes, not fail db.Ping with "unable to open database file".
 func TestSQLStore_SQLiteFileURICreatesParents(t *testing.T) {
 	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "fresh", "astroxy-sqlite.db")) +
 		"?_pragma=journal_mode(WAL)"
-	s, err := NewSQLStore(driverSQLite, dsn)
+	s, err := OpenSQLStore(driverSQLite, dsn)
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -463,14 +463,14 @@ func TestEnsureSQLitePragmas(t *testing.T) {
 }
 
 // TestSQLStore_SQLiteRespectsConfiguredBusyTimeout is the end-to-end guard for
-// ensureSQLitePragmas' "caller-configured pragma wins" behavior: NewSQLStore on
+// ensureSQLitePragmas' "caller-configured pragma wins" behavior: OpenSQLStore on
 // a file: URI that already carries a custom busy_timeout must still open
 // cleanly (the augmented DSN remains valid for modernc.org/sqlite) and serve
 // reads/writes.
 func TestSQLStore_SQLiteRespectsConfiguredBusyTimeout(t *testing.T) {
 	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "tuned.db")) +
 		"?_pragma=busy_timeout(2000)"
-	s, err := NewSQLStore(driverSQLite, dsn)
+	s, err := OpenSQLStore(driverSQLite, dsn)
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -487,7 +487,7 @@ func TestSQLStore_SQLiteRespectsConfiguredBusyTimeout(t *testing.T) {
 // by sqlSnapshot. This guards the isomorphic snapshot shape shared by the two
 // backends.
 func TestSQLStoreBackupMatchesMemFormat(t *testing.T) {
-	s, err := NewSQLStore(driverSQLite, sqliteTempDSN(t))
+	s, err := OpenSQLStore(driverSQLite, sqliteTempDSN(t))
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -634,7 +634,7 @@ func TestSQLStore_MySQL(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set ASTROXY_TEST_MYSQL_DSN to run mysql integration")
 	}
-	s, err := NewSQLStore(driverMySQL, dsn)
+	s, err := OpenSQLStore(driverMySQL, dsn)
 	require.NoError(t, err)
 	defer s.Close()
 	runStoreTests(t, s)
@@ -650,7 +650,7 @@ func TestSQLStore_Postgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set ASTROXY_TEST_PG_DSN to run postgres integration")
 	}
-	s, err := NewSQLStore(driverPostgres, dsn)
+	s, err := OpenSQLStore(driverPostgres, dsn)
 	require.NoError(t, err)
 	defer s.Close()
 	runStoreTests(t, s)

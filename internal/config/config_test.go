@@ -452,7 +452,7 @@ func TestStoreBackendValidateErrors(t *testing.T) {
 // BEFORE its "<redacted>" placeholder check, so a redacted DSN became
 // "<redacted>?parseTime=true", slipped past the equality check, and was
 // persisted as the live DSN (the service then failed to start on next boot).
-// Driver-level parseTime injection now lives in store.NewSQLStore.
+// Driver-level parseTime injection now lives in store.OpenSQLStore.
 func TestStoreDSNUntouchedByApplyDefaults(t *testing.T) {
 	dsns := map[string]string{
 		"mysql":    "user:pass@tcp(host:3306)/db",

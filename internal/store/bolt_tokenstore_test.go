@@ -17,7 +17,7 @@ import (
 func newBoltTokenStore(t *testing.T) (s *BoltTokenStore, dbPath string, close_ func()) {
 	t.Helper()
 	dbPath = filepath.Join(t.TempDir(), "tokens.db")
-	st, err := NewBoltStore(dbPath)
+	st, err := OpenBoltStore(dbPath)
 	require.NoError(t, err)
 	bdb := st.(*bboltStore).DB()
 	ts := NewBoltTokenStore(bdb)
@@ -26,10 +26,10 @@ func newBoltTokenStore(t *testing.T) (s *BoltTokenStore, dbPath string, close_ f
 
 // openBoltTokenStoreAt re-opens an existing bbolt file (simulating a restart)
 // and returns the BoltTokenStore backed by it. The sessions bucket created by
-// NewBoltStore is reused, so previously persisted tokens are visible.
+// OpenBoltStore is reused, so previously persisted tokens are visible.
 func openBoltTokenStoreAt(t *testing.T, dbPath string) *BoltTokenStore {
 	t.Helper()
-	st, err := NewBoltStore(dbPath)
+	st, err := OpenBoltStore(dbPath)
 	require.NoError(t, err)
 	bdb := st.(*bboltStore).DB()
 	t.Cleanup(func() { _ = bdb.Close() })

@@ -414,7 +414,7 @@ func (c *Config) applyDefaults() {
 // so any rewrite here (e.g. appending query params to a mysql DSN) turns the
 // placeholder into something the equality check misses and persists it as the
 // live DSN. Driver-level DSN normalization lives in the store layer instead
-// (NewSQLStore), where it applies to every caller uniformly.
+// (OpenSQLStore), where it applies to every caller uniformly.
 func (c *Config) ApplyDefaults() {
 	if c.UserAgent == "" {
 		c.UserAgent = "Astroxy/1.0"

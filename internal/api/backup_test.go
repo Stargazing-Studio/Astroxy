@@ -145,7 +145,7 @@ func TestBackupRestore_SQLite(t *testing.T) {
 	ctx := context.Background()
 
 	// 1) Open a sqlite store backing the source server.
-	st, err := store.NewSQLStore("sqlite", filepath.Join(t.TempDir(), "backup-sqlite.db"))
+	st, err := store.OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "backup-sqlite.db"))
 	require.NoError(t, err)
 	defer st.Close()
 
@@ -187,7 +187,7 @@ func TestBackupRestore_SQLite(t *testing.T) {
 	// 6) Restore into a FRESH sqlite store, pre-seeded with junk that restore
 	// must wipe. Restoring directly through Store.Restore exercises the same
 	// code path the POST /api/restore handler invokes.
-	dstStore, err := store.NewSQLStore("sqlite", filepath.Join(t.TempDir(), "restore-sqlite.db"))
+	dstStore, err := store.OpenSQLStore("sqlite", filepath.Join(t.TempDir(), "restore-sqlite.db"))
 	require.NoError(t, err)
 	defer dstStore.Close()
 	require.NoError(t, dstStore.Save(ctx, model.Proxy{

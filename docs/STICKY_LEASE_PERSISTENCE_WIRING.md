@@ -9,7 +9,7 @@
   - `:205` `NewLeaseTableWithStore(ls LeaseStore) *LeaseTable`（`ls==nil` → 纯内存，Persist/Restore no-op）
   - `:314` `Persist(ctx)`：`store==nil` → no-op；否则 `allLeasesWithAccounts()` 快照 + `SaveLeases`（锁外写盘，不阻塞决策）
   - `:340` `Restore(ctx)`：`store==nil` → no-op；否则 `LoadLeases` → 锁内清 sync.Map + 重建 `IPLoadStats`，丢弃 `ExpiryNs <= now` 过期 lease。**不依赖 NodeView**，可在节点视图就绪前调用
-- `internal/sticky/bolt_leasestore.go`：`NewBoltLeaseStore(path)`（开库建桶、自动 mkdir 父目录）、`Close`、`SaveLeases`/`LoadLeases`
+- `internal/sticky/bolt_leasestore.go`：`OpenBoltLeaseStore(path)`（开库建桶、自动 mkdir 父目录）、`Close`、`SaveLeases`/`LoadLeases`
 - `internal/sticky/lease_store.go`：`LeaseStore` 接口
 
 ## 1. 核心障碍
@@ -80,7 +80,7 @@ LeaseStorePath string `yaml:"lease_store_path" json:"lease_store_path"`
    （`store==nil` 时自动 no-op，main 无需判空）
 
 ### (C) `cmd/astroxy/main.go` — 接线
-1. 在 `entry.New`（:297）**之前**：若 `cfg.Entry.Sticky.LeaseStorePath != ""`，开 `leaseStore, err := sticky.NewBoltLeaseStore(path)`，`defer leaseStore.Close()`，错误则 `return 1`。
+1. 在 `entry.New`（:297）**之前**：若 `cfg.Entry.Sticky.LeaseStorePath != ""`，开 `leaseStore, err := sticky.OpenBoltLeaseStore(path)`，`defer leaseStore.Close()`，错误则 `return 1`。
 2. `entry.New` 的 opts 尾部追加 `entry.WithLeaseStore(leaseStore)`（`leaseStore` 为 nil 时 Option 内 no-op，安全）。
 3. `entry.New` **之后、`entrySvc.Start`（:496）之前**：`if err := entrySvc.RestoreLeases(ctx); err != nil { appLog.Errorf("restore leases: %v", err) }`（失败不致命，降级为空表继续启动）。
 4. 优雅退出 `entrySvc.Stop()`（:514）**之后**：
@@ -104,7 +104,7 @@ sticky 块（:362-365）加注释：
 ```
 
 ### (E) 测试
-- `internal/entry/service_test.go`：`WithLeaseStore` 注入 fake store（可用内存版 `LeaseStore` 实现，或直接 `NewBoltLeaseStore(t.TempDir()+"/leases.db")`），断言 `RestoreLeases`/`PersistLeases` 透传、`store==nil` no-op。
+- `internal/entry/service_test.go`：`WithLeaseStore` 注入 fake store（可用内存版 `LeaseStore` 实现，或直接 `OpenBoltLeaseStore(t.TempDir()+"/leases.db")`），断言 `RestoreLeases`/`PersistLeases` 透传、`store==nil` no-op。
 - `cmd/astroxy/main.go`（若已有 main 测试）：接线点 smoke；否则依赖 entry 层测试 + 手动验证。
 
 ## 4. 风险点

@@ -298,7 +298,7 @@ func run(args []string) int {
 	// them on startup. Empty path = pure in-memory (default, no-op).
 	var leaseStore *sticky.BoltLeaseStore
 	if cfg.Entry.Sticky.Enabled && cfg.Entry.Sticky.LeaseStorePath != "" {
-		ls, err := sticky.NewBoltLeaseStore(cfg.Entry.Sticky.LeaseStorePath)
+		ls, err := sticky.OpenBoltLeaseStore(cfg.Entry.Sticky.LeaseStorePath)
 		if err != nil {
 			appLog.Errorf("open lease store: %v", err)
 			return 1

@@ -23,9 +23,9 @@ import (
 func newTestBoltStore(t *testing.T) (*BoltLeaseStore, string) {
 	t.Helper()
 	path := t.TempDir() + "/leases.db"
-	s, err := NewBoltLeaseStore(path)
+	s, err := OpenBoltLeaseStore(path)
 	if err != nil {
-		t.Fatalf("NewBoltLeaseStore: %v", err)
+		t.Fatalf("OpenBoltLeaseStore: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s, path
@@ -35,9 +35,9 @@ func newTestBoltStore(t *testing.T) (*BoltLeaseStore, string) {
 // restart) and registers Close as a cleanup.
 func reopenBoltStore(t *testing.T, path string) *BoltLeaseStore {
 	t.Helper()
-	s, err := NewBoltLeaseStore(path)
+	s, err := OpenBoltLeaseStore(path)
 	if err != nil {
-		t.Fatalf("reopen NewBoltLeaseStore: %v", err)
+		t.Fatalf("reopen OpenBoltLeaseStore: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s

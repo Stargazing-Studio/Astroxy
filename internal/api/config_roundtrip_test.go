@@ -83,7 +83,7 @@ func TestConfigImportRejectsRedactedDSN(t *testing.T) {
 // setMySQLDSN sets the live config's store driver/dsn to a mysql backend for
 // the DSN redaction tests. It locks s.cfgMu for the caller. The DSN
 // deliberately omits parseTime — parseTime injection is the store layer's job
-// (NewSQLStore), and the config must keep the operator's value byte-literal.
+// (OpenSQLStore), and the config must keep the operator's value byte-literal.
 func setMySQLDSN(t *testing.T, s *Server) {
 	t.Helper()
 	s.cfgMu.Lock()

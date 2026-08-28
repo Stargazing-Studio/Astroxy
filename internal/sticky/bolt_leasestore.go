@@ -29,14 +29,14 @@ import (
 
 // leasesBucket is the single bbolt bucket used by BoltLeaseStore. It maps
 // account (string) -> JSON-encoded Lease. The bucket is created in
-// NewBoltLeaseStore and recreated on every SaveLeases (full-snapshot replace).
+// OpenBoltLeaseStore and recreated on every SaveLeases (full-snapshot replace).
 var leasesBucket = []byte("leases")
 
 // ErrLeaseStoreClosed is returned by SaveLeases/LoadLeases/SaveDirtyLeases
 // after Close has been called on the store.
 var ErrLeaseStoreClosed = errors.New("sticky: lease store closed")
 
-// ErrEmptyLeaseStorePath is returned by NewBoltLeaseStore when path is "".
+// ErrEmptyLeaseStorePath is returned by OpenBoltLeaseStore when path is "".
 var ErrEmptyLeaseStorePath = errors.New("sticky: empty lease store path")
 
 // BoltLeaseStore is a LeaseStore backed by a single bbolt file. It owns the
@@ -52,7 +52,7 @@ type BoltLeaseStore struct {
 	db *bbolt.DB
 }
 
-// NewBoltLeaseStore opens (or creates) the bbolt database at path and ensures
+// OpenBoltLeaseStore opens (or creates) the bbolt database at path and ensures
 // the leases bucket exists. The parent directory is created if missing so a
 // fresh data dir (e.g. data/leases.db on a new checkout) works without a
 // preflight mkdir. The returned store must be closed with Close when the
@@ -61,11 +61,11 @@ type BoltLeaseStore struct {
 // path must be non-empty. An empty path is an error rather than silently
 // falling back to a temp file, because the caller (the integration layer)
 // is the only one that knows the right place for state.
-func NewBoltLeaseStore(path string) (*BoltLeaseStore, error) {
+func OpenBoltLeaseStore(path string) (*BoltLeaseStore, error) {
 	if path == "" {
 		return nil, ErrEmptyLeaseStorePath
 	}
-	// bbolt does not create the parent directory; mirror NewBoltStore so a
+	// bbolt does not create the parent directory; mirror OpenBoltStore so a
 	// configured path like data/leases.db works on a fresh checkout.
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -158,7 +158,7 @@ func (s *BoltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(leasesBucket)
 		if b == nil {
-			// The bucket should exist (NewBoltLeaseStore creates it), but a
+			// The bucket should exist (OpenBoltLeaseStore creates it), but a
 			// missing bucket is not an error — it just means no leases.
 			return nil
 		}

@@ -73,15 +73,15 @@ var _ Store = (*sqlStore)(nil)
 func Open(sc config.StoreConfig) (Store, error) {
 	switch sc.Driver {
 	case "", "bbolt":
-		return NewBoltStore(sc.Path)
+		return OpenBoltStore(sc.Path)
 	case driverSQLite, driverMySQL, driverPostgres:
-		return NewSQLStore(sc.Driver, sc.DSN)
+		return OpenSQLStore(sc.Driver, sc.DSN)
 	default:
 		return nil, fmt.Errorf("store.driver %q is not supported", sc.Driver)
 	}
 }
 
-// NewSQLStore opens (or creates) a SQL database for driver named by driver at
+// OpenSQLStore opens (or creates) a SQL database for driver named by driver at
 // the connection string dsn, ensures the four tables (proxies/sources/users/
 // sessions) exist, and returns a Store. driver must be one of sqlite, mysql,
 // postgres; dsn is passed verbatim to database/sql except that mysql DSNs are
@@ -89,8 +89,8 @@ func Open(sc config.StoreConfig) (Store, error) {
 // DSNs get the WAL + busy_timeout PRAGMAs injected in modernc's _pragma= DSN
 // form so they apply to every pooled connection (see ensureSQLitePragmas).
 // For sqlite a bare file path or "file:" URI is accepted (the parent directory
-// is created, mirroring NewBoltStore).
-func NewSQLStore(driver, dsn string) (Store, error) {
+// is created, mirroring OpenBoltStore).
+func OpenSQLStore(driver, dsn string) (Store, error) {
 	switch driver {
 	case driverSQLite, driverMySQL, driverPostgres:
 	default:
@@ -235,7 +235,7 @@ func ensureSQLiteParentDir(dsn string) error {
 // compare never matches the stored text, and Backup's typed decode fails.
 //
 // WHY this lives at the store layer rather than config.ApplyDefaults: opening
-// through NewSQLStore guarantees every caller gets the flag, including ones
+// through OpenSQLStore guarantees every caller gets the flag, including ones
 // that bypass config (tests, embedders), while the operator's configured DSN
 // stays byte-literal — the API export/import placeholder guard compares the
 // raw value, and a config-layer rewrite used to turn "<redacted>" into

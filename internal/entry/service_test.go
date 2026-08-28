@@ -544,7 +544,7 @@ func TestWithLeaseStore_PersistWritesFile(t *testing.T) {
 	path := t.TempDir() + "/leases.db"
 
 	// Phase 1: build a service with a real lease store, Persist, close store.
-	ls1, err := sticky.NewBoltLeaseStore(path)
+	ls1, err := sticky.OpenBoltLeaseStore(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ls1.Close() })
 
@@ -580,7 +580,7 @@ func TestWithLeaseStore_PersistWritesFile(t *testing.T) {
 	// lease contents here — the entry layer exposes no query surface, and
 	// the round-trip is already validated in internal/sticky.
 	_ = ls1.Close()
-	ls2, err := sticky.NewBoltLeaseStore(path)
+	ls2, err := sticky.OpenBoltLeaseStore(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ls2.Close() })
 	svc2 := New(cfg, src,

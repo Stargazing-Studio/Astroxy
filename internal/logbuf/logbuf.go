@@ -63,6 +63,9 @@ func New(capacity int) *Buffer {
 	return &Buffer{capacity: capacity, entries: make([]Entry, capacity)}
 }
 
+// Option configures a Buffer.
+type Option func(*Buffer)
+
 // NewWithPersister is the convenience constructor used by callers (e.g. main)
 // that want a buffer plus a persister attached in one call. It is equivalent
 // to New(capacity) followed by WithPersister(fn)(&b). A nil fn yields a pure
@@ -83,7 +86,7 @@ func NewWithPersister(capacity int, fn func(Entry) error) *Buffer {
 // A nil fn is a no-op. The drain goroutine runs until Close is called (or the
 // process exits). Use this to append audit entries to a rolling JSONL file
 // or a bbolt "audit" bucket so they survive restarts.
-func WithPersister(fn func(Entry) error) func(*Buffer) {
+func WithPersister(fn func(Entry) error) Option {
 	return func(b *Buffer) {
 		if fn == nil {
 			return
