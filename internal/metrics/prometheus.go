@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -60,9 +59,6 @@ type forwardTotals struct {
 	success uint64
 	failure uint64
 }
-
-// statsMu guards the runtime statistics below.
-type statsMu struct{ sync.Mutex }
 
 // RecordCheckResult records the outcome of a scheduler check run: the
 // wall-clock duration and the alive/total ratio. Called once at the end of
@@ -359,7 +355,7 @@ func renderExposition(families []promFamily) string {
 			sorted := make([]promMetric, len(samples))
 			copy(sorted, samples)
 			sort.Slice(sorted, func(i, j int) bool {
-				return labelSignature(sorted[i].labels) < labelSignature(sorted[j].labels)
+				return renderLabels(sorted[i].labels) < renderLabels(sorted[j].labels)
 			})
 			samples = sorted
 		}
@@ -395,12 +391,6 @@ func renderLabels(labels map[string]string) string {
 	}
 	b.WriteByte('}')
 	return b.String()
-}
-
-// labelSignature returns a stable string representation of a label set for
-// sorting. It mirrors renderLabels but is only used as a sort key.
-func labelSignature(labels map[string]string) string {
-	return renderLabels(labels)
 }
 
 // escapeLabel escapes a label value per the Prometheus text format.

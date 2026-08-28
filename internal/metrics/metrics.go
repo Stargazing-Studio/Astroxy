@@ -27,6 +27,11 @@ const (
 	// seriesBucket is the granularity of the aggregate traffic ring buffer. The
 	// contract specifies per-hour buckets for /api/traffic.
 	seriesBucket = time.Hour
+
+	// defaultTrafficWindowHours is the default window length (in hours) returned
+	// by TrafficSeries when the caller asks for none (hours <= 0). A 24h window
+	// matches the dashboard's default traffic chart span.
+	defaultTrafficWindowHours = 24
 )
 
 // nodeStats is the per-node counter set.
@@ -54,7 +59,7 @@ type Metrics struct {
 	now  func() time.Time
 	node map[string]*nodeStats
 
-	// Aggregate traffic time-series ring (per-minute buckets).
+	// Aggregate traffic time-series ring (per-hour buckets).
 	seriesMu  sync.Mutex
 	series    []Bucket
 	seriesCap int
@@ -279,7 +284,7 @@ func (m *Metrics) appendSeries(upload, download uint64) {
 // oldest-first and has exactly `hours` entries.
 func (m *Metrics) TrafficSeries(hours int) []Bucket {
 	if hours <= 0 {
-		hours = 24
+		hours = defaultTrafficWindowHours
 	}
 	now := m.now().Truncate(seriesBucket)
 	start := now.Add(-time.Duration(hours-1) * seriesBucket)
