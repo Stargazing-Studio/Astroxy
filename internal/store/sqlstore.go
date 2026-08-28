@@ -333,7 +333,7 @@ func (s *sqlStore) createSchema() error {
 		fmt.Sprintf("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data %s NOT NULL)", s.jsonType),
 	}
 	for _, q := range stmts {
-		if _, err := s.db.Exec(q); err != nil {
+		if _, err := s.db.ExecContext(context.Background(), q); err != nil {
 			return fmt.Errorf("exec %q: %w", q, err)
 		}
 	}
@@ -354,7 +354,7 @@ func (s *sqlStore) createIndexIfMissing(name, table, column string) error {
 	switch s.driver {
 	case driverMySQL:
 		q := fmt.Sprintf("CREATE INDEX %s ON %s (%s)", name, table, column)
-		_, err := s.db.Exec(q)
+		_, err := s.db.ExecContext(context.Background(), q)
 		if err == nil {
 			return nil
 		}
@@ -368,7 +368,7 @@ func (s *sqlStore) createIndexIfMissing(name, table, column string) error {
 		return fmt.Errorf("create index %s: %w", name, err)
 	default:
 		q := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", name, table, column)
-		if _, err := s.db.Exec(q); err != nil {
+		if _, err := s.db.ExecContext(context.Background(), q); err != nil {
 			return fmt.Errorf("create index %s: %w", name, err)
 		}
 		return nil
@@ -385,6 +385,44 @@ func sqlPlaceholder(driver string, pos int) string {
 		return "?"
 	}
 	return fmt.Sprintf("$%d", pos)
+}
+
+// sqlSetSerializable returns the dialect-specific statement that moves the
+// current transaction into SERIALIZABLE isolation. It is run inside the tx
+// (not on the pool) so it scopes only to the transaction.
+//
+// WHY a per-tx SET instead of opening the connection with a fixed isolation:
+// sql.IsolationLevel SERIALIZABLE in BeginTx's TxOptions sets the isolation
+// for the tx on all three drivers via database/sql, but go-sql-driver/mysql
+// historically maps TxOptions.Isolation only loosely (it ignores
+// sql.LevelRepeatableRead vs Snapshot distinctions and sends the default
+// REPEATABLE READ). Issuing the explicit SET TRANSACTION ISOLATION LEVEL
+// inside the tx after BeginTx makes the level authoritative and observable
+// regardless of driver quirk, and is a no-op on sqlite (single-writer is
+// already SERIALIZABLE for the write; modernc accepts the statement and
+// ignores the level).
+//
+// WHY not "SET SESSION" or "SET GLOBAL": SESSION would leak the level to every
+// subsequent statement on the pooled connection for its lifetime (poisoning
+// the pool), and GLOBAL would affect every connection on the server. The
+// transaction-scoped form — "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+// (mysql/postgres) — applies only to the current transaction. sqlite has no
+// such statement; we issue a no-op "SELECT 1" so the call site stays
+// dialect-neutral without a driver switch.
+func sqlSetSerializable(driver string) string {
+	switch driver {
+	case driverMySQL, driverPostgres:
+		// Must be the first statement of the transaction per the SQL standard;
+		// BeginTx returns a tx with no work yet, so this qualifies.
+		return "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+	case driverSQLite:
+		// modernc.org/sqlite ignores isolation-level statements; a no-op keeps
+		// the call site dialect-neutral. We do not use a PRAGMA here because
+		// running a PRAGMA inside a tx is rejected on some drivers and is
+		// unnecessary — sqlite is already single-writer SERIALIZABLE.
+		return "SELECT 1"
+	}
+	return "SELECT 1"
 }
 
 // sqlUpsert renders the dialect-specific upsert statement for the given table
@@ -453,7 +491,7 @@ func utcExpiresAt(t time.Time) time.Time {
 // --- Proxy CRUD -----------------------------------------------------------
 
 // Save upserts a single proxy. An empty ID is rejected, matching memStore.
-func (s *sqlStore) Save(_ context.Context, p model.Proxy) error {
+func (s *sqlStore) Save(ctx context.Context, p model.Proxy) error {
 	if p.ID == "" {
 		return ErrEmptyProxyID
 	}
@@ -461,7 +499,7 @@ func (s *sqlStore) Save(_ context.Context, p model.Proxy) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()})
+	_, err = s.db.ExecContext(ctx, s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()})
 	return err
 }
 
@@ -473,8 +511,8 @@ func (s *sqlStore) Save(_ context.Context, p model.Proxy) error {
 // is therefore loud rather than silent — a per-row failure surfaces wrapped
 // with the underlying BeginTx error, and a fully-successful fallback run still
 // reports success.
-func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
-	tx, err := s.db.BeginTx(context.Background(), nil)
+func (s *sqlStore) BulkSave(ctx context.Context, ps []model.Proxy) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		// Fall back to per-row execs. Atomicity is degraded (see above); any
 		// failure here is reported with the BeginTx cause attached so the
@@ -488,7 +526,7 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 			if mErr != nil {
 				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: %w", begin, mErr)
 			}
-			if _, eErr := s.db.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
+			if _, eErr := s.db.ExecContext(ctx, s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
 				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: %w", begin, eErr)
 			}
 		}
@@ -504,7 +542,7 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 			_ = tx.Rollback()
 			return mErr
 		}
-		if _, eErr := tx.Exec(s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
+		if _, eErr := tx.ExecContext(ctx, s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
 			_ = tx.Rollback()
 			return eErr
 		}
@@ -514,9 +552,9 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 
 // Get reads a single proxy by ID. On a missing row it returns ErrNotFound,
 // mirroring memStore/bbolt.
-func (s *sqlStore) Get(_ context.Context, id string) (model.Proxy, error) {
+func (s *sqlStore) Get(ctx context.Context, id string) (model.Proxy, error) {
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Proxy{}, ErrNotFound
 	}
@@ -534,8 +572,8 @@ func (s *sqlStore) Get(_ context.Context, id string) (model.Proxy, error) {
 // The filter is applied Go-side via matches() so semantics are identical to
 // the mem and bbolt backends (a SQL WHERE would have to re-implement every
 // filter rule and would drift).
-func (s *sqlStore) List(_ context.Context, f Filter) ([]model.Proxy, error) {
-	rows, err := s.db.Query("SELECT data FROM proxies ORDER BY id")
+func (s *sqlStore) List(ctx context.Context, f Filter) ([]model.Proxy, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT data FROM proxies ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -565,8 +603,8 @@ func (s *sqlStore) List(_ context.Context, f Filter) ([]model.Proxy, error) {
 
 // Delete removes a proxy by ID. A missing ID is a no-op (DELETE on a missing
 // row returns success).
-func (s *sqlStore) Delete(_ context.Context, id string) error {
-	_, err := s.db.Exec("DELETE FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id)
+func (s *sqlStore) Delete(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id)
 	return err
 }
 
@@ -585,8 +623,8 @@ func (s *sqlStore) Delete(_ context.Context, id string) error {
 // unconditional delete keyed on stale scan output — silent data loss. Batch
 // sizes are small, so per-row Exec inside the transaction is fine and keeps
 // the SQL dialect-neutral.
-func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error) {
-	tx, err := s.db.BeginTx(context.Background(), nil)
+func (s *sqlStore) DeleteStale(ctx context.Context, before time.Time) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin stale sweep tx: %w", err)
 	}
@@ -594,7 +632,7 @@ func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 	// exemption is applied Go-side. Normalize the cutoff to UTC so the
 	// string-compare against the UTC-normalized stored values agrees with the
 	// instant compare (see utcExpiresAt).
-	rows, err := tx.Query("SELECT id, data FROM proxies WHERE expires_at IS NOT NULL AND expires_at < "+sqlPlaceholder(s.driver, 1), before.UTC())
+	rows, err := tx.QueryContext(ctx, "SELECT id, data FROM proxies WHERE expires_at IS NOT NULL AND expires_at < "+sqlPlaceholder(s.driver, 1), before.UTC())
 	if err != nil {
 		_ = tx.Rollback()
 		return 0, err
@@ -629,7 +667,7 @@ func (s *sqlStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 	}
 	removed := 0
 	for _, id := range toDelete {
-		if _, err := tx.Exec("DELETE FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM proxies WHERE id = "+sqlPlaceholder(s.driver, 1), id); err != nil {
 			_ = tx.Rollback()
 			return removed, err
 		}
@@ -647,7 +685,7 @@ func (s *sqlStore) Close() error { return s.db.Close() }
 // --- Source CRUD ----------------------------------------------------------
 
 // SaveSource upserts a source record by ID.
-func (s *sqlStore) SaveSource(_ context.Context, src Source) error {
+func (s *sqlStore) SaveSource(ctx context.Context, src Source) error {
 	if src.ID == "" {
 		return ErrEmptySourceID
 	}
@@ -655,15 +693,15 @@ func (s *sqlStore) SaveSource(_ context.Context, src Source) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(s.upsertSource, src.ID, data)
+	_, err = s.db.ExecContext(ctx, s.upsertSource, src.ID, data)
 	return err
 }
 
 // GetSource reads a single source by ID. On a missing row it returns
 // ErrSourceNotFound, mirroring memStore/bbolt.
-func (s *sqlStore) GetSource(_ context.Context, id string) (Source, error) {
+func (s *sqlStore) GetSource(ctx context.Context, id string) (Source, error) {
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Source{}, ErrSourceNotFound
 	}
@@ -678,8 +716,8 @@ func (s *sqlStore) GetSource(_ context.Context, id string) (Source, error) {
 }
 
 // ListSources returns all sources sorted by ID for determinism.
-func (s *sqlStore) ListSources(_ context.Context) ([]Source, error) {
-	rows, err := s.db.Query("SELECT data FROM sources ORDER BY id")
+func (s *sqlStore) ListSources(ctx context.Context) ([]Source, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT data FROM sources ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -704,8 +742,8 @@ func (s *sqlStore) ListSources(_ context.Context) ([]Source, error) {
 }
 
 // DeleteSource removes a source by ID. A missing ID is a no-op.
-func (s *sqlStore) DeleteSource(_ context.Context, id string) error {
-	_, err := s.db.Exec("DELETE FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id)
+func (s *sqlStore) DeleteSource(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id)
 	return err
 }
 
@@ -717,14 +755,22 @@ func (s *sqlStore) DeleteSource(_ context.Context, id string) error {
 // allowed. The uniqueness scan is a full-table scan — the user set is small
 // (a handful of operators) so an index is not warranted, mirroring memStore.
 //
-// The uniqueness scan AND the upsert run inside one transaction: run
-// separately, two pooled writers could both scan before either writes and both
-// succeed, pointing two IDs at one username. DELIBERATE LIMITATION: this tx
-// closes the interleaving window for writers sharing this *sql.DB pool; strict
-// cross-process/multi-instance enforcement would need a DB-level UNIQUE index
-// on a generated column extracted from the JSON data, which is deliberately
-// avoided to keep the schema portable across sqlite/mysql/postgres.
-func (s *sqlStore) SaveUser(_ context.Context, u User) error {
+// The uniqueness scan AND the upsert run inside one transaction at SERIALIZABLE
+// isolation: run separately (or at a weaker isolation), two pooled writers —
+// including two writers in separate processes sharing the database — could
+// both scan before either writes and both succeed, pointing two IDs at one
+// username. SERIALIZABLE makes the scan-then-upsert sequence act as a single
+// atomic operation across all three supported drivers: sqlite is already a
+// single-writer (its default DEFERRED tx is SERIALIZABLE for the write), mysql
+// supports SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, and postgres does
+// too. On mysql/postgres SERIALIZABLE may escalate to row/page locks or a
+// serialization failure (SQLSTATE 40001); the latter surfaces as a retryable
+// error from SaveUser, which is the correct behavior for a lost race rather
+// than a silent duplicate-username commit. DELIBERATE LIMITATION: this still
+// does not add a DB-level UNIQUE index on a generated column extracted from
+// the JSON data, which is deliberately avoided to keep the schema portable
+// across sqlite/mysql/postgres.
+func (s *sqlStore) SaveUser(ctx context.Context, u User) error {
 	if u.ID == "" {
 		return ErrEmptyUserID
 	}
@@ -735,15 +781,27 @@ func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(context.Background(), nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin user-save tx: %w", err)
+	}
+	// SERIALIZABLE isolation closes the scan-then-upsert race across
+	// processes (not just pooled writers sharing this *sql.DB): two concurrent
+	// SaveUser tx in separate processes both scanning "no conflict" then both
+	// upserting the same username cannot both commit under SERIALIZABLE. The
+	// SET is idempotent and portable: sqlite ignores isolation-level hints
+	// (its single-writer model is already SERIALIZABLE for the write), mysql
+	// and postgres honor it. We run it inside the tx (not on the pool) so it
+	// applies only to this transaction and does not poison the pool.
+	if _, err := tx.ExecContext(ctx, sqlSetSerializable(s.driver)); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("set user-save tx serializable: %w", err)
 	}
 	// Enforce username uniqueness across all records except the one we are
 	// about to overwrite (same ID). The scan runs inside the same transaction
 	// as the write so a concurrent pooled writer cannot claim the username in
 	// between. On a collision we abort without mutating, matching memStore.
-	rows, err := tx.Query("SELECT id, data FROM users")
+	rows, err := tx.QueryContext(ctx, "SELECT id, data FROM users")
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -778,7 +836,7 @@ func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 		_ = tx.Rollback()
 		return err
 	}
-	if _, err := tx.Exec(s.upsertUser, u.ID, data); err != nil {
+	if _, err := tx.ExecContext(ctx, s.upsertUser, u.ID, data); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
@@ -787,9 +845,9 @@ func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 
 // GetUser reads a single user by ID. On a missing row it returns
 // ErrUserNotFound, mirroring memStore/bbolt.
-func (s *sqlStore) GetUser(_ context.Context, id string) (User, error) {
+func (s *sqlStore) GetUser(ctx context.Context, id string) (User, error) {
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM users WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM users WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrUserNotFound
 	}
@@ -806,8 +864,8 @@ func (s *sqlStore) GetUser(_ context.Context, id string) (User, error) {
 // GetUserByUsername scans for the user with the given username. Returns
 // ErrUserNotFound when none matches. A full-table scan is acceptable — the
 // user set is small.
-func (s *sqlStore) GetUserByUsername(_ context.Context, username string) (User, error) {
-	rows, err := s.db.Query("SELECT data FROM users")
+func (s *sqlStore) GetUserByUsername(ctx context.Context, username string) (User, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT data FROM users")
 	if err != nil {
 		return User{}, err
 	}
@@ -832,8 +890,8 @@ func (s *sqlStore) GetUserByUsername(_ context.Context, username string) (User, 
 }
 
 // ListUsers returns all users sorted by ID for determinism.
-func (s *sqlStore) ListUsers(_ context.Context) ([]User, error) {
-	rows, err := s.db.Query("SELECT data FROM users ORDER BY id")
+func (s *sqlStore) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT data FROM users ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -858,8 +916,8 @@ func (s *sqlStore) ListUsers(_ context.Context) ([]User, error) {
 }
 
 // DeleteUser removes a user by ID. Deleting a non-existent user is a no-op.
-func (s *sqlStore) DeleteUser(_ context.Context, id string) error {
-	_, err := s.db.Exec("DELETE FROM users WHERE id = "+sqlPlaceholder(s.driver, 1), id)
+func (s *sqlStore) DeleteUser(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE id = "+sqlPlaceholder(s.driver, 1), id)
 	return err
 }
 
@@ -887,7 +945,7 @@ type sqlSnapshot struct {
 // user has already been deleted, or a proxy saved after the proxies scan but
 // before the users scan). On sqlite/postgres the read transaction is a
 // consistent point-in-time snapshot; on mysql it is a REPEATABLE READ snapshot.
-func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
+func (s *sqlStore) Backup(ctx context.Context, w io.Writer) error {
 	snap := sqlSnapshot{
 		Proxies:  make(map[string]model.Proxy),
 		Sources:  make(map[string]Source),
@@ -895,7 +953,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 		Sessions: make(map[string]json.RawMessage),
 	}
 
-	tx, err := s.db.BeginTx(context.Background(), nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin backup tx: %w", err)
 	}
@@ -904,7 +962,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	defer func() { _ = tx.Rollback() }()
 
 	// proxies
-	pRows, err := tx.Query("SELECT id, data FROM proxies")
+	pRows, err := tx.QueryContext(ctx, "SELECT id, data FROM proxies")
 	if err != nil {
 		return err
 	}
@@ -928,7 +986,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	_ = pRows.Close()
 
 	// sources
-	if err := backupTableTx(tx, "sources", func(id string, raw []byte) {
+	if err := backupTableTx(ctx, tx, "sources", func(id string, raw []byte) {
 		var src Source
 		if json.Unmarshal(raw, &src) == nil {
 			snap.Sources[id] = src
@@ -938,7 +996,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	}
 
 	// users
-	if err := backupTableTx(tx, "users", func(id string, raw []byte) {
+	if err := backupTableTx(ctx, tx, "users", func(id string, raw []byte) {
 		var u User
 		if json.Unmarshal(raw, &u) == nil {
 			snap.Users[id] = u
@@ -948,7 +1006,7 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 	}
 
 	// sessions — keep raw JSON so the sessionRecord envelope round-trips.
-	if err := backupTableTx(tx, "sessions", func(id string, raw []byte) {
+	if err := backupTableTx(ctx, tx, "sessions", func(id string, raw []byte) {
 		// Copy raw so the map does not alias the driver's scan buffer.
 		snap.Sessions[id] = append(json.RawMessage(nil), raw...)
 	}); err != nil {
@@ -961,8 +1019,8 @@ func (s *sqlStore) Backup(_ context.Context, w io.Writer) error {
 
 // backupTableTx scans (id, data) rows from table within tx and calls fn for
 // each. It closes the rows and surfaces any row/iteration error.
-func backupTableTx(tx *sql.Tx, table string, fn func(id string, raw []byte)) error {
-	rows, err := tx.Query(fmt.Sprintf("SELECT id, data FROM %s", table))
+func backupTableTx(ctx context.Context, tx *sql.Tx, table string, fn func(id string, raw []byte)) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT id, data FROM %s", table))
 	if err != nil {
 		return err
 	}
@@ -987,7 +1045,7 @@ func backupTableTx(tx *sql.Tx, table string, fn func(id string, raw []byte)) err
 // body returns an error without leaving the database half-replaced. The
 // replacement runs inside a single transaction: all four tables are cleared
 // then repopulated, so concurrent readers observe the swap atomically.
-func (s *sqlStore) Restore(_ context.Context, r io.Reader) error {
+func (s *sqlStore) Restore(ctx context.Context, r io.Reader) error {
 	var snap sqlSnapshot
 	dec := json.NewDecoder(r)
 	if err := dec.Decode(&snap); err != nil {
@@ -1006,14 +1064,14 @@ func (s *sqlStore) Restore(_ context.Context, r io.Reader) error {
 		snap.Sessions = make(map[string]json.RawMessage)
 	}
 
-	tx, err := s.db.BeginTx(context.Background(), nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	// Clear all four tables, then repopulate. Order does not matter since the
 	// tables have no foreign keys.
 	for _, t := range []string{"proxies", "sources", "users", "sessions"} {
-		if _, err := tx.Exec("DELETE FROM " + t); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+t); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -1026,7 +1084,7 @@ func (s *sqlStore) Restore(_ context.Context, r io.Reader) error {
 			_ = tx.Rollback()
 			return err
 		}
-		if _, err := tx.Exec(s.upsertProxy, id, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); err != nil {
+		if _, err := tx.ExecContext(ctx, s.upsertProxy, id, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -1038,7 +1096,7 @@ func (s *sqlStore) Restore(_ context.Context, r io.Reader) error {
 			_ = tx.Rollback()
 			return err
 		}
-		if _, err := tx.Exec(s.upsertSource, id, data); err != nil {
+		if _, err := tx.ExecContext(ctx, s.upsertSource, id, data); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -1050,14 +1108,14 @@ func (s *sqlStore) Restore(_ context.Context, r io.Reader) error {
 			_ = tx.Rollback()
 			return err
 		}
-		if _, err := tx.Exec(s.upsertUser, id, data); err != nil {
+		if _, err := tx.ExecContext(ctx, s.upsertUser, id, data); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
 	}
 	// sessions — raw JSON stored verbatim.
 	for id, raw := range snap.Sessions {
-		if _, err := tx.Exec(s.upsertSession, id, []byte(raw)); err != nil {
+		if _, err := tx.ExecContext(ctx, s.upsertSession, id, []byte(raw)); err != nil {
 			_ = tx.Rollback()
 			return err
 		}

@@ -64,7 +64,7 @@ func NewSQLTokenStore(db *sql.DB, driver string) *SQLTokenStore {
 	// test). When paired with a sqlStore the table already exists and this is
 	// a no-op.
 	jsonType := jsonColumnType(driver)
-	_, _ = db.Exec(fmt.Sprintf("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data %s NOT NULL)", jsonType))
+	_, _ = db.ExecContext(context.Background(), fmt.Sprintf("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data %s NOT NULL)", jsonType))
 	return s
 }
 
@@ -80,7 +80,7 @@ func (s *SQLTokenStore) Save(token string, expiry time.Time) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(s.upsertSession, token, data)
+	_, err = s.db.ExecContext(context.Background(), s.upsertSession, token, data)
 	return err
 }
 
@@ -92,7 +92,7 @@ func (s *SQLTokenStore) Lookup(token string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
+	err := s.db.QueryRowContext(context.Background(), "SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false
 	}
@@ -112,7 +112,7 @@ func (s *SQLTokenStore) Delete(token string) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
-	_, err := s.db.Exec("DELETE FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token)
+	_, err := s.db.ExecContext(context.Background(), "DELETE FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token)
 	return err
 }
 
@@ -122,7 +122,7 @@ func (s *SQLTokenStore) DeleteAll() error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
-	_, err := s.db.Exec("DELETE FROM sessions")
+	_, err := s.db.ExecContext(context.Background(), "DELETE FROM sessions")
 	return err
 }
 
@@ -143,7 +143,7 @@ func (s *SQLTokenStore) SaveSession(token string, info auth.SessionInfo) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(s.upsertSession, token, data)
+	_, err = s.db.ExecContext(context.Background(), s.upsertSession, token, data)
 	return err
 }
 
@@ -157,7 +157,7 @@ func (s *SQLTokenStore) LookupSession(token string) (auth.SessionInfo, bool) {
 		return auth.SessionInfo{}, false
 	}
 	var raw []byte
-	err := s.db.QueryRow("SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
+	err := s.db.QueryRowContext(context.Background(), "SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return auth.SessionInfo{}, false
 	}
@@ -209,9 +209,9 @@ func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		// Degraded best-effort path (no atomicity); see doc comment above.
-		return s.deleteSessionsByUsername(s.db, username)
+		return s.deleteSessionsByUsername(context.Background(), s.db, username)
 	}
-	if err := s.deleteSessionsByUsername(tx, username); err != nil {
+	if err := s.deleteSessionsByUsername(context.Background(), tx, username); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
@@ -222,16 +222,16 @@ func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 // below run on either handle: inside a transaction for atomicity, or directly
 // on the pool only as the degraded fallback when BeginTx itself fails.
 type sqlQuerier interface {
-	Exec(query string, args ...any) (sql.Result, error)
-	Query(query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 // deleteSessionsByUsername scans the sessions table via q and deletes every
 // row bound to username, all on that single handle. Matching IDs are fully
 // collected and the rows closed before any delete runs — required on a
 // *sql.Tx, which multiplexes a single connection.
-func (s *SQLTokenStore) deleteSessionsByUsername(q sqlQuerier, username string) error {
-	rows, err := q.Query("SELECT id, data FROM sessions")
+func (s *SQLTokenStore) deleteSessionsByUsername(ctx context.Context, q sqlQuerier, username string) error {
+	rows, err := q.QueryContext(ctx, "SELECT id, data FROM sessions")
 	if err != nil {
 		return err
 	}
@@ -262,7 +262,7 @@ func (s *SQLTokenStore) deleteSessionsByUsername(q sqlQuerier, username string) 
 		return err
 	}
 	for _, id := range toDelete {
-		if _, err := q.Exec("DELETE FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), id); err != nil {
+		if _, err := q.ExecContext(ctx, "DELETE FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), id); err != nil {
 			return err
 		}
 	}
