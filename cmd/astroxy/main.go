@@ -300,7 +300,7 @@ func run(args []string) int {
 	if cfg.Entry.Sticky.Enabled && cfg.Entry.Sticky.LeaseStorePath != "" {
 		ls, err := sticky.NewBoltLeaseStore(cfg.Entry.Sticky.LeaseStorePath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "open lease store: %v\n", err)
+			appLog.Errorf("open lease store: %v", err)
 			return 1
 		}
 		leaseStore = ls
