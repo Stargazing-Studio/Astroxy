@@ -17,6 +17,12 @@ import (
 // DefaultCapacity is the contract-suggested ring size.
 const DefaultCapacity = 1000
 
+// persistQueueCapacity bounds the background durability queue. When full,
+// Append drops new entries rather than blocking the hot audit path — the
+// in-memory ring stays the source of truth, so a dropped entry only leaves
+// the durable copy stale.
+const persistQueueCapacity = 1024
+
 // Entry is a single log line kept by the buffer.
 type Entry struct {
 	ID      int64     `json:"id"`
@@ -92,7 +98,7 @@ func WithPersister(fn func(Entry) error) Option {
 			return
 		}
 		b.persist = fn
-		b.persistQueue = make(chan Entry, 1024)
+		b.persistQueue = make(chan Entry, persistQueueCapacity)
 		b.persistStop = make(chan struct{})
 		b.persistDone = make(chan struct{})
 		go b.drainPersist()

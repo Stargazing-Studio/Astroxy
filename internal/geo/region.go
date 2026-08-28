@@ -53,11 +53,6 @@ var northAmericaCodes = map[string]struct{}{
 	"BS": {}, "TT": {}, "BB": {}, "GD": {},
 }
 
-func init() {
-	// Reserved for future per-code overrides; the base table is complete today.
-	_ = countryRegion
-}
-
 // RegionOf maps an ISO-3166 alpha-2 country code to one of the five region
 // labels from the v2 contract. Unknown / empty codes return RegionOther. The
 // lookup is case-insensitive.

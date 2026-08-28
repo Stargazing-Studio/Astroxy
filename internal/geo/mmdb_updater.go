@@ -293,12 +293,17 @@ func (u *MMDBUpdater) download(ctx context.Context, url string) (string, bool) {
 	return final, true
 }
 
+// mmdbHashPrefixLen is the number of hex chars (half the byte count) of the
+// URL's sha256 used to derive the on-disk filename. 5 bytes -> 10 hex chars is
+// short enough for filesystems while making cross-source collisions unlikely.
+const mmdbHashPrefixLen = 5
+
 // sourceFilename maps a source URL to a stable on-disk filename. The first 10
 // hex chars of the URL's sha256 make collisions across sources unlikely while
 // keeping filenames short and filesystem-safe.
 func sourceFilename(url string) string {
 	sum := sha256.Sum256([]byte(url))
-	return hex.EncodeToString(sum[:5]) + ".mmdb"
+	return hex.EncodeToString(sum[:mmdbHashPrefixLen]) + ".mmdb"
 }
 
 // FormatInterval is a small helper for log output.
