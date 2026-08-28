@@ -321,8 +321,8 @@ func NewMultiResolver(resolvers ...Resolver) *multiResolver {
 // lookups are in flight: Country loads the list pointer atomically, so a reader
 // that already has the old list keeps using it undisturbed; the old list is
 // closed only after deferredCloseDelay.
-func (m *multiResolver) Replace(resolvers []Resolver) {
-	old := m.list.Swap(&resolvers)
+func (r *multiResolver) Replace(resolvers []Resolver) {
+	old := r.list.Swap(&resolvers)
 	if old == nil {
 		return
 	}
@@ -330,8 +330,8 @@ func (m *multiResolver) Replace(resolvers []Resolver) {
 }
 
 // SourceCount returns the number of federated sources currently active.
-func (m *multiResolver) SourceCount() int {
-	p := m.list.Load()
+func (r *multiResolver) SourceCount() int {
+	p := r.list.Load()
 	if p == nil {
 		return 0
 	}
@@ -340,8 +340,8 @@ func (m *multiResolver) SourceCount() int {
 
 // Country returns the first source's valid result; later sources see the IP
 // only when earlier ones returned an error or a non-country code.
-func (m *multiResolver) Country(ctx context.Context, ip string) (string, string, error) {
-	p := m.list.Load()
+func (r *multiResolver) Country(ctx context.Context, ip string) (string, string, error) {
+	p := r.list.Load()
 	if p == nil {
 		return "", "", fmt.Errorf("no geo source configured")
 	}
@@ -366,8 +366,8 @@ func (m *multiResolver) Country(ctx context.Context, ip string) (string, string,
 // a nil list so any concurrent Country call that already loaded the old list
 // keeps running; the old list is closed immediately since Close is only called
 // at shutdown.
-func (m *multiResolver) Close() error {
-	old := m.list.Swap(nil)
+func (r *multiResolver) Close() error {
+	old := r.list.Swap(nil)
 	if old == nil {
 		return nil
 	}
