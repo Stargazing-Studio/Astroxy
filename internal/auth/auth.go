@@ -21,11 +21,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// defaultTTL is the session lifetime when remember is false (a browser tab).
-const defaultTTL = 8 * time.Hour
+const (
+	// defaultTTL is the session lifetime when remember is false (a browser tab).
+	defaultTTL = 8 * time.Hour
 
-// rememberedTTL is the session lifetime when remember is true (long-lived).
-const rememberedTTL = 30 * 24 * time.Hour
+	// rememberedTTL is the session lifetime when remember is true (long-lived).
+	rememberedTTL = 30 * 24 * time.Hour
+)
 
 // ErrInvalidPassword is returned by Login when the password does not match.
 var ErrInvalidPassword = errors.New("invalid password")
@@ -153,7 +155,7 @@ type Authenticator struct {
 	// it does not (e.g. the in-memory test TokenStore), identity is kept
 	// in-memory only and a restart re-establishes it on the next login.
 	sessions SessionStore
-	clock     func() time.Time
+	clock    func() time.Time
 
 	// failures maps client IP -> failure state. Sized-bounded by
 	// lockoutResetTTL garbage collection on each Login call.

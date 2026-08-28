@@ -15,17 +15,19 @@ import (
 	"time"
 )
 
-// ewmaAlpha is the smoothing factor for the current-speed EWMA. A higher value
-// tracks recent samples more closely.
-const ewmaAlpha = 0.3
+const (
+	// ewmaAlpha is the smoothing factor for the current-speed EWMA. A higher value
+	// tracks recent samples more closely.
+	ewmaAlpha = 0.3
 
-// defaultSeriesBuckets is the default number of per-hour traffic buckets
-// kept for /api/traffic (168h = one week of hourly buckets).
-const defaultSeriesBuckets = 168
+	// defaultSeriesBuckets is the default number of per-hour traffic buckets
+	// kept for /api/traffic (168h = one week of hourly buckets).
+	defaultSeriesBuckets = 168
 
-// seriesBucket is the granularity of the aggregate traffic ring buffer. The
-// contract specifies per-hour buckets for /api/traffic.
-const seriesBucket = time.Hour
+	// seriesBucket is the granularity of the aggregate traffic ring buffer. The
+	// contract specifies per-hour buckets for /api/traffic.
+	seriesBucket = time.Hour
+)
 
 // nodeStats is the per-node counter set.
 type nodeStats struct {

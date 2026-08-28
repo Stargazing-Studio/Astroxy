@@ -19,21 +19,23 @@ import (
 	"time"
 )
 
-// totpPeriod is the time step in seconds. 30s is the de-facto standard every
-// authenticator app (Google Authenticator, Authy, 1Password, …) uses.
-const totpPeriod = 30
+const (
+	// totpPeriod is the time step in seconds. 30s is the de-facto standard every
+	// authenticator app (Google Authenticator, Authy, 1Password, …) uses.
+	totpPeriod = 30
 
-// totpDigits is the number of decimal digits in a code. 6 is universal.
-const totpDigits = 6
+	// totpDigits is the number of decimal digits in a code. 6 is universal.
+	totpDigits = 6
 
-// totpSecretBytes is the HMAC key length. 20 bytes (160 bits) matches SHA-1's
-// block size and is the common recommendation.
-const totpSecretBytes = 20
+	// totpSecretBytes is the HMAC key length. 20 bytes (160 bits) matches SHA-1's
+	// block size and is the common recommendation.
+	totpSecretBytes = 20
 
-// totpSkew is the number of periods (before and after) a code is accepted, so a
-// code generated just before or after the server's clock tick still validates.
-// ±1 period = ±30s tolerance, the conventional setting.
-const totpSkew = 1
+	// totpSkew is the number of periods (before and after) a code is accepted, so a
+	// code generated just before or after the server's clock tick still validates.
+	// ±1 period = ±30s tolerance, the conventional setting.
+	totpSkew = 1
+)
 
 // GenerateSecret returns a fresh base32-encoded TOTP secret (20 random bytes
 // → 32 base32 chars). The caller stores it on the User record and renders the
