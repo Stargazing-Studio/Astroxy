@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -18,6 +19,11 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
+)
+
+var (
+	errSubTokenNotConfigured = errors.New("subscription token not configured")
+	errSubTokenRequired      = errors.New("subscription token required")
 )
 
 // maxMergeURLs caps the number of external subscription URLs the merge endpoint
@@ -112,11 +118,11 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	// and distribute it (or a subscription URL embedding it). This matches the
 	// /api/sub/merge gate below.
 	if s.subToken == "" {
-		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token not configured"))
+		writeError(w, http.StatusUnauthorized, errSubTokenNotConfigured)
 		return
 	}
 	if !subTokenMatches(r, s.subToken) {
-		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
+		writeError(w, http.StatusUnauthorized, errSubTokenRequired)
 		return
 	}
 	f := store.Filter{Alive: boolPtr(true)}
@@ -249,7 +255,7 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	default:
-		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
+		writeError(w, http.StatusBadRequest, unknownFormatErr(format))
 	}
 }
 
@@ -540,11 +546,11 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// be reachable without an authenticated subscription token. When subToken
 	// is unset, refuse rather than serving anonymously.
 	if s.subToken == "" {
-		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token not configured"))
+		writeError(w, http.StatusUnauthorized, errSubTokenNotConfigured)
 		return
 	}
 	if !subTokenMatches(r, s.subToken) {
-		writeError(w, http.StatusUnauthorized, fmt.Errorf("subscription token required"))
+		writeError(w, http.StatusUnauthorized, errSubTokenRequired)
 		return
 	}
 	urls := r.URL.Query()["url"]
@@ -566,7 +572,7 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// rather than silently falling back to clash. isKnownFormat is the shared
 	// allowlist so adding a future format only touches one place.
 	if !isKnownFormat(format) {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
+		writeError(w, http.StatusBadRequest, unknownFormatErr(format))
 		return
 	}
 

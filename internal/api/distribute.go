@@ -95,7 +95,7 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 	switch format {
 	case "json", "clash", "v2ray", "plain", "surge", "quantumult", "loon":
 	default:
-		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
+		writeError(w, http.StatusBadRequest, unknownFormatErr(format))
 		return
 	}
 
@@ -392,6 +392,6 @@ func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	default:
-		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
+		writeError(w, http.StatusBadRequest, unknownFormatErr(format))
 	}
 }

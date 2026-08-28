@@ -817,6 +817,9 @@ func writeError(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
+// unknownFormatErr returns the 400 error for an unsupported export/subscription format.
+func unknownFormatErr(format string) error { return fmt.Errorf("unknown format %q", format) }
+
 // parseBool parses the loose truthy/falsy values used in query strings.
 func parseBool(s string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {

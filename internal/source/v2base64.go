@@ -27,7 +27,7 @@ func (s *V2Base64) Name() string { return s.Name_ }
 // Fetch downloads and decodes the subscription blob.
 func (s *V2Base64) Fetch(ctx context.Context) ([]model.RawProxy, error) {
 	if s.Fetcher == nil {
-		return nil, fmt.Errorf("no fetcher configured")
+		return nil, ErrNoFetcher
 	}
 	body, err := s.Fetcher.Fetch(ctx, s.URL)
 	if err != nil {

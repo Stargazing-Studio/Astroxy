@@ -25,7 +25,7 @@ func (s *ClashYAML) Name() string { return s.Name_ }
 // Fetch downloads the subscription and parses the proxies section.
 func (s *ClashYAML) Fetch(ctx context.Context) ([]model.RawProxy, error) {
 	if s.Fetcher == nil {
-		return nil, fmt.Errorf("no fetcher configured")
+		return nil, ErrNoFetcher
 	}
 	body, err := s.Fetcher.Fetch(ctx, s.URL)
 	if err != nil {

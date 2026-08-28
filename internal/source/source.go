@@ -32,6 +32,9 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
+// ErrNoFetcher is returned by a source adapter when its Fetcher dependency is nil.
+var ErrNoFetcher = errors.New("no fetcher configured")
+
 // Fetcher abstracts the HTTP client used by sources. The default implementation
 // is *http.Client; tests pass a stub returning pre-baked bodies.
 type Fetcher interface {

@@ -23,7 +23,7 @@ func (s *GeoNode) Name() string { return s.Name_ }
 // Fetch downloads the geonode JSON and converts it to raw proxies.
 func (s *GeoNode) Fetch(ctx context.Context) ([]model.RawProxy, error) {
 	if s.Fetcher == nil {
-		return nil, fmt.Errorf("no fetcher configured")
+		return nil, ErrNoFetcher
 	}
 	body, err := s.Fetcher.Fetch(ctx, s.URL)
 	if err != nil {
