@@ -211,6 +211,10 @@ type Service struct {
 	// leases survive a Sticky toggle cycle without being dropped.
 	sticky *sticky.LeaseTable
 
+	// cleaner sweeps the sticky lease table for expired leases. Non-nil only
+	// while sticky is enabled and the service is running.
+	cleaner *sticky.LeaseCleaner
+
 	// latency is the single global TD-EWMA latency table shared by all
 	// nodes. routing.LatencyLookup has no node dimension, so one table serves
 	// every P2C scoring call. Long-lived across reloads for the same reason
@@ -599,6 +603,10 @@ func (s *Service) Start(ctx context.Context) error {
 			s.serveSOCKS(ctx, ln)
 		}()
 	}
+	if cfg.Sticky.Enabled && s.sticky != nil {
+		s.cleaner = sticky.NewLeaseCleaner(s.sticky, 0, 0) // 0,0 → built-in 13s/4s defaults
+		s.cleaner.Start()
+	}
 	return nil
 }
 
@@ -606,6 +614,10 @@ func (s *Service) Start(ctx context.Context) error {
 func (s *Service) Stop() {
 	if s.cancel != nil {
 		s.cancel()
+	}
+	if s.cleaner != nil {
+		s.cleaner.Stop()
+		s.cleaner = nil
 	}
 	_ = s.closeHTTP()
 	_ = s.closeSOCKS()
