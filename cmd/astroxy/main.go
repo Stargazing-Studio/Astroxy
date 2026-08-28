@@ -554,7 +554,9 @@ func run(args []string) int {
 	// accepting new connections and in-flight handlers have drained, so the
 	// snapshot captures the final lease set. Persist is a weak cache: a failure
 	// is logged but does not affect shutdown.
-	if err := entrySvc.PersistLeases(context.Background()); err != nil {
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer persistCancel()
+	if err := entrySvc.PersistLeases(persistCtx); err != nil {
 		appLog.Errorf("persist sticky leases: %v", err)
 	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
