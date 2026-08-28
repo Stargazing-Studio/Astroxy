@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -143,7 +144,13 @@ func ssURI(p model.Proxy) string {
 		b.WriteString("?plugin=")
 		b.WriteString(url.QueryEscape(t.Plugin))
 		if t.PluginOpts != nil {
-			for k, v := range t.PluginOpts {
+			keys := make([]string, 0, len(t.PluginOpts))
+			for k := range t.PluginOpts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				v := t.PluginOpts[k]
 				b.WriteString("%3B") // ";" separating SIP003 opts, already-encoded
 				b.WriteString(url.QueryEscape(k))
 				b.WriteString("%3D")
