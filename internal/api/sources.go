@@ -12,6 +12,8 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
+var errSourceURLNotAbsolute = errors.New("source URL must be an absolute http(s) URL")
+
 // sourceCreateBody is the POST /api/sources body.
 type sourceCreateBody struct {
 	Name           string `json:"name"`
@@ -80,7 +82,7 @@ func (s *Server) handleSourceCreate(w http.ResponseWriter, r *http.Request) {
 	// javascript: URL would be persisted and surfaced in list responses).
 	u, err := url.Parse(body.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		writeError(w, http.StatusBadRequest, errors.New("source URL must be an absolute http(s) URL"))
+		writeError(w, http.StatusBadRequest, errSourceURLNotAbsolute)
 		return
 	}
 	src := store.Source{
@@ -147,7 +149,7 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 		if v != "" {
 			u, err := url.Parse(v)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				writeError(w, http.StatusBadRequest, errors.New("source URL must be an absolute http(s) URL"))
+				writeError(w, http.StatusBadRequest, errSourceURLNotAbsolute)
 				return
 			}
 		}

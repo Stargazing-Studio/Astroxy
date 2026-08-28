@@ -15,6 +15,9 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 )
 
+var errEntryKeysNotConfigured = errors.New("entry key manager not configured")
+var errEntryKeyNameRequired = errors.New("name is required")
+
 // entryKeyDTO is the wire form of a per-client entry API key. It mirrors
 // config.APIKeyConfig but keeps a stable JSON shape independent of the config
 // layer's tags.
@@ -50,7 +53,7 @@ func (s *Server) handleEntryKeysList(w http.ResponseWriter, r *http.Request) {
 // KeyManager hook so subsequent connections honour it immediately.
 func (s *Server) handleEntryKeyCreate(w http.ResponseWriter, r *http.Request) {
 	if s.keyManager == nil {
-		writeError(w, http.StatusServiceUnavailable, errors.New("entry key manager not configured"))
+		writeError(w, http.StatusServiceUnavailable, errEntryKeysNotConfigured)
 		return
 	}
 	var dto entryKeyDTO
@@ -60,7 +63,7 @@ func (s *Server) handleEntryKeyCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	dto.Name = strings.TrimSpace(dto.Name)
 	if dto.Name == "" {
-		writeError(w, http.StatusBadRequest, errors.New("name is required"))
+		writeError(w, http.StatusBadRequest, errEntryKeyNameRequired)
 		return
 	}
 	if dto.Key == "" {
@@ -131,12 +134,12 @@ func (s *Server) handleEntryKeyCreate(w http.ResponseWriter, r *http.Request) {
 // swapped into the live entry service.
 func (s *Server) handleEntryKeyDelete(w http.ResponseWriter, r *http.Request) {
 	if s.keyManager == nil {
-		writeError(w, http.StatusServiceUnavailable, errors.New("entry key manager not configured"))
+		writeError(w, http.StatusServiceUnavailable, errEntryKeysNotConfigured)
 		return
 	}
 	name := strings.TrimSpace(chi.URLParam(r, "name"))
 	if name == "" {
-		writeError(w, http.StatusBadRequest, errors.New("name is required"))
+		writeError(w, http.StatusBadRequest, errEntryKeyNameRequired)
 		return
 	}
 	s.cfgMu.Lock()
