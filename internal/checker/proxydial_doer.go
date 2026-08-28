@@ -3,7 +3,6 @@ package checker
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -193,9 +192,4 @@ func egressIPFromResponse(resp *http.Response) string {
 		return v
 	}
 	return ""
-}
-
-// unsupported reports whether err is a proxydial "not implemented" error.
-func unsupported(err error) bool {
-	return errors.Is(err, proxydial.ErrUnsupported)
 }

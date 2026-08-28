@@ -32,6 +32,18 @@ type EgressProber interface {
 	Egress(ctx context.Context, p model.Proxy, echoURL string, timeout time.Duration) (string, error)
 }
 
+const (
+	// egressReadBufSize caps the bytes read from an echo endpoint. A trace
+	// response is ~300 bytes; 4 KiB is a safe cap that still bounds the read on
+	// a misbehaving endpoint.
+	egressReadBufSize = 4096
+
+	// echoBodyParse* are the body keys parseEgressIP recognises.
+	echoBodyKeyIPTrace = "ip=" // Cloudflare cdn-cgi/trace `ip=<addr>` line
+	echoBodyKeyIPJSON = "ip"
+	echoBodyKeyOrigin = "origin"
+)
+
 // captureEgressIP tries each echo endpoint in order through the prober and
 // returns the first successfully parsed exit IP. It returns "" when the prober
 // does not implement EgressProber or every endpoint fails — the caller then
@@ -71,9 +83,9 @@ func (d *realDoer) Egress(ctx context.Context, p model.Proxy, echoURL string, ti
 		return "", err
 	}
 	defer resp.Body.Close()
-	// A trace response is ~300 bytes; 4 KiB is a safe cap that still bounds the
-	// read on a misbehaving endpoint.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	// A trace response is ~300 bytes; egressReadBufSize is a safe cap that still
+	// bounds the read on a misbehaving endpoint.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, egressReadBufSize))
 	if err != nil {
 		return "", err
 	}
@@ -131,7 +143,7 @@ func (d *proxyDialDoer) Egress(ctx context.Context, p model.Proxy, echoURL strin
 		return "", fmt.Errorf("egress: read response: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, egressReadBufSize))
 	if err != nil {
 		return "", err
 	}
@@ -160,20 +172,20 @@ func parseEgressIP(body []byte) string {
 			continue
 		}
 		// trace "ip=<addr>"
-		if bytes.HasPrefix(line, []byte("ip=")) {
-			if ip := validIP(strings.TrimSpace(string(line[3:]))); ip != "" {
+		if bytes.HasPrefix(line, []byte(echoBodyKeyIPTrace)) {
+			if ip := validIP(strings.TrimSpace(string(line[len(echoBodyKeyIPTrace):]))); ip != "" {
 				return ip
 			}
 		}
 		// JSON {"ip":"..."} / {"origin":"..."}
-		if i := bytes.Index(line, []byte(`"ip"`)); i >= 0 {
+		if i := bytes.Index(line, []byte(`"`+echoBodyKeyIPJSON+`"`)); i >= 0 {
 			if ip := jsonStrValue(line[i:]); ip != "" {
 				if v := validIP(ip); v != "" {
 					return v
 				}
 			}
 		}
-		if i := bytes.Index(line, []byte(`"origin"`)); i >= 0 {
+		if i := bytes.Index(line, []byte(`"`+echoBodyKeyOrigin+`"`)); i >= 0 {
 			if ip := jsonStrValue(line[i:]); ip != "" {
 				if v := validIP(ip); v != "" {
 					return v

@@ -185,6 +185,34 @@ func WithGeoResolver(r geo.Resolver) Option { return func(c *Checker) { c.geo = 
 // fallback when a check yields no egress IP.
 func WithHostResolver(r HostResolver) Option { return func(c *Checker) { c.hostRes = r } }
 
+const (
+	// defaultCheckConcurrency is the worker pool size used when the caller passes
+	// a non-positive concurrency to New.
+	defaultCheckConcurrency = 10
+
+	// defaultBatchSize is the progress-callback batch size used when the caller
+	// does not pass one to CheckWithProgress.
+	defaultBatchSize = 50
+
+	// probeTimeoutNumerator / echoTimeoutNumerator / timeoutDenominator
+	// apportion the per-node request deadline across phases: 3/5 to the
+	// connectivity probe and 2/5 to the egress GET. The probe gets the larger
+	// share so a reachable node is confirmed alive without waiting on a body
+	// download; the egress GET gets the remainder so a slow echo endpoint can't
+	// stall the worker. The speed measurement uses whatever is left after the
+	// probe (see measureTimeout).
+	probeTimeoutNumerator = 3
+	echoTimeoutNumerator  = 2
+	timeoutDenominator    = 5
+
+	// minMeasureSecs is the floor for the measured elapsed time, avoiding a
+	// divide-by-zero when the download completes in under a clock tick.
+	minMeasureSecs = 0.001
+
+	// bytesPerKiB converts a byte count into KiB for the SpeedKBps calculation.
+	bytesPerKiB = 1024.0
+)
+
 // New creates a Checker with the supplied worker pool / request settings.
 func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts ...Option) *Checker {
 	c := &Checker{
@@ -210,7 +238,7 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 		c.hostRes = realHostResolver{}
 	}
 	if c.concurrency <= 0 {
-		c.concurrency = 10
+		c.concurrency = defaultCheckConcurrency
 	}
 	// The TCP-reachability dial gets its own (shorter) timeout. Most dead free
 	// proxies silently drop SYN packets and only fail on the full request
@@ -231,7 +259,7 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	// the remainder is reserved for the speed measurement on alive nodes.
 	// WithProbeTimeout overrides this.
 	if c.probeTimeout <= 0 {
-		c.probeTimeout = c.timeout * 3 / 5
+		c.probeTimeout = c.timeout * probeTimeoutNumerator / timeoutDenominator
 		if c.probeTimeout < time.Second {
 			c.probeTimeout = time.Second
 		}
@@ -239,7 +267,7 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	// The egress GET is bounded to ~2/5 of the request budget — enough to fetch a
 	// tiny echo body on a reachable node without stealing the whole per-node slot.
 	if c.echoTimeout <= 0 {
-		c.echoTimeout = c.timeout * 2 / 5
+		c.echoTimeout = c.timeout * echoTimeoutNumerator / timeoutDenominator
 		if c.echoTimeout < time.Second {
 			c.echoTimeout = time.Second
 		}
@@ -277,7 +305,7 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 	if conc <= 0 {
 		conc = 1
 	}
-	batch := 50
+	batch := defaultBatchSize
 	if len(batchSize) > 0 && batchSize[0] > 0 {
 		batch = batchSize[0]
 	}
@@ -431,9 +459,9 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 		if mErr == nil && n > 0 {
 			secs := measureElapsed.Seconds()
 			if secs <= 0 {
-				secs = 0.001
+				secs = minMeasureSecs
 			}
-			p.SpeedKBps = float64(n) / 1024.0 / secs
+			p.SpeedKBps = float64(n) / bytesPerKiB / secs
 		}
 		// mErr != nil → speed unknown, node stays alive. Don't overwrite
 		// LatestError: the probe succeeded, so the node is healthy.

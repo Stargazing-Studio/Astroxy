@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -469,7 +470,7 @@ func TestConcurrency(t *testing.T) {
 	const n = 50
 	var ps []model.Proxy
 	for i := 0; i < n; i++ {
-		ps = append(ps, mkProxy("h"+itoaT(i), 8080, model.SchemeHTTP))
+		ps = append(ps, mkProxy("h"+strconv.Itoa(i), 8080, model.SchemeHTTP))
 	}
 	c := New(8, 5, "http://x", 1024,
 		WithDialer(&stubDialer{}),
@@ -480,21 +481,6 @@ func TestConcurrency(t *testing.T) {
 	for _, p := range out {
 		assert.True(t, p.Alive)
 	}
-}
-
-// itoaT is a small int->string helper for the test.
-func itoaT(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }
 
 // TestNonHTTPSchemeUsesProxyDial verifies ss/vmess/trojan go through the
