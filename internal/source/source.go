@@ -35,6 +35,10 @@ import (
 // ErrNoFetcher is returned by a source adapter when its Fetcher dependency is nil.
 var ErrNoFetcher = errors.New("no fetcher configured")
 
+// errTooManyRedirects is returned by the safe HTTP fetchers' CheckRedirect
+// hook when a redirect chain exceeds 10 hops.
+var errTooManyRedirects = errors.New("stopped after 10 redirects")
+
 // Fetcher abstracts the HTTP client used by sources. The default implementation
 // is *http.Client; tests pass a stub returning pre-baked bodies.
 type Fetcher interface {
@@ -72,7 +76,7 @@ var safeHTTPFetcher = &http.Client{
 			return err
 		}
 		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+			return errTooManyRedirects
 		}
 		return nil
 	},

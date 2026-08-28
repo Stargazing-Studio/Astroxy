@@ -8,7 +8,6 @@ package source
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,7 +63,7 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, url string) ([]byte, er
 					return err
 				}
 				if len(via) >= 10 {
-					return errors.New("stopped after 10 redirects")
+					return errTooManyRedirects
 				}
 				return nil
 			},
