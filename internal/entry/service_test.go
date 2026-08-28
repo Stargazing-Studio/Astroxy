@@ -170,6 +170,8 @@ func (r *stubRecorder) TrafficLen() int {
 type stubBlacklister struct {
 	mu   sync.Mutex
 	hits map[string]string
+	// unbl tracks Unblacklist calls per node id (count of clears).
+	unbl map[string]int
 }
 
 func (b *stubBlacklister) Blacklist(id, reason string) error {
@@ -180,6 +182,27 @@ func (b *stubBlacklister) Blacklist(id, reason string) error {
 	b.hits[id] = reason
 	b.mu.Unlock()
 	return nil
+}
+
+// Unblacklist mirrors the idempotent contract of storeBlacklister.Unblacklist:
+// it records the call so tests can assert the entry success path lifted a
+// blacklisted marker. A node that was never blacklisted still records the
+// call (the stub does not consult hits) — tests assert on unbl count.
+func (b *stubBlacklister) Unblacklist(id string) error {
+	b.mu.Lock()
+	if b.unbl == nil {
+		b.unbl = map[string]int{}
+	}
+	b.unbl[id]++
+	b.mu.Unlock()
+	return nil
+}
+
+// Unblacklists returns the number of Unblacklist calls recorded for id.
+func (b *stubBlacklister) Unblacklists(id string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.unbl[id]
 }
 
 // fakeConn is a minimal net.Conn for handleConnection tests.
@@ -286,6 +309,30 @@ func TestHandleConnectionSuccess(t *testing.T) {
 	assert.Equal(t, 0, rec.Failures("n1"))
 	assert.Equal(t, 0, rec.Actives("n1"), "active returned to zero after handler")
 	assert.Empty(t, bl.hits)
+	// §13 auto-recover: a successful forward clears any blacklisted marker via
+	// Unblacklist (idempotent — a non-blacklisted node is a no-op at the store
+	// layer, but the entry success path still calls it unconditionally).
+	assert.Equal(t, 1, bl.Unblacklists("n1"), "success path must call Unblacklist")
+}
+
+// TestHandleConnectionSuccessUnblacklistsBlacklistedNode verifies §13: when
+// a node is currently blacklisted and a forward then succeeds, the entry
+// success path calls Unblacklist to lift the marker so the node can be
+// re-deriven as healthy (the stub records the call; the store-level
+// idempotency is covered by cmd/astroxy storeBlacklister tests).
+func TestHandleConnectionSuccessUnblacklistsBlacklistedNode(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{up: 1, down: 1}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	// Simulate the node already being blacklisted (a prior failure path).
+	require.NoError(t, bl.Blacklist("n1", "prior failure"))
+	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
+
+	svc.handleConnection(context.Background(), &fakeConn{}, "example.com:443", "", nil)
+	assert.Equal(t, 1, rec.Successes("n1"))
+	assert.Equal(t, 1, bl.Unblacklists("n1"), "success path must Unblacklist a blacklisted node")
+	require.Contains(t, bl.hits, "n1", "blacklist marker still recorded from prior failure")
 }
 
 // TestHandleConnectionFailure increments failure and triggers blacklist at threshold.

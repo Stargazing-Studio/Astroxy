@@ -812,7 +812,9 @@ func TestCheckDerivesStatus(t *testing.T) {
 	assert.Equal(t, model.StatusUnavailable, bad.Status)
 	assert.Equal(t, 1, bad.FailureCount, "probe failure counter increments on dead")
 	bl, _ := st.Get(context.Background(), "bl")
-	assert.Equal(t, model.StatusBlacklisted, bl.Status)
+	// §13 auto-recover: a blacklisted node whose probe now succeeds lifts the
+	// marker and re-derives healthy (previously stayed blacklisted forever).
+	assert.Equal(t, model.StatusHealthy, bl.Status, "blacklisted+alive -> healthy (auto-recover)")
 	// Metrics must NOT be fed by the probe path — forwardSuccess/forwardFailure
 	// belong to the entry listener only.
 	assert.Equal(t, 0, m.succ["ok"], "scheduler must not record forward success")
@@ -848,6 +850,62 @@ func TestRefreshIntervalAndQuality(t *testing.T) {
 	assert.Equal(t, "good", qualityFor(30))
 	assert.Equal(t, "fair", qualityFor(5))
 	assert.Equal(t, "poor", qualityFor(1))
+}
+
+// TestDeriveStatus_BlacklistedAliveRecovers verifies §13 auto-recovery: a
+// blacklisted node whose probe now reports Alive=true lifts the blacklist
+// marker and re-derives healthy instead of staying blacklisted forever.
+func TestDeriveStatus_BlacklistedAliveRecovers(t *testing.T) {
+	p := model.Proxy{
+		Status: model.StatusBlacklisted,
+		Alive:  true,
+		Enabled: true,
+		LastCheck: time.Unix(1_700_000_000, 0),
+	}
+	assert.Equal(t, model.StatusHealthy, deriveStatus(p),
+		"blacklisted + alive probe must re-derive healthy (auto-recover)")
+}
+
+// TestDeriveStatus_BlacklistedDeadStaysBlacklisted verifies a blacklisted
+// node that is still dead keeps its marker (sticky until a probe/forward
+// succeeds).
+func TestDeriveStatus_BlacklistedDeadStaysBlacklisted(t *testing.T) {
+	p := model.Proxy{
+		Status: model.StatusBlacklisted,
+		Alive:  false,
+		Enabled: true,
+		LastCheck: time.Unix(1_700_000_000, 0),
+	}
+	assert.Equal(t, model.StatusBlacklisted, deriveStatus(p),
+		"blacklisted + dead probe must keep the blacklist marker")
+}
+
+// TestDeriveStatus_DisabledAliveStaysDisabled verifies a disabled node does
+// NOT auto-recover on a successful probe — only an operator's manual enable
+// can clear Disabled (nodes.go enable path).
+func TestDeriveStatus_DisabledAliveStaysDisabled(t *testing.T) {
+	p := model.Proxy{
+		Status: model.StatusDisabled,
+		Alive:  true,
+		Enabled: true,
+		LastCheck: time.Unix(1_700_000_000, 0),
+	}
+	assert.Equal(t, model.StatusDisabled, deriveStatus(p),
+		"disabled + alive probe must stay disabled (no auto-recover)")
+}
+
+// TestDeriveStatus_BlacklistedAliveNoLastCheckRecovers verifies the
+// recovery path does not depend on LastCheck being set — the deriveStatus
+// logic keys off Alive, not the check timestamp (the "pending" carve-out is
+// a StatusFromChecks concern, not a deriveStatus one).
+func TestDeriveStatus_BlacklistedAliveNoLastCheckRecovers(t *testing.T) {
+	p := model.Proxy{
+		Status:  model.StatusBlacklisted,
+		Alive:   true,
+		Enabled: true,
+	}
+	assert.Equal(t, model.StatusHealthy, deriveStatus(p),
+		"blacklisted + alive (no LastCheck) must still auto-recover to healthy")
 }
 
 // selectiveChecker marks each proxy alive per the provided map.

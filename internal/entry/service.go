@@ -146,8 +146,14 @@ type NodeSource interface {
 // Blacklister is informed when a node crosses the failure threshold so the
 // store can persist the blacklisted status. The metrics counter is updated
 // regardless; this hook persists the decision.
+//
+// Unblacklist clears a previously-persisted blacklist marker so a node can be
+// re-derived from the next probe/forward outcome. It is idempotent: a node
+// that is not currently blacklisted is a no-op (returns nil, no store write).
+// Disabled nodes are untouched — only the blacklisted marker is cleared.
 type Blacklister interface {
 	Blacklist(nodeID, reason string) error
+	Unblacklist(nodeID string) error
 }
 
 // Forwarder opens a connection to the upstream node and bridges it to the
@@ -923,6 +929,14 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 		if dom := targetDomainForLatency(target); dom != "" {
 			s.latency.Record(dom, int(time.Since(start).Milliseconds()), time.Now().UnixNano())
 		}
+	}
+	// Auto-recover: a successful forward means the node is reachable again, so
+	// clear any persisted blacklist marker so the next probe/selection can
+	// re-derive the node as healthy. Unblacklist is idempotent (a non-blacklisted
+	// node is a no-op), so calling it unconditionally avoids a separate status
+	// query. Disabled is untouched — only StatusBlacklisted is cleared.
+	if s.blacklist != nil {
+		_ = s.blacklist.Unblacklist(node.ID)
 	}
 }
 

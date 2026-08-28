@@ -636,6 +636,24 @@ func (b storeBlacklister) Blacklist(nodeID, reason string) error {
 	return b.st.Save(context.Background(), p)
 }
 
+// Unblacklist clears a previously-persisted blacklist marker so the next
+// probe/forward re-derives the node's status. It is idempotent: a node that is
+// not currently blacklisted (healthy/unavailable/disabled/pending) is a no-op
+// returning nil without a store write. Disabled is never cleared here — only
+// the auto-blacklist marker (StatusBlacklisted) is lifted; a disabled node
+// stays disabled until an operator re-enables it.
+func (b storeBlacklister) Unblacklist(nodeID string) error {
+	p, err := b.st.Get(context.Background(), nodeID)
+	if err != nil {
+		return err
+	}
+	if p.Status != model.StatusBlacklisted {
+		return nil
+	}
+	p.Status = ""
+	return b.st.Save(context.Background(), p)
+}
+
 // seedSources persists the configured sources into the store so the Sources
 // admin page and per-source refresh (RefreshSource) can resolve them by id. It
 // is idempotent: a source whose id already exists keeps its runtime state

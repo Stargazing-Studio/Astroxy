@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -107,4 +109,70 @@ func TestSeedUsers(t *testing.T) {
 		assert.Equal(t, before.PasswordHash, after.PasswordHash,
 			"PasswordHash must be unchanged by the second (no-op) seedUsers call")
 	})
+}
+
+// TestUnblacklist_BlacklistedNodeClearsStatus verifies §13 auto-recovery at
+// the store layer: Blacklist marks a node StatusBlacklisted, then Unblacklist
+// lifts the marker (Status="") so the next probe re-derives the node.
+func TestUnblacklist_BlacklistedNodeClearsStatus(t *testing.T) {
+	st := store.NewMemStore()
+	id := model.ProxyID("1.2.3.4", 8080, model.SchemeHTTP)
+	require.NoError(t, st.Save(context.Background(), model.Proxy{
+		ID: id, Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeHTTP, Enabled: true,
+	}))
+
+	bl := storeBlacklister{st: st}
+	require.NoError(t, bl.Blacklist(id, "probe failed"))
+	p, err := st.Get(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, model.StatusBlacklisted, p.Status, "Blacklist must mark the node blacklisted")
+	assert.Equal(t, "probe failed", p.LatestError)
+
+	require.NoError(t, bl.Unblacklist(id))
+	p, err = st.Get(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, model.NodeStatus(""), p.Status, "Unblacklist must clear the blacklist marker")
+}
+
+// TestUnblacklist_NonBlacklistedIsNoOp verifies the idempotent contract: a
+// node that is healthy, unavailable, pending, or disabled is NOT touched by
+// Unblacklist (no status change, no error). Disabled in particular must not
+// auto-recover via this path.
+func TestUnblacklist_NonBlacklistedIsNoOp(t *testing.T) {
+	cases := []struct {
+		name   string
+		status model.NodeStatus
+	}{
+		{"empty stays empty", ""},
+		{"healthy stays healthy", model.StatusHealthy},
+		{"unavailable stays unavailable", model.StatusUnavailable},
+		{"pending stays pending", model.StatusPending},
+		{"disabled stays disabled (no auto-recover)", model.StatusDisabled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMemStore()
+			id := model.ProxyID("9.9.9.9", 9999, model.SchemeHTTP)
+			require.NoError(t, st.Save(context.Background(), model.Proxy{
+				ID: id, Host: "9.9.9.9", Port: 9999, Scheme: model.SchemeHTTP,
+				Enabled: true, Status: tc.status,
+			}))
+			bl := storeBlacklister{st: st}
+			require.NoError(t, bl.Unblacklist(id), "Unblacklist on non-blacklisted must be no-op")
+			p, err := st.Get(context.Background(), id)
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, p.Status, "non-blacklisted status must be unchanged")
+		})
+	}
+}
+
+// TestUnblacklist_MissingNodeReturnsError verifies the store layer surfaces
+// a Get error (a missing node) rather than silently no-op'ing — the caller
+// (entry success path) ignores the error via _ =, but the contract is still
+// that a missing node is an error, not a silent success.
+func TestUnblacklist_MissingNodeReturnsError(t *testing.T) {
+	st := store.NewMemStore()
+	bl := storeBlacklister{st: st}
+	err := bl.Unblacklist("does-not-exist")
+	assert.Error(t, err, "Unblacklist on a missing node must return the Get error")
 }

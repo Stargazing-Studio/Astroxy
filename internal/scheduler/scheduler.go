@@ -1135,12 +1135,26 @@ func (s *Scheduler) Progress() (jobID string, done, total, healthy, unhealthy in
 	return
 }
 
-// deriveStatus returns the lifecycle status for a freshly-checked node,
-// preserving explicit blacklist/disable markers.
+// deriveStatus returns the lifecycle status for a freshly-checked node.
+// A blacklisted node whose probe now succeeds is auto-recovered: the marker
+// is cleared (Status set to "") so StatusFromChecks re-derives it as healthy
+// on the alive path below. A blacklisted node that is still dead keeps its
+// marker (sticky until a probe or forward succeeds). Disabled is preserved
+// unconditionally — an operator's explicit disable must not auto-recover.
 func deriveStatus(p model.Proxy) model.NodeStatus {
 	switch p.Status {
-	case model.StatusBlacklisted, model.StatusDisabled:
+	case model.StatusDisabled:
 		return p.Status
+	case model.StatusBlacklisted:
+		if p.Alive {
+			// Probe recovered: drop the marker so the alive path re-derives
+			// healthy (or "" for the caller to re-derive). Returning "" here
+			// would skip the alive/dead re-derivation below, so instead fall
+			// through by clearing the field and continuing.
+			p.Status = ""
+		} else {
+			return model.StatusBlacklisted
+		}
 	}
 	if !p.Alive {
 		return model.StatusUnavailable
