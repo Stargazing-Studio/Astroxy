@@ -27,4 +27,12 @@ type LeaseStore interface {
 	// LoadLeases returns all persisted leases. The returned slice is non-nil
 	// but may be empty when the store holds no leases.
 	LoadLeases(ctx context.Context) ([]Lease, error)
+	// SaveDirtyLeases applies an incremental change set in one transaction:
+	// it upserts each lease in upserts (keyed by Lease.Account) and deletes
+	// each account key in deletes, without clearing keys not mentioned. This
+	// is the incremental flush path (O(D)) complement to SaveLeases' full
+	// snapshot replace (O(N)). An account must not appear in both slices; the
+	// caller (LeaseTable.PersistDirty) guarantees latest-wins deduplication.
+	// Empty upserts+deletes is a no-op that still reports nil.
+	SaveDirtyLeases(ctx context.Context, upserts []Lease, deletes []string) error
 }

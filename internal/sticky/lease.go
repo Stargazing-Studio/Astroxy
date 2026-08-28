@@ -184,13 +184,53 @@ type LeaseTable struct {
 	// default from NewLeaseTable). The field is immutable after construction
 	// (set only by NewLeaseTableWithStore), so it is read without the mutex.
 	store LeaseStore
+
+	// dirty tracks account keys whose in-memory lease changed since the last
+	// successful PersistDirty, so a flush can write only the changed subset
+	// (O(D)) instead of a full snapshot (O(N)). Guarded by dirtyMu. The op
+	// value is latest-wins: a key marked 'u' then 'd' ends as 'd', and vice
+	// versa, so two rapid mutations on the same account flush as one write.
+	dirtyMu sync.Mutex
+	dirty   map[string]dirtyOp
+}
+
+// dirtyOp records the pending change for one account key: 'u' = upsert (the
+// lease field carries the new value), 'd' = delete (the lease field is unused;
+// the account is the dirty map key). It is a value type stored in the dirty map.
+type dirtyOp struct {
+	op    byte
+	lease Lease
+}
+
+const (
+	dirtyUpsert byte = 'u'
+	dirtyDelete byte = 'd'
+)
+
+// markDirty records a pending change for account. It reads the current lease
+// value from the table under the table mutex the caller already holds, so the
+// staged lease matches what was just stored. latest-wins: a later mark on the
+// same account overwrites the earlier op. The caller MUST hold t.mu.
+func (t *LeaseTable) markDirty(account string, op byte) {
+	if account == "" || t.store == nil {
+		return
+	}
+	d := dirtyOp{op: op}
+	if op == dirtyUpsert {
+		if v, ok := t.table.Load(account); ok {
+			d.lease = v.(Lease)
+		}
+	}
+	t.dirtyMu.Lock()
+	t.dirty[account] = d
+	t.dirtyMu.Unlock()
 }
 
 // NewLeaseTable returns an empty LeaseTable with a fresh IPLoadStats and no
 // persistence backend (pure in-memory). It is the original constructor and
 // keeps its exact behavior: Persist/Restore on the returned table are no-ops.
 func NewLeaseTable() *LeaseTable {
-	return &LeaseTable{loads: NewIPLoadStats()}
+	return &LeaseTable{loads: NewIPLoadStats(), dirty: make(map[string]dirtyOp)}
 }
 
 // NewLeaseTableWithStore returns a LeaseTable whose Persist/Restore methods
@@ -203,7 +243,7 @@ func NewLeaseTable() *LeaseTable {
 // to load persisted leases back into the table. The integration layer decides
 // when (e.g. once at startup, after the node view is ready).
 func NewLeaseTableWithStore(ls LeaseStore) *LeaseTable {
-	return &LeaseTable{loads: NewIPLoadStats(), store: ls}
+	return &LeaseTable{loads: NewIPLoadStats(), store: ls, dirty: make(map[string]dirtyOp)}
 }
 
 // Stats returns the embedded IPLoadStats. Callers (e.g. the routing layer's
@@ -225,6 +265,7 @@ func (t *LeaseTable) CreateLease(account string, lease Lease) {
 	}
 	t.loads.Inc(lease.EgressIP)
 	t.table.Store(account, lease)
+	t.markDirty(account, dirtyUpsert)
 }
 
 // DeleteLease removes the lease for account and decrements its IP counter.
@@ -238,6 +279,7 @@ func (t *LeaseTable) DeleteLease(account string) {
 	if old, ok := t.table.Load(account); ok {
 		t.loads.Dec(old.(Lease).EgressIP)
 		t.table.Delete(account)
+		t.markDirty(account, dirtyDelete)
 	}
 }
 
@@ -256,6 +298,7 @@ func (t *LeaseTable) TouchLease(account string, nowNs int64) bool {
 	l := v.(Lease)
 	l.LastAccessedNs = nowNs
 	t.table.Store(account, l)
+	t.markDirty(account, dirtyUpsert)
 	return true
 }
 
@@ -316,7 +359,74 @@ func (t *LeaseTable) Persist(ctx context.Context) error {
 		return nil
 	}
 	snapshot := t.allLeasesWithAccounts()
-	return t.store.SaveLeases(ctx, snapshot)
+	if err := t.store.SaveLeases(ctx, snapshot); err != nil {
+		return err
+	}
+	// A successful full Persist makes the on-disk state an exact mirror of the
+	// in-memory table, so there are no pending dirty changes left to flush.
+	t.dirtyMu.Lock()
+	t.dirty = make(map[string]dirtyOp)
+	t.dirtyMu.Unlock()
+	return nil
+}
+
+// PersistDirty flushes only the leases changed since the last successful
+// PersistDirty/Persist (O(D) in the number of changed accounts) instead of
+// rewriting the whole table (O(N)). It is the incremental complement to
+// Persist: the caller stamps each staged upsert lease with its account key
+// (which lives in the dirty map key, not on the lease value) and hands the
+// upserts + deletes to SaveDirtyLeases in one transaction.
+//
+// On a successful flush the dirty set is cleared. On failure it is preserved
+// so the next PersistDirty retries the same changes (a partial on-disk state
+// is impossible: SaveDirtyLeases is one transaction, so it either commits the
+// whole change set or rolls back, and the dirty set still reflects what was
+// staged). latest-wins deduplication means a key mutated several times between
+// flushes stages as a single op.
+//
+// Calling PersistDirty on a table with no store (NewLeaseTable) is a no-op that
+// returns nil. Calling it when nothing is dirty is also a no-op. PersistDirty
+// never blocks the decision path on I/O: it snapshots the dirty set under
+// dirtyMu and calls SaveDirtyLeases outside any lock.
+func (t *LeaseTable) PersistDirty(ctx context.Context) error {
+	if t.store == nil {
+		return nil
+	}
+	t.dirtyMu.Lock()
+	if len(t.dirty) == 0 {
+		t.dirtyMu.Unlock()
+		return nil
+	}
+	dirty := t.dirty
+	t.dirty = make(map[string]dirtyOp)
+	t.dirtyMu.Unlock()
+
+	upserts := make([]Lease, 0, len(dirty))
+	deletes := make([]string, 0, len(dirty))
+	for acct, d := range dirty {
+		switch d.op {
+		case dirtyUpsert:
+			l := d.lease
+			l.Account = acct
+			upserts = append(upserts, l)
+		case dirtyDelete:
+			deletes = append(deletes, acct)
+		}
+	}
+	if err := t.store.SaveDirtyLeases(ctx, upserts, deletes); err != nil {
+		// Replay the staged changes back into the dirty set so the next flush
+		// retries them. A concurrent mutation may have staged a newer op for
+		// the same key in the meantime; keep that newer one (it supersedes).
+		t.dirtyMu.Lock()
+		for acct, d := range dirty {
+			if _, ok := t.dirty[acct]; !ok {
+				t.dirty[acct] = d
+			}
+		}
+		t.dirtyMu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Restore loads the persisted lease snapshot from the configured LeaseStore
@@ -356,6 +466,12 @@ func (t *LeaseTable) Restore(ctx context.Context) error {
 		return true
 	})
 	t.loads = NewIPLoadStats()
+	// Restore rebuilds the table from the authoritative on-disk snapshot, so
+	// there are no pending dirty changes to carry over: any pre-Restore dirty
+	// set referred to leases that are about to be replaced wholesale.
+	t.dirtyMu.Lock()
+	t.dirty = make(map[string]dirtyOp)
+	t.dirtyMu.Unlock()
 	for _, l := range loaded {
 		// Drop expired leases. ExpiryNs is a UnixNano deadline; a lease with
 		// ExpiryNs == 0 (unset) is treated as expired so a corrupt snapshot
@@ -425,6 +541,7 @@ func (t *LeaseTable) decideStickyLease(view NodeView, account string, targetDoma
 			// Hit: node still live and IP unchanged. Just touch.
 			existing.LastAccessedNs = nowNs
 			t.table.Store(account, existing)
+			t.markDirty(account, dirtyUpsert)
 			return DecideResult{Lease: existing, Hit: true}, nil
 		}
 		// Demote: node dead or IP changed -> same-IP rotation (branch 3).
@@ -464,6 +581,7 @@ func (t *LeaseTable) createLeaseLocked(view NodeView, account, oldIP string, now
 	}
 	t.loads.Inc(lease.EgressIP)
 	t.table.Store(account, lease)
+	t.markDirty(account, dirtyUpsert)
 	return DecideResult{Lease: lease, Created: true}, nil
 }
 
@@ -494,6 +612,7 @@ func (t *LeaseTable) tryLeaseSameIPRotationLocked(view NodeView, account string,
 				}
 				// IP counter unchanged: EgressIP did not change.
 				t.table.Store(account, lease)
+				t.markDirty(account, dirtyUpsert)
 				return DecideResult{Lease: lease, Rotated: true}, nil
 			}
 		}

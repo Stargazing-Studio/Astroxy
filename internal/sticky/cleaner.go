@@ -164,5 +164,6 @@ func (c *LeaseCleaner) tryDeleteExpiredLocked(candidate Lease, nowNs int64) bool
 	}
 	c.table.loads.Dec(foundLease.EgressIP)
 	c.table.table.Delete(foundAccount)
+	c.table.markDirty(foundAccount, dirtyDelete)
 	return true
 }

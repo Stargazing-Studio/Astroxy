@@ -170,5 +170,50 @@ func (s *BoltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 	return out, nil
 }
 
+// SaveDirtyLeases applies an incremental change set to the leases bucket in a
+// single transaction: each upsert is Put by its Account key, each delete key is
+// Delete'd. The bucket is NOT dropped first (unlike SaveLeases), so keys not
+// mentioned survive. An upsert with an empty Account is skipped (it cannot be
+// keyed, matching SaveLeases). A delete for a missing key is a no-op in bbolt.
+//
+// A marshal error on one upsert aborts the transaction and rolls back the whole
+// change set, leaving the previous on-disk state intact — same atomicity
+// guarantee as SaveLeases.
+func (s *BoltLeaseStore) SaveDirtyLeases(_ context.Context, upserts []Lease, deletes []string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("sticky: lease store closed")
+	}
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(leasesBucket)
+		if err != nil {
+			return fmt.Errorf("ensure leases bucket: %w", err)
+		}
+		for _, l := range upserts {
+			if l.Account == "" {
+				continue
+			}
+			data, err := json.Marshal(l)
+			if err != nil {
+				return fmt.Errorf("marshal dirty lease for account %q: %w", l.Account, err)
+			}
+			if err := b.Put([]byte(l.Account), data); err != nil {
+				return fmt.Errorf("put dirty lease for account %q: %w", l.Account, err)
+			}
+		}
+		for _, acct := range deletes {
+			if acct == "" {
+				continue
+			}
+			if err := b.Delete([]byte(acct)); err != nil {
+				return fmt.Errorf("delete dirty lease for account %q: %w", acct, err)
+			}
+		}
+		return nil
+	})
+}
+
 // Compile-time check: BoltLeaseStore satisfies the LeaseStore interface.
 var _ LeaseStore = (*BoltLeaseStore)(nil)

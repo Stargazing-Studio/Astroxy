@@ -371,3 +371,227 @@ func TestBoltLeaseStore_ConcurrentSaveLoad(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// --- 6. PersistDirty round-trip (upserts only) ---------------------------
+
+func TestLeaseTable_PersistDirtyRoundTrip(t *testing.T) {
+	store, path := newTestBoltStore(t)
+	table := NewLeaseTableWithStore(store)
+	now := time.Now().UnixNano()
+	ttl := 60 * int64(time.Second)
+
+	// Create two leases via the decision path so they are staged as dirty
+	// upserts. PersistDirty must flush only these two (no full snapshot
+	// needed), and a reopen + Restore must bring both back with counters.
+	table.CreateLease("acct1", Lease{
+		NodeID: "a", EgressIP: "1.1.1.1",
+		CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now,
+	})
+	table.CreateLease("acct2", Lease{
+		NodeID: "b", EgressIP: "2.2.2.2",
+		CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now,
+	})
+	if err := table.PersistDirty(context.Background()); err != nil {
+		t.Fatalf("PersistDirty: %v", err)
+	}
+	// After a successful flush the dirty set must be empty, so a second
+	// PersistDirty is a no-op that does not touch the store.
+	if err := table.PersistDirty(context.Background()); err != nil {
+		t.Fatalf("second PersistDirty: %v", err)
+	}
+	_ = store.Close()
+
+	store2 := reopenBoltStore(t, path)
+	table2 := NewLeaseTableWithStore(store2)
+	if err := table2.Restore(context.Background()); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got := len(table2.AllLeases()); got != 2 {
+		t.Fatalf("after restore AllLeases len = %d; want 2", got)
+	}
+	if got := table2.loads.Count("1.1.1.1"); got != 1 {
+		t.Errorf("Count(1.1.1.1) = %d; want 1", got)
+	}
+	if got := table2.loads.Count("2.2.2.2"); got != 1 {
+		t.Errorf("Count(2.2.2.2) = %d; want 1", got)
+	}
+}
+
+// --- 7. PersistDirty deletes -------------------------------------------
+
+func TestLeaseTable_PersistDirtyDeletes(t *testing.T) {
+	store, path := newTestBoltStore(t)
+	table := NewLeaseTableWithStore(store)
+	now := time.Now().UnixNano()
+	ttl := 60 * int64(time.Second)
+
+	// Seed the on-disk store with a full Persist so there is a baseline the
+	// incremental delete can remove from.
+	table.CreateLease("keep", Lease{
+		NodeID: "a", EgressIP: "1.1.1.1",
+		CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now,
+	})
+	table.CreateLease("gone", Lease{
+		NodeID: "b", EgressIP: "2.2.2.2",
+		CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now,
+	})
+	if err := table.Persist(context.Background()); err != nil {
+		t.Fatalf("Persist baseline: %v", err)
+	}
+
+	// DeleteLease stages a dirty delete for "gone". PersistDirty must remove
+	// only that key; "keep" must survive on disk.
+	table.DeleteLease("gone")
+	if err := table.PersistDirty(context.Background()); err != nil {
+		t.Fatalf("PersistDirty: %v", err)
+	}
+	_ = store.Close()
+
+	store2 := reopenBoltStore(t, path)
+	table2 := NewLeaseTableWithStore(store2)
+	if err := table2.Restore(context.Background()); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if _, ok := table2.GetLease("gone"); ok {
+		t.Errorf("deleted lease 'gone' was restored; should be absent")
+	}
+	if l, ok := table2.GetLease("keep"); !ok {
+		t.Errorf("baseline lease 'keep' missing after dirty delete")
+	} else if l.EgressIP != "1.1.1.1" {
+		t.Errorf("keep EgressIP = %q; want 1.1.1.1", l.EgressIP)
+	}
+	if got := len(table2.AllLeases()); got != 1 {
+		t.Errorf("after restore AllLeases len = %d; want 1", got)
+	}
+}
+
+// --- 8. PersistDirty clears the dirty set on success ---------------------
+
+func TestLeaseTable_PersistDirtyClearsOnSuccess(t *testing.T) {
+	store, _ := newTestBoltStore(t)
+	table := NewLeaseTableWithStore(store)
+	now := time.Now().UnixNano()
+	ttl := 60 * int64(time.Second)
+
+	// A CreateLease stages one dirty upsert. After a successful PersistDirty,
+	// the dirty map must be empty so a subsequent TouchLease stages ONLY the
+	// touched lease, not the originally-created one.
+	table.CreateLease("acct1", Lease{
+		NodeID: "a", EgressIP: "1.1.1.1",
+		CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now,
+	})
+	if err := table.PersistDirty(context.Background()); err != nil {
+		t.Fatalf("first PersistDirty: %v", err)
+	}
+
+	// Inspect the dirty map directly: it is package-internal state, and this
+	// test lives in the same package, so we can reach in.
+	table.dirtyMu.Lock()
+	dirtyLen := len(table.dirty)
+	table.dirtyMu.Unlock()
+	if dirtyLen != 0 {
+		t.Fatalf("dirty set not cleared after PersistDirty; len = %d", dirtyLen)
+	}
+
+	// Touch a different account and confirm only that one is staged.
+	table.TouchLease("acct1", now+1_000_000)
+	table.dirtyMu.Lock()
+	dirtyLen = len(table.dirty)
+	_, hasAcct1 := table.dirty["acct1"]
+	table.dirtyMu.Unlock()
+	if dirtyLen != 1 || !hasAcct1 {
+		t.Errorf("after touch dirty len = %d hasAcct1 = %v; want 1, true", dirtyLen, hasAcct1)
+	}
+}
+
+// --- 9. Nil store: PersistDirty is a no-op -------------------------------
+
+func TestLeaseTable_NilStorePersistDirtyIsNoOp(t *testing.T) {
+	// NewLeaseTable (store=nil): PersistDirty must be a no-op returning nil
+	// and must not panic, even after mutations that would stage dirty ops on
+	// a backed table. markDirty itself is a no-op when store is nil, so the
+	// dirty map should remain empty too.
+	table := NewLeaseTable()
+	now := time.Now().UnixNano()
+	ttl := 60 * int64(time.Second)
+	table.CreateLease("acct", Lease{
+		NodeID: "a", EgressIP: "1.1.1.1",
+		CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now,
+	})
+	if err := table.PersistDirty(context.Background()); err != nil {
+		t.Errorf("PersistDirty with nil store = %v; want nil", err)
+	}
+	table.dirtyMu.Lock()
+	dirtyLen := len(table.dirty)
+	table.dirtyMu.Unlock()
+	if dirtyLen != 0 {
+		t.Errorf("nil-store table staged %d dirty ops; want 0 (markDirty is no-op)", dirtyLen)
+	}
+
+	// NewLeaseTableWithStore(nil) must behave the same.
+	table2 := NewLeaseTableWithStore(nil)
+	if err := table2.PersistDirty(context.Background()); err != nil {
+		t.Errorf("PersistDirty with explicit nil store = %v; want nil", err)
+	}
+}
+
+// --- 10. BoltLeaseStore SaveDirtyLeases unit test ------------------------
+
+func TestBoltLeaseStore_SaveDirtyLeases(t *testing.T) {
+	s, path := newTestBoltStore(t)
+	now := time.Now().UnixNano()
+	ttl := 60 * int64(time.Second)
+
+	// Seed with a full save so the incremental upserts/deletes have a base.
+	base := []Lease{
+		{Account: "a", NodeID: "n1", EgressIP: "1.1.1.1", CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now},
+		{Account: "b", NodeID: "n2", EgressIP: "2.2.2.2", CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now},
+		{Account: "c", NodeID: "n3", EgressIP: "3.3.3.3", CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now},
+	}
+	if err := s.SaveLeases(context.Background(), base); err != nil {
+		t.Fatalf("SaveLeases base: %v", err)
+	}
+
+	// Upsert "a" (change EgressIP), upsert "d" (new), delete "b", leave "c".
+	upserts := []Lease{
+		{Account: "a", NodeID: "n1b", EgressIP: "9.9.9.9", CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now},
+		{Account: "d", NodeID: "n4", EgressIP: "4.4.4.4", CreatedAtNs: now, ExpiryNs: now + ttl, LastAccessedNs: now},
+	}
+	deletes := []string{"b"}
+	if err := s.SaveDirtyLeases(context.Background(), upserts, deletes); err != nil {
+		t.Fatalf("SaveDirtyLeases: %v", err)
+	}
+
+	// Reopen and load to confirm the incremental change applied on top of the
+	// base snapshot, leaving untouched keys intact.
+	_ = s.Close()
+	s2 := reopenBoltStore(t, path)
+	loaded, err := s2.LoadLeases(context.Background())
+	if err != nil {
+		t.Fatalf("LoadLeases: %v", err)
+	}
+	got := map[string]Lease{}
+	for _, l := range loaded {
+		got[l.Account] = l
+	}
+	if len(got) != 3 {
+		t.Fatalf("loaded len = %d; want 3 (a upserted, d added, b deleted, c kept)", len(got))
+	}
+	if l, ok := got["a"]; !ok || l.EgressIP != "9.9.9.9" || l.NodeID != "n1b" {
+		t.Errorf("a after dirty = %+v; want EgressIP 9.9.9.9 NodeID n1b", l)
+	}
+	if l, ok := got["d"]; !ok || l.EgressIP != "4.4.4.4" {
+		t.Errorf("d after dirty = %+v; want present with 4.4.4.4", l)
+	}
+	if l, ok := got["c"]; !ok || l.EgressIP != "3.3.3.3" {
+		t.Errorf("c after dirty = %+v; want untouched 3.3.3.3", l)
+	}
+	if _, ok := got["b"]; ok {
+		t.Errorf("b was deleted by SaveDirtyLeases but is present")
+	}
+
+	// Empty upserts+deletes is a no-op and must not error.
+	if err := s2.SaveDirtyLeases(context.Background(), nil, nil); err != nil {
+		t.Errorf("SaveDirtyLeases(empty) = %v; want nil", err)
+	}
+}
