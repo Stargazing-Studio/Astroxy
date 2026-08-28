@@ -95,6 +95,10 @@ func toUserDTO(u store.User) userDTO {
 // from a lost device a few times without flooding the user.
 const backupCodeCount = 8
 
+// errInvalidRole is returned when a user-management payload specifies a role
+// other than admin/operator/viewer. The text is documented in API_CONTRACT.md.
+var errInvalidRole = errors.New("invalid role (admin|operator|viewer)")
+
 // handleUsersList returns all managed users (admin-only).
 func (s *Server) handleUsersList(w http.ResponseWriter, r *http.Request) {
 	users, err := s.store.ListUsers(r.Context())
@@ -140,7 +144,7 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	role := store.Role(strings.TrimSpace(body.Role))
 	if !store.ValidRole(role) {
-		writeError(w, http.StatusBadRequest, errors.New("invalid role (admin|operator|viewer)"))
+		writeError(w, http.StatusBadRequest, errInvalidRole)
 		return
 	}
 	hash, err := store.HashPassword(body.Password)
@@ -188,7 +192,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if body.Role != nil {
 		role := store.Role(strings.TrimSpace(*body.Role))
 		if !store.ValidRole(role) {
-			writeError(w, http.StatusBadRequest, errors.New("invalid role (admin|operator|viewer)"))
+			writeError(w, http.StatusBadRequest, errInvalidRole)
 			return
 		}
 		// Demoting the last enabled admin would leave the console without any
