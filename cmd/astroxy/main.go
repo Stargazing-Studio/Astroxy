@@ -175,7 +175,7 @@ func run(args []string) int {
 		}
 	}
 	if resolver == nil {
-		resolver = geo.NewHTTPResolver(cfg.Geo.OnlineURL, time.Duration(cfg.Geo.TimeoutS)*time.Second, nil)
+		resolver = geo.NewHTTPResolver(cfg.Geo.OnlineURL, geo.WithResolverTimeout(time.Duration(cfg.Geo.TimeoutS)*time.Second))
 		appLog.Infof("geo: using online resolver (%s)", cfg.Geo.OnlineURL)
 	}
 	_ = resolver // used by the checker below

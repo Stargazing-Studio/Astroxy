@@ -29,7 +29,7 @@ func TestHTTPResolverTTLExpiry(t *testing.T) {
 	defer srv.Close()
 
 	// 50ms TTL so the test is fast.
-	res := NewHTTPResolverWithTTL(srv.URL+"/%s", 0, srv.Client(), 50*time.Millisecond)
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()), WithResolverCacheTTL(50*time.Millisecond))
 
 	code, _, err := res.Country(context.Background(), "1.2.3.4")
 	require.NoError(t, err)
@@ -68,7 +68,7 @@ func TestHTTPResolverInflightSingleFlight(t *testing.T) {
 	defer srv.Close()
 	close(srvStarted)
 
-	res := NewHTTPResolverWithTTL(srv.URL+"/%s", 0, srv.Client(), time.Minute)
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()), WithResolverCacheTTL(time.Minute))
 
 	var wg sync.WaitGroup
 	const n = 50
@@ -99,7 +99,7 @@ func TestHTTPResolverInflightCleanup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := NewHTTPResolverWithTTL(srv.URL+"/%s", 0, srv.Client(), time.Minute)
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()), WithResolverCacheTTL(time.Minute))
 	hr := res.(*httpResolver)
 
 	// Look up 20 different IPs sequentially.
@@ -323,7 +323,7 @@ func TestHTTPResolverConcurrentDifferentIPs(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := NewHTTPResolverWithTTL(srv.URL+"/%s", 0, srv.Client(), time.Minute)
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()), WithResolverCacheTTL(time.Minute))
 
 	var wg sync.WaitGroup
 	const n = 10
@@ -349,7 +349,7 @@ func TestHTTPResolverInflightMapBounded(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := NewHTTPResolverWithTTL(srv.URL+"/%s", 0, srv.Client(), time.Minute)
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()), WithResolverCacheTTL(time.Minute))
 	hr := res.(*httpResolver)
 
 	// 100 sequential + 50 concurrent lookups across different IPs.

@@ -22,7 +22,7 @@ func TestHTTPResolverSuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := NewHTTPResolver(srv.URL+"/%s", 0, srv.Client())
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()))
 	code, name, err := res.Country(context.Background(), "1.2.3.4")
 	require.NoError(t, err)
 	assert.Equal(t, "US", code)
@@ -40,7 +40,7 @@ func TestHTTPResolverFail(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := NewHTTPResolver(srv.URL+"/%s", 0, srv.Client())
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()))
 	_, _, err := res.Country(context.Background(), "bad")
 	assert.Error(t, err)
 }
@@ -61,7 +61,7 @@ func TestHTTPResolverDoesNotCacheErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := NewHTTPResolverWithTTL(srv.URL+"/%s", 0, srv.Client(), time.Minute)
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()), WithResolverCacheTTL(time.Minute))
 	// First call fails (429).
 	_, _, err := res.Country(context.Background(), "1.2.3.4")
 	assert.Error(t, err)
@@ -80,14 +80,14 @@ func TestHTTPResolverHTTPError(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	res := NewHTTPResolver(srv.URL+"/%s", 0, srv.Client())
+	res := NewHTTPResolver(srv.URL+"/%s", WithResolverClient(srv.Client()))
 	_, _, err := res.Country(context.Background(), "1.2.3.4")
 	assert.Error(t, err)
 }
 
 // TestHTTPResolverEmptyIP ensures an empty IP short-circuits.
 func TestHTTPResolverEmptyIP(t *testing.T) {
-	res := NewHTTPResolver("http://x/%s", 0, nil)
+	res := NewHTTPResolver("http://x/%s")
 	_, _, err := res.Country(context.Background(), "  ")
 	assert.Error(t, err)
 }

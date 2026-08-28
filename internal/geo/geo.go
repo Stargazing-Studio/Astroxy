@@ -71,32 +71,57 @@ type ipAPIResponse struct {
 	Message     string `json:"message"`
 }
 
-// NewHTTPResolver returns an online resolver. The urlTemplate must contain a
-// single %s which is replaced by the IP. A nil client uses http.DefaultClient.
-// Successful lookups are cached for cacheTTL (0 defaults to 10 minutes).
-func NewHTTPResolver(urlTemplate string, timeout time.Duration, client *http.Client) Resolver {
-	return NewHTTPResolverWithTTL(urlTemplate, timeout, client, 10*time.Minute)
+// ResolverOption configures an HTTPResolver.
+type ResolverOption func(*httpResolver)
+
+// WithResolverTimeout sets the HTTP client timeout. A non-positive value leaves
+// the client without a timeout (the default). The timeout is applied by wrapping
+// the configured client's Transport in a new *http.Client, so the default
+// http.DefaultClient is never mutated.
+func WithResolverTimeout(d time.Duration) ResolverOption {
+	return func(r *httpResolver) {
+		if d > 0 {
+			r.client = &http.Client{Timeout: d, Transport: r.client.Transport}
+		}
+	}
 }
 
-// NewHTTPResolverWithTTL is like NewHTTPResolver but lets the caller choose the
-// success-cache TTL (mainly for tests).
-func NewHTTPResolverWithTTL(urlTemplate string, timeout time.Duration, client *http.Client, cacheTTL time.Duration) Resolver {
-	if client == nil {
-		client = http.DefaultClient
+// WithResolverClient sets a custom *http.Client. A nil client is ignored, so the
+// default http.DefaultClient is used.
+func WithResolverClient(c *http.Client) ResolverOption {
+	return func(r *httpResolver) {
+		if c != nil {
+			r.client = c
+		}
 	}
-	if timeout > 0 {
-		client = &http.Client{Timeout: timeout, Transport: client.Transport}
+}
+
+// WithResolverCacheTTL sets the success-cache TTL. A non-positive value leaves
+// the default 10-minute TTL in place.
+func WithResolverCacheTTL(d time.Duration) ResolverOption {
+	return func(r *httpResolver) {
+		if d > 0 {
+			r.ttl = d
+		}
 	}
-	if cacheTTL <= 0 {
-		cacheTTL = 10 * time.Minute
-	}
-	return &httpResolver{
+}
+
+// NewHTTPResolver returns an online resolver. The urlTemplate must contain a
+// single %s which is replaced by the IP. Options override defaults: timeout 0
+// (no timeout), client http.DefaultClient, cacheTTL 10 minutes. Successful
+// lookups are cached for the configured TTL.
+func NewHTTPResolver(urlTemplate string, opts ...ResolverOption) Resolver {
+	r := &httpResolver{
 		url:      urlTemplate,
-		client:   client,
+		client:   http.DefaultClient,
 		cache:    make(map[string]entry),
-		ttl:      cacheTTL,
+		ttl:      10 * time.Minute,
 		inflight: make(map[string]*sync.Mutex),
 	}
+	for _, o := range opts {
+		o(r)
+	}
+	return r
 }
 
 // ipLock returns the per-IP mutex used to single-flight concurrent lookups. Each
