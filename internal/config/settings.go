@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -205,21 +206,27 @@ func SettingsJSON(s Settings) ([]byte, error) {
 func ParseSettingsJSON(b []byte) (Settings, error) {
 	var s Settings
 	err := json.Unmarshal(b, &s)
-	return s, err
+	if err != nil {
+		return s, fmt.Errorf("parse settings: %w", err)
+	}
+	return s, nil
 }
 
 // Persist writes the config to path as YAML, creating parent dirs.
 func Persist(c *Config, path string) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
+			return fmt.Errorf("create config dir: %w", err)
 		}
 	}
 	data, err := yaml.Marshal(c)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal config: %w", err)
 	}
-	return os.WriteFile(path, data, 0o644)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
 }
 
 // SetPassword updates the configured auth password in place.

@@ -371,7 +371,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validate config: %w", err)
 	}
 	cfg.warnInsecureDefaults()
 	return cfg, nil
