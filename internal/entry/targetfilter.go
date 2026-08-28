@@ -2,8 +2,8 @@
 // CONNECT / SOCKS5 target is run through isBlockedTarget before any upstream
 // dial, so forwarding to the operator's own admin API, cloud metadata
 // endpoints, or RFC 1918 / link-local / loopback addresses is denied by
-// default. IsBlockedURL / IsPrivateIP are the exported forms used by the
-// /api/sub/merge endpoint's SSRF guard. The filter is intentionally
+// default. IsBlockedURL is the exported form used by the /api/sub/merge
+// endpoint's SSRF guard. The filter is intentionally
 // conservative: when in doubt it refuses.
 package entry
 
@@ -182,12 +182,6 @@ func mustParseCIDRs(cidrs []string) []*net.IPNet {
 	}
 	return out
 }
-
-// IsPrivateIP is the exported form of isPrivateIP for callers outside the entry
-// package (notably the /api/sub/merge endpoint's SSRF guard). It reports whether
-// ip is in a private, loopback, link-local, multicast, or otherwise reserved
-// range — the same checklist isPrivateIP applies to entry-listener targets.
-func IsPrivateIP(ip net.IP) bool { return isPrivateIP(ip) }
 
 // IsBlockedURL validates rawURL for outbound fetching (SSRF defence for the
 // subscription merge endpoint). It accepts http/https only, rejects file:// and

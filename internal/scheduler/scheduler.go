@@ -245,16 +245,6 @@ type Option func(*Scheduler)
 // WithClock injects a clock (for tests).
 func WithClock(c Clock) Option { return func(s *Scheduler) { s.clock = c } }
 
-// WithRawToProxy overrides the RawProxy -> Proxy converter.
-func WithRawToProxy(f func(rp model.RawProxy, source string) model.Proxy) Option {
-	return func(s *Scheduler) { s.rawToProxy = f }
-}
-
-// WithAfterCheck registers a callback invoked after each check run completes.
-func WithAfterCheck(f func(jobID string, alive int)) Option {
-	return func(s *Scheduler) { s.afterCheck = f }
-}
-
 // WithEventBus injects an eventbus so the scheduler publishes fetch/check/log
 // events for the WS layer.
 func WithEventBus(b *eventbus.Bus) Option { return func(s *Scheduler) { s.bus = b } }

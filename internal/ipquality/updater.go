@@ -45,11 +45,6 @@ type Updater struct {
 // UpdaterOption configures an Updater.
 type UpdaterOption func(*Updater)
 
-// WithUpdaterHTTPClient overrides the download client.
-func WithUpdaterHTTPClient(c *http.Client) UpdaterOption {
-	return func(u *Updater) { u.client = c }
-}
-
 // WithUpdaterUserAgent sets the User-Agent header on downloads.
 func WithUpdaterUserAgent(ua string) UpdaterOption {
 	return func(u *Updater) { u.userAgent = ua }
