@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -33,9 +34,24 @@ type Options struct {
 	// speed-test endpoint when empty.
 	URLTestURL string
 	// URLTestIntervalS is the re-test interval for url-test groups. Defaults to
-	// 300 when zero.
+	// defaultURLTestIntervalS when zero.
 	URLTestIntervalS int
 }
+
+const (
+	// defaultURLTestURL is the default endpoint url-test groups probe. It is
+	// Google's connectivity-check path, which returns 204 on success — the de
+	// facto Clash/Mihomo speed-test target.
+	defaultURLTestURL = "http://www.gstatic.com/generate_204"
+	// defaultURLTestIntervalS is the default url-test re-test interval.
+	defaultURLTestIntervalS = 300
+	// defaultSSCipher is the fallback ss cipher when neither the transport nor
+	// the Raw "name|cipher" convention supplies one.
+	defaultSSCipher = "aes-256-gcm"
+	// nilVMessUUID is the placeholder UUID emitted for vmess nodes whose source
+	// had no uuid (Clash requires the field to be present and well-formed).
+	nilVMessUUID = "00000000-0000-0000-0000-000000000000"
+)
 
 // node is a single proxy entry as emitted to the YAML `proxies` section. The
 // fields are a tagged superset across all supported schemes; yaml.v3 drops the
@@ -122,10 +138,10 @@ type clashConfig struct {
 // callers can always serve a parseable document.
 func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 	if opts.URLTestURL == "" {
-		opts.URLTestURL = "http://www.gstatic.com/generate_204"
+		opts.URLTestURL = defaultURLTestURL
 	}
 	if opts.URLTestIntervalS <= 0 {
-		opts.URLTestIntervalS = 300
+		opts.URLTestIntervalS = defaultURLTestIntervalS
 	}
 	onlyAlive := true
 	if opts.OnlyAlive != nil {
@@ -456,13 +472,13 @@ func nodeName(p model.Proxy) string {
 	b.WriteString("-")
 	b.WriteString(p.Host)
 	b.WriteString(":")
-	b.WriteString(itoa(p.Port))
+	b.WriteString(strconv.Itoa(p.Port))
 	return b.String()
 }
 
 // ssCipher returns the ss cipher. When the proxy carries a Transport (parsed
 // from a Clash/v2base64 source), that cipher wins. Otherwise we fall back to
-// the legacy "name|cipher" Raw convention, defaulting to aes-256-gcm.
+// the legacy "name|cipher" Raw convention, defaulting to defaultSSCipher.
 func ssCipher(p model.Proxy) string {
 	if t := p.Transport; t != nil && t.Cipher != "" {
 		return t.Cipher
@@ -470,7 +486,7 @@ func ssCipher(p model.Proxy) string {
 	if i := strings.LastIndex(p.Raw, "|"); i >= 0 {
 		return p.Raw[i+1:]
 	}
-	return "aes-256-gcm"
+	return defaultSSCipher
 }
 
 // applyVMess populates vmess-specific transport fields. When the proxy carries
@@ -482,7 +498,7 @@ func ssCipher(p model.Proxy) string {
 func applyVMess(n *node, p model.Proxy) {
 	n.UUID = p.Password
 	if n.UUID == "" {
-		n.UUID = "00000000-0000-0000-0000-000000000000"
+		n.UUID = nilVMessUUID
 	}
 	n.AlterID = 0
 	t := p.Transport
@@ -594,28 +610,4 @@ func buildGroups(proxies []node, allNames []string, countries []string, latencie
 	}
 
 	return groups
-}
-
-// itoa is a small dependency-free int -> string helper.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := false
-	if n < 0 {
-		neg = true
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

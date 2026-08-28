@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -407,18 +408,20 @@ func rawToProxy(rp model.RawProxy, sourceName string) model.Proxy {
 		Name:      rp.Raw,
 	}
 	if p.Name == "" {
-		p.Name = rp.Host + ":" + itoaI(rp.Port)
+		p.Name = rp.Host + ":" + strconv.Itoa(rp.Port)
 	}
 	return p
 }
 
 // --- small helpers ---------------------------------------------------------
 
+// maxSnippetLen caps a content snippet for the error output.
+const maxSnippetLen = 120
+
 // truncate caps a content snippet for the error output.
 func truncate(s string) string {
-	const max = 120
-	if len(s) > max {
-		return s[:max] + "…"
+	if len(s) > maxSnippetLen {
+		return s[:maxSnippetLen] + "…"
 	}
 	return s
 }
@@ -502,19 +505,4 @@ func normalizeScheme(s string) string {
 	default:
 		return ""
 	}
-}
-
-// itoaI is a tiny int -> string helper.
-func itoaI(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

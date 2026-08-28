@@ -1,6 +1,7 @@
 package clash
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -368,14 +369,14 @@ func TestVMessServernameKey(t *testing.T) {
 
 // --- itoa helper ------------------------------------------------------------
 
-// TestItoa verifies the dependency-free int→string helper.
+// TestItoa verifies nodeName's int→string formatting (now strconv.Itoa).
 func TestItoa(t *testing.T) {
-	assert.Equal(t, "0", itoa(0))
-	assert.Equal(t, "1", itoa(1))
-	assert.Equal(t, "443", itoa(443))
-	assert.Equal(t, "65535", itoa(65535))
-	assert.Equal(t, "-1", itoa(-1))
-	assert.Equal(t, "-443", itoa(-443))
+	assert.Equal(t, "0", strconv.Itoa(0))
+	assert.Equal(t, "1", strconv.Itoa(1))
+	assert.Equal(t, "443", strconv.Itoa(443))
+	assert.Equal(t, "65535", strconv.Itoa(65535))
+	assert.Equal(t, "-1", strconv.Itoa(-1))
+	assert.Equal(t, "-443", strconv.Itoa(-443))
 }
 
 // --- buildNode unknown scheme -----------------------------------------------
@@ -552,9 +553,9 @@ func TestGenerateSortsByName(t *testing.T) {
 
 // --- itoa edge cases --------------------------------------------------------
 
-// TestItoaLarge verifies itoa handles large numbers.
+// TestItoaLarge verifies the int→string formatting handles large numbers.
 func TestItoaLarge(t *testing.T) {
-	assert.Equal(t, "2147483647", itoa(2147483647))
+	assert.Equal(t, "2147483647", strconv.Itoa(2147483647))
 }
 
 // --- Generate with URLTestURL and Interval defaults -------------------------
