@@ -3,6 +3,7 @@ package source
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 )
 
 // base64StdEncode returns the standard base64 encoding of b. Kept as a helper
@@ -25,38 +26,8 @@ func asString(v any) string {
 	case string:
 		return s
 	case float64:
-		return strconvFormatInt(int64(s))
+		return strconv.FormatInt(int64(s), 10)
 	default:
 		return ""
 	}
-}
-
-// strconvFormatInt is split out so we avoid importing strconv in this helper
-// file's docstring; it simply formats an int64.
-func strconvFormatInt(n int64) string {
-	return jsonInt(n)
-}
-
-// jsonInt formats n as a decimal string.
-func jsonInt(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	negative := false
-	if n < 0 {
-		negative = true
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if negative {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

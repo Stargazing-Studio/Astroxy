@@ -148,10 +148,6 @@ func looksLikeClashYAML(body []byte) bool {
 	if hasLinePrefix(body[:limit], "proxies:") {
 		return true
 	}
-	// Fall back to the content-type signal: a YAML media type almost always
-	// means Clash here. This is checked by the caller via the URL suffix /
-	// Content-Type header when available; this function is the last-resort
-	// body-sniff.
 	return false
 }
 
