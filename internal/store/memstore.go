@@ -33,7 +33,7 @@ func NewMemStore() Store {
 // Save upserts a single proxy.
 func (s *memStore) Save(_ context.Context, p model.Proxy) error {
 	if p.ID == "" {
-		return fmt.Errorf("proxy has empty ID")
+		return ErrEmptyProxyID
 	}
 	s.mu.Lock()
 	s.proxies[p.ID] = p
@@ -47,7 +47,7 @@ func (s *memStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 	for _, p := range ps {
 		if p.ID == "" {
 			s.mu.Unlock()
-			return fmt.Errorf("proxy has empty ID")
+			return ErrEmptyProxyID
 		}
 		s.proxies[p.ID] = p
 	}
@@ -180,7 +180,7 @@ func (s *memStore) Restore(_ context.Context, r io.Reader) error {
 // SaveSource upserts a source record.
 func (s *memStore) SaveSource(_ context.Context, src Source) error {
 	if src.ID == "" {
-		return fmt.Errorf("source has empty ID")
+		return ErrEmptySourceID
 	}
 	s.mu.Lock()
 	s.sources[src.ID] = src
@@ -226,10 +226,10 @@ func (s *memStore) DeleteSource(_ context.Context, id string) error {
 // ErrUsernameTaken. Same-ID/same-username updates are allowed.
 func (s *memStore) SaveUser(_ context.Context, u User) error {
 	if u.ID == "" {
-		return fmt.Errorf("user has empty ID")
+		return ErrEmptyUserID
 	}
 	if u.Username == "" {
-		return fmt.Errorf("user has empty username")
+		return ErrEmptyUsername
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

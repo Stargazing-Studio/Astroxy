@@ -455,7 +455,7 @@ func utcExpiresAt(t time.Time) time.Time {
 // Save upserts a single proxy. An empty ID is rejected, matching memStore.
 func (s *sqlStore) Save(_ context.Context, p model.Proxy) error {
 	if p.ID == "" {
-		return fmt.Errorf("proxy has empty ID")
+		return ErrEmptyProxyID
 	}
 	data, err := json.Marshal(p)
 	if err != nil {
@@ -497,7 +497,7 @@ func (s *sqlStore) BulkSave(_ context.Context, ps []model.Proxy) error {
 	for _, p := range ps {
 		if p.ID == "" {
 			_ = tx.Rollback()
-			return fmt.Errorf("proxy has empty ID")
+			return ErrEmptyProxyID
 		}
 		data, mErr := json.Marshal(p)
 		if mErr != nil {
@@ -649,7 +649,7 @@ func (s *sqlStore) Close() error { return s.db.Close() }
 // SaveSource upserts a source record by ID.
 func (s *sqlStore) SaveSource(_ context.Context, src Source) error {
 	if src.ID == "" {
-		return fmt.Errorf("source has empty ID")
+		return ErrEmptySourceID
 	}
 	data, err := json.Marshal(src)
 	if err != nil {
@@ -726,10 +726,10 @@ func (s *sqlStore) DeleteSource(_ context.Context, id string) error {
 // avoided to keep the schema portable across sqlite/mysql/postgres.
 func (s *sqlStore) SaveUser(_ context.Context, u User) error {
 	if u.ID == "" {
-		return fmt.Errorf("user has empty ID")
+		return ErrEmptyUserID
 	}
 	if u.Username == "" {
-		return fmt.Errorf("user has empty username")
+		return ErrEmptyUsername
 	}
 	data, err := json.Marshal(u)
 	if err != nil {

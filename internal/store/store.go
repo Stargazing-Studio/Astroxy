@@ -34,6 +34,18 @@ var ErrNotFound = errors.New("proxy not found")
 // ErrSourceNotFound is returned by GetSource when no source has the given ID.
 var ErrSourceNotFound = errors.New("source not found")
 
+// ErrEmptyProxyID is returned by Save/BulkSave when a proxy has no ID.
+var ErrEmptyProxyID = errors.New("proxy has empty ID")
+
+// ErrEmptySourceID is returned by SaveSource when a source has no ID.
+var ErrEmptySourceID = errors.New("source has empty ID")
+
+// ErrEmptyUserID is returned by SaveUser when a user has no ID.
+var ErrEmptyUserID = errors.New("user has empty ID")
+
+// ErrEmptyUsername is returned by SaveUser when a user has no username.
+var ErrEmptyUsername = errors.New("user has empty username")
+
 // Filter narrows a List query. A zero value returns everything.
 type Filter struct {
 	Country string
@@ -404,7 +416,7 @@ func (s *bboltStore) Restore(_ context.Context, r io.Reader) error {
 // putProxy serializes and stores a proxy under its ID.
 func putProxy(b *bbolt.Bucket, p model.Proxy) error {
 	if p.ID == "" {
-		return fmt.Errorf("proxy has empty ID")
+		return ErrEmptyProxyID
 	}
 	data, err := json.Marshal(p)
 	if err != nil {
@@ -461,7 +473,7 @@ func matches(p model.Proxy, f Filter) bool {
 // SaveSource upserts a source record by ID.
 func (s *bboltStore) SaveSource(_ context.Context, src Source) error {
 	if src.ID == "" {
-		return fmt.Errorf("source has empty ID")
+		return ErrEmptySourceID
 	}
 	data, err := json.Marshal(src)
 	if err != nil {
@@ -517,10 +529,10 @@ func (s *bboltStore) DeleteSource(_ context.Context, id string) error {
 // username (e.g. a role/2FA update) is allowed.
 func (s *bboltStore) SaveUser(_ context.Context, u User) error {
 	if u.ID == "" {
-		return fmt.Errorf("user has empty ID")
+		return ErrEmptyUserID
 	}
 	if u.Username == "" {
-		return fmt.Errorf("user has empty username")
+		return ErrEmptyUsername
 	}
 	data, err := json.Marshal(u)
 	if err != nil {
