@@ -199,7 +199,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		// admin principal. Block it (the disable flag in the same request, if
 		// present, only makes the lockout worse, so the demote guard alone
 		// suffices).
-		if u.Role == store.RoleAdmin && role != store.RoleAdmin && s.isLastEnabledAdmin(u.ID) {
+		if u.Role == store.RoleAdmin && role != store.RoleAdmin && s.isLastEnabledAdmin(r.Context(), u.ID) {
 			writeError(w, http.StatusConflict, errors.New("cannot demote the last admin"))
 			return
 		}
@@ -208,7 +208,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if body.Disabled != nil {
 		// Disabling the last enabled admin would lock out the admin surface.
 		if *body.Disabled && u.Role == store.RoleAdmin && !u.Disabled {
-			if s.isLastEnabledAdmin(u.ID) {
+			if s.isLastEnabledAdmin(r.Context(), u.ID) {
 				writeError(w, http.StatusConflict, errors.New("cannot disable the last admin"))
 				return
 			}
@@ -255,7 +255,7 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("cannot delete your own account"))
 		return
 	}
-	if u.Role == store.RoleAdmin && !u.Disabled && s.isLastEnabledAdmin(u.ID) {
+	if u.Role == store.RoleAdmin && !u.Disabled && s.isLastEnabledAdmin(r.Context(), u.ID) {
 		writeError(w, http.StatusConflict, errors.New("cannot delete the last admin"))
 		return
 	}
@@ -421,7 +421,7 @@ func (s *Server) handleDisable2FA(w http.ResponseWriter, r *http.Request) {
 		s.auth.InvalidateUserSessions(u.Username)
 	}
 	if s.logs != nil {
-		s.logs.AppendWith("audit", "POST /api/users/{id}/2fa/disable -> sessions revoked", u.Username, auth.ClientIPFromRequest(r), s.nowT())
+		s.logs.AppendWith("audit", "POST /api/users/{id}/disable-2fa -> sessions revoked", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -447,12 +447,16 @@ func statusForUserErr(err error) int {
 	return http.StatusInternalServerError
 }
 
-// isLastEnabledAdmin reports whether the admin user with id is the only enabled
-// admin remaining. A disabled or non-admin user is never "the last admin". The
-// count includes only enabled admins; a second enabled admin means the caller
-// is not the last.
-func (s *Server) isLastEnabledAdmin(id string) bool {
-	users, err := s.store.ListUsers(context.Background())
+// isLastEnabledAdmin reports whether at most one enabled admin remains in the
+// user store. A disabled or non-admin user is never "the last admin". The count
+// includes only enabled admins; a second enabled admin means the caller is not
+// the last. The id parameter is accepted for interface symmetry with the
+// calling handlers but is not consulted: the guard merely checks the enabled
+// admin headcount, so the returned value is independent of which user id is
+// passed. Callers that need to assert the user in question is itself an
+// enabled admin do that check themselves before calling this helper.
+func (s *Server) isLastEnabledAdmin(ctx context.Context, id string) bool {
+	users, err := s.store.ListUsers(ctx)
 	if err != nil {
 		// On a store error, fail closed: treat the caller as the last admin so
 		// we do not risk a lockout by allowing the operation.
@@ -464,7 +468,9 @@ func (s *Server) isLastEnabledAdmin(id string) bool {
 			enabledAdmins++
 		}
 	}
-	// If only one enabled admin remains and it is this user, they are the last.
+	// If at most one enabled admin remains, the caller is the last (or the
+	// only) enabled admin and the operation would leave the console without an
+	// admin principal.
 	return enabledAdmins <= 1
 }
 
