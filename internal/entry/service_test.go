@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
 )
 
 // stubSource returns a fixed set of healthy nodes. It also implements NodeByID
@@ -499,4 +501,93 @@ func TestHandleConnectionRejectRuleDoesNotPin(t *testing.T) {
 		&stubForwarder{}, newStubRecorder(), &stubBlacklister{})
 	svc.UpdateRules([]RuleConfig{{Match: "example.com", Action: RuleActionReject, Target: "whatever"}})
 	assert.Empty(t, svc.pinnedNodeID("example.com:443"))
+}
+
+// --- §9 lease persistence wiring tests -----------------------------------
+//
+// These cover the entry-layer wiring surface only: WithLeaseStore injection
+// (nil is a no-op, a real store replaces the in-memory table) and the
+// RestoreLeases/PersistLeases pass-through to the sticky table (nil store =
+// no-op returning nil, real store writes/reads the bbolt file). The full
+// Persist/Restore round-trip semantics (expiry drop, IP-counter rebuild) are
+// covered by internal/sticky/lease_store_test.go, which can reach the
+// package-private lease-table fields; the entry layer only needs to confirm
+// it forwards correctly.
+
+// TestRestorePersistLeases_NilStoreNoOp verifies that a Service built
+// without WithLeaseStore (the default, in-memory table) reports nil from
+// RestoreLeases and PersistLeases and never touches the filesystem. This is
+// the default config path: lease_store_path empty → pure in-memory.
+func TestRestorePersistLeases_NilStoreNoOp(t *testing.T) {
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	svc := newTestService(t, Config{Strategy: StrategyRoundRobin}, src, fw, rec, bl)
+
+	// Neither should error or panic on a nil store.
+	if err := svc.RestoreLeases(context.Background()); err != nil {
+		t.Errorf("RestoreLeases with nil store = %v; want nil", err)
+	}
+	if err := svc.PersistLeases(context.Background()); err != nil {
+		t.Errorf("PersistLeases with nil store = %v; want nil", err)
+	}
+}
+
+// TestWithLeaseStore_PersistWritesFile verifies that a Service built with a
+// real bbolt lease store writes a non-empty bbolt file when PersistLeases is
+// called, and that RestoreLeases on a fresh service backed by the same file
+// returns nil without error. It does not assert lease contents (the entry
+// layer exposes no lease query); the round-trip correctness is asserted in
+// internal/sticky/lease_store_test.go.
+func TestWithLeaseStore_PersistWritesFile(t *testing.T) {
+	path := t.TempDir() + "/leases.db"
+
+	// Phase 1: build a service with a real lease store, Persist, close store.
+	ls1, err := sticky.NewBoltLeaseStore(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ls1.Close() })
+
+	src := &stubSource{nodes: []model.Proxy{{ID: "n1", Scheme: model.SchemeHTTP}}}
+	fw := &stubForwarder{}
+	rec := newStubRecorder()
+	bl := &stubBlacklister{}
+	cfg := Config{Strategy: StrategyRoundRobin, Sticky: StickyConfig{Enabled: true, TTLSeconds: 300}}
+	svc1 := New(cfg, src,
+		WithForwarder(fw),
+		WithRecorder(rec),
+		WithBlacklister(bl),
+		WithLeaseStore(ls1),
+	)
+
+	// Persist an empty live lease set (no connections made). This must still
+	// produce a valid bbolt file on disk (the bucket exists; SaveLeases is a
+	// full-snapshot replace that leaves an empty bucket).
+	require.NoError(t, svc1.PersistLeases(context.Background()))
+
+	// The file must exist and be non-empty (bbolt writes at least the header).
+	info, err := os.Stat(path)
+	require.NoError(t, err, "lease store file should exist after Persist")
+	assert.Greater(t, info.Size(), int64(0), "lease store file should be non-empty")
+
+	// Restore on the same service is a no-op-ish read (empty bucket → no leases);
+	// it must not error. The full round-trip (Persist with leases, then Restore
+	// in a fresh process) is covered by the sticky package tests.
+	require.NoError(t, svc1.RestoreLeases(context.Background()))
+
+	// Phase 2: a fresh service backed by a re-opened store at the same path
+	// (simulating a restart) must Restore without error. We do not assert
+	// lease contents here — the entry layer exposes no query surface, and
+	// the round-trip is already validated in internal/sticky.
+	_ = ls1.Close()
+	ls2, err := sticky.NewBoltLeaseStore(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ls2.Close() })
+	svc2 := New(cfg, src,
+		WithForwarder(fw),
+		WithRecorder(rec),
+		WithBlacklister(bl),
+		WithLeaseStore(ls2),
+	)
+	require.NoError(t, svc2.RestoreLeases(context.Background()))
 }

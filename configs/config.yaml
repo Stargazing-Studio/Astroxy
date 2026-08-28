@@ -363,6 +363,9 @@ entry:
         enabled: false
         ttl_seconds: 300
         load_balance_strategy: balanced   # balanced|prefer-low-latency|prefer-idle-ip
+        # lease_store_path: ""   # bbolt 文件路径；空=纯内存（默认，重启丢租约）。
+                                   # 设置后启动 Restore 恢复未过期租约，关闭 Persist 全量快照。
+                                   # 建议放数据目录，如 "data/leases.db"。仅在 sticky.enabled=true 时生效。
     # Domain-routing rules consulted before forwarding. Each rule matches a
     # target domain (exact or wildcard `*.suffix`) and selects an action:
     #   proxy  : forward through the pool (default). When Target is non-empty,

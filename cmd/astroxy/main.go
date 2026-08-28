@@ -38,6 +38,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
+	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/web"
 )
@@ -292,6 +293,21 @@ func run(args []string) int {
 		appLog.Warnf("SECURITY: auth disabled (empty auth.password) — all API endpoints are open to any caller; do not expose this instance to untrusted networks")
 	}
 
+	// Sticky lease persistence (optional). When lease_store_path is set, open a
+	// bbolt-backed lease store that snapshots leases on shutdown and restores
+	// them on startup. Empty path = pure in-memory (default, no-op).
+	var leaseStore *sticky.BoltLeaseStore
+	if cfg.Entry.Sticky.Enabled && cfg.Entry.Sticky.LeaseStorePath != "" {
+		ls, err := sticky.NewBoltLeaseStore(cfg.Entry.Sticky.LeaseStorePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open lease store: %v\n", err)
+			return 1
+		}
+		leaseStore = ls
+		defer leaseStore.Close()
+		appLog.Infof("sticky: lease persistence enabled at %s", cfg.Entry.Sticky.LeaseStorePath)
+	}
+
 	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the
 	// health endpoint reports listener state; Start is a no-op when disabled.
 	entrySvc := entry.New(entry.Config{
@@ -315,12 +331,14 @@ func run(args []string) int {
 			Enabled:             cfg.Entry.Sticky.Enabled,
 			TTLSeconds:          cfg.Entry.Sticky.TTLSeconds,
 			LoadBalanceStrategy: cfg.Entry.Sticky.LoadBalanceStrategy,
+			LeaseStorePath:      cfg.Entry.Sticky.LeaseStorePath,
 		},
 	}, storeNodeSource{st: st},
 		entry.WithRecorder(mtr),
 		entry.WithBlacklister(storeBlacklister{st: st}),
 		entry.WithEventBus(bus),
 		entry.WithLogger(appLog),
+		entry.WithLeaseStore(leaseStore),
 	)
 
 	// Scheduler.
@@ -406,6 +424,7 @@ func run(args []string) int {
 					Enabled:             updated.Entry.Sticky.Enabled,
 					TTLSeconds:          updated.Entry.Sticky.TTLSeconds,
 					LoadBalanceStrategy: updated.Entry.Sticky.LoadBalanceStrategy,
+					LeaseStorePath:      updated.Entry.Sticky.LeaseStorePath,
 				},
 			})
 			if err := mgr.Rebuild(updated, fetcher); err != nil {
@@ -482,6 +501,14 @@ func run(args []string) int {
 		}
 	}()
 
+	// Restore persisted sticky leases before the entry listener starts serving.
+	// Restore rebuilds the in-memory lease table under the table mutex; calling
+	// it before Start avoids racing the decision path. A failure is non-fatal:
+	// the table is left empty and the service starts with fresh lease creation.
+	if err := entrySvc.RestoreLeases(ctx); err != nil {
+		appLog.Errorf("restore sticky leases: %v", err)
+	}
+
 	// Start the entry listeners (no-op when disabled). In distributor mode the
 	// entry listener is never started — the instance only distributes nodes.
 	// Tracked in wg so graceful shutdown waits for Stop() to close the
@@ -512,6 +539,13 @@ func run(args []string) int {
 	// listeners and waits for in-flight handlers to finish. In distributor mode
 	// Start was a no-op, so Stop is a no-op too.
 	entrySvc.Stop()
+	// Persist the live sticky leases after the entry listener has stopped
+	// accepting new connections and in-flight handlers have drained, so the
+	// snapshot captures the final lease set. Persist is a weak cache: a failure
+	// is logged but does not affect shutdown.
+	if err := entrySvc.PersistLeases(context.Background()); err != nil {
+		appLog.Errorf("persist sticky leases: %v", err)
+	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutCtx)

@@ -117,6 +117,7 @@ type StickyConfig struct {
 	Enabled              bool
 	TTLSeconds           int
 	LoadBalanceStrategy  string
+	LeaseStorePath       string
 }
 
 // APIKey is a named per-client entry authentication key. The Name is a
@@ -305,6 +306,36 @@ func WithEventBus(b *eventbus.Bus) Option { return func(s *Service) { s.bus = b 
 // (logx is nil-safe) — useful for tests that do not want entry diagnostics
 // polluting their output.
 func WithLogger(l *logx.Logger) Option { return func(s *Service) { s.logger = l } }
+
+// WithLeaseStore injects a persistence backend for the sticky lease table.
+// A nil ls is a no-op (the table stays pure in-memory, Persist/Restore are
+// no-ops). Must be applied before the service starts serving; the Option
+// replaces the default in-memory table that New constructs.
+func WithLeaseStore(ls sticky.LeaseStore) Option {
+	return func(s *Service) {
+		if ls == nil {
+			return
+		}
+		s.sticky = sticky.NewLeaseTableWithStore(ls)
+	}
+}
+
+// RestoreLeases reloads the persisted lease snapshot from the configured
+// store into the in-memory table. It is a no-op (returns nil) when no store
+// was injected. Must be called before Start so the rebuild does not race the
+// decision path. A Restore failure is non-fatal: the table is left empty and
+// the service continues with fresh lease creation.
+func (s *Service) RestoreLeases(ctx context.Context) error {
+	return s.sticky.Restore(ctx)
+}
+
+// PersistLeases writes a full snapshot of the live leases to the configured
+// store. It is a no-op (returns nil) when no store was injected. Safe to call
+// concurrently with the decision path (Persist snapshots lock-free then
+// writes outside the table mutex).
+func (s *Service) PersistLeases(ctx context.Context) error {
+	return s.sticky.Persist(ctx)
+}
 
 // UpdateAPIKeys replaces the per-client API key set at runtime (called by the
 // API layer when keys are added/removed). A connection that already fetched

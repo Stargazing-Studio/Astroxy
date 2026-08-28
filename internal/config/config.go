@@ -143,6 +143,7 @@ type StickyConfig struct {
 	Enabled             bool   `yaml:"enabled" json:"enabled"`
 	TTLSeconds          int    `yaml:"ttl_seconds" json:"ttl_seconds"`
 	LoadBalanceStrategy string `yaml:"load_balance_strategy" json:"load_balance_strategy"`
+	LeaseStorePath      string `yaml:"lease_store_path" json:"lease_store_path"`
 }
 
 // APIKeyConfig is a named per-client entry authentication key. The Name is a

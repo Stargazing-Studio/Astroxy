@@ -17,10 +17,10 @@ import (
 // without crashing. They use only stdlib + t.TempDir() for the bbolt file —
 // no network, no sleep.
 
-// newTestBoltStore opens a fresh bboltLeaseStore at a temp path and registers
+// newTestBoltStore opens a fresh BoltLeaseStore at a temp path and registers
 // Close as a cleanup. Returns the store and its file path so a test can
 // simulate a restart by closing and re-opening at the same path.
-func newTestBoltStore(t *testing.T) (*bboltLeaseStore, string) {
+func newTestBoltStore(t *testing.T) (*BoltLeaseStore, string) {
 	t.Helper()
 	path := t.TempDir() + "/leases.db"
 	s, err := NewBoltLeaseStore(path)
@@ -31,9 +31,9 @@ func newTestBoltStore(t *testing.T) (*bboltLeaseStore, string) {
 	return s, path
 }
 
-// reopenBoltStore re-opens a bboltLeaseStore at path (simulating a process
+// reopenBoltStore re-opens a BoltLeaseStore at path (simulating a process
 // restart) and registers Close as a cleanup.
-func reopenBoltStore(t *testing.T, path string) *bboltLeaseStore {
+func reopenBoltStore(t *testing.T, path string) *BoltLeaseStore {
 	t.Helper()
 	s, err := NewBoltLeaseStore(path)
 	if err != nil {

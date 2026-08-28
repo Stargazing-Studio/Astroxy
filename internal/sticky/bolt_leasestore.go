@@ -26,12 +26,12 @@ import (
 	"go.etcd.io/bbolt"
 )
 
-// leasesBucket is the single bbolt bucket used by bboltLeaseStore. It maps
+// leasesBucket is the single bbolt bucket used by BoltLeaseStore. It maps
 // account (string) -> JSON-encoded Lease. The bucket is created in
 // NewBoltLeaseStore and recreated on every SaveLeases (full-snapshot replace).
 var leasesBucket = []byte("leases")
 
-// bboltLeaseStore is a LeaseStore backed by a single bbolt file. It owns the
+// BoltLeaseStore is a LeaseStore backed by a single bbolt file. It owns the
 // *bbolt.DB handle it opens and closes it in Close. It is safe for concurrent
 // use: bbolt serializes transactions, so concurrent SaveLeases/LoadLeases
 // calls are ordered by bbolt's internal lock.
@@ -40,7 +40,7 @@ var leasesBucket = []byte("leases")
 // hits the file. Lease volumes are expected to be in the low thousands (one
 // per sticky account), so the I/O cost is negligible compared to the proxy
 // store, and the simplicity of stateless read/write is worth it.
-type bboltLeaseStore struct {
+type BoltLeaseStore struct {
 	db *bbolt.DB
 }
 
@@ -53,7 +53,7 @@ type bboltLeaseStore struct {
 // path must be non-empty. An empty path is an error rather than silently
 // falling back to a temp file, because the caller (the integration layer)
 // is the only one that knows the right place for state.
-func NewBoltLeaseStore(path string) (*bboltLeaseStore, error) {
+func NewBoltLeaseStore(path string) (*BoltLeaseStore, error) {
 	if path == "" {
 		return nil, fmt.Errorf("sticky: empty lease store path")
 	}
@@ -76,13 +76,13 @@ func NewBoltLeaseStore(path string) (*bboltLeaseStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("sticky: create leases bucket: %w", err)
 	}
-	return &bboltLeaseStore{db: db}, nil
+	return &BoltLeaseStore{db: db}, nil
 }
 
 // Close closes the underlying bbolt handle. It is safe to call multiple
 // times; subsequent calls return nil (bbolt.Close on a closed db is a no-op).
 // After Close, SaveLeases/LoadLeases return an error.
-func (s *bboltLeaseStore) Close() error {
+func (s *BoltLeaseStore) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -101,7 +101,7 @@ func (s *bboltLeaseStore) Close() error {
 // before Persist calls this). A lease with an empty Account is skipped: it
 // cannot be keyed, and LoadLeases would have no way to rebuild the map entry
 // for it. This matches Restore's account check.
-func (s *bboltLeaseStore) SaveLeases(_ context.Context, leases []Lease) error {
+func (s *BoltLeaseStore) SaveLeases(_ context.Context, leases []Lease) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("sticky: lease store closed")
 	}
@@ -142,7 +142,7 @@ func (s *bboltLeaseStore) SaveLeases(_ context.Context, leases []Lease) error {
 // A lease that fails to unmarshal is skipped: a corrupt row does not prevent
 // the rest of the snapshot from loading. Restore then drops any expired
 // leases, so a stale corrupt row cannot pin an IP counter forever.
-func (s *bboltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
+func (s *BoltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("sticky: lease store closed")
 	}
@@ -170,5 +170,5 @@ func (s *bboltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 	return out, nil
 }
 
-// Compile-time check: bboltLeaseStore satisfies the LeaseStore interface.
-var _ LeaseStore = (*bboltLeaseStore)(nil)
+// Compile-time check: BoltLeaseStore satisfies the LeaseStore interface.
+var _ LeaseStore = (*BoltLeaseStore)(nil)
