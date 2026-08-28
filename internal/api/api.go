@@ -786,7 +786,11 @@ func bearerToken(r *http.Request) string {
 	if !strings.HasPrefix(strings.ToLower(h), "bearer ") {
 		return ""
 	}
-	return strings.TrimSpace(h[len("Bearer "):])
+	// The 7-byte "bearer " prefix was already confirmed case-insensitively
+	// above, so the opaque token begins at byte 7 of the original header.
+	// Slice the original h (not the lowercased copy) to preserve the token's
+	// own bytes — a bearer token is opaque and its case may matter.
+	return strings.TrimSpace(h[7:])
 }
 
 // tokenFromRequest extracts the session token from the same locations the
