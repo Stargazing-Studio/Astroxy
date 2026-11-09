@@ -10,6 +10,7 @@ import { Zap, Eye, EyeOff, Loader2, Server, CheckCircle2, AlertCircle, ArrowLeft
 import { api, ApiError } from '@/lib/api'
 import { clearSession, REMEMBER_KEY } from '@/lib/session'
 import { useAuth } from '@/lib/auth-context'
+import { useHealthStatus } from '@/hooks/use-health'
 import { useI18n } from '@/lib/i18n'
 
 interface ValidationError {
@@ -21,7 +22,8 @@ export default function LoginPage() {
   const router = useRouter()
   const { t } = useI18n()
   const { login, login2FA } = useAuth()
-  const [username, setUsername] = useState('')
+  const health = useHealthStatus()
+  const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [rememberMe, setRememberMe] = useState(false)
@@ -86,7 +88,7 @@ export default function LoginPage() {
 
     try {
       const result = await login(username, password, rememberMe)
-      if ('requires2FA' in result && result.requires2FA) {
+      if ('requires2FA' in result) {
         // Backend issued a challenge — swap to the 2FA code-entry step. We
         // keep username/password/rememberMe so a back-to-credentials action
         // restores the form as the user left it. Clear the password field
@@ -407,11 +409,24 @@ export default function LoginPage() {
             </form>
           )}
 
-          {/* System status */}
+          {/* System status — derived from the live /api/health poll */}
           <div className="mt-8 flex items-center justify-center gap-2 rounded-xl bg-muted/50 px-4 py-3">
             <Server className="h-4 w-4 text-muted-foreground" />
-            <span className="text-xs text-muted-foreground">{t('login.backendConnected')}</span>
-            <span className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
+            <span className="text-xs text-muted-foreground">
+              {health === 'online'
+                ? t('login.backendConnected')
+                : health === 'connecting'
+                  ? t('login.backendConnecting')
+                  : t('login.backendOffline')}
+            </span>
+            <span
+              className={cn(
+                'h-2 w-2 rounded-full',
+                health === 'online' && 'bg-status-healthy animate-pulse',
+                health === 'connecting' && 'bg-status-pending animate-pulse',
+                health === 'offline' && 'bg-status-unavailable',
+              )}
+            />
           </div>
         </div>
 

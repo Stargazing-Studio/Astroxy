@@ -1,7 +1,9 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useId, cloneElement, isValidElement, Children } from 'react'
 import { AppShell } from '@/components/app-shell'
+import { useFetch } from '@/hooks/use-fetch'
+import { EntryKeysPanel } from '@/components/settings/entry-keys-panel'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
@@ -26,8 +28,9 @@ import {
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
-import { Settings as SettingsType, LogLevelSetting, Strategy, GeoIPDatabase, APIKeyConfig } from '@/lib/types'
+import { Settings as SettingsType, LogLevelSetting, Strategy, GeoIPDatabase } from '@/lib/types'
 import { useI18n } from '@/lib/i18n'
+import { useAuth } from '@/lib/auth-context'
 import {
   Settings,
   Server,
@@ -45,8 +48,6 @@ import {
   X,
   AlertCircle,
   Key,
-  Plus,
-  Trash2,
   Eye,
   EyeOff,
   Send,
@@ -54,6 +55,8 @@ import {
   Upload,
   FileWarning,
   Database,
+  Link2,
+  Wand2,
 } from 'lucide-react'
 
 interface SettingsSectionProps {
@@ -91,7 +94,7 @@ function SettingsSection({
             <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {needsReload && (
             <span className="flex items-center gap-1.5 rounded-full bg-status-pending/10 px-2.5 py-1 text-[10px] font-medium text-status-pending">
               <AlertTriangle className="h-3 w-3" />
@@ -119,29 +122,92 @@ interface SettingRowProps {
   children: React.ReactNode
 }
 
-function SettingRow({ label, description, recommended, error, children }: SettingRowProps) {
+// Controls that render a natively labelable element, so a <label htmlFor>
+// names them. Radix Slider is not one of these: it renders role="slider" on its
+// Thumb, so it is named via aria-labelledby on the Slider (forwarded to the
+// thumbs by components/ui/slider.tsx). Without this the controls had no
+// accessible name (WCAG 1.3.1 / 3.3.2 / 4.1.2 — see
+// docs/DEEP_REVIEW_2026-09-08.md R35).
+const LABELABLE_CONTROLS = new Set<unknown>([Input, Switch, SelectTrigger])
+
+// assignControlA11y walks the (possibly nested) control tree and stamps the
+// labelling/description attributes onto the actual control, recursing through
+// wrapper elements (e.g. an input inside a flex row).
+function assignControlA11y(
+  node: React.ReactNode,
+  id: string,
+  labelId: string,
+  describedBy: string | undefined,
+): React.ReactNode {
+  if (!isValidElement(node)) return node
+  const el = node as React.ReactElement<Record<string, unknown>>
+  if (el.type === Slider) {
+    return cloneElement(el, { 'aria-labelledby': labelId, 'aria-describedby': describedBy })
+  }
+  if (LABELABLE_CONTROLS.has(el.type)) {
+    return cloneElement(el, { id, 'aria-describedby': describedBy })
+  }
+  const children = el.props.children as React.ReactNode
+  if (children === undefined) return node
+  return cloneElement(
+    el,
+    undefined,
+    Children.map(children, (child) => assignControlA11y(child, id, labelId, describedBy)),
+  )
+}
+
+// containsSlider reports whether the control tree holds a Slider, whose field is
+// named via aria-labelledby rather than label htmlFor.
+function containsSlider(node: React.ReactNode): boolean {
+  let found = false
+  Children.forEach(node, (child) => {
+    if (found || !isValidElement(child)) return
+    const el = child as React.ReactElement<Record<string, unknown>>
+    if (el.type === Slider) {
+      found = true
+      return
+    }
+    found = containsSlider(el.props.children as React.ReactNode)
+  })
+  return found
+}
+
+export function SettingRow({ label, description, recommended, error, children }: SettingRowProps) {
   const { t } = useI18n()
+  // useId returns colons ("<r1>") which are awkward in ids/CSS selectors; strip.
+  const controlId = `setting-${useId().replace(/:/g, '')}`
+  const labelId = `${controlId}-label`
+  const descId = `${controlId}-desc`
+  const recId = `${controlId}-rec`
+  const errId = `${controlId}-err`
+  const describedBy =
+    [description && descId, recommended && recId, error && errId].filter(Boolean).join(' ') || undefined
+  // A Slider field is named through aria-labelledby on its thumb, so the
+  // <label> must not claim a htmlFor association it cannot honour.
+  const labelFor = containsSlider(children) ? undefined : controlId
   return (
-    <div className="flex items-start justify-between gap-8 py-4 border-b border-border last:border-0">
+    <div className="flex flex-col items-start justify-between gap-3 border-b border-border py-4 last:border-0 lg:flex-row lg:gap-8">
       <div className="space-y-1">
-        <label className="text-sm font-medium text-foreground">{label}</label>
+        <label id={labelId} htmlFor={labelFor} className="text-sm font-medium text-foreground">{label}</label>
         {description && (
-          <p className="text-xs text-muted-foreground">{description}</p>
+          <p id={descId} className="text-xs text-muted-foreground">
+            {description}
+          </p>
         )}
         {recommended && (
-          <p className="flex items-center gap-1 text-xs text-primary">
+          <p id={recId} className="flex items-center gap-1 text-xs text-primary">
             <Info className="h-3 w-3" />
             {t('settings.recommended', { value: recommended })}
           </p>
         )}
         {error && (
-          <p className="flex items-center gap-1 text-xs text-destructive">
+          <p id={errId} className="flex items-center gap-1 text-xs text-destructive">
             <AlertCircle className="h-3 w-3" />
             {error}
           </p>
         )}
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="w-full min-w-0 lg:w-auto lg:shrink-0">{assignControlA11y(children, controlId, labelId, describedBy)}</div>
     </div>
   )
 }
@@ -171,7 +237,8 @@ const initialSettings = {
   refreshOnStartup: true,
   enableGeoIP: true,
   geoIPDatabase: 'maxmind',
-  preferredRegions: 'Asia Pacific',
+  preferredRegions: 'Any',
+  subToken: '',
 }
 
 // Map the backend Settings JSON (numbers) to the form's mixed string/array shape.
@@ -203,7 +270,8 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
     refreshOnStartup: cfg.refreshOnStartup ?? initialSettings.refreshOnStartup,
     enableGeoIP: cfg.enableGeoIP ?? initialSettings.enableGeoIP,
     geoIPDatabase: (cfg.geoIPDatabase as FormSettings['geoIPDatabase']) ?? initialSettings.geoIPDatabase,
-    preferredRegions: cfg.preferredRegions ?? initialSettings.preferredRegions,
+    preferredRegions: cfg.preferredRegions || initialSettings.preferredRegions,
+    subToken: cfg.subToken ?? initialSettings.subToken,
   }
 }
 
@@ -214,8 +282,8 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     logLevel: s.logLevel as LogLevelSetting,
     enableMetrics: s.enableMetrics,
     mode: s.mode,
-    httpPort: parseInt(s.httpPort) || 0,
-    socksPort: parseInt(s.socksPort) || 0,
+    httpPort: Number(s.httpPort) || 0,
+    socksPort: Number(s.socksPort) || 0,
     bindAddress: s.bindAddress,
     allowLan: s.allowLan,
     enableMultiPort: s.enableMultiPort,
@@ -224,8 +292,8 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     strategy: s.strategy as Strategy,
     maxRetries: s.maxRetries[0] ?? 0,
     retryDelay: s.retryDelay[0] ?? 0,
-    healthCheckInterval: parseInt(s.healthCheckInterval) || 0,
-    healthCheckTimeout: parseInt(s.healthCheckTimeout) || 0,
+    healthCheckInterval: Number(s.healthCheckInterval) || 0,
+    healthCheckTimeout: Number(s.healthCheckTimeout) || 0,
     unhealthyThreshold: s.unhealthyThreshold[0] ?? 1,
     autoBlacklist: s.autoBlacklist,
     autoRefresh: s.autoRefresh,
@@ -234,44 +302,40 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     enableGeoIP: s.enableGeoIP,
     geoIPDatabase: s.geoIPDatabase as GeoIPDatabase,
     preferredRegions: s.preferredRegions,
+    subToken: s.subToken,
   }
 }
 
 export default function SettingsPage() {
   const { t } = useI18n()
+  const listenerStatus = useFetch(() => api.system.health(), [])
+  const mixedPorts = listenerStatus.data?.listener?.mixed_ports
   const [isSaving, setIsSaving] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [saveSuccess, setSaveSuccess] = useState(false)
   const [showUnsavedDialog, setShowUnsavedDialog] = useState(false)
   const [pendingNavigation, setPendingNavigation] = useState<string | null>(null)
   const [validationErrors, setValidationErrors] = useState<ValidationError[]>([])
-  const [changedFields, setChangedFields] = useState<Set<string>>(new Set())
   const [requiresReload, setRequiresReload] = useState(false)
   const [isReloading, setIsReloading] = useState(false)
 
-  // API Keys (entry keys) — loaded separately via /api/entry/keys.
-  const [apiKeys, setApiKeys] = useState<APIKeyConfig[]>([])
-  const [apiKeysLoading, setApiKeysLoading] = useState(true)
-  const [newKeyName, setNewKeyName] = useState('')
-  const [newKeyKey, setNewKeyKey] = useState('')
-  const [addingKey, setAddingKey] = useState(false)
-  const [revealedKeys, setRevealedKeys] = useState<Set<string>>(new Set())
+  const [keysRevision, setKeysRevision] = useState(0)
+
+  // Subscription token visibility (settings page). The token is a shared
+  // credential for the public /api/sub feed; the field is masked by default.
+  const [showSubToken, setShowSubToken] = useState(false)
 
   // Config import/export (G3). exporting downloads the full config YAML
   // (secrets redacted by default); importing replaces the live config from a
   // chosen YAML file. Both are admin-only on the backend.
   const [exporting, setExporting] = useState(false)
   const [importing, setImporting] = useState(false)
+  const importBusy = useRef(false)
   const [showImportDialog, setShowImportDialog] = useState(false)
   const [pendingImport, setPendingImport] = useState<string | null>(null)
   const [pendingImportName, setPendingImportName] = useState<string>('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  // Confirm dialogs for destructive actions that previously used the native
-  // window.confirm(). The API key delete tracks which key is being removed;
-  // the export-with-secrets confirm gates the includeSecrets=true path.
-  const [showApiKeyDeleteDialog, setShowApiKeyDeleteDialog] = useState(false)
-  const [deleteKeyName, setDeleteKeyName] = useState<string | null>(null)
   const [showExportSecretsDialog, setShowExportSecretsDialog] = useState(false)
 
   // Backup / restore (G4). backing up downloads a full store snapshot
@@ -280,6 +344,7 @@ export default function SettingsPage() {
   // admin-only on the backend.
   const [backing, setBacking] = useState(false)
   const [restoring, setRestoring] = useState(false)
+  const restoreBusy = useRef(false)
   const [showRestoreDialog, setShowRestoreDialog] = useState(false)
   const [pendingRestore, setPendingRestore] = useState<File | null>(null)
   const restoreInputRef = useRef<HTMLInputElement>(null)
@@ -288,111 +353,67 @@ export default function SettingsPage() {
   const [settings, setSettings] = useState(initialSettings)
   // The baseline loaded from the backend — used to compute "changed" fields.
   const [baseline, setBaseline] = useState<typeof initialSettings | null>(null)
+  // Set when the GET /api/config load fails. While baseline is null this is
+  // blocking: editing/saving is disabled so default values can never be PUT
+  // back over the real config (see docs/DEEP_REVIEW_2026-09-08.md R33).
+  const [loadError, setLoadError] = useState<string | null>(null)
+  // Role gating (R36). Viewers get a read-only settings page; admin-only
+  // operations (backup/restore, config import/export, key management) are
+  // disabled for non-admins instead of being attempted and rejected by the API.
+  const { isAdmin, role, refreshSession } = useAuth()
+  const canEdit = isAdmin || role === 'operator'
 
-  // Track if there are unsaved changes (relative to the loaded baseline).
+  const mountedRef = useRef(true)
+  const loadSeqRef = useRef(0)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const changedFields = new Set((Object.keys(settings) as (keyof FormSettings)[]).filter(
+    (key) => JSON.stringify(settings[key]) !== JSON.stringify((baseline || initialSettings)[key]),
+  ))
   const hasChanges = changedFields.size > 0
+
+  // Load through a stable ref for `t` so the initial fetch does not re-run when
+  // the locale hydrates on mount (which would double-fetch the config).
+  const tRef = useRef(t)
+  tRef.current = t
+
+  const loadSettings = useCallback(async () => {
+    const seq = ++loadSeqRef.current
+    setIsLoading(true)
+    setLoadError(null)
+    try {
+      const cfg = await api.config.get()
+      if (!mountedRef.current || seq !== loadSeqRef.current) return
+      const mapped = mapConfigToForm(cfg)
+      setSettings(mapped)
+      setBaseline(mapped)
+      setRequiresReload(!!cfg.requiresReload)
+    } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return
+      const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : tRef.current('settings.loadFailed')
+      setLoadError(msg)
+      toast.error(tRef.current('settings.loadFailed'), { description: msg })
+    } finally {
+      if (mountedRef.current && seq === loadSeqRef.current) setIsLoading(false)
+    }
+  }, [])
 
   // Load settings from the backend on mount.
   useEffect(() => {
-    let mounted = true
-    api.config
-      .get()
-      .then((cfg) => {
-        if (!mounted) return
-        const mapped = mapConfigToForm(cfg)
-        setSettings(mapped)
-        setBaseline(mapped)
-        setChangedFields(new Set())
-        setRequiresReload(false)
-      })
-      .catch((err) => {
-        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.loadFailed')
-        toast.error(t('settings.loadFailed'), { description: msg })
-      })
-      .finally(() => {
-        if (mounted) setIsLoading(false)
-      })
-    return () => {
-      mounted = false
-    }
-  }, [])
-
-  // Load entry API keys on mount.
-  useEffect(() => {
-    let mounted = true
-    api.entryKeys
-      .list()
-      .then((res) => {
-        if (!mounted) return
-        setApiKeys(res.keys ?? [])
-      })
-      .catch(() => {
-        // Entry keys endpoint may be unavailable in some deployments.
-      })
-      .finally(() => {
-        if (mounted) setApiKeysLoading(false)
-      })
-    return () => {
-      mounted = false
-    }
-  }, [])
-
-  const handleAddKey = async () => {
-    const name = newKeyName.trim()
-    const key = newKeyKey.trim()
-    if (!name || !key) return
-    setAddingKey(true)
-    try {
-      const created = await api.entryKeys.create({ name, key })
-      setApiKeys((prev) => [...prev.filter((k) => k.name !== name), created])
-      setNewKeyName('')
-      setNewKeyKey('')
-      toast.success(t('settings.apiKeyAddedTitle'), {
-        description: t('settings.apiKeyAddedDesc'),
-      })
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : t('settings.apiKeyAddFailed')
-      toast.error(t('settings.apiKeyAddFailed'), { description: msg })
-    } finally {
-      setAddingKey(false)
-    }
-  }
-
-  const handleDeleteKey = async (name: string) => {
-    try {
-      await api.entryKeys.remove(name)
-      setApiKeys((prev) => prev.filter((k) => k.name !== name))
-      setRevealedKeys((prev) => {
-        const next = new Set(prev)
-        next.delete(name)
-        return next
-      })
-      toast.success(t('settings.apiKeyDeletedTitle'), {
-        description: t('settings.apiKeyDeletedDesc'),
-      })
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : t('settings.apiKeyDeleteFailed')
-      toast.error(t('settings.apiKeyDeleteFailed'), { description: msg })
-    }
-  }
-
-  const toggleKeyReveal = (name: string) => {
-    setRevealedKeys((prev) => {
-      const next = new Set(prev)
-      if (next.has(name)) {
-        next.delete(name)
-      } else {
-        next.add(name)
-      }
-      return next
-    })
-  }
+    loadSettings()
+  }, [loadSettings])
 
   // handleExportConfig downloads the live config as YAML. Secrets are
   // redacted on the server unless the operator opts in via the confirm
   // dialog (includeSecrets=true), which is the safer default for a file that
   // often gets shared or stashed in version control.
   const handleExportConfig = async (includeSecrets: boolean) => {
+    if (!isAdmin) return
     setExporting(true)
     try {
       const yaml = await api.config.export(includeSecrets)
@@ -442,7 +463,8 @@ export default function SettingsPage() {
   }
 
   const handleConfirmImport = async () => {
-    if (pendingImport == null) return
+    if (!isAdmin || pendingImport == null || importBusy.current) return
+    importBusy.current = true
     setImporting(true)
     try {
       const res = await api.config.import(pendingImport)
@@ -451,14 +473,9 @@ export default function SettingsPage() {
           ? t('settings.configImportReloadDesc')
           : t('settings.configImportAppliedDesc'),
       })
-      // Import may have changed anything; reload the form from the server.
-      api.config.get().then((cfg) => {
-        const mapped = mapConfigToForm(cfg)
-        setSettings(mapped)
-        setBaseline(mapped)
-        setChangedFields(new Set())
-        setRequiresReload(false)
-      })
+      setRequiresReload(!!res.reloadRequired)
+      setKeysRevision(value => value + 1)
+      await loadSettings()
       setShowImportDialog(false)
       setPendingImport(null)
       setPendingImportName('')
@@ -466,6 +483,7 @@ export default function SettingsPage() {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.configImportFailed')
       toast.error(t('settings.configImportFailed'), { description: msg })
     } finally {
+      importBusy.current = false
       setImporting(false)
     }
   }
@@ -474,6 +492,7 @@ export default function SettingsPage() {
   // backend streams the store image with Content-Disposition: astroxy-<ts>.db;
   // we receive it as an ArrayBuffer and turn it into a Blob + browser download.
   const handleBackup = async () => {
+    if (!isAdmin) return
     setBacking(true)
     try {
       const buf = await api.system.backup()
@@ -507,15 +526,21 @@ export default function SettingsPage() {
     // Always reset the input so picking the same file twice re-triggers.
     e.target.value = ''
     if (!file) return
+    if (file.size > 256 * 1024 * 1024) {
+      toast.error(t('settings.restoreTooLarge'))
+      return
+    }
     setPendingRestore(file)
     setShowRestoreDialog(true)
   }
 
   const handleConfirmRestore = async () => {
-    if (!pendingRestore) return
+    if (!isAdmin || !pendingRestore || restoreBusy.current) return
+    restoreBusy.current = true
     setRestoring(true)
     try {
       const res = await api.system.restore(pendingRestore)
+      setRequiresReload(!!res.reloadRequired)
       toast.success(t('settings.restoreDone'), {
         description: res.reloadRequired
           ? t('settings.restoreReloadDesc')
@@ -523,10 +548,12 @@ export default function SettingsPage() {
       })
       setShowRestoreDialog(false)
       setPendingRestore(null)
+      await refreshSession()
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.restoreFailed')
       toast.error(t('settings.restoreFailed'), { description: msg })
     } finally {
+      restoreBusy.current = false
       setRestoring(false)
     }
   }
@@ -540,21 +567,23 @@ export default function SettingsPage() {
   ) => {
     setSettings((prev) => ({ ...prev, [key]: value }))
 
-    const base = baseline ? baseline[key] : initialSettings[key]
-    const changed = JSON.stringify(value) !== JSON.stringify(base)
-
-    setChangedFields((prev) => {
-      const newSet = new Set(prev)
-      if (changed) {
-        newSet.add(key)
-      } else {
-        newSet.delete(key)
-      }
-      return newSet
-    })
-
     setValidationErrors((prev) => prev.filter((e) => e.field !== key))
-  }, [baseline])
+  }, [])
+
+  // generateSubToken fills the field with a fresh random token (32 hex chars)
+  // so an operator can enable the subscription feed without inventing one. The
+  // value is only persisted when the settings are saved.
+  const generateSubToken = useCallback(() => {
+    const bytes = new Uint8Array(16)
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes)
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+    }
+    const token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    updateSetting('subToken', token)
+    setShowSubToken(true)
+  }, [updateSetting])
 
   // Warn before leaving with unsaved changes
   useEffect(() => {
@@ -573,51 +602,50 @@ export default function SettingsPage() {
     const errors: ValidationError[] = []
     
     // Port validation
-    const httpPort = parseInt(settings.httpPort)
-    if (isNaN(httpPort) || httpPort < 1 || httpPort > 65535) {
+    const httpPort = Number(settings.httpPort)
+    if (!settings.httpPort.trim() || !Number.isInteger(httpPort) || httpPort < 0 || httpPort > 65535) {
       errors.push({ field: 'httpPort', message: t('settings.errPortRange') })
     }
 
-    const socksPort = parseInt(settings.socksPort)
-    if (isNaN(socksPort) || socksPort < 1 || socksPort > 65535) {
+    const socksPort = Number(settings.socksPort)
+    if (!settings.socksPort.trim() || !Number.isInteger(socksPort) || socksPort < 0 || socksPort > 65535) {
       errors.push({ field: 'socksPort', message: t('settings.errPortRange') })
     }
 
-    if (httpPort === socksPort) {
+    if (httpPort > 0 && httpPort === socksPort) {
       errors.push({ field: 'socksPort', message: t('settings.errPortSame') })
     }
 
     // Multi-port validation
     if (settings.enableMultiPort) {
-      const start = parseInt(settings.portRangeStart)
-      const end = parseInt(settings.portRangeEnd)
+      const start = Number(settings.portRangeStart)
+      const end = Number(settings.portRangeEnd)
 
-      if (isNaN(start) || start < 1024 || start > 65535) {
-        errors.push({ field: 'portRangeStart', message: t('settings.errPortRange1024') })
+      if (!settings.portRangeStart.trim() || !Number.isInteger(start) || start < 1 || start > 65535) {
+        errors.push({ field: 'portRangeStart', message: t('settings.errMultiPortRange') })
       }
-      if (isNaN(end) || end < 1024 || end > 65535) {
-        errors.push({ field: 'portRangeEnd', message: t('settings.errPortRange1024') })
+      if (!settings.portRangeEnd.trim() || !Number.isInteger(end) || end < 1 || end > 65535) {
+        errors.push({ field: 'portRangeEnd', message: t('settings.errMultiPortRange') })
       }
-      if (start >= end) {
+      if (start > end) {
         errors.push({ field: 'portRangeEnd', message: t('settings.errPortEndGreater') })
+      }
+      if ([httpPort, socksPort].some((port) => port > 0 && port >= start && port <= end)) {
+        errors.push({ field: 'portRangeStart', message: t('settings.errPortRangeOverlap') })
       }
     }
 
     // Interval validation
-    const healthInterval = parseInt(settings.healthCheckInterval)
-    if (isNaN(healthInterval) || healthInterval < 10 || healthInterval > 3600) {
+    const healthInterval = Number(settings.healthCheckInterval)
+    if (!Number.isSafeInteger(healthInterval) || healthInterval <= 0) {
       errors.push({ field: 'healthCheckInterval', message: t('settings.errIntervalRange') })
     }
 
-    const timeout = parseInt(settings.healthCheckTimeout)
-    if (isNaN(timeout) || timeout < 1 || timeout > 60) {
+    const timeout = Number(settings.healthCheckTimeout)
+    if (!Number.isSafeInteger(timeout) || timeout <= 0) {
       errors.push({ field: 'healthCheckTimeout', message: t('settings.errTimeoutRange') })
     }
 
-    if (timeout >= healthInterval) {
-      errors.push({ field: 'healthCheckTimeout', message: t('settings.errTimeoutLessThanInterval') })
-    }
-    
     setValidationErrors(errors)
     return errors.length === 0
   }
@@ -627,6 +655,10 @@ export default function SettingsPage() {
   }
 
   const handleSave = async () => {
+    // Refuse to save without a successfully loaded baseline (R33) or without
+    // write permission (R36) — otherwise a full default payload could overwrite
+    // the real config.
+    if (!baseline || !canEdit) return
     if (!validateSettings()) {
       toast.error(t('settings.validationFailed'), {
         description: t('settings.validationFailedDesc', { count: validationErrors.length }),
@@ -642,7 +674,6 @@ export default function SettingsPage() {
       const res = await api.config.save(payload)
       setRequiresReload(!!res.requiresReload)
       setBaseline(settings)
-      setChangedFields(new Set())
       setSaveSuccess(true)
 
       const changedCount = changedFields.size
@@ -663,11 +694,13 @@ export default function SettingsPage() {
   const handleReload = async () => {
     setIsReloading(true)
     try {
-      await api.config.reload()
-      setRequiresReload(false)
-      toast.success(t('settings.reloadTitle'), {
-        description: t('settings.reloadDesc'),
-      })
+      const res = await api.config.reload()
+      setRequiresReload(!!res.requiresReload)
+      if (res.requiresReload) {
+        toast.info(t('settings.reloadRequired'), { description: t('settings.reloadRequiredDesc') })
+      } else {
+        toast.success(t('settings.reloadTitle'), { description: t('settings.reloadDesc') })
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('settings.reloadFailed')
       toast.error(t('settings.reloadFailed'), { description: msg })
@@ -682,7 +715,6 @@ export default function SettingsPage() {
     } else {
       setSettings(initialSettings)
     }
-    setChangedFields(new Set())
     setValidationErrors([])
     toast.info(t('settings.resetTitle'), {
       description: t('settings.resetDesc'),
@@ -698,12 +730,6 @@ export default function SettingsPage() {
     })
     setSettings(newSettings)
 
-    setChangedFields((prev) => {
-      const newSet = new Set(prev)
-      keys.forEach((key) => newSet.delete(key))
-      return newSet
-    })
-
     toast.info(t('settings.sectionResetTitle'), {
       description: t('settings.sectionResetDesc'),
     })
@@ -714,10 +740,10 @@ export default function SettingsPage() {
       <div className="space-y-6 animate-fade-in">
         {/* Save bar */}
         <div className={cn(
-          "sticky top-0 z-20 -mt-6 mb-6 flex items-center justify-between border-b bg-background/95 px-0 py-4 backdrop-blur-sm transition-colors",
+          "relative z-20 -mt-4 mb-6 flex flex-wrap items-center justify-between gap-3 sm:sticky sm:top-16 md:-mt-6 border-b bg-background/95 px-0 py-4 backdrop-blur-sm transition-colors",
           hasChanges ? "border-primary/30 bg-primary/5" : "border-border"
         )}>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             {hasChanges ? (
               <span className="flex items-center gap-2 text-sm text-primary">
                 <AlertTriangle className="h-4 w-4" />
@@ -729,7 +755,7 @@ export default function SettingsPage() {
               </p>
             )}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             {saveSuccess && (
               <span className="flex items-center gap-1.5 text-sm text-status-healthy animate-fade-in">
                 <CheckCircle className="h-4 w-4" />
@@ -752,20 +778,20 @@ export default function SettingsPage() {
               variant="outline"
               onClick={handleReload}
               className="gap-2"
-              disabled={isReloading || isSaving || !requiresReload}
+              disabled={isReloading || isSaving || !requiresReload || !canEdit || !baseline}
             >
               {isReloading ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <RefreshCw className="h-4 w-4" />
               )}
-              {isReloading ? t('settings.reloading') : t('common.refresh')}
+              {isReloading ? t('settings.reloading') : t('settings.reloadTitle')}
             </Button>
-            <Button variant="outline" onClick={handleReset} className="gap-2" disabled={isSaving}>
+            <Button variant="outline" onClick={handleReset} className="gap-2" disabled={isSaving || !canEdit || !baseline}>
               <RotateCcw className="h-4 w-4" />
               {t('settings.resetAll')}
             </Button>
-            <Button onClick={handleSave} disabled={isSaving || !hasChanges} className="gap-2">
+            <Button onClick={handleSave} disabled={isSaving || !hasChanges || !baseline || !canEdit} className="gap-2">
               {isSaving ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -780,6 +806,12 @@ export default function SettingsPage() {
             </Button>
           </div>
         </div>
+
+        {requiresReload && (
+          <p role="status" className="text-sm text-status-pending">
+            {t('settings.reloadRequiredDesc')}
+          </p>
+        )}
 
         {/* Loading state */}
         {isLoading && (
@@ -807,6 +839,51 @@ export default function SettingsPage() {
           </div>
         )}
 
+        {/* No baseline yet: show a blocking error + retry on failure, and
+            nothing while the first load is still in flight (R33). */}
+        {!baseline ? (
+          loadError && (
+            <div className="rounded-2xl border border-destructive/30 bg-destructive/5 p-6 animate-fade-in">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="h-5 w-5 shrink-0 text-destructive" />
+                <div className="space-y-2">
+                  <p className="text-sm font-medium text-destructive">{t('settings.loadFailed')}</p>
+                  <p className="text-xs text-muted-foreground">{loadError}</p>
+                  <p className="text-xs text-muted-foreground">{t('settings.loadFailedBlockedDesc')}</p>
+                  <Button variant="outline" size="sm" className="gap-2" onClick={loadSettings} disabled={isLoading}>
+                    {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                    {t('common.retry')}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )
+        ) : (
+          <>
+            {/* Reload failed but we still have a previously loaded baseline:
+                mark the data stale rather than blocking (R33). */}
+            {loadError && baseline && (
+              <div className="rounded-xl border border-status-pending/30 bg-status-pending/5 p-4 animate-fade-in">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-status-pending" />
+                  <div>
+                    <p className="text-sm font-medium text-status-pending">{t('settings.staleConfigTitle')}</p>
+                    <p className="text-xs text-muted-foreground">{loadError}</p>
+                  </div>
+                </div>
+              </div>
+            )}
+            {/* Viewers/unknown roles are read-only; fieldset.disabled disables
+                every nested control (R36). */}
+            {!canEdit && (
+              <div className="rounded-xl border border-status-pending/30 bg-status-pending/5 p-4 animate-fade-in">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-status-pending" />
+                  <p className="text-sm text-status-pending">{t('settings.readOnlyNotice')}</p>
+                </div>
+              </div>
+            )}
+            <fieldset disabled={!canEdit} className="m-0 min-w-0 space-y-6 border-0 p-0">
         {/* Run Mode */}
         <SettingsSection
           icon={Send}
@@ -842,7 +919,7 @@ export default function SettingsPage() {
                   : "border-border"
               )}
             >
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Network className="h-4 w-4 text-muted-foreground" />
                 <span className="text-sm font-medium text-foreground">{t('settings.modeProxy')}</span>
               </div>
@@ -856,7 +933,7 @@ export default function SettingsPage() {
                   : "border-border"
               )}
             >
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Send className="h-4 w-4 text-muted-foreground" />
                 <span className="text-sm font-medium text-foreground">{t('settings.modeDistributor')}</span>
               </div>
@@ -904,6 +981,56 @@ export default function SettingsPage() {
           </SettingRow>
         </SettingsSection>
 
+        {/* Subscription token */}
+        <SettingsSection
+          icon={Link2}
+          title={t('settings.secSubscriptionTitle')}
+          description={t('settings.secSubscriptionDesc')}
+          onReset={isAdmin ? () => resetSection(['subToken']) : undefined}
+        >
+          {!isAdmin ? (
+            <p className="text-sm text-muted-foreground">{t('settings.subTokenAdminOnly')}</p>
+          ) : (
+            <>
+              {!settings.subToken && (
+                <div className="mb-4 flex items-start gap-2 rounded-lg border border-status-pending/30 bg-status-pending/10 p-3 text-xs text-status-pending">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{t('settings.subTokenNotConfigured')}</span>
+                </div>
+              )}
+              <SettingRow
+                label={t('settings.subToken')}
+                description={t('settings.subTokenDesc')}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    type={showSubToken ? 'text' : 'password'}
+                    value={settings.subToken}
+                    onChange={(e) => updateSetting('subToken', e.target.value)}
+                    placeholder={t('settings.subTokenPlaceholder')}
+                    autoComplete="off"
+                    className={cn('w-full font-mono sm:w-[240px]', changedFields.has('subToken') && 'border-primary')}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="gap-2"
+                    onClick={() => setShowSubToken((v) => !v)}
+                  >
+                    {showSubToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    {showSubToken ? t('settings.hide') : t('settings.show')}
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" className="gap-2" onClick={generateSubToken}>
+                    <Wand2 className="h-4 w-4" />
+                    {t('settings.generate')}
+                  </Button>
+                </div>
+              </SettingRow>
+            </>
+          )}
+        </SettingsSection>
+
         {/* Entry / Listener */}
         <SettingsSection
           icon={Server}
@@ -920,6 +1047,8 @@ export default function SettingsPage() {
           >
             <Input
               type="number"
+              min={0}
+              max={65535}
               value={settings.httpPort}
               onChange={(e) => updateSetting('httpPort', e.target.value)}
               className={cn(
@@ -937,6 +1066,8 @@ export default function SettingsPage() {
           >
             <Input
               type="number"
+              min={0}
+              max={65535}
               value={settings.socksPort}
               onChange={(e) => updateSetting('socksPort', e.target.value)}
               className={cn(
@@ -978,6 +1109,17 @@ export default function SettingsPage() {
               onCheckedChange={(v) => updateSetting('enableMultiPort', v)}
             />
           </SettingRow>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted/50 p-3">
+            <p className="text-sm text-muted-foreground">
+              {listenerStatus.loading ? t('settings.listenerStatusLoading')
+                : listenerStatus.error || !mixedPorts ? t('settings.listenerStatusUnavailable')
+                : mixedPorts.length === 0 ? t('settings.noActiveMultiPorts')
+                : `${t('settings.activeMultiPorts')}: ${mixedPorts[0]}${mixedPorts.length > 1 ? `–${mixedPorts[mixedPorts.length - 1]}` : ''}`}
+            </p>
+            <Button variant="ghost" size="sm" disabled={listenerStatus.loading} onClick={() => void listenerStatus.refresh()}>
+              {t('settings.listenerStatusRetry')}
+            </Button>
+          </div>
           {settings.enableMultiPort && (
             <>
               <SettingRow
@@ -987,6 +1129,9 @@ export default function SettingsPage() {
               >
                 <Input
                   type="number"
+                  min={1}
+                  max={65535}
+                  step={1}
                   value={settings.portRangeStart}
                   onChange={(e) => updateSetting('portRangeStart', e.target.value)}
                   className={cn(
@@ -1003,6 +1148,9 @@ export default function SettingsPage() {
               >
                 <Input
                   type="number"
+                  min={1}
+                  max={65535}
+                  step={1}
                   value={settings.portRangeEnd}
                   onChange={(e) => updateSetting('portRangeEnd', e.target.value)}
                   className={cn(
@@ -1021,7 +1169,7 @@ export default function SettingsPage() {
           icon={Layers}
           title={t('settings.secStrategyTitle')}
           description={t('settings.secStrategyDesc')}
-          onReset={() => resetSection(['strategy', 'maxRetries', 'retryDelay'])}
+          onReset={() => resetSection(['strategy', 'preferredRegions', 'maxRetries', 'retryDelay'])}
         >
           <SettingRow
             label={t('settings.strategy')}
@@ -1038,6 +1186,24 @@ export default function SettingsPage() {
                 <SelectItem value="least-latency">{t('settings.strategyLeastLatency')}</SelectItem>
                 <SelectItem value="least-connections">{t('settings.strategyLeastConnections')}</SelectItem>
                 <SelectItem value="weighted">{t('settings.strategyWeighted')}</SelectItem>
+              </SelectContent>
+            </Select>
+          </SettingRow>
+          <SettingRow
+            label={t('settings.preferredRegions')}
+            description={t('settings.preferredRegionsDesc')}
+          >
+            <Select value={settings.preferredRegions} onValueChange={(value) => updateSetting('preferredRegions', value)}>
+              <SelectTrigger className={cn("w-[180px]", changedFields.has('preferredRegions') && "border-primary")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="Asia Pacific">{t('settings.regionAsiaPacific')}</SelectItem>
+                <SelectItem value="Europe">{t('settings.regionEurope')}</SelectItem>
+                <SelectItem value="North America">{t('settings.regionNorthAmerica')}</SelectItem>
+                <SelectItem value="Oceania">{t('settings.regionOceania')}</SelectItem>
+                <SelectItem value="Other">{t('settings.regionOther')}</SelectItem>
+                <SelectItem value="Any">{t('settings.regionAny')}</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
@@ -1082,10 +1248,12 @@ export default function SettingsPage() {
             recommended="60"
             error={getFieldError('healthCheckInterval')}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 type="number"
                 value={settings.healthCheckInterval}
+                min={1}
+                step={1}
                 onChange={(e) => updateSetting('healthCheckInterval', e.target.value)}
                 className={cn(
                   "w-[100px]",
@@ -1101,10 +1269,12 @@ export default function SettingsPage() {
             description={t('settings.timeoutDesc')}
             error={getFieldError('healthCheckTimeout')}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 type="number"
                 value={settings.healthCheckTimeout}
+                min={1}
+                step={1}
                 onChange={(e) => updateSetting('healthCheckTimeout', e.target.value)}
                 className={cn(
                   "w-[100px]",
@@ -1191,7 +1361,8 @@ export default function SettingsPage() {
           icon={Globe}
           title={t('settings.secGeoipTitle')}
           description={t('settings.secGeoipDesc')}
-          onReset={() => resetSection(['enableGeoIP', 'geoIPDatabase', 'preferredRegions'])}
+          onReset={() => resetSection(['enableGeoIP', 'geoIPDatabase'])}
+          needsReload
         >
           <SettingRow
             label={t('settings.enableGeoip')}
@@ -1205,33 +1376,21 @@ export default function SettingsPage() {
           {settings.enableGeoIP && (
             <>
               <SettingRow label={t('settings.geoipDatabase')} description={t('settings.geoipDatabaseDesc')}>
-                <Select value={settings.geoIPDatabase} onValueChange={(v) => updateSetting('geoIPDatabase', v)}>
-                  <SelectTrigger className={cn("w-[160px]", changedFields.has('geoIPDatabase') && "border-primary")}>
+                <Select value={settings.geoIPDatabase} onValueChange={(value) => updateSetting('geoIPDatabase', value as GeoIPDatabase)}>
+                  <SelectTrigger className={cn("w-[220px]", changedFields.has('geoIPDatabase') && "border-primary")}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="maxmind">MaxMind GeoLite2</SelectItem>
+                    <SelectItem value="maxmind">{t('settings.geoipLocal')}</SelectItem>
                     <SelectItem value="ipinfo">IPinfo</SelectItem>
-                    <SelectItem value="ip2location">IP2Location</SelectItem>
+                    <SelectItem value="ip2location">IP2Location.io</SelectItem>
                   </SelectContent>
                 </Select>
               </SettingRow>
-              <SettingRow
-                label={t('settings.preferredRegions')}
-                description={t('settings.preferredRegionsDesc')}
-              >
-                <Select value={settings.preferredRegions} onValueChange={(v) => updateSetting('preferredRegions', v)}>
-                  <SelectTrigger className={cn("w-[180px]", changedFields.has('preferredRegions') && "border-primary")}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="Asia Pacific">{t('settings.regionAsiaPacific')}</SelectItem>
-                    <SelectItem value="Europe">{t('settings.regionEurope')}</SelectItem>
-                    <SelectItem value="North America">{t('settings.regionNorthAmerica')}</SelectItem>
-                    <SelectItem value="Any">{t('settings.regionAny')}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </SettingRow>
+              <p className="text-sm text-muted-foreground">
+                {t(settings.geoIPDatabase === 'maxmind' ? 'settings.geoipLocalDesc' : 'settings.geoipOnlineDesc')}
+                {settings.geoIPDatabase === 'ip2location' && <>{' '}<a href="https://www.ip2location.io/" target="_blank" rel="noreferrer" className="underline underline-offset-4">IP Geolocation by IP2Location.io</a></>}
+              </p>
             </>
           )}
         </SettingsSection>
@@ -1250,7 +1409,7 @@ export default function SettingsPage() {
                 <Key className={cn("h-5 w-5", isDistributor ? "text-primary" : "text-muted-foreground")} />
               </div>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-semibold text-foreground">{t('settings.secApiKeysTitle')}</h3>
                   {isDistributor && (
                     <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
@@ -1264,94 +1423,17 @@ export default function SettingsPage() {
           </div>
           <div className="p-5">
             <p className="mb-4 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Info className="h-3 w-3" />
+              <Info className="h-3 w-3 shrink-0" />
               {t('settings.apiKeysHint')}
             </p>
 
-            {/* Add new key form */}
-            <div className="flex items-end gap-2 border-b border-border pb-4">
-              <div className="flex-1 space-y-1">
-                <label className="text-xs font-medium text-foreground">{t('settings.apiKeyName')}</label>
-                <Input
-                  value={newKeyName}
-                  onChange={(e) => setNewKeyName(e.target.value)}
-                  placeholder={t('settings.apiKeyNamePlaceholder')}
-                  className="h-9"
-                />
-              </div>
-              <div className="flex-1 space-y-1">
-                <label className="text-xs font-medium text-foreground">{t('settings.apiKeyKey')}</label>
-                <Input
-                  value={newKeyKey}
-                  onChange={(e) => setNewKeyKey(e.target.value)}
-                  placeholder={t('settings.apiKeyKeyPlaceholder')}
-                  className="h-9 font-mono"
-                />
-              </div>
-              <Button
-                onClick={handleAddKey}
-                disabled={addingKey || !newKeyName.trim() || !newKeyKey.trim()}
-                size="sm"
-                className="gap-2"
-              >
-                {addingKey ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Plus className="h-4 w-4" />
-                )}
-                {t('settings.addApiKey')}
-              </Button>
-            </div>
-
-            {/* Existing keys list */}
-            {apiKeysLoading ? (
-              <div className="flex items-center justify-center py-8">
-                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-              </div>
-            ) : apiKeys.length === 0 ? (
+            {!isAdmin ? (
               <div className="py-8 text-center">
-                <p className="text-sm font-medium text-muted-foreground">{t('settings.apiKeyEmpty')}</p>
-                <p className="mt-1 text-xs text-muted-foreground">{t('settings.apiKeyEmptyDesc')}</p>
+                <p className="text-sm font-medium text-muted-foreground">{t('settings.apiKeysNoPermission')}</p>
+                <p className="mt-1 text-xs text-muted-foreground">{t('settings.apiKeysNoPermissionDesc')}</p>
               </div>
             ) : (
-              <div className="divide-y divide-border">
-                {apiKeys.map((k) => (
-                  <div key={k.name} className="flex items-center gap-3 py-3">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted shrink-0">
-                      <Key className="h-4 w-4 text-muted-foreground" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium text-foreground truncate">{k.name}</p>
-                      <p className="text-xs text-muted-foreground font-mono truncate">
-                        {revealedKeys.has(k.name) ? k.key : '•'.repeat(Math.min(k.key.length, 24)) || t('settings.apiKeyMasked')}
-                      </p>
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 shrink-0"
-                      onClick={() => toggleKeyReveal(k.name)}
-                    >
-                      {revealedKeys.has(k.name) ? (
-                        <EyeOff className="h-4 w-4" />
-                      ) : (
-                        <Eye className="h-4 w-4" />
-                      )}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 shrink-0 text-destructive hover:text-destructive"
-                      onClick={() => {
-                        setDeleteKeyName(k.name)
-                        setShowApiKeyDeleteDialog(true)
-                      }}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                ))}
-              </div>
+              <EntryKeysPanel key={keysRevision} />
             )}
           </div>
         </div>
@@ -1366,13 +1448,13 @@ export default function SettingsPage() {
             label={t('settings.configExport')}
             description={t('settings.configExportDesc')}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
                 className="h-9 gap-2"
                 onClick={() => handleExportConfig(false)}
-                disabled={exporting}
+                disabled={exporting || !isAdmin}
               >
                 {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                 {t('settings.configExportRedacted')}
@@ -1382,7 +1464,7 @@ export default function SettingsPage() {
                 size="sm"
                 className="h-9 gap-2"
                 onClick={() => setShowExportSecretsDialog(true)}
-                disabled={exporting}
+                disabled={exporting || !isAdmin}
               >
                 {t('settings.configExportSecrets')}
               </Button>
@@ -1392,13 +1474,13 @@ export default function SettingsPage() {
             label={t('settings.configImport')}
             description={t('settings.configImportDesc')}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
                 className="h-9 gap-2"
                 onClick={handlePickImport}
-                disabled={importing}
+                disabled={importing || !isAdmin}
               >
                 {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
                 {t('settings.configImportPick')}
@@ -1429,7 +1511,7 @@ export default function SettingsPage() {
               size="sm"
               className="h-9 gap-2"
               onClick={handleBackup}
-              disabled={backing}
+              disabled={backing || !isAdmin}
             >
               {backing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
               {t('settings.backup')}
@@ -1439,13 +1521,13 @@ export default function SettingsPage() {
             label={t('settings.restore')}
             description={t('settings.restoreDesc')}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
                 className="h-9 gap-2"
                 onClick={handlePickRestore}
-                disabled={restoring}
+                disabled={restoring || !isAdmin}
               >
                 {restoring ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
                 {t('settings.restorePick')}
@@ -1460,10 +1542,13 @@ export default function SettingsPage() {
             </div>
           </SettingRow>
         </SettingsSection>
+            </fieldset>
+          </>
+        )}
       </div>
 
       {/* Import confirm dialog */}
-      <AlertDialog open={showImportDialog} onOpenChange={setShowImportDialog}>
+      <AlertDialog open={showImportDialog} onOpenChange={open => { if (!importBusy.current) setShowImportDialog(open) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('settings.configImportDialogTitle')}</AlertDialogTitle>
@@ -1477,7 +1562,7 @@ export default function SettingsPage() {
                 setPendingImport(null)
                 setPendingImportName('')
               }}
-              disabled={importing}
+              disabled={importing || !isAdmin}
             >
               {t('common.cancel')}
             </AlertDialogCancel>
@@ -1486,7 +1571,7 @@ export default function SettingsPage() {
                 e.preventDefault()
                 handleConfirmImport()
               }}
-              disabled={importing}
+              disabled={importing || !isAdmin}
             >
               {importing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {t('settings.configImportConfirm')}
@@ -1496,7 +1581,7 @@ export default function SettingsPage() {
       </AlertDialog>
 
       {/* Restore confirm dialog */}
-      <AlertDialog open={showRestoreDialog} onOpenChange={setShowRestoreDialog}>
+      <AlertDialog open={showRestoreDialog} onOpenChange={open => { if (!restoreBusy.current) setShowRestoreDialog(open) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('settings.restoreDialogTitle')}</AlertDialogTitle>
@@ -1509,7 +1594,7 @@ export default function SettingsPage() {
               onClick={() => {
                 setPendingRestore(null)
               }}
-              disabled={restoring}
+              disabled={restoring || !isAdmin}
             >
               {t('common.cancel')}
             </AlertDialogCancel>
@@ -1518,7 +1603,7 @@ export default function SettingsPage() {
                 e.preventDefault()
                 handleConfirmRestore()
               }}
-              disabled={restoring}
+              disabled={restoring || !isAdmin}
             >
               {restoring ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {t('settings.restoreConfirm')}
@@ -1528,38 +1613,7 @@ export default function SettingsPage() {
       </AlertDialog>
 
       {/* API key delete confirm dialog */}
-      <AlertDialog open={showApiKeyDeleteDialog} onOpenChange={setShowApiKeyDeleteDialog}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('settings.apiKeyDeleteDialogTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('settings.apiKeyDeleteDialogDesc')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel
-              onClick={() => {
-                setDeleteKeyName(null)
-              }}
-            >
-              {t('common.cancel')}
-            </AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-white hover:bg-destructive/90"
-              onClick={(e) => {
-                e.preventDefault()
-                if (deleteKeyName) {
-                  handleDeleteKey(deleteKeyName)
-                }
-                setDeleteKeyName(null)
-                setShowApiKeyDeleteDialog(false)
-              }}
-            >
-              {t('common.delete')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+
 
       {/* Export-with-secrets confirm dialog */}
       <AlertDialog open={showExportSecretsDialog} onOpenChange={setShowExportSecretsDialog}>
@@ -1578,7 +1632,7 @@ export default function SettingsPage() {
                 setShowExportSecretsDialog(false)
                 handleExportConfig(true)
               }}
-              disabled={exporting}
+              disabled={exporting || !isAdmin}
             >
               {exporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {t('settings.configExportSecrets')}

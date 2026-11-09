@@ -32,6 +32,7 @@ coverage.html
 /data/
 *.db
 *.mmdb
+!internal/geo/testdata/GeoIP2-Country-Test.mmdb
 *.log
 
 # IDE

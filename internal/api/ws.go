@@ -3,49 +3,121 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 )
 
-// handleWS upgrades the connection and streams bus events to the client as
-// JSON until the connection closes. When no bus is configured it falls back to
-// the scheduler's own progress subscription (the legacy channel).
-//
-// Origin validation: the WS upgrade no longer uses InsecureSkipVerify (which
-// disabled all origin checks and exposed the WS to cross-site WebSocket
-// hijacking). Instead we pass the configured CORS allowlist as
-// OriginPatterns so coder/websocket rejects upgrades whose Origin is neither
-// same-host nor in the allowlist. The ?token= query remains the auth
-// mechanism (browsers cannot set custom WS headers) but is now only effective
-// when combined with an Origin match: even if a token leaks into a referer or
-// log, a cross-site attacker cannot open the WS because their Origin will not
-// match.
+const (
+	wsSessionExpired    websocket.StatusCode = 4001
+	wsIdentityChanged   websocket.StatusCode = 4003
+	wsAuthCheckInterval                      = 15 * time.Second
+	wsOperationTimeout                       = 5 * time.Second
+)
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	c, err := websocket.Accept(w, r, s.wsAcceptOptions(r))
 	if err != nil {
 		return
 	}
 	defer c.CloseNow()
-
 	ctx := c.CloseRead(r.Context())
-
+	initial, _ := r.Context().Value(ctxSession).(auth.SessionInfo)
+	var busEvents <-chan eventbus.Event
+	var schedulerEvents <-chan scheduler.Event
 	if s.bus != nil {
-		s.streamBus(ctx, c)
-		return
-	}
-	// Legacy scheduler-channel fallback.
-	if sc, ok := s.sched.(interface {
+		var cancel func()
+		busEvents, cancel = s.bus.Subscribe(64)
+		defer cancel()
+	} else if sc, ok := s.sched.(interface {
 		Subscribe() chan scheduler.Event
 		Unsubscribe(chan scheduler.Event)
 	}); ok {
 		sub := sc.Subscribe()
+		schedulerEvents = sub
 		defer sc.Unsubscribe(sub)
-		s.streamScheduler(ctx, c, sub)
+	} else {
+		return
 	}
+	interval := s.wsAuthInterval
+	if interval <= 0 {
+		interval = wsAuthCheckInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var expiry <-chan time.Time
+	if s.auth != nil {
+		timer := time.NewTimer(time.Until(initial.Expiry))
+		defer timer.Stop()
+		expiry = timer.C
+	}
+	for {
+		var message any
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiry:
+			_ = c.Close(wsSessionExpired, "session expired")
+			return
+		case <-ticker.C:
+			if !s.checkWSSession(ctx, c, r, initial) {
+				return
+			}
+			continue
+		case ev, ok := <-busEvents:
+			if !ok {
+				return
+			}
+			message = ev
+		case ev, ok := <-schedulerEvents:
+			if !ok {
+				return
+			}
+			message = schedulerWSMessage(ev)
+		}
+		if !s.checkWSSession(ctx, c, r, initial) {
+			return
+		}
+		b, err := json.Marshal(message)
+		if err != nil {
+			return
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, wsOperationTimeout)
+		err = c.Write(writeCtx, websocket.MessageText, b)
+		cancel()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) checkWSSession(ctx context.Context, c *websocket.Conn, r *http.Request, initial auth.SessionInfo) bool {
+	checkCtx, cancel := context.WithTimeout(ctx, wsOperationTimeout)
+	defer cancel()
+	current, err := s.resolveSession(r.WithContext(checkCtx))
+	if err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		code, reason := wsSessionExpired, "session no longer valid"
+		if errors.Is(err, errAccountUnavailable) || errors.Is(err, auth.ErrSessionUnavailable) {
+			code, reason = websocket.StatusTryAgainLater, "session verification unavailable"
+		}
+		_ = c.Close(code, reason)
+		return false
+	}
+	if current.Username != initial.Username || current.Role != initial.Role {
+		_ = c.Close(wsIdentityChanged, "account permissions changed")
+		return false
+	}
+	return true
 }
 
 // wsAcceptOptions builds the coder/websocket AcceptOptions for the current
@@ -80,53 +152,28 @@ func (s *Server) wsAcceptOptions(r *http.Request) *websocket.AcceptOptions {
 	}
 }
 
-// streamBus forwards every eventbus.Event to the client as JSON.
-func (s *Server) streamBus(ctx context.Context, c *websocket.Conn) {
-	ch, cancel := s.bus.Subscribe(64)
-	defer cancel()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev, ok := <-ch:
-			if !ok {
-				return
-			}
-			b, _ := json.Marshal(ev)
-			if err := c.Write(ctx, websocket.MessageText, b); err != nil {
-				return
-			}
-		}
+func schedulerWSMessage(ev scheduler.Event) map[string]any {
+	msg := map[string]any{
+		"type":      ev.Type,
+		"done":      ev.Done,
+		"total":     ev.Total,
+		"healthy":   ev.Alive,
+		"unhealthy": max(0, ev.Done-ev.Alive),
 	}
-}
-
-// streamScheduler forwards the legacy scheduler progress channel.
-func (s *Server) streamScheduler(ctx context.Context, c *websocket.Conn, sub chan scheduler.Event) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev, ok := <-sub:
-			if !ok {
-				return
-			}
-			msg := map[string]any{
-				"type":      ev.Type,
-				"done":      ev.Done,
-				"total":     ev.Total,
-				"healthy":   ev.Alive,
-				"unhealthy": ev.Total - ev.Alive,
-			}
-			if ev.JobID != "" {
-				msg["job_id"] = ev.JobID
-			}
-			if ev.Err != "" {
-				msg["err"] = ev.Err
-			}
-			b, _ := json.Marshal(msg)
-			if err := c.Write(ctx, websocket.MessageText, b); err != nil {
-				return
-			}
-		}
+	if ev.JobID != "" {
+		msg["job_id"] = ev.JobID
 	}
+	if ev.Err != "" {
+		msg["err"] = ev.Err
+	}
+	if ev.Source != "" {
+		msg["source"] = ev.Source
+	}
+	if ev.SourceID != "" {
+		msg["sourceId"] = ev.SourceID
+	}
+	if ev.Type == "fetch.done" {
+		msg["count"] = ev.Total
+	}
+	return msg
 }

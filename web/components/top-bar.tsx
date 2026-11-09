@@ -13,7 +13,6 @@ import {
   Wifi,
   WifiOff,
   LogOut,
-  User,
   Settings,
   Clock,
   Menu,
@@ -30,9 +29,10 @@ import { ThemeToggle } from '@/components/theme-toggle'
 import { useI18n } from '@/lib/i18n'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import { getSession } from '@/lib/session'
+import { getWSClient } from '@/lib/api'
 import { useAuth } from '@/lib/auth-context'
+import { useHealthStatus, type HealthStatus } from '@/hooks/use-health'
 
 interface TopBarProps {
   title: string
@@ -75,6 +75,31 @@ export function TopBar({ title, subtitle }: TopBarProps) {
   }, [t])
 
   useEffect(() => {
+    const onDisconnect = () => {
+      toast.error(tRef.current('topbar.liveUpdatesStopped'), {
+        id: 'live-updates-stopped',
+        duration: Infinity,
+        description: tRef.current('topbar.liveUpdatesStoppedDesc'),
+        action: {
+          label: tRef.current('topbar.liveUpdatesRetry'),
+          onClick: () => {
+            getWSClient().retry()
+            window.dispatchEvent(new CustomEvent('app:refresh'))
+          },
+        },
+      })
+    }
+    const onConnect = () => toast.dismiss('live-updates-stopped')
+    window.addEventListener('ws:disconnected', onDisconnect)
+    window.addEventListener('ws:connected', onConnect)
+    return () => {
+      window.removeEventListener('ws:disconnected', onDisconnect)
+      window.removeEventListener('ws:connected', onConnect)
+      toast.dismiss('live-updates-stopped')
+    }
+  }, [])
+
+  useEffect(() => {
     const checkSession = () => {
       const session = getSession()
       if (session) {
@@ -86,36 +111,28 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     return () => clearInterval(interval)
   }, [])
 
-  // Backend connectivity is real, not a toggle: poll /api/health and reflect
-  // the result. On failure the indicator turns red and shows a toast once.
+  // Backend connectivity is real, not a toggle: it comes from the shared
+  // useHealthStatus poll of /api/health (the same source the sidebar and login
+  // page render). Toast once on each online<->offline transition; 'connecting'
+  // is the pre-first-response state and is not a transition.
+  const health = useHealthStatus()
+  const prevHealthRef = useRef<HealthStatus>('online')
   useEffect(() => {
-    let prev = true
-    const check = async () => {
-      try {
-        await api.system.health()
-        if (!prev) {
-          prev = true
-          setIsConnected(true)
-          toast.success(tRef.current('topbar.connConnected'), { description: tRef.current('topbar.connRestoredDesc') })
-        } else {
-          setIsConnected(true)
-        }
-      } catch {
-        if (prev) {
-          prev = false
-          setIsConnected(false)
-          toast.error(tRef.current('topbar.connDisconnected'), { description: tRef.current('topbar.connLostDesc') })
-        } else {
-          setIsConnected(false)
-        }
-      }
+    if (health === 'connecting') return
+    const prev = prevHealthRef.current
+    if (health === prev) return
+    prevHealthRef.current = health
+    if (health === 'online') {
+      setIsConnected(true)
+      toast.success(tRef.current('topbar.connConnected'), { description: tRef.current('topbar.connRestoredDesc') })
+    } else {
+      setIsConnected(false)
+      toast.error(tRef.current('topbar.connDisconnected'), { description: tRef.current('topbar.connLostDesc') })
     }
-    check()
-    const id = setInterval(check, 15000)
-    return () => clearInterval(id)
-  }, [])
+  }, [health])
 
   const handleRefresh = () => {
+    getWSClient().retry()
     setIsRefreshing(true)
     setLastUpdated(new Date())
     // Broadcast a global refresh so every page's useFetch re-runs its fetcher.
@@ -137,7 +154,6 @@ export function TopBar({ title, subtitle }: TopBarProps) {
     toast.success(t('topbar.logoutSuccess'), {
       description: t('topbar.logoutSuccessDesc'),
     })
-    router.replace('/')
   }
 
   const formatTimeRemaining = () => {
@@ -157,7 +173,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
   const formatLastUpdated = () => formatRelativeTimeI18n(lastUpdated, locale)
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-border bg-background/80 px-4 backdrop-blur-sm md:px-6">
+    <header className="sticky top-0 z-30 flex min-h-16 flex-col justify-center gap-2 border-b border-border bg-background/80 px-4 py-2 backdrop-blur-sm sm:h-16 sm:flex-row sm:items-center sm:justify-between sm:py-0 md:px-6">
       {/* Left: mobile hamburger + Title */}
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {/* Mobile menu toggle — dispatches the `sidebar:toggle` window event
@@ -185,7 +201,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
       </div>
 
       {/* Right: Actions */}
-      <div className="flex items-center gap-2 md:gap-3">
+      <div className="flex items-center justify-end gap-2 sm:justify-start md:gap-3">
         {/* Last updated */}
         <div className="hidden lg:flex items-center gap-1.5 text-xs text-muted-foreground">
           <Clock className="h-3.5 w-3.5" />
@@ -266,7 +282,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
         {/* Profile Menu */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" className="h-9 w-9 rounded-full">
+            <Button variant="ghost" size="icon" aria-label={t('topbar.profile')} className="h-9 w-9 rounded-full">
               <Avatar className="h-8 w-8">
                 <AvatarFallback className="bg-primary text-primary-foreground text-xs">
                   {initials}
@@ -283,10 +299,7 @@ export function TopBar({ title, subtitle }: TopBarProps) {
               <p className="mt-0.5 text-[10px] text-muted-foreground">{roleLabel}</p>
             </div>
             <DropdownMenuSeparator />
-            <DropdownMenuItem className="gap-2">
-              <User className="h-4 w-4" />
-              <span>{t('topbar.profile')}</span>
-            </DropdownMenuItem>
+
             <DropdownMenuItem className="gap-2" onClick={() => router.push('/settings')}>
               <Settings className="h-4 w-4" />
               <span>{t('topbar.settings')}</span>

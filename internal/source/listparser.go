@@ -73,6 +73,9 @@ func parseListLine(line, defaultScheme string) (model.RawProxy, bool) {
 		return model.RawProxy{}, false
 	}
 	hostPort := fields[0]
+	if strings.Contains(hostPort, "://") {
+		return parseV2URI(line)
+	}
 	host, portStr, err := splitHostPort(hostPort)
 	if err != nil {
 		return model.RawProxy{}, false

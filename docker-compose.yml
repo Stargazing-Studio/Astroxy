@@ -1,14 +1,19 @@
 # Astroxy docker-compose. Builds the image from the repo root and runs a single
-# astroxy service with the data directory + config mounted as volumes so state
-# survives container restarts and operators can edit the config without
-# rebuilding.
+# astroxy service. The bbolt store + downloaded databases are persisted on the
+# host; the runtime config is persisted in a named volume that Docker seeds from
+# the image's default config on first start.
 #
 # Quick start:
 #   docker compose up -d --build
-#   open http://127.0.0.1:8090/   (password: admin, see configs/config.yaml)
+#   open http://127.0.0.1:8090/   (password: admin, change it in Settings)
 #
 # The dist binary embeds the SPA, so no separate web container is needed. The
 # healthcheck polls /api/health every 30s.
+#
+# Config edits made in the admin UI (settings save, config import, entry
+# API-key create/delete) are written back to the mounted config file, which is
+# why it is a writable volume and not a read-only bind of the repo's
+# configs/config.yaml.
 
 services:
   astroxy:
@@ -28,28 +33,59 @@ services:
       # Entry listener (HTTP CONNECT). Bound to loopback by default so an
       # empty auth_token does not expose an open proxy to the network.
       # Operators who need remote access should change "127.0.0.1:" to "0.0.0.0:"
-      # AND set entry.auth_token / entry.api_keys in configs/config.yaml.
+      # AND set a strong entry.auth_token / entry.api_keys in the config.
+      # The in-container listener binds 0.0.0.0 (see config.docker.yaml) so the
+      # Docker bridge can deliver published traffic to it; only the HOST-side
+      # publish stays on 127.0.0.1. Sibling containers on the same Docker
+      # network can therefore reach 8081, which is why the shipped
+      # entry.auth_token is a non-empty placeholder you must replace.
       - "127.0.0.1:8081:8081"
       # Entry listener (SOCKS5). Same loopback default as HTTP above.
       - "127.0.0.1:1080:1080"
     volumes:
       # Persist the bbolt store + downloaded MMDB / IP-quality databases.
       - ./data:/app/data
-      # Override the default config without rebuilding the image.
-      - ./configs/config.yaml:/app/configs/config.yaml:ro
+      # Writable runtime config. The settings-save, config-import and entry
+      # API-key endpoints rewrite this file in place via os.WriteFile, so it
+      # MUST be writable: the previous `:ro` bind of configs/config.yaml made
+      # every mutating admin action fail with HTTP 500 (EROFS).
+      #
+      # On first start Docker initialises an empty named volume from the
+      # image's /app/configs directory, copying config.yaml AND
+      # config.docker.yaml together with their astroxy ownership, so the
+      # unprivileged process can write the active config without an entrypoint
+      # or root chown (cap_drop: ALL forbids chown/su-exec anyway).
+      # This volume is NOT the repo's configs/config.yaml, so admin edits never
+      # rewrite the operator's checked-out file. They persist across
+      # `docker compose down`; use `down -v` to discard them and re-seed from
+      # the shipped defaults.
+      #
+      # Override the shipped config via the admin UI, or from the host:
+      #   docker compose cp astroxy:/app/configs/config.docker.yaml ./export.yaml
+      #   docker compose cp ./import.yaml astroxy:/app/configs/config.docker.yaml
+      # Listener-level changes (ports / bind / allow_lan) need
+      # `docker compose restart` — they are not hot-applied.
+      - astroxy-config:/app/configs
     environment:
-      # All config is read from /app/configs/config.yaml by default. To override
-      # individual values without touching the file, set TZ here; for full config
-      # overrides mount a different file and change CMD below.
+      # No config values are injected here; everything is read from
+      # /app/configs/config.yaml. TZ only sets the container clock/zone.
       TZ: UTC
-    # The default config binds the API to 127.0.0.1:8090. Inside a container that
-    # only listens on loopback, so override the bind to 0.0.0.0 so the published
-    # ports are reachable. The config is volume-mounted read-only, so we pass the
-    # bind override as a flag instead.
-    command: ["-config", "/app/configs/config.yaml"]
+    # main.go accepts exactly two flags, -config and -version; there is no
+    # bind/addr override flag. config.docker.yaml is the container flavour of
+    # config.yaml: it already sets api.addr to 0.0.0.0:8090 and the entry
+    # listener to 0.0.0.0 + allow_lan (required because Docker's DNAT delivers
+    # published-port traffic to eth0, never to container loopback), so the
+    # published 8090/8081/1080 ports are all reachable with no override flag.
+    # This is the active config: admin edits from the UI are written back to it
+    # inside the astroxy-config volume.
+    command: ["-config", "/app/configs/config.docker.yaml"]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "--spider", "http://127.0.0.1:8090/api/health"]
       interval: 30s
       timeout: 5s
       start_period: 10s
       retries: 3
+
+volumes:
+  # Seeded from the image's /app/configs on first start; survives `down`.
+  astroxy-config:

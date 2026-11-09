@@ -32,7 +32,7 @@ func TestBackupDownloadRoundTrip(t *testing.T) {
 		{ID: model.ProxyID("9.9.9.9", 8080, "http"), Host: "9.9.9.9", Port: 8080, Scheme: "http", Country: "US", Alive: true, LatencyMs: 100},
 		{ID: model.ProxyID("8.8.8.8", 3128, "http"), Host: "8.8.8.8", Port: 3128, Scheme: "http", Country: "US", Alive: true, LatencyMs: 200},
 	}))
-	require.NoError(t, st.SaveUser(context.Background(), store.User{ID: "u-rt", Username: "roundtrip", Role: store.RoleAdmin}))
+	require.NoError(t, st.SaveUser(context.Background(), store.User{ID: "u-rt", Username: "roundtrip", Role: store.RoleViewer}))
 
 	tok := loginOK(t, s)
 
@@ -154,7 +154,7 @@ func TestBackupRestore_SQLite(t *testing.T) {
 		{ID: model.ProxyID("30.30.30.30", 8080, "http"), Host: "30.30.30.30", Port: 8080, Scheme: "http", Alive: true},
 		{ID: model.ProxyID("40.40.40.40", 3128, "http"), Host: "40.40.40.40", Port: 3128, Scheme: "http", Alive: true},
 	}))
-	require.NoError(t, st.SaveUser(ctx, store.User{ID: "u-sql", Username: "sqluser", Role: store.RoleAdmin}))
+	require.NoError(t, st.SaveUser(ctx, store.User{ID: "u-sql", Username: "sqluser", Role: store.RoleViewer}))
 
 	// 3) Build an API server backed by THIS sqlite store, replicating
 	// newServer's option list exactly. We cannot call newServer(t) because it

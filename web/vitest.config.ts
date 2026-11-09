@@ -11,6 +11,9 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: [],
-    include: ['lib/**/*.spec.ts', 'lib/**/*.spec.tsx'],
+    // Everything under the app, not just lib/ — a spec placed next to the
+    // component it covers (e.g. app/(protected)/settings/page.spec.tsx) must
+    // actually run. A narrow include glob silently skips such files.
+    include: ['{app,components,lib,hooks}/**/*.spec.{ts,tsx}'],
   },
 })

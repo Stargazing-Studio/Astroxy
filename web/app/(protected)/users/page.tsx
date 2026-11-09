@@ -76,16 +76,46 @@ function roleVariant(role: string): 'default' | 'secondary' | 'outline' {
   return 'outline'
 }
 
-// Removed: the old formatDate() helper called toLocaleString() with no locale,
-// so the "Created" column rendered in the host/browser default instead of the
-// app's active locale. Callers now use formatDateTimeI18n(iso, locale) from
-// lib/format-i18n.ts, which honors the zh-CN/en selection.
-
 export default function UsersPage() {
-  const { t, locale } = useI18n()
+  const { t } = useI18n()
   const { username: currentUser, role, isAdmin } = useAuth()
   const router = useRouter()
-  const usersFetch = useFetch(() => api.users.list(), [], { pollMs: 30000 })
+  useEffect(() => {
+    if (currentUser !== '' && role !== '' && !isAdmin) {
+      router.replace('/dashboard')
+    }
+  }, [currentUser, role, isAdmin, router])
+
+  if (currentUser === '' || role === '') {
+    return (
+      <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
+        <div className="space-y-6 animate-pulse">
+          <div className="h-24 rounded-2xl bg-muted/40" />
+          <div className="h-64 rounded-2xl bg-muted/40" />
+        </div>
+      </AppShell>
+    )
+  }
+
+  if (!isAdmin) {
+    return (
+      <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
+        <div className="flex flex-col items-center justify-center py-24 text-center">
+          <ShieldOff className="h-10 w-10 text-muted-foreground" />
+          <p className="mt-4 text-sm font-medium text-foreground">{t('users.notAdminTitle')}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t('users.notAdminDesc')}</p>
+        </div>
+      </AppShell>
+    )
+  }
+
+  return <UserManagement />
+}
+
+function UserManagement() {
+  const { t, locale } = useI18n()
+  const { username: currentUser, logout } = useAuth()
+  const usersFetch = useFetch((signal) => api.users.list(signal), [], { pollMs: 30000 })
   const users = useMemo(() => usersFetch.data?.items ?? [], [usersFetch.data])
   const total = usersFetch.data?.total ?? users.length
 
@@ -110,16 +140,9 @@ export default function UsersPage() {
   const [pwError, setPwError] = useState('')
   const [changingPw, setChangingPw] = useState(false)
 
-  // --- 2FA enable flow (two-phase) ---
-  // The dialog reuses one piece of state across both phases plus the backup-codes
-  // reveal, switching on `twofaPhase`:
-  //   'code'   → phase 1 returned { secret, otpauth_uri }; we render a QR and
-  //              collect the 6-digit confirmation code.
-  //   'backup' → phase 2 returned { ok, backup_codes }; we show them once.
   const [twofaTarget, setTwofaTarget] = useState<ManagedUser | null>(null)
   const [twofaPhase, setTwofaPhase] = useState<'code' | 'backup'>('code')
   const [twofaSecret, setTwofaSecret] = useState('')
-  const [twofaUri, setTwofaUri] = useState('')
   const [twofaCode, setTwofaCode] = useState('')
   const [twofaError, setTwofaError] = useState('')
   const [twofaBusy, setTwofaBusy] = useState(false)
@@ -161,6 +184,7 @@ export default function UsersPage() {
     try {
       if (editing) {
         await api.users.update(editing.id, { role: form.role, disabled: form.disabled })
+        if (isSelf(editing) && (form.disabled || form.role !== 'admin')) { await logout(); return }
         toast.success(t('users.updateSuccess', { name: editing.username }))
       } else {
         await api.users.create({ username: form.username, password: form.password, role: form.role, disabled: form.disabled })
@@ -206,6 +230,7 @@ export default function UsersPage() {
     setChangingPw(true)
     try {
       await api.users.changePassword(pwTarget.id, newPassword)
+      if (isSelf(pwTarget)) { await logout(); return }
       toast.success(t('users.changePasswordSuccess', { name: pwTarget.username }))
       setPwTarget(null)
       setNewPassword('')
@@ -223,27 +248,20 @@ export default function UsersPage() {
     setTwofaTarget(u)
     setTwofaPhase('code')
     setTwofaSecret('')
-    setTwofaUri('')
     setTwofaCode('')
     setTwofaError('')
     setBackupCodes([])
     setQrDataUrl('')
     setTwofaBusy(true)
     try {
-      // Phase 1: ask the backend to mint a provisional secret + otpauth URI.
-      // The secret is stored on the user with TotpEnabled=false until phase 2.
       const res = await api.users.enable2FA(u.id)
       if ('secret' in res && res.secret) {
         setTwofaSecret(res.secret)
-        setTwofaUri(res.otpauth_uri)
-        // Render the otpauth URI as a PNG data URL for <img>. medium error
-        // correction balances scannability with density for the ~60-char URI.
         try {
           const url = await QRCode.toDataURL(res.otpauth_uri, { errorCorrectionLevel: 'medium', margin: 2 })
           setQrDataUrl(url)
         } catch {
-          // QR rendering is best-effort; the secret is always shown as text
-          // so an operator can still type it into their authenticator.
+          // Manual entry remains available if QR rendering fails.
           setQrDataUrl('')
         }
       } else {
@@ -259,7 +277,7 @@ export default function UsersPage() {
   }
 
   const handleConfirmEnable2FA = async () => {
-    if (!twofaTarget) return
+    if (!twofaTarget || !twofaSecret) return
     if (!twofaCode.trim()) {
       setTwofaError(t('users.enable2faCodeRequired'))
       return
@@ -267,8 +285,6 @@ export default function UsersPage() {
     setTwofaBusy(true)
     setTwofaError('')
     try {
-      // Phase 2: validate the code against the provisional secret, finalize
-      // TotpEnabled=true, and mint the one-time backup codes.
       const res = await api.users.enable2FA(twofaTarget.id, twofaCode.trim())
       if ('backup_codes' in res && Array.isArray(res.backup_codes)) {
         setBackupCodes(res.backup_codes)
@@ -289,7 +305,6 @@ export default function UsersPage() {
     setTwofaTarget(null)
     setTwofaPhase('code')
     setTwofaSecret('')
-    setTwofaUri('')
     setTwofaCode('')
     setTwofaError('')
     setBackupCodes([])
@@ -301,7 +316,7 @@ export default function UsersPage() {
       await navigator.clipboard.writeText(backupCodes.join('\n'))
       toast.success(t('users.backupCodesCopied'))
     } catch {
-      // Clipboard may be unavailable (insecure context); silently no-op.
+      toast.error(t('users.backupCodesCopyFailed'))
     }
   }
 
@@ -310,6 +325,7 @@ export default function UsersPage() {
     setDisabling2fa(true)
     try {
       await api.users.disable2FA(disable2faTarget.id)
+      if (isSelf(disable2faTarget)) { await logout(); return }
       toast.success(t('users.disable2faSuccess', { name: disable2faTarget.username }))
       setDisable2faTarget(null)
       usersFetch.refresh()
@@ -323,42 +339,6 @@ export default function UsersPage() {
 
   const isSelf = (u: ManagedUser) => currentUser !== '' && u.username === currentUser
 
-  // Client-side admin gate. The backend already rejects non-admin /api/users
-  // calls with 403; this avoids a confusing failed page for a viewer/operator
-  // who navigates to /users directly. role is "" until the /auth/session
-  // rehydrate completes, so we only redirect once identity is known and is
-  // definitely not admin.
-  useEffect(() => {
-    if (currentUser !== '' && role !== '' && !isAdmin) {
-      router.replace('/dashboard')
-    }
-  }, [currentUser, role, isAdmin, router])
-
-  // Still rehydrating identity: a viewer/operator must never see the admin UI
-  // (even briefly) before the redirect fires. currentUser/role are "" until
-  // /auth/session resolves; show a skeleton instead of the admin page.
-  if (currentUser === '' || role === '') {
-    return (
-      <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
-        <div className="space-y-6 animate-pulse">
-          <div className="h-24 rounded-2xl bg-muted/40" />
-          <div className="h-64 rounded-2xl bg-muted/40" />
-        </div>
-      </AppShell>
-    )
-  }
-
-  if (!isAdmin) {
-    return (
-      <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
-        <div className="flex flex-col items-center justify-center py-24 text-center">
-          <ShieldOff className="h-10 w-10 text-muted-foreground" />
-          <p className="mt-4 text-sm font-medium text-foreground">{t('users.notAdminTitle')}</p>
-          <p className="mt-1 text-xs text-muted-foreground">{t('users.notAdminDesc')}</p>
-        </div>
-      </AppShell>
-    )
-  }
 
   return (
     <AppShell title={t('nav.users')} subtitle={t('users.subtitle')}>
@@ -402,13 +382,20 @@ export default function UsersPage() {
           </div>
         </div>
 
+        {usersFetch.error && (
+          <div role="alert" className="rounded-lg border border-destructive/40 p-4 text-sm">
+            <p>{t('users.loadFailed', { msg: usersFetch.error })}</p>
+            <Button variant="outline" size="sm" className="mt-3" onClick={() => usersFetch.refresh()}>{t('common.retry')}</Button>
+          </div>
+        )}
+
         {/* Table */}
         <div className="rounded-2xl border border-border bg-card">
           {usersFetch.loading && users.length === 0 ? (
             <div className="flex items-center justify-center py-16">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
             </div>
-          ) : users.length === 0 ? (
+          ) : usersFetch.error && users.length === 0 ? null : users.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-center">
               <p className="text-sm font-medium text-foreground">{t('users.noUsers')}</p>
               <p className="mt-1 text-sm text-muted-foreground">{t('users.noUsersDesc')}</p>
@@ -505,7 +492,7 @@ export default function UsersPage() {
                           size="sm"
                           className="gap-1"
                           onClick={() => openEdit(u)}
-                          title={t('users.save')}
+                          title={t('common.edit')}
                         >
                           <Pencil className="h-4 w-4" />
                         </Button>
@@ -531,15 +518,15 @@ export default function UsersPage() {
 
       {/* Create / Edit dialog */}
       <Dialog open={formOpen} onOpenChange={(o) => !saving && setFormOpen(o)}>
-        <DialogContent className="sm:max-w-[480px]">
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[480px]">
           <DialogHeader>
             <DialogTitle>{editing ? t('users.editTitle') : t('users.addTitle')}</DialogTitle>
             <DialogDescription>{editing ? t('users.editDesc') : t('users.addDesc')}</DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">{t('users.usernameLabel')}</label>
-              <Input
+              <label htmlFor="user-username" className="text-sm font-medium text-foreground">{t('users.usernameLabel')}</label>
+              <Input id="user-username"
                 placeholder={t('users.usernamePlaceholder')}
                 value={form.username}
                 onChange={(e) => {
@@ -553,8 +540,8 @@ export default function UsersPage() {
             </div>
             {!editing && (
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">{t('users.passwordLabel')}</label>
-                <Input
+                <label htmlFor="user-password" className="text-sm font-medium text-foreground">{t('users.passwordLabel')}</label>
+                <Input id="user-password"
                   type="password"
                   placeholder={t('users.passwordPlaceholder')}
                   value={form.password}
@@ -568,9 +555,9 @@ export default function UsersPage() {
               </div>
             )}
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">{t('users.roleLabel')}</label>
+              <label htmlFor="user-role" className="text-sm font-medium text-foreground">{t('users.roleLabel')}</label>
               <Select value={form.role} onValueChange={(v) => setForm((p) => ({ ...p, role: v as UserRole }))}>
-                <SelectTrigger>
+                <SelectTrigger id="user-role">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -592,7 +579,7 @@ export default function UsersPage() {
                 <p className="text-sm font-medium text-foreground">{t('users.disabledLabel')}</p>
                 <p className="text-xs text-muted-foreground">{t('users.disabledHint')}</p>
               </div>
-              <Switch checked={form.disabled} onCheckedChange={(v) => setForm((p) => ({ ...p, disabled: v }))} />
+              <Switch aria-label={t('users.disabledLabel')} checked={form.disabled} onCheckedChange={(v) => setForm((p) => ({ ...p, disabled: v }))} />
             </div>
           </div>
           <DialogFooter>
@@ -619,7 +606,7 @@ export default function UsersPage() {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleDelete}
+              onClick={(event) => { event.preventDefault(); void handleDelete() }}
               disabled={deleting}
               className="bg-destructive text-white hover:bg-destructive/90"
             >
@@ -641,7 +628,7 @@ export default function UsersPage() {
           }
         }}
       >
-        <DialogContent className="sm:max-w-[440px]">
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[440px]">
           <DialogHeader>
             <DialogTitle>{t('users.changePasswordTitle')}</DialogTitle>
             <DialogDescription>
@@ -649,8 +636,8 @@ export default function UsersPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 py-2">
-            <label className="text-sm font-medium text-foreground">{t('users.newPasswordLabel')}</label>
-            <Input
+            <label htmlFor="user-new-password" className="text-sm font-medium text-foreground">{t('users.newPasswordLabel')}</label>
+            <Input id="user-new-password"
               type="password"
               placeholder={t('users.newPasswordPlaceholder')}
               value={newPassword}
@@ -686,12 +673,12 @@ export default function UsersPage() {
       <Dialog
         open={!!twofaTarget}
         onOpenChange={(o) => {
-          if (!twofaBusy && !o) closeEnable2FA()
+          if (!twofaBusy && !o && twofaPhase === 'code') closeEnable2FA()
         }}
       >
-        <DialogContent className="sm:max-w-[440px]">
+        <DialogContent showCloseButton={twofaPhase === 'code'} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[440px]">
           <DialogHeader>
-            <DialogTitle>
+            <DialogTitle className={twofaPhase === 'code' ? 'pr-6' : undefined}>
               {twofaPhase === 'backup' ? t('users.backupCodesTitle') : t('users.enable2faTitle')}
             </DialogTitle>
             <DialogDescription>
@@ -705,7 +692,7 @@ export default function UsersPage() {
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                 </div>
-              ) : (
+              ) : twofaSecret ? (
                 <>
                   {qrDataUrl ? (
                     <div className="flex justify-center">
@@ -724,8 +711,8 @@ export default function UsersPage() {
                     </code>
                   </div>
                   <div className="space-y-2">
-                    <label className="text-sm font-medium text-foreground">{t('users.enable2faCodeLabel')}</label>
-                    <Input
+                    <label htmlFor="user-twofa-code" className="text-sm font-medium text-foreground">{t('users.enable2faCodeLabel')}</label>
+                    <Input id="user-twofa-code"
                       type="text"
                       inputMode="numeric"
                       autoComplete="one-time-code"
@@ -737,10 +724,12 @@ export default function UsersPage() {
                       }}
                       className={cn('text-center text-lg tracking-[0.3em]', twofaError && 'border-destructive')}
                     />
-                    {twofaError && <p className="text-xs text-destructive">{twofaError}</p>}
                   </div>
                 </>
+              ) : (
+                <Button variant="outline" onClick={() => { if (twofaTarget) void openEnable2FA(twofaTarget) }}>{t('common.retry')}</Button>
               )}
+              {twofaError && <p role="alert" className="text-sm text-destructive">{twofaError}</p>}
             </div>
           )}
 
@@ -765,7 +754,7 @@ export default function UsersPage() {
                 <Button variant="outline" onClick={closeEnable2FA} disabled={twofaBusy}>
                   {t('common.cancel')}
                 </Button>
-                <Button onClick={handleConfirmEnable2FA} disabled={twofaBusy || !twofaCode}>
+                <Button onClick={handleConfirmEnable2FA} disabled={twofaBusy || !twofaSecret || !twofaCode.trim()}>
                   {twofaBusy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                   {twofaBusy ? t('users.enabling') : t('users.enable2faConfirm')}
                 </Button>
@@ -792,7 +781,7 @@ export default function UsersPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={disabling2fa}>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDisable2FA} disabled={disabling2fa}>
+            <AlertDialogAction onClick={(event) => { event.preventDefault(); void handleDisable2FA() }} disabled={disabling2fa}>
               {disabling2fa ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {disabling2fa ? t('users.disabling') : t('users.disable2faConfirm')}
             </AlertDialogAction>

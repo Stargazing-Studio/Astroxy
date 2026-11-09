@@ -126,11 +126,7 @@ func TestAnonymityOrUnknown(t *testing.T) {
 
 // --- ConfigHashOf ----------------------------------------------------------
 //
-// ConfigHashOf produces a SHA-256 fingerprint of a node's connection config
-// (Host, Port, Username, Password, Transport), used as the scheduler dedup key.
-// Scheme is intentionally EXCLUDED so the schemePriority tie-break can collapse
-// cross-protocol siblings (socks5 vs http on the same endpoint). These tests
-// pin the invariants called out in the Worktree 4 spec.
+// Connection identity includes protocol, endpoint, credentials and transport.
 
 // TestConfigHashOf_Determinism verifies the same config yields the same hash
 // across calls and is a 64-char lowercase hex SHA-256.
@@ -180,15 +176,11 @@ func TestConfigHashOf_CredentialsParticipate(t *testing.T) {
 		"different username on same host:port must yield different hash")
 }
 
-// TestConfigHashOf_SchemeExcluded verifies that Scheme is INTENTIONALLY not in
-// the hash: socks5 and http on the same endpoint share a ConfigHash, so the
-// scheduler's schemePriority tie-break can collapse cross-protocol siblings
-// (the pool's "same IP:port tested once" guarantee).
-func TestConfigHashOf_SchemeExcluded(t *testing.T) {
+func TestConfigHashOf_SchemeIncluded(t *testing.T) {
 	socks := Proxy{Host: "10.0.0.1", Port: 8080, Scheme: SchemeSocks5, Username: "u", Password: "pw"}
 	httpProxy := Proxy{Host: "10.0.0.1", Port: 8080, Scheme: SchemeHTTP, Username: "u", Password: "pw"}
-	assert.Equal(t, ConfigHashOf(socks), ConfigHashOf(httpProxy),
-		"scheme must be excluded from ConfigHash so cross-protocol dedup works")
+	assert.NotEqual(t, ConfigHashOf(socks), ConfigHashOf(httpProxy),
+		"scheme is part of a connection configuration")
 }
 
 // TestConfigHashOf_TransportParticipates verifies that Transport options (ws
@@ -243,4 +235,3 @@ func TestConfigHashOf_HostPortAndTransportShape(t *testing.T) {
 	assert.Equal(t, ConfigHashOf(a), ConfigHashOf(b),
 		"same transport content must yield same hash")
 }
-

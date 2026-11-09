@@ -42,8 +42,9 @@ type refreshBody struct {
 
 // refreshResponse is the POST /api/distribute/refresh response.
 type refreshResponse struct {
-	Nodes    []nodeDTO `json:"nodes"`
-	Refreshed int      `json:"refreshed"`
+	Nodes     []nodeDTO           `json:"nodes"`
+	Refreshed int                 `json:"refreshed"`
+	Errors    []map[string]string `json:"errors,omitempty"`
 }
 
 // distributeStatsResponse is the GET /api/distribute/stats response.
@@ -67,6 +68,12 @@ type distributeStatsResponse struct {
 //	country  (string) — filter by ISO-3166 alpha-2 country code
 //	tier     (string) — filter by speed tier (ultrafast/fast/medium/slow/auto)
 //	format   (string, default json) — json/clash/v2ray/plain
+//
+// Nodes are selected without replacement, so `count` distinct nodes are
+// returned whenever the candidate pool is large enough. "round-robin" (and its
+// alias "top-n") is deterministic top-N in store order: there is no
+// cross-request rotation cursor, so a stateless call with count=1 returns the
+// same first node every time. Use random/weighted for per-call variation.
 func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -116,29 +123,28 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 	if src := q.Get("source"); src != "" {
 		f.Source = src
 	}
+	f.SourceID = q.Get("sourceId")
 	ps, err := s.store.List(r.Context(), f)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 
-	// Filter to enabled nodes and apply tier + forwardability. The forwardable
-	// check mirrors the entry service's storeNodeSource.HealthyNodes filter so a
-	// distributor client never receives a node the in-process forwarder cannot
-	// actually speak (vless/hy2/anytls/tuic, or any scheme proxydial doesn't
-	// implement) — otherwise the client gets a connection that immediately fails.
-	// In distributor mode this is the core guarantee: every distributed node is
-	// consumable by a standard v2ray/clash client; in proxy mode it keeps the
-	// operator's programmatic query consistent with the entry selector.
+	// Filter to enabled nodes and apply tier + exportability. Exportability is
+	// a capability of the TARGET CLIENT, not of Astroxy's local forwarder: an
+	// external client consumes the node itself, so the distributor must not
+	// hide VLESS/HY2/AnyTLS/TUIC just because the in-process entry cannot dial
+	// them (that filter belongs to the entry selector, not this path). We keep
+	// only schemes the requested subscription formats can render.
 	var candidates []model.Proxy
 	for _, p := range ps {
-		if !p.Enabled {
+		if !p.Enabled || !p.HealthFresh(s.nowT()) {
 			continue
 		}
 		if p.Status == model.StatusBlacklisted || p.Status == model.StatusDisabled {
 			continue
 		}
-		if !proxydial.Forwardable(p) {
+		if !proxydial.Exportable(p) {
 			continue
 		}
 		if tier := q.Get("tier"); tier != "" {
@@ -150,30 +156,18 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 	}
 	// group narrows the candidate set to a generated group label (the same
 	// country-XX / tier-XX / protocol-XX labels /api/sub uses), applied after
-	// the candidate loop so it composes with the tier/forwardability filters.
+	// the candidate loop so it composes with the tier/exportability filters.
 	if group := q.Get("group"); group != "" {
 		candidates = filterByGroup(candidates, group)
 	}
+	if format != "json" {
+		candidates = renderableNodes(candidates, format)
+	}
 	totalAvailable := len(candidates)
 
-	// Select `count` nodes via the strategy. For count > len(candidates) we
-	// return what we have (the selector wraps or returns all). We create a
-	// fresh selector per request so round-robin state is per-call (stateless
-	// from the client's perspective); a future enhancement could keep a
-	// per-client round-robin cursor, but per-request is correct and simple.
-	selector := entry.NewSelector(strategy)
-	selected := make([]model.Proxy, 0, count)
-	for i := 0; i < count; i++ {
-		node, ok := selector.Select(candidates)
-		if !ok {
-			break
-		}
-		selected = append(selected, node)
-	}
-
-	// Dedup selected by ID so round-robin over a small pool does not return
-	// the same node `count` times. We keep the first occurrence.
-	selected = dedupSelectedByID(selected)
+	// Select up to `count` DISTINCT nodes (without replacement). See
+	// selectDistinct for why replacing-and-deduping was wrong.
+	selected := selectDistinct(strategy, candidates, count)
 
 	if format == "json" {
 		dtos := make([]nodeDTO, 0, len(selected))
@@ -214,10 +208,19 @@ func (s *Server) handleDistributeRefresh(w http.ResponseWriter, r *http.Request)
 
 	// Fetch all requested nodes from the store.
 	var toCheck []model.Proxy
+	seen := make(map[string]bool)
+	failures := make([]map[string]string, 0)
 	for _, id := range body.IDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		p, err := s.store.Get(r.Context(), id)
 		if err != nil {
-			continue // skip not-found
+			if !errors.Is(err, store.ErrNotFound) {
+				failures = append(failures, map[string]string{"id": id, "error": err.Error()})
+			}
+			continue
 		}
 		toCheck = append(toCheck, p)
 	}
@@ -225,6 +228,7 @@ func (s *Server) handleDistributeRefresh(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, refreshResponse{
 			Nodes:     []nodeDTO{},
 			Refreshed: 0,
+			Errors:    failures,
 		})
 		return
 	}
@@ -237,13 +241,19 @@ func (s *Server) handleDistributeRefresh(w http.ResponseWriter, r *http.Request)
 	} else {
 		checked = toCheck
 	}
+	if err := r.Context().Err(); err != nil {
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
 
 	// Persist updated state and build DTOs.
 	dtos := make([]nodeDTO, 0, len(checked))
 	refreshed := 0
 	for _, p := range checked {
 		if s.checker != nil {
-			p.LastCheck = s.nowT()
+			if p.LastCheck.IsZero() {
+				p.LastCheck = s.nowT()
+			}
 			p.Status = deriveProbeStatus(p)
 			if p.Alive {
 				p.LastSuccessAt = p.LastCheck
@@ -253,7 +263,15 @@ func (s *Server) handleDistributeRefresh(w http.ResponseWriter, r *http.Request)
 				p.FailureCount++
 			}
 		}
-		if err := s.store.Save(r.Context(), p); err != nil {
+		if s.checker == nil {
+			dtos = append(dtos, s.nodeDTO(p))
+			continue
+		}
+		p, err := s.persistProbe(r.Context(), p)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				failures = append(failures, map[string]string{"id": p.ID, "error": err.Error()})
+			}
 			continue
 		}
 		refreshed++
@@ -262,6 +280,7 @@ func (s *Server) handleDistributeRefresh(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, refreshResponse{
 		Nodes:     dtos,
 		Refreshed: refreshed,
+		Errors:    failures,
 	})
 }
 
@@ -281,17 +300,17 @@ func (s *Server) handleDistributeStats(w http.ResponseWriter, r *http.Request) {
 		ByProtocol: map[string]int{},
 	}
 	for _, p := range ps {
-		if !p.Enabled {
+		if !p.Enabled || !p.HealthFresh(s.nowT()) {
 			continue
 		}
 		if p.Status == model.StatusBlacklisted || p.Status == model.StatusDisabled {
 			continue
 		}
-		// Only count nodes the pool can actually forward, matching the
-		// /api/distribute candidate filter. A "totalAvailable" that includes
-		// vless/hy2/anytls/tuic nodes would mislead a distributor client that
-		// treats the stats as the selectable pool size.
-		if !proxydial.Forwardable(p) {
+		// Only count nodes the target client can consume, matching the
+		// /api/distribute candidate filter. A "totalAvailable" tied to the
+		// entry's local forwardability would under-report the pool by every
+		// vless/hy2/anytls/tuic node an external client can actually use.
+		if !proxydial.Exportable(p) {
 			continue
 		}
 		resp.TotalAvailable++
@@ -308,23 +327,51 @@ func (s *Server) handleDistributeStats(w http.ResponseWriter, r *http.Request) {
 
 // --- helpers ---------------------------------------------------------------
 
-// dedupSelectedByID removes duplicate nodes (by ID) from the selected slice,
-// keeping the first occurrence. This prevents a round-robin selector from
-// returning the same node multiple times when count exceeds the candidate pool.
-func dedupSelectedByID(selected []model.Proxy) []model.Proxy {
-	if len(selected) <= 1 {
-		return selected
+// selectDistinct picks up to count distinct nodes with the named strategy,
+// selecting WITHOUT replacement: after each pick the chosen node is removed
+// from the working set. Repeatedly selecting from the full candidate list and
+// deduping the result fails whenever the strategy ignores its input order —
+// least-latency and least-connections return the same best node every call, so
+// count=2 over two candidates yielded one; random/weighted could likewise
+// under-fill. Removal guarantees `count` distinct nodes whenever the pool is
+// large enough.
+//
+// Round-robin (the default, plus its "top-n"/unknown aliases) is not a
+// cursor-advancing rotation here: it is the deterministic top-N in the
+// candidates' store order (the first `count` entries), as documented on
+// handleDistribute. Driving the stateful roundRobinSelector over a shrinking
+// slice would instead skip entries (its internal cursor advances while the list
+// shrinks, so a 4-node pool with count=2 returned [0,2]), contradicting that
+// documentation.
+func selectDistinct(strategy string, candidates []model.Proxy, count int) []model.Proxy {
+	if count <= 0 || len(candidates) == 0 {
+		return nil
 	}
-	seen := make(map[string]bool, len(selected))
-	out := selected[:0]
-	for _, p := range selected {
-		if seen[p.ID] {
-			continue
+	switch strategy {
+	case entry.StrategyRandom, entry.StrategyLeastLatency,
+		entry.StrategyLeastConnections, entry.StrategyWeighted:
+		// Stateless/random strategies: pick without replacement.
+	default:
+		n := min(count, len(candidates))
+		return append([]model.Proxy(nil), candidates[:n]...)
+	}
+	remaining := append([]model.Proxy(nil), candidates...)
+	selector := entry.NewSelector(strategy)
+	selected := make([]model.Proxy, 0, min(count, len(remaining)))
+	for len(selected) < count && len(remaining) > 0 {
+		node, ok := selector.Select(remaining)
+		if !ok {
+			break
 		}
-		seen[p.ID] = true
-		out = append(out, p)
+		selected = append(selected, node)
+		for j := range remaining {
+			if remaining[j].ID == node.ID {
+				remaining = append(remaining[:j], remaining[j+1:]...)
+				break
+			}
+		}
 	}
-	return out
+	return selected
 }
 
 // writeSubscriptionFormat emits the given nodes in one of the six subscription
@@ -333,9 +380,14 @@ func dedupSelectedByID(selected []model.Proxy) []model.Proxy {
 // format falls back to 400 so the distribute allowlist (validated upstream in
 // handleDistribute) and this writer stay consistent.
 func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.Proxy, format, name string) {
+	ps = renderableNodes(ps, format)
 	switch format {
 	case "clash":
-		opts := clash.Options{Name: name}
+		// Drop nodes the renderer cannot represent (e.g. socks4) before
+		// counting, so subscription-userinfo covers exactly the emitted body.
+		// OnlyAlive/OnlyActive are already enforced on the candidate set, so
+		// disabling the renderer's own copies makes it a pure scheme filter.
+		opts := clash.Options{Name: name, OnlyAlive: boolPtr(false), OnlyActive: boolPtr(false)}
 		out, err := clash.Generate(ps, opts)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)

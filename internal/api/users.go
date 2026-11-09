@@ -1,10 +1,10 @@
 package api
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -19,8 +19,8 @@ import (
 // The /api/users* surface is gated to admin by rbacAllowed (see api.go), so
 // these handlers do not re-check the role: authMiddleware has already rejected
 // any operator/viewer (and API-key callers, which are scoped to /api/distribute*
-// before RBAC). Self-protection (an admin cannot delete or disable their own
-// account, nor demote the last admin) is enforced here because it is a
+// before RBAC). Self-protection (an admin cannot delete their own
+// account, nor demote or disable the last admin) is enforced here because it is a
 // data-integrity concern, not an authorization one.
 
 // userCreateBody is the POST /api/users body. Password is the plaintext password
@@ -123,10 +123,7 @@ func (s *Server) handleUserGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toUserDTO(u))
 }
 
-// handleUserCreate creates a managed user (201). The password is hashed; the
-// plaintext is never stored. The ID is derived from the username so a re-create
-// of the same username is idempotent (the store's username-uniqueness guard
-// surfaces a 409 if a different account already holds it).
+// handleUserCreate creates an account without replacing an existing identity.
 func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	var body userCreateBody
 	if err := decodeJSON(r, &body); err != nil {
@@ -152,19 +149,28 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	id := store.UserID(username)
+	s.userManageMu.Lock()
+	defer s.userManageMu.Unlock()
 	u := store.User{
-		ID:           store.UserID(username),
+		ID:           id,
 		Username:     username,
 		PasswordHash: hash,
 		Role:         role,
 		CreatedAt:    s.nowT(),
 		Disabled:     body.Disabled,
 	}
-	if err := s.store.SaveUser(r.Context(), u); err != nil {
+	saved, err := s.store.ChangeUser(r.Context(), id, func(current *store.User) (*store.User, error) {
+		if current != nil {
+			return nil, store.ErrUsernameTaken
+		}
+		return &u, nil
+	})
+	if err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toUserDTO(u))
+	writeJSON(w, http.StatusCreated, toUserDTO(*saved))
 }
 
 // handleUserUpdate applies a partial update to a user (role / disabled). Username
@@ -172,50 +178,39 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 // cannot demote (or disable) the last remaining enabled admin, which would lock
 // everyone out of the admin surface.
 func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
-	u, err := s.getUser(r)
-	if err != nil {
-		writeError(w, statusForUserErr(err), err)
-		return
-	}
 	var body userUpdateBody
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	// Serialize against concurrent last-admin-guarded mutations (PUT/DELETE on
-	// /api/users). Acquired AFTER the read + decode, BEFORE the isLastEnabledAdmin
-	// check, so the ListUsers read and the SaveUser write cannot interleave with
-	// a concurrent sibling request and both pass the guard. Held through the
-	// SaveUser so the write lands under the same critical section.
 	s.userManageMu.Lock()
 	defer s.userManageMu.Unlock()
-	if body.Role != nil {
-		role := store.Role(strings.TrimSpace(*body.Role))
-		if !store.ValidRole(role) {
-			writeError(w, http.StatusBadRequest, errInvalidRole)
-			return
-		}
-		// Demoting the last enabled admin would leave the console without any
-		// admin principal. Block it (the disable flag in the same request, if
-		// present, only makes the lockout worse, so the demote guard alone
-		// suffices).
-		if u.Role == store.RoleAdmin && role != store.RoleAdmin && s.isLastEnabledAdmin(r.Context(), u.ID) {
-			writeError(w, http.StatusConflict, errors.New("cannot demote the last admin"))
-			return
-		}
-		u.Role = role
-	}
-	if body.Disabled != nil {
-		// Disabling the last enabled admin would lock out the admin surface.
-		if *body.Disabled && u.Role == store.RoleAdmin && !u.Disabled {
-			if s.isLastEnabledAdmin(r.Context(), u.ID) {
-				writeError(w, http.StatusConflict, errors.New("cannot disable the last admin"))
-				return
+	roleChanged := false
+	oldVersion := ""
+	u, err := s.changeExistingUser(r, func(current *store.User) error {
+		oldVersion = current.SessionVersion
+		if body.Role != nil {
+			role := store.Role(strings.TrimSpace(*body.Role))
+			if !store.ValidRole(role) {
+				return errInvalidRole
 			}
+			roleChanged = role != current.Role
+			current.Role = role
 		}
-		u.Disabled = *body.Disabled
-	}
-	if err := s.store.SaveUser(r.Context(), u); err != nil {
+		if body.Disabled != nil {
+			current.Disabled = *body.Disabled
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrLastAdmin) {
+			message := "cannot disable the last admin"
+			if roleChanged {
+				message = "cannot demote the last admin"
+			}
+			writeError(w, http.StatusConflict, errors.New(message))
+			return
+		}
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
@@ -223,73 +218,58 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	// live token minted before the suspension stops working immediately.
 	// Re-enable does NOT revoke (the security-relevant event is the disable,
 	// and re-enabling an account does not invalidate its freshly-issued
-	// sessions). Only a disable transition is a revocation event, NOT a plain
-	// role edit, so innocuous updates do not churn unrelated sessions.
+	// sessions).
 	if body.Disabled != nil && *body.Disabled {
-		if s.auth != nil {
-			s.auth.InvalidateUserSessions(u.Username)
-		}
+		s.revokeUserVersion(r, u.Username, oldVersion)
 		if s.logs != nil {
 			s.logs.AppendWith("audit", "PUT /api/users/{id} -> sessions revoked (disabled)", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 		}
 	}
-	writeJSON(w, http.StatusOK, toUserDTO(u))
+	// Sessions re-resolve current roles; discard pending login challenges.
+	if roleChanged && s.auth != nil {
+		s.auth.InvalidateUserChallenges(u.Username)
+		if s.logs != nil {
+			s.logs.AppendWith("audit", "PUT /api/users/{id} -> challenges revoked (role changed)", u.Username, auth.ClientIPFromRequest(r), s.nowT())
+		}
+	}
+	writeJSON(w, http.StatusOK, toUserDTO(*u))
 }
 
 // handleUserDelete removes a user (204). Self-deletion is blocked (an admin
 // cannot remove their own account), and the last enabled admin cannot be
 // deleted.
 func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
-	u, err := s.getUser(r)
-	if err != nil {
-		writeError(w, statusForUserErr(err), err)
-		return
-	}
-	// See handleUserUpdate: serialize against concurrent last-admin-guarded
-	// mutations. Acquired AFTER the read, BEFORE the isLastEnabledAdmin check,
-	// and held through the DeleteUser write.
 	s.userManageMu.Lock()
 	defer s.userManageMu.Unlock()
-	caller := userFromContext(r.Context())
-	if caller != "" && u.Username == caller {
-		writeError(w, http.StatusConflict, errors.New("cannot delete your own account"))
-		return
-	}
-	if u.Role == store.RoleAdmin && !u.Disabled && s.isLastEnabledAdmin(r.Context(), u.ID) {
-		writeError(w, http.StatusConflict, errors.New("cannot delete the last admin"))
-		return
-	}
-	if err := s.store.DeleteUser(r.Context(), u.ID); err != nil {
+	var removed store.User
+	_, err := s.store.ChangeUser(r.Context(), chi.URLParam(r, "id"), func(current *store.User) (*store.User, error) {
+		if current == nil {
+			return nil, store.ErrUserNotFound
+		}
+		if caller := userFromContext(r.Context()); caller != "" && current.Username == caller {
+			return nil, errDeleteSelf
+		}
+		removed = *current
+		return nil, nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrLastAdmin) {
+			writeError(w, http.StatusConflict, errors.New("cannot delete the last admin"))
+			return
+		}
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
-	// Revoke the user's outstanding sessions so any live token minted before
-	// the deletion stops working immediately. u.Username is captured BEFORE
-	// DeleteUser (DeleteUser does not zero the local u variable). This closes
-	// the window where a deleted user's live token keeps working until natural
-	// expiry, since authMiddleware only re-validates the token, not the user
-	// record.
-	if s.auth != nil {
-		s.auth.InvalidateUserSessions(u.Username)
-	}
+	s.revokeUserVersion(r, removed.Username, removed.SessionVersion)
+	u := removed
 	if s.logs != nil {
 		s.logs.AppendWith("audit", "DELETE /api/users/{id} -> sessions revoked (deleted)", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleChangePassword sets a new password for a user (admin reset). The new
-// password is bcrypt-hashed. After persisting the new hash, the user's
-// outstanding sessions are revoked via InvalidateUserSessions so the user must
-// re-authenticate with the new password; other users' sessions are untouched.
-// This closes the window where a compromised session survives a password
-// rotation.
+// handleChangePassword rotates credentials and revokes only the previous session version.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
-	u, err := s.getUser(r)
-	if err != nil {
-		writeError(w, statusForUserErr(err), err)
-		return
-	}
 	var body changePasswordBody
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -304,18 +284,25 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	u.PasswordHash = hash
-	u.PasswordChangedAt = s.nowT()
-	if err := s.store.SaveUser(r.Context(), u); err != nil {
+	u, unlock, err := s.lockUserForUpdate(r)
+	if err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
-	// Revoke the user's outstanding sessions so the password change takes
-	// effect immediately for any live token (including persisted sessions
-	// across a restart). Other users are unaffected.
-	if s.auth != nil {
-		s.auth.InvalidateUserSessions(u.Username)
+	defer unlock()
+	oldVersion := u.SessionVersion
+	updated, err := s.changeExistingUser(r, func(current *store.User) error {
+		oldVersion = current.SessionVersion
+		current.PasswordHash = hash
+		current.PasswordChangedAt = s.nowT()
+		return nil
+	})
+	if err != nil {
+		writeError(w, statusForUserErr(err), err)
+		return
 	}
+	u = *updated
+	s.revokeUserVersion(r, u.Username, oldVersion)
 	if s.logs != nil {
 		s.logs.AppendWith("audit", "POST /api/users/{id}/password -> sessions revoked", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
@@ -326,14 +313,17 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 // Phase 1 (no code): mint + store a provisional secret, return it + the
 // otpauth URI. Phase 2 (code): verify, finalize TotpEnabled, mint backup codes.
 func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
-	u, err := s.getUser(r)
+	var body enable2FABody
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	u, unlock, err := s.lockUserForUpdate(r)
 	if err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
-	var body enable2FABody
-	// Body is optional in phase 1; a missing/empty body is fine.
-	_ = decodeJSON(r, &body)
+	defer unlock()
 	code := strings.TrimSpace(body.Code)
 
 	if u.TotpEnabled {
@@ -353,15 +343,21 @@ func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, gerr)
 			return
 		}
-		u.TotpSecret = secret
-		u.TotpEnabled = false
-		if err := s.store.SaveUser(r.Context(), u); err != nil {
+		updated, err := s.changeExistingUser(r, func(current *store.User) error {
+			if current.TotpEnabled {
+				return errUserChanged
+			}
+			current.TotpSecret = secret
+			return nil
+		})
+		if err != nil {
 			writeError(w, statusForUserErr(err), err)
 			return
 		}
+		u = *updated
 		uri := auth.URI("Astroxy:"+u.Username, secret, "Astroxy")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"secret":     secret,
+			"secret":      secret,
 			"otpauth_uri": uri,
 		})
 		return
@@ -373,7 +369,7 @@ func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.Validate(u.TotpSecret, code) {
-		writeError(w, http.StatusUnauthorized, errInvalid2FACode)
+		writeError(w, http.StatusBadRequest, errInvalid2FACode)
 		return
 	}
 	// Finalize: enable 2FA + mint one-time backup codes. The codes are bcrypt-
@@ -383,9 +379,15 @@ func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gerr)
 		return
 	}
-	u.TotpEnabled = true
-	u.BackupCodes = hashes
-	if err := s.store.SaveUser(r.Context(), u); err != nil {
+	_, err = s.changeExistingUser(r, func(current *store.User) error {
+		if current.TotpEnabled || current.TotpSecret != u.TotpSecret || current.SessionVersion != u.SessionVersion {
+			return errUserChanged
+		}
+		current.TotpEnabled = true
+		current.BackupCodes = hashes
+		return nil
+	})
+	if err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
@@ -395,31 +397,29 @@ func (s *Server) handleEnable2FA(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleDisable2FA clears a user's 2FA state (secret, enabled flag, and any
-// remaining backup codes). Used when a user loses their authenticator and an
-// admin re-enrolls them, or when 2FA is no longer wanted. After persisting,
-// the user's outstanding sessions are revoked via InvalidateUserSessions so any
-// session minted under the 2FA-enabled identity is dropped and the user must
-// re-authenticate (now without 2FA). This closes the window where a session
-// minted while 2FA was enabled survives a 2FA disablement.
+// handleDisable2FA rotates the session version even when 2FA was already off.
 func (s *Server) handleDisable2FA(w http.ResponseWriter, r *http.Request) {
-	u, err := s.getUser(r)
+	u, unlock, err := s.lockUserForUpdate(r)
 	if err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
-	u.TotpSecret = ""
-	u.TotpEnabled = false
-	u.BackupCodes = nil
-	if err := s.store.SaveUser(r.Context(), u); err != nil {
+	defer unlock()
+	oldVersion := u.SessionVersion
+	updated, err := s.changeExistingUser(r, func(current *store.User) error {
+		oldVersion = current.SessionVersion
+		current.TotpSecret = ""
+		current.TotpEnabled = false
+		current.BackupCodes = nil
+		current.SessionVersion = rand.Text()
+		return nil
+	})
+	if err != nil {
 		writeError(w, statusForUserErr(err), err)
 		return
 	}
-	// Revoke the user's outstanding sessions so any token minted while 2FA
-	// was enabled is dropped; the user must re-authenticate without 2FA.
-	if s.auth != nil {
-		s.auth.InvalidateUserSessions(u.Username)
-	}
+	u = *updated
+	s.revokeUserVersion(r, u.Username, oldVersion)
 	if s.logs != nil {
 		s.logs.AppendWith("audit", "POST /api/users/{id}/disable-2fa -> sessions revoked", u.Username, auth.ClientIPFromRequest(r), s.nowT())
 	}
@@ -434,44 +434,38 @@ func (s *Server) getUser(r *http.Request) (store.User, error) {
 	return s.store.GetUser(r.Context(), id)
 }
 
+// The second read observes any same-user mutation completed while waiting.
+func (s *Server) lockUserForUpdate(r *http.Request) (store.User, func(), error) {
+	s.userManageMu.RLock()
+	u, err := s.getUser(r)
+	if err != nil {
+		s.userManageMu.RUnlock()
+		return store.User{}, nil, err
+	}
+	lock := s.userLock(u.Username)
+	lock.Lock()
+	unlock := func() { lock.Unlock(); s.userManageMu.RUnlock() }
+	u, err = s.getUser(r)
+	if err != nil {
+		unlock()
+		return store.User{}, nil, err
+	}
+	return u, unlock, nil
+}
+
 // statusForUserErr maps a user-store error to an HTTP status. ErrUserNotFound →
 // 404; ErrUsernameTaken → 409 (the caller is trying to claim a username another
 // account holds); anything else → 500.
 func statusForUserErr(err error) int {
 	switch {
+	case errors.Is(err, errInvalidRole):
+		return http.StatusBadRequest
 	case errors.Is(err, store.ErrUserNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, store.ErrUsernameTaken):
+	case errors.Is(err, store.ErrUsernameTaken), errors.Is(err, store.ErrLastAdmin), errors.Is(err, errUserChanged), errors.Is(err, errDeleteSelf):
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
-}
-
-// isLastEnabledAdmin reports whether at most one enabled admin remains in the
-// user store. A disabled or non-admin user is never "the last admin". The count
-// includes only enabled admins; a second enabled admin means the caller is not
-// the last. The id parameter is accepted for interface symmetry with the
-// calling handlers but is not consulted: the guard merely checks the enabled
-// admin headcount, so the returned value is independent of which user id is
-// passed. Callers that need to assert the user in question is itself an
-// enabled admin do that check themselves before calling this helper.
-func (s *Server) isLastEnabledAdmin(ctx context.Context, id string) bool {
-	users, err := s.store.ListUsers(ctx)
-	if err != nil {
-		// On a store error, fail closed: treat the caller as the last admin so
-		// we do not risk a lockout by allowing the operation.
-		return true
-	}
-	enabledAdmins := 0
-	for _, u := range users {
-		if u.Role == store.RoleAdmin && !u.Disabled {
-			enabledAdmins++
-		}
-	}
-	// If at most one enabled admin remains, the caller is the last (or the
-	// only) enabled admin and the operation would leave the console without an
-	// admin principal.
-	return enabledAdmins <= 1
 }
 
 // generateBackupCodes mints n one-time backup codes. It returns the plaintext
@@ -496,4 +490,28 @@ func generateBackupCodes(n int) ([]string, []string, error) {
 		hashes = append(hashes, hash)
 	}
 	return plaintext, hashes, nil
+}
+
+var errUserChanged = store.ErrUserChanged
+var errDeleteSelf = errors.New("cannot delete your own account")
+
+func (s *Server) changeExistingUser(r *http.Request, update func(*store.User) error) (*store.User, error) {
+	return s.store.ChangeUser(r.Context(), chi.URLParam(r, "id"), func(u *store.User) (*store.User, error) {
+		if u == nil {
+			return nil, store.ErrUserNotFound
+		}
+		if err := update(u); err != nil {
+			return nil, err
+		}
+		return u, nil
+	})
+}
+
+func (s *Server) revokeUserVersion(r *http.Request, username, version string) {
+	if s.auth == nil {
+		return
+	}
+	if err := s.auth.InvalidateUserVersion(username, version); err != nil && s.logs != nil {
+		s.logs.AppendWith("audit", "session revocation persistence failed: "+err.Error(), username, auth.ClientIPFromRequest(r), s.nowT())
+	}
 }

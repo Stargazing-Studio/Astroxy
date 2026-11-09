@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,12 +33,22 @@ var yamlMarshal = func(c *config.Config) ([]byte, error) {
 }
 
 // handleGetConfig returns the wire Settings (with hasPassword, never the
-// password itself).
+// password itself). The subscription token is a shared credential for the
+// public /api/sub feed, so it is echoed only to an admin caller; a
+// viewer/operator gets an empty subToken (GET /api/config is readable by every
+// authenticated role) and ApplySettings' non-empty guard keeps their later save
+// from wiping it.
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
 	cfg := *s.cfg
+	requiresReload := s.restartRequired(&cfg)
 	s.cfgMu.RUnlock()
-	writeJSON(w, http.StatusOK, config.ToSettings(&cfg))
+	out := config.ToSettings(&cfg)
+	out.RequiresReload = requiresReload
+	if role := roleFromContext(r.Context()); role != "" && role != store.RoleAdmin {
+		out.SubToken = ""
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handlePutConfig persists the wire Settings to the config file and applies
@@ -49,21 +60,40 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	settings, err := config.ParseSettingsJSON(body)
-	if err != nil {
+	var explicit struct {
+		SubToken *string `json:"subToken"`
+		NodeTTL  *int    `json:"nodeTTL"`
+	}
+	if err := json.Unmarshal(body, &explicit); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
 	s.cfgMu.Lock()
-	// Snapshot the prior Config (by value) so requiresReload can be computed
-	// as a real diff against the old listener-level fields, rather than the
-	// "field is non-zero" heuristic ApplySettings returns (which is true on
-	// every save because the UI always sends Mode + non-zero ports). Only a
-	// genuine change to mode/ports forces a reload prompt; everything else is
-	// hot-swapped by the save hook.
-	prior := *s.cfg
+	settings := config.ToSettings(s.cfg)
+	err = json.Unmarshal(body, &settings)
+	if err != nil {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	// Only an admin may set the subscription token. GET /api/config blanks it for
+	// non-admin callers, so a legitimate non-admin round-trip always submits an
+	// empty value; a non-empty one here is an attempt to overwrite the operator's
+	// token (which would lock legitimate subscribers out). Ignore it rather than
+	// 403 so a stale UI payload cannot break an otherwise-valid config save.
+	if roleFromContext(r.Context()) != store.RoleAdmin {
+		settings.SubToken = ""
+	}
 	cfg := *s.cfg
-	_ = config.ApplySettings(&cfg, settings) // bool discarded; diff computed below
+	_ = config.ApplySettings(&cfg, settings)
+	if explicit.SubToken != nil && roleFromContext(r.Context()) == store.RoleAdmin {
+		cfg.Auth.SubToken = *explicit.SubToken
+	}
+	if explicit.NodeTTL != nil {
+		cfg.Scheduler.NodeTTLS = *explicit.NodeTTL
+	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		s.cfgMu.Unlock()
@@ -81,18 +111,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	// requiresReload: only when the listener-level fields the save hook cannot
-	// hot-swap (mode, entry ports) actually changed relative to the prior
-	// config. BindAddress/AllowLan/EnableMultiPort/PortRange also bind the
-	// listener, so a change there forces a reload too.
-	requiresReload := cfg.Mode != prior.Mode ||
-		cfg.Entry.HTTPPort != prior.Entry.HTTPPort ||
-		cfg.Entry.SOCKSPort != prior.Entry.SOCKSPort ||
-		cfg.Entry.BindAddress != prior.Entry.BindAddress ||
-		cfg.Entry.AllowLan != prior.Entry.AllowLan ||
-		cfg.Entry.EnableMultiPort != prior.Entry.EnableMultiPort ||
-		cfg.Entry.PortRangeStart != prior.Entry.PortRangeStart ||
-		cfg.Entry.PortRangeEnd != prior.Entry.PortRangeEnd
+	requiresReload := s.restartRequired(&cfg)
 	*s.cfg = cfg
 	onSave := s.onSave
 	s.cfgMu.Unlock()
@@ -106,11 +125,14 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "requiresReload": requiresReload})
 }
 
-// handleConfigReload re-applies the config (restarts listeners/scheduler).
+// handleConfigReload re-applies live settings and reports pending process changes.
 func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
 	s.cfgMu.RLock()
 	cfg := *s.cfg
 	onSave := s.onSave
+	requiresReload := s.restartRequired(&cfg)
 	s.cfgMu.RUnlock()
 	if onSave != nil {
 		if err := onSave(&cfg); err != nil {
@@ -118,7 +140,21 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "requiresReload": requiresReload})
+}
+
+func (s *Server) restartRequired(cfg *config.Config) bool {
+	boot := s.startupConfig
+	return s.restartPending || cfg.Mode != boot.Mode ||
+		cfg.Entry.HTTPPort != boot.Entry.HTTPPort ||
+		cfg.Entry.SOCKSPort != boot.Entry.SOCKSPort ||
+		cfg.Entry.EnableMultiPort != boot.Entry.EnableMultiPort ||
+		(cfg.Entry.EnableMultiPort && (cfg.Entry.PortRangeStart != boot.Entry.PortRangeStart || cfg.Entry.PortRangeEnd != boot.Entry.PortRangeEnd)) ||
+		cfg.Entry.BindAddress != boot.Entry.BindAddress ||
+		cfg.Entry.AllowLan != boot.Entry.AllowLan ||
+		cfg.EnableMetrics != boot.EnableMetrics ||
+		cfg.GeoIPDatabase != boot.GeoIPDatabase ||
+		cfg.EnableGeoIP != boot.EnableGeoIP
 }
 
 // handleConfigExport streams the live configuration as a YAML download. By
@@ -156,6 +192,11 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 
 	s.cfgMu.RLock()
 	cfg := *s.cfg
+	// Deep-copy the reference fields redaction writes. `cfg := *s.cfg` is a
+	// shallow copy, so cfg.Entry.APIKeys still aliases the live slice's backing
+	// array; redacting in place would overwrite the real keys in the running
+	// config (and, after a later save/reload, persist the placeholder to disk).
+	cfg.Entry.APIKeys = append([]config.APIKeyConfig(nil), s.cfg.Entry.APIKeys...)
 	s.cfgMu.RUnlock()
 
 	if !includeSecrets {
@@ -238,6 +279,8 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
 	s.cfgMu.Lock()
 	cfg := imported
 	data, err := yamlMarshal(&cfg)
@@ -252,6 +295,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	*s.cfg = cfg
+	s.restartPending = true
 	onSave := s.onSave
 	s.cfgMu.Unlock()
 
@@ -306,22 +350,11 @@ func readBody(r *http.Request) ([]byte, error) {
 		return nil, nil
 	}
 	defer r.Body.Close()
-	limited := io.LimitReader(r.Body, maxRequestBody+1)
-	buf := make([]byte, 0, 4096)
-	tmp := make([]byte, 4096)
-	for {
-		n, err := limited.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-		}
-		if err != nil {
-			break
-		}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if err != nil {
+		return nil, fmt.Errorf("read request body: %w", err)
 	}
 	if len(buf) > maxRequestBody {
-		// Oversized body: reject rather than silently truncate. The
-		// LimitReader stopped reading past maxRequestBody+1, so this is at
-		// most maxRequestBody+1 bytes — well over the cap.
 		return nil, fmt.Errorf("request body exceeds %d bytes", maxRequestBody)
 	}
 	return buf, nil

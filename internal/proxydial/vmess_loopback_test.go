@@ -128,9 +128,6 @@ func vmessAEADLoopbackServer(c net.Conn, cmdKey [16]byte) error {
 	out := make([]byte, 0, len(sealedRespLen)+len(sealedRespPayload))
 	out = append(out, sealedRespLen...)
 	out = append(out, sealedRespPayload...)
-	if _, err := c.Write(out); err != nil {
-		return fmt.Errorf("write resp header: %w", err)
-	}
 
 	// --- Relay the body chunk-stream.
 	// Request body: AEAD keyed by requestBodyKey / IV, counter nonce.
@@ -156,40 +153,24 @@ func vmessAEADLoopbackServer(c net.Conn, cmdKey [16]byte) error {
 	var reqCount uint16
 	var respCount uint16
 
-	// Read length block (18B).
-	var reqSealedLen [18]byte
-	if _, err := io.ReadFull(c, reqSealedLen[:]); err != nil {
-		return fmt.Errorf("body: read len: %w", err)
+	var length [2]byte
+	if _, err := io.ReadFull(c, length[:]); err != nil {
+		return err
 	}
-	reqPlainLen, err := wAEAD.Open(nil, chunkNonce(requestBodyIV[:], reqCount), reqSealedLen[:], nil)
+	data := make([]byte, binary.BigEndian.Uint16(length[:]))
+	if _, err := io.ReadFull(c, data); err != nil {
+		return err
+	}
+	plain, err := wAEAD.Open(nil, chunkNonce(requestBodyIV[:], reqCount), data, nil)
 	if err != nil {
-		return fmt.Errorf("body: open len: %w", err)
+		return err
 	}
-	pl := int(binary.BigEndian.Uint16(reqPlainLen))
-	if pl == 0 {
-		return nil
+	encrypted := rAEAD.Seal(nil, chunkNonce(rv, respCount), plain, nil)
+	binary.BigEndian.PutUint16(length[:], uint16(len(encrypted)))
+	respOut := append(length[:], encrypted...)
+	if _, err := c.Write(out); err != nil {
+		return fmt.Errorf("write resp header: %w", err)
 	}
-	// Read payload block.
-	reqSealedPayload := make([]byte, pl+16)
-	if _, err := io.ReadFull(c, reqSealedPayload); err != nil {
-		return fmt.Errorf("body: read payload: %w", err)
-	}
-	reqPlain, err := wAEAD.Open(nil, chunkNonce(requestBodyIV[:], reqCount), reqSealedPayload, nil)
-	if err != nil {
-		return fmt.Errorf("body: open payload: %w", err)
-	}
-	reqCount++
-
-	// Re-encrypt as a response chunk.
-	var respLb [2]byte
-	binary.BigEndian.PutUint16(respLb[:], uint16(len(reqPlain)))
-	sealedRespLen2 := rAEAD.Seal(nil, chunkNonce(rv, respCount), respLb[:], nil)
-	sealedRespPayload2 := rAEAD.Seal(nil, chunkNonce(rv, respCount), reqPlain, nil)
-	respCount++
-
-	respOut := make([]byte, 0, len(sealedRespLen2)+len(sealedRespPayload2))
-	respOut = append(respOut, sealedRespLen2...)
-	respOut = append(respOut, sealedRespPayload2...)
 	if _, err := c.Write(respOut); err != nil {
 		return fmt.Errorf("body: write echo: %w", err)
 	}

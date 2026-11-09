@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/select'
 import { useFetch } from '@/hooks/use-fetch'
 import { api } from '@/lib/api'
+import { useAuth } from '@/lib/auth-context'
 import { SubMeta } from '@/lib/types'
 import { toast } from 'sonner'
 import {
@@ -34,66 +35,60 @@ import {
   Shuffle,
   Smartphone,
   Apple,
+  AlertTriangle,
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 
-// All six subscription formats the backend renders. clash/v2ray/plain are the
-// classic cross-platform formats; surge/quantumult/loon are the iOS/macOS-native
-// formats (docs/API_CONTRACT.md §9).
 type FormatKey = 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon'
+
+const formats = [
+  { key: 'clash', icon: FileCode, filename: 'astroxy-clash.yaml' },
+  { key: 'v2ray', icon: Binary, filename: 'astroxy-v2ray.txt' },
+  { key: 'surge', icon: Apple, filename: 'astroxy-surge.conf' },
+  { key: 'quantumult', icon: Smartphone, filename: 'astroxy-quantumult.conf' },
+  { key: 'loon', icon: Smartphone, filename: 'astroxy-loon.conf' },
+  { key: 'plain', icon: Rss, filename: 'astroxy-plain.txt' },
+] as const
 
 export default function SubscriptionsPage() {
   const [copied, setCopied] = useState<string | null>(null)
+  const [downloading, setDownloading] = useState<FormatKey | null>(null)
+  const downloadController = useRef<AbortController | null>(null)
   const { t } = useI18n()
+  const { role } = useAuth()
 
-  const meta = useFetch<SubMeta>(() => api.sub.meta(), [])
+  const meta = useFetch<SubMeta>((signal) => api.sub.meta(signal), [])
 
-  // URL builder state. Empty/any values omit the param so the URL stays clean.
+  useEffect(() => () => downloadController.current?.abort(), [])
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(null), 1500)
+    return () => clearTimeout(timer)
+  }, [copied])
+
   const [country, setCountry] = useState<string>('any')
   const [tier, setTier] = useState<string>('any')
   const [limit, setLimit] = useState<string>('')
   const [sort, setSort] = useState<string>('latency')
   const [token, setToken] = useState<string>('')
 
-  // copy copies text to the clipboard. When a subToken is available from the
-  // authenticated /api/sub/meta response (backend echoes it back to the logged-in
-  // operator), the copy auto-appends ?token=<subToken> so the URL works without
-  // the operator manually pasting a token into the builder. The operator can
-  // still override the token via the builder input (which sets the explicit
-  // `token` param).
   const copy = async (text: string, key: string) => {
     try {
       await navigator.clipboard.writeText(text)
       setCopied(key)
       toast.success(t('subscriptions.copied'))
-      setTimeout(() => setCopied(null), 1500)
     } catch {
       toast.error(t('subscriptions.copyFailed'))
     }
   }
 
-  const download = (url: string, filename: string) => {
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    a.rel = 'noopener'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-  }
-
   const clashUrl = meta.data?.clashUrl ?? '/api/sub?format=clash'
-  const v2rayUrl = meta.data?.v2rayUrl ?? '/api/sub?format=v2ray'
-  const plainUrl = meta.data?.plainUrl ?? '/api/sub?format=plain'
-  const surgeUrl = meta.data?.surgeUrl ?? '/api/sub?format=surge'
-  const quantumultUrl = meta.data?.quantumultUrl ?? '/api/sub?format=quantumult'
-  const loonUrl = meta.data?.loonUrl ?? '/api/sub?format=loon'
-  // subToken is echoed back by the authenticated /api/sub/meta endpoint so the
-  // logged-in operator can build copy-ready URLs without hunting for the token.
   const subToken = meta.data?.subToken ?? ''
+  const hasToken = !!token || !!subToken
+  const tokenMissing = !!meta.data && !meta.error && !hasToken
+  const limitValid = limit === '' || (/^\d+$/.test(limit) && Number.isSafeInteger(Number(limit)) && Number(limit) > 0)
+  const canUseLinks = !!meta.data && !meta.error && hasToken && limitValid
 
-  // Derive a base URL (path + origin) from the clash URL so builder params are
-  // appended to the real host even when meta hasn't loaded yet.
   const { origin: subOrigin, pathname: subPath } = useMemo(() => {
     try {
       const u = new URL(clashUrl, typeof window !== 'undefined' ? window.location.origin : 'http://localhost')
@@ -103,38 +98,50 @@ export default function SubscriptionsPage() {
     }
   }, [clashUrl])
 
-  // Build a query string from the URL builder state. "any"/empty values are
-  // omitted so the default subscription URL (no params) still works. When the
-  // operator has not entered an explicit token but a subToken is available from
-  // meta, we inject it so every built URL is immediately usable without a
-  // manual paste. The explicit token input still wins when present.
-  const builderQuery = useMemo(() => {
-    const params = new URLSearchParams()
-    if (country && country !== 'any') params.set('country', country)
-    if (tier && tier !== 'any') params.set('tier', tier)
-    if (limit && /^\d+$/.test(limit)) params.set('limit', limit)
-    if (sort && sort !== 'latency') params.set('sort', sort)
-    if (token) params.set('token', token)
-    else if (subToken) params.set('token', subToken)
-    return params
-  }, [country, tier, limit, sort, token, subToken])
-
-  const buildUrl = (format: FormatKey) => {
-    const q = new URLSearchParams(builderQuery)
-    q.set('format', format)
-    const qs = q.toString()
-    const base = subOrigin ? `${subOrigin}${subPath}` : '/api/sub'
-    return qs ? `${base}?${qs}` : `${base}?format=${format}`
+  const builderParams = {
+    country: country !== 'any' ? country : undefined,
+    tier: tier !== 'any' ? tier : undefined,
+    limit: limit && limitValid ? Number(limit) : undefined,
+    sort: sort !== 'latency' ? sort : undefined,
+    token: token || subToken,
   }
 
-  const builtClash = buildUrl('clash')
-  const builtV2ray = buildUrl('v2ray')
-  const builtPlain = buildUrl('plain')
-  const builtSurge = buildUrl('surge')
-  const builtQuantumult = buildUrl('quantumult')
-  const builtLoon = buildUrl('loon')
+  const buildUrl = (format: FormatKey) => {
+    const q = new URLSearchParams()
+    for (const [key, value] of Object.entries(builderParams)) {
+      if (value !== undefined && value !== '') q.set(key, String(value))
+    }
+    q.set('format', format)
+    const base = subOrigin ? `${subOrigin}${subPath}` : '/api/sub'
+    return `${base}?${q}`
+  }
 
-  // Country options from stats.byCountry (keys), sorted by count desc.
+  const download = async (format: FormatKey, filename: string) => {
+    if (!canUseLinks || downloadController.current) return
+    const controller = new AbortController()
+    downloadController.current = controller
+    setDownloading(format)
+    try {
+      const text = await api.sub.download({ ...builderParams, format }, controller.signal)
+      if (controller.signal.aborted) return
+      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        toast.error(t('subscriptions.downloadFailed'), { description: err instanceof Error ? err.message : undefined })
+      }
+    } finally {
+      downloadController.current = null
+      if (!controller.signal.aborted) setDownloading(null)
+    }
+  }
+
   const countryOptions = useMemo(() => {
     const m = meta.data?.stats?.byCountry
     if (!m) return [] as string[]
@@ -143,7 +150,6 @@ export default function SubscriptionsPage() {
       .map(([c]) => c)
   }, [meta.data])
 
-  // Stats helpers.
   const stats = meta.data?.stats
   const topCountries = useMemo(() => {
     if (!stats?.byCountry) return [] as { name: string; count: number }[]
@@ -172,11 +178,12 @@ export default function SubscriptionsPage() {
     url: string,
     filename: string,
   ) => (
-    <div className="flex items-center gap-2">
+    <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
       <Input
         readOnly
         value={url}
-        className="font-mono text-xs"
+        aria-label={t('subscriptions.linkLabel', { format: key })}
+        className="col-span-2 min-w-0 font-mono text-xs sm:flex-1"
         onFocus={(e) => e.target.select()}
       />
       <Button
@@ -184,6 +191,7 @@ export default function SubscriptionsPage() {
         size="sm"
         className="gap-2"
         onClick={() => copy(url, key)}
+        disabled={!canUseLinks}
       >
         {copied === key ? (
           <CheckCircle className="h-4 w-4 text-status-healthy" />
@@ -196,9 +204,10 @@ export default function SubscriptionsPage() {
         variant="outline"
         size="sm"
         className="gap-2"
-        onClick={() => download(url, filename)}
+        onClick={() => download(key, filename)}
+        disabled={!canUseLinks || downloading !== null}
       >
-        <Download className="h-4 w-4" />
+        {downloading === key ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
         {t('common.download')}
       </Button>
     </div>
@@ -207,170 +216,21 @@ export default function SubscriptionsPage() {
   return (
     <AppShell title={t('nav.subscriptions')} subtitle={t('subscriptions.subtitle')}>
       <div className="space-y-6 animate-fade-in">
-        {/* Clash subscription */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center justify-between border-b border-border pb-4">
-            <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
-                <FileCode className="h-5 w-5 text-primary" />
-              </div>
-              <div>
-                <CardTitle className="text-sm font-semibold text-foreground">
-                  {t('subscriptions.clashTitle')}
-                </CardTitle>
-                <p className="text-xs text-muted-foreground">
-                  {t('subscriptions.clashDesc')}
-                </p>
-              </div>
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-8 gap-2"
-              onClick={() => meta.refresh()}
-              disabled={meta.loading}
-            >
-              {meta.loading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <RefreshCw className="h-4 w-4" />
-              )}
-              {t('common.refresh')}
-            </Button>
-          </CardHeader>
-          <CardContent className="p-5 space-y-4">
-            {meta.loading && !meta.data ? (
-              <Skeleton className="h-10 w-full" />
-            ) : meta.error ? (
-              <p className="text-sm text-destructive">
-                {t('subscriptions.loadFailed')}: {meta.error}
-              </p>
-            ) : (
-              renderUrlRow('clash', builtClash, 'astroxy-clash.yaml')
-            )}
-          </CardContent>
-        </Card>
-
-        {/* V2ray subscription */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-chart-3/10">
-              <Binary className="h-5 w-5 text-chart-3" />
-            </div>
+        {meta.error && (
+          <div role="alert" className="rounded-xl border border-destructive/40 p-4 text-sm">
+            <p>{t('subscriptions.loadFailed')}: {meta.error}</p>
+            <Button variant="outline" size="sm" className="mt-3" onClick={() => meta.refresh()}>{t('common.retry')}</Button>
+          </div>
+        )}
+        {tokenMissing && (
+          <div className="flex items-start gap-3 rounded-2xl border border-status-pending/30 bg-status-pending/10 p-4 text-sm text-status-pending">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
-              <CardTitle className="text-sm font-semibold text-foreground">
-                {t('subscriptions.v2rayTitle')}
-              </CardTitle>
-              <p className="text-xs text-muted-foreground">
-                {t('subscriptions.v2rayDesc')}
-              </p>
+              <p className="font-medium">{t(role === 'admin' ? 'subscriptions.notConfiguredTitle' : 'subscriptions.tokenRequiredTitle')}</p>
+              <p className="mt-0.5">{t(role === 'admin' ? 'subscriptions.notConfiguredDesc' : 'subscriptions.tokenRequiredDesc')}</p>
             </div>
-          </CardHeader>
-          <CardContent className="p-5">
-            {meta.loading && !meta.data ? (
-              <Skeleton className="h-10 w-full" />
-            ) : (
-              renderUrlRow('v2ray', builtV2ray, 'astroxy-v2ray.txt')
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Surge subscription (iOS/macOS) */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-chart-4/10">
-              <Apple className="h-5 w-5 text-chart-4" />
-            </div>
-            <div>
-              <CardTitle className="text-sm font-semibold text-foreground">
-                {t('subscriptions.surgeTitle')}
-              </CardTitle>
-              <p className="text-xs text-muted-foreground">
-                {t('subscriptions.surgeDesc')}
-              </p>
-            </div>
-          </CardHeader>
-          <CardContent className="p-5">
-            {meta.loading && !meta.data ? (
-              <Skeleton className="h-10 w-full" />
-            ) : (
-              renderUrlRow('surge', builtSurge, 'astroxy-surge.conf')
-            )}
-          </CardContent>
-        </Card>
-
-        {/* QuantumultX subscription (iOS/macOS) */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-chart-5/10">
-              <Smartphone className="h-5 w-5 text-chart-5" />
-            </div>
-            <div>
-              <CardTitle className="text-sm font-semibold text-foreground">
-                {t('subscriptions.quantumultTitle')}
-              </CardTitle>
-              <p className="text-xs text-muted-foreground">
-                {t('subscriptions.quantumultDesc')}
-              </p>
-            </div>
-          </CardHeader>
-          <CardContent className="p-5">
-            {meta.loading && !meta.data ? (
-              <Skeleton className="h-10 w-full" />
-            ) : (
-              renderUrlRow('quantumult', builtQuantumult, 'astroxy-quantumult.conf')
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Loon subscription (iOS/macOS) */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
-              <Smartphone className="h-5 w-5 text-primary" />
-            </div>
-            <div>
-              <CardTitle className="text-sm font-semibold text-foreground">
-                {t('subscriptions.loonTitle')}
-              </CardTitle>
-              <p className="text-xs text-muted-foreground">
-                {t('subscriptions.loonDesc')}
-              </p>
-            </div>
-          </CardHeader>
-          <CardContent className="p-5">
-            {meta.loading && !meta.data ? (
-              <Skeleton className="h-10 w-full" />
-            ) : (
-              renderUrlRow('loon', builtLoon, 'astroxy-loon.conf')
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Plain subscription */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-chart-2/10">
-              <Rss className="h-5 w-5 text-chart-2" />
-            </div>
-            <div>
-              <CardTitle className="text-sm font-semibold text-foreground">
-                {t('subscriptions.plainTitle')}
-              </CardTitle>
-              <p className="text-xs text-muted-foreground">
-                {t('subscriptions.plainDesc')}
-              </p>
-            </div>
-          </CardHeader>
-          <CardContent className="p-5">
-            {meta.loading && !meta.data ? (
-              <Skeleton className="h-10 w-full" />
-            ) : (
-              renderUrlRow('plain', builtPlain, 'astroxy-plain.txt')
-            )}
-          </CardContent>
-        </Card>
-
+          </div>
+        )}
         {/* URL Builder */}
         <Card className="rounded-2xl border-border bg-card">
           <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
@@ -389,11 +249,11 @@ export default function SubscriptionsPage() {
           <CardContent className="p-5 space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="sub-country" className="text-xs text-muted-foreground">
                   {t('subscriptions.country')}
                 </Label>
                 <Select value={country} onValueChange={setCountry}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="sub-country" className="h-9 w-full">
                     <SelectValue placeholder={t('subscriptions.country')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -408,11 +268,11 @@ export default function SubscriptionsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="sub-tier" className="text-xs text-muted-foreground">
                   {t('subscriptions.tier')}
                 </Label>
                 <Select value={tier} onValueChange={setTier}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="sub-tier" className="h-9 w-full">
                     <SelectValue placeholder={t('subscriptions.tier')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -427,25 +287,30 @@ export default function SubscriptionsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="sub-limit" className="text-xs text-muted-foreground">
                   {t('subscriptions.limit')}
                 </Label>
                 <Input
+                  id="sub-limit"
                   type="number"
                   min={1}
+                  step={1}
+                  aria-invalid={!limitValid}
+                  aria-describedby={!limitValid ? 'sub-limit-error' : undefined}
                   placeholder="100"
                   value={limit}
                   onChange={(e) => setLimit(e.target.value)}
                   className="h-9"
                 />
+                {!limitValid && <p id="sub-limit-error" role="alert" className="text-sm text-destructive">{t('subscriptions.limitInvalid')}</p>}
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="sub-sort" className="text-xs text-muted-foreground">
                   {t('subscriptions.sort')}
                 </Label>
                 <Select value={sort} onValueChange={setSort}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="sub-sort" className="h-9 w-full">
                     <SelectValue placeholder={t('subscriptions.sort')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -457,10 +322,11 @@ export default function SubscriptionsPage() {
               </div>
 
               <div className="space-y-1.5 sm:col-span-2 lg:col-span-2">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="sub-token" className="text-xs text-muted-foreground">
                   {t('subscriptions.token')}
                 </Label>
                 <Input
+                  id="sub-token"
                   type="text"
                   autoComplete="off"
                   placeholder={t('subscriptions.tokenHint')}
@@ -475,6 +341,33 @@ export default function SubscriptionsPage() {
             </p>
           </CardContent>
         </Card>
+
+        {formats.map(({ key, icon: Icon, filename }) => (
+          <Card key={key} className="rounded-2xl border-border bg-card">
+            <CardHeader className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+              <div className="flex w-full min-w-0 items-center gap-3 sm:w-auto sm:flex-1">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/10">
+                  <Icon className="h-5 w-5 text-primary" />
+                </div>
+                <div className="min-w-0">
+                  <CardTitle className="text-sm font-semibold text-foreground">{t(`subscriptions.${key}Title`)}</CardTitle>
+                  <p className="text-sm text-muted-foreground">{t(`subscriptions.${key}Desc`)}</p>
+                </div>
+              </div>
+              {key === 'clash' && (
+                <Button variant="ghost" size="sm" className="ml-auto h-8 gap-2" onClick={() => meta.refresh()} disabled={meta.loading}>
+                  {meta.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                  {t('common.refresh')}
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent className="p-5">
+              {meta.loading && !meta.data ? <Skeleton className="h-10 w-full" /> : (
+                renderUrlRow(key, canUseLinks ? buildUrl(key) : '', filename)
+              )}
+            </CardContent>
+          </Card>
+        ))}
 
         {/* Subscription Overview (stats) */}
         <Card className="rounded-2xl border-border bg-card">

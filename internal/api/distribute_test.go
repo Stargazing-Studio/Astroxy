@@ -97,25 +97,25 @@ func seedDistribute(t *testing.T, st store.Store) {
 	require.NoError(t, st.BulkSave(t.Context(), []model.Proxy{
 		{
 			ID: model.ProxyID("1.1.1.1", 8080, model.SchemeHTTP), Host: "1.1.1.1", Port: 8080,
-			Scheme: model.SchemeHTTP, Country: "US", CountryName: "United States", Alive: true,
+			Scheme: model.SchemeHTTP, Country: "US", CountryName: "United States", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 100, Status: model.StatusHealthy, SuccessCount: 10,
 			Source: "src1", Name: "US-HTTP-1",
 		},
 		{
 			ID: model.ProxyID("2.2.2.2", 1080, model.SchemeSocks5), Host: "2.2.2.2", Port: 1080,
-			Scheme: model.SchemeSocks5, Country: "JP", CountryName: "Japan", Alive: true,
+			Scheme: model.SchemeSocks5, Country: "JP", CountryName: "Japan", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 300, Status: model.StatusHealthy, SuccessCount: 5,
 			Source: "src2", Name: "JP-SOCKS5-1",
 		},
 		{
 			ID: model.ProxyID("3.3.3.3", 443, model.SchemeHTTPS), Host: "3.3.3.3", Port: 443,
-			Scheme: model.SchemeHTTPS, Country: "US", CountryName: "United States", Alive: true,
+			Scheme: model.SchemeHTTPS, Country: "US", CountryName: "United States", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 50, Status: model.StatusHealthy, SuccessCount: 20,
 			Source: "src1", Name: "US-HTTPS-1",
 		},
 		{
 			ID: model.ProxyID("4.4.4.4", 8388, model.SchemeSS), Host: "4.4.4.4", Port: 8388,
-			Scheme: model.SchemeSS, Country: "DE", CountryName: "Germany", Alive: true,
+			Scheme: model.SchemeSS, Country: "DE", CountryName: "Germany", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 1800, Status: model.StatusHealthy, SuccessCount: 3,
 			Source: "src3", Name: "DE-SS-1",
 		},
@@ -127,7 +127,7 @@ func seedDistribute(t *testing.T, st store.Store) {
 		},
 		{
 			ID: model.ProxyID("6.6.6.6", 8080, model.SchemeHTTP), Host: "6.6.6.6", Port: 8080,
-			Scheme: model.SchemeHTTP, Country: "CN", CountryName: "China", Alive: true,
+			Scheme: model.SchemeHTTP, Country: "CN", CountryName: "China", Alive: true, LastCheck: time.Now(),
 			Enabled: false, LatencyMs: 200, Status: model.StatusDisabled, SuccessCount: 1,
 			Source: "src4", Name: "CN-DISABLED",
 		},
@@ -392,7 +392,7 @@ func TestDistributeRefreshWithoutChecker(t *testing.T) {
 	var resp refreshResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	require.Len(t, resp.Nodes, 1)
-	assert.Equal(t, 1, resp.Refreshed)
+	assert.Zero(t, resp.Refreshed)
 	assert.Equal(t, id, resp.Nodes[0].ID)
 }
 
@@ -488,86 +488,88 @@ func TestDistributeStats(t *testing.T) {
 	assert.Equal(t, 1, resp.ByTier["slow"])
 }
 
-// --- forwardable filter regression (H_distribute) --------------------------
+// --- exportable-scheme filter (R26) ----------------------------------------
 
-// TestDistributeExcludesUnforwardableSchemes is the H_distribute regression: a
-// healthy + enabled node whose scheme/transport the in-process forwarder cannot
-// speak (vless/hy2/anytls/tuic, or vless-over-ws) MUST be excluded from the
-// /api/distribute candidate pool and from /api/distribute/stats' TotalAvailable.
-// Before the fix the distributor returned such nodes to clients, handing them
-// a connection that immediately fails — the core "every distributed node is
-// consumable" guarantee was broken. The filter mirrors the entry service's
-// storeNodeSource.HealthyNodes selector via proxydial.Forwardable.
-func TestDistributeExcludesUnforwardableSchemes(t *testing.T) {
+// TestDistributeIncludesClientSupportedSchemes (R26): the distributor serves
+// EXTERNAL clients that consume the node themselves, so the entry's local
+// forwardability must NOT filter the pool. Healthy+enabled vless/hy2/anytls/
+// tuic nodes ARE distributable — the client speaks them even though Astroxy's
+// in-process entry cannot dial them. Only schemes no subscription format can
+// represent are dropped. This supersedes the old
+// TestDistributeExcludesUnforwardableSchemes, which pinned the entry-derived
+// filtering that R26 identified as a product-semantics bug.
+func TestDistributeIncludesClientSupportedSchemes(t *testing.T) {
 	s, st, _ := newDistributeServer(t, nil)
-	// Seed the standard forwardable set (4 nodes) plus four healthy+enabled
-	// nodes that are NOT forwardable in-process: one per QUIC/non-tcp scheme.
+	// Seed the standard set (4 distributable) plus four healthy+enabled
+	// client-consumable schemes the local forwarder cannot speak, plus one
+	// scheme no format can render.
 	seedDistribute(t, st)
 	require.NoError(t, st.BulkSave(t.Context(), []model.Proxy{
 		{
 			ID: model.ProxyID("vless.example", 443, model.SchemeVLESS), Host: "vless.example", Port: 443,
-			Scheme: model.SchemeVLESS, Country: "US", CountryName: "United States", Alive: true,
+			Scheme: model.SchemeVLESS, Country: "US", CountryName: "United States", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 80, Status: model.StatusHealthy, SuccessCount: 8,
 			Source: "src5", Name: "US-VLESS-WS",
 			Transport: &model.Transport{Network: "ws", TLS: true, SNI: "vless.example", WSPath: "/ray"},
 		},
 		{
 			ID: model.ProxyID("hy2.example", 443, model.SchemeHysteria2), Host: "hy2.example", Port: 443,
-			Scheme: model.SchemeHysteria2, Country: "JP", CountryName: "Japan", Alive: true,
+			Scheme: model.SchemeHysteria2, Country: "JP", CountryName: "Japan", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 60, Status: model.StatusHealthy, SuccessCount: 6,
 			Source: "src5", Name: "JP-HY2",
 		},
 		{
 			ID: model.ProxyID("anytls.example", 443, model.SchemeAnyTLS), Host: "anytls.example", Port: 443,
-			Scheme: model.SchemeAnyTLS, Country: "DE", CountryName: "Germany", Alive: true,
+			Scheme: model.SchemeAnyTLS, Country: "DE", CountryName: "Germany", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 70, Status: model.StatusHealthy, SuccessCount: 4,
 			Source: "src5", Name: "DE-ANYTLS",
 		},
 		{
 			ID: model.ProxyID("tuic.example", 8443, model.SchemeTUIC), Host: "tuic.example", Port: 8443,
-			Scheme: model.SchemeTUIC, Country: "US", CountryName: "United States", Alive: true,
+			Scheme: model.SchemeTUIC, Country: "US", CountryName: "United States", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 90, Status: model.StatusHealthy, SuccessCount: 3,
 			Source: "src5", Name: "US-TUIC",
+		},
+		{
+			ID: model.ProxyID("bogus.example", 1234, "madeup"), Host: "bogus.example", Port: 1234,
+			Scheme: "madeup", Country: "US", CountryName: "United States", Alive: true, LastCheck: time.Now(),
+			Enabled: true, LatencyMs: 10, Status: model.StatusHealthy, Name: "US-BOGUS",
 		},
 	}))
 	tok := loginOK(t, s)
 
-	// Request more nodes than the forwardable pool holds; the unforwardable
-	// ones must never appear.
-	w := do(s, "GET", "/api/distribute?count=10&strategy=round-robin", tok)
+	// Request more nodes than the pool holds; all client-consumable nodes appear,
+	// the unrepresentable one does not.
+	w := do(s, "GET", "/api/distribute?count=20&strategy=round-robin", tok)
 	require.Equal(t, http.StatusOK, w.Code)
 	var resp distributeResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	// Total stays 4 — the four unforwardable nodes are excluded from the
-	// candidate pool even though they are healthy+enabled.
-	assert.Equal(t, 4, resp.Total, "TotalAvailable must not count unforwardable nodes")
-	assert.Len(t, resp.Nodes, 4, "must return only the 4 forwardable nodes")
+	assert.Equal(t, 8, resp.Total, "client-consumable schemes must count toward Total")
+	assert.Len(t, resp.Nodes, 8, "must return all 8 client-consumable nodes")
 	got := map[string]bool{}
 	for _, n := range resp.Nodes {
 		got[n.ID] = true
 	}
-	for _, bad := range []string{
+	for _, want := range []string{
 		model.ProxyID("vless.example", 443, model.SchemeVLESS),
 		model.ProxyID("hy2.example", 443, model.SchemeHysteria2),
 		model.ProxyID("anytls.example", 443, model.SchemeAnyTLS),
 		model.ProxyID("tuic.example", 8443, model.SchemeTUIC),
 	} {
-		assert.False(t, got[bad], "unforwardable node %s must not be distributed", bad)
+		assert.True(t, got[want], "client-supported node %s must be distributed", want)
 	}
+	assert.False(t, got[model.ProxyID("bogus.example", 1234, "madeup")], "unrepresentable scheme must not be distributed")
 
-	// Stats must agree: TotalAvailable excludes the unforwardable nodes, and
-	// the unforwardable protocols (VLESS/Hysteria2/AnyTLS/TUIC) must not appear
-	// in ByProtocol at all.
+	// Stats must agree: TotalAvailable counts the client-consumable pool.
 	ws := do(s, "GET", "/api/distribute/stats", tok)
 	require.Equal(t, http.StatusOK, ws.Code)
 	var stats distributeStatsResponse
 	require.NoError(t, json.NewDecoder(ws.Body).Decode(&stats))
-	assert.Equal(t, 4, stats.TotalAvailable, "stats TotalAvailable must not count unforwardable nodes")
-	assert.Equal(t, 0, stats.ByProtocol["VLESS"], "VLESS must be excluded from ByProtocol")
-	assert.Equal(t, 0, stats.ByProtocol["Hysteria2"], "Hysteria2 must be excluded from ByProtocol")
-	assert.Equal(t, 0, stats.ByProtocol["AnyTLS"], "AnyTLS must be excluded from ByProtocol")
-	assert.Equal(t, 0, stats.ByProtocol["TUIC"], "TUIC must be excluded from ByProtocol")
-	// The forwardable protocol counts are unchanged from seedDistribute.
+	assert.Equal(t, 8, stats.TotalAvailable, "stats TotalAvailable must count client-consumable nodes")
+	assert.Equal(t, 1, stats.ByProtocol["VLESS"])
+	assert.Equal(t, 1, stats.ByProtocol["Hysteria2"])
+	assert.Equal(t, 1, stats.ByProtocol["AnyTLS"])
+	assert.Equal(t, 1, stats.ByProtocol["TUIC"])
 	assert.Equal(t, 1, stats.ByProtocol["HTTP"])
 	assert.Equal(t, 1, stats.ByProtocol["SOCKS5"])
 	assert.Equal(t, 1, stats.ByProtocol["HTTPS"])
@@ -587,7 +589,7 @@ func TestDistributeVMessOverWSPasses(t *testing.T) {
 	require.NoError(t, st.BulkSave(t.Context(), []model.Proxy{
 		{
 			ID: model.ProxyID("vmess.example", 443, model.SchemeVMess), Host: "vmess.example", Port: 443,
-			Scheme: model.SchemeVMess, Country: "US", CountryName: "United States", Alive: true,
+			Scheme: model.SchemeVMess, Country: "US", CountryName: "United States", Alive: true, LastCheck: time.Now(),
 			Enabled: true, LatencyMs: 110, Status: model.StatusHealthy, SuccessCount: 2,
 			Source: "src5", Name: "US-VMESS-WS", Password: "uuid-vmess",
 			Transport: &model.Transport{Network: "ws", TLS: true, SNI: "vmess.example", WSPath: "/ray"},
@@ -703,11 +705,11 @@ func (stubDialer) DialContext(_ context.Context, _ string, _ string, _ time.Dura
 // socket.
 type noopConn struct{}
 
-func (*noopConn) Read(b []byte) (int, error)  { return 0, nil }
-func (*noopConn) Write(b []byte) (int, error) { return len(b), nil }
-func (*noopConn) Close() error                 { return nil }
-func (*noopConn) LocalAddr() net.Addr          { return nil }
-func (*noopConn) RemoteAddr() net.Addr         { return nil }
+func (*noopConn) Read(b []byte) (int, error)       { return 0, nil }
+func (*noopConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (*noopConn) Close() error                     { return nil }
+func (*noopConn) LocalAddr() net.Addr              { return nil }
+func (*noopConn) RemoteAddr() net.Addr             { return nil }
 func (*noopConn) SetDeadline(time.Time) error      { return nil }
 func (*noopConn) SetReadDeadline(time.Time) error  { return nil }
 func (*noopConn) SetWriteDeadline(time.Time) error { return nil }

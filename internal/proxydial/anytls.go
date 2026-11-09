@@ -85,11 +85,11 @@ func (d *anyTLSDialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		return nil, fmt.Errorf("anytls: bad port %d", p.Port)
 	}
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	nd := net.Dialer{}
-	raw, err := nd.DialContext(ctx, "tcp", addr)
+	raw, finish, err := dialTCP(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("anytls: dial %s: %w", addr, err)
 	}
+	defer finish()
 	tlsCfg := &tls.Config{
 		ServerName:         sni,
 		InsecureSkipVerify: skipCert,

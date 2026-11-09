@@ -6,10 +6,11 @@ import {
   useContext,
   useEffect,
   useState,
+  useRef,
   ReactNode,
 } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
-import { api } from '@/lib/api'
+import { api, ApiError, getWSClient } from '@/lib/api'
 import {
   SESSION_KEY,
   REMEMBER_KEY,
@@ -33,17 +34,17 @@ type LoginResult =
 interface AuthContextType {
   isAuthenticated: boolean
   isLoading: boolean
+  unauthenticatedRedirect: '/' | '/session-expired' | null
   login: (username: string, password: string, rememberMe: boolean) => Promise<LoginResult>
   // Completes a 2FA challenge returned by login(). `code` is a 6-digit TOTP or
   // a one-time backup code. On failure returns a localized error.
   login2FA: (challengeToken: string, code: string, rememberMe: boolean) => Promise<{ success: boolean; error?: string }>
   logout: () => Promise<void>
+  refreshSession: () => Promise<void>
   sessionExpiry: Date | null
   /** Authenticated username from the backend session ("" until rehydrated). */
   username: string
-  /** Backend role: "admin" | "operator" | "viewer". Empty → unknown; UI must
-   *  treat empty as "no admin affordances" rather than admin, except for the
-   *  legacy bootstrap path where the backend defaults to admin. */
+  /** Empty until the backend confirms the current role. */
   role: string
   /** True only when the backend has explicitly confirmed role === "admin". */
   isAdmin: boolean
@@ -57,131 +58,143 @@ const REMEMBER_DURATION = 7 * 24 * 60 * 60 * 1000 // 7 days
 const PUBLIC_ROUTES = new Set(['/', '/session-expired', '/unauthorized'])
 
 function isPublicRoute(path: string): boolean {
-  return PUBLIC_ROUTES.has(path)
+  return PUBLIC_ROUTES.has(path.replace(/\/+$/, '') || '/')
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const router = useRouter()
-  const pathname = usePathname()
   const { t } = useI18n()
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
+  const [unauthenticatedRedirect, setUnauthenticatedRedirect] = useState<'/' | '/session-expired' | null>(null)
+  const sessionGeneration = useRef(0)
+  const sessionRequest = useRef<{ token: string; generation: number; promise: Promise<void> } | null>(null)
   const [sessionExpiry, setSessionExpiry] = useState<Date | null>(null)
-  // Identity from the backend session: username + role. Empty until the first
-  // successful /api/auth/session round-trip completes. Components gate
-  // admin-only UI on `isAdmin` (role === "admin"); a legacy bootstrap admin
-  // gets role="admin" from the backend so they are not gated out.
   const [username, setUsername] = useState('')
   const [role, setRole] = useState('')
 
-  // Validate the stored session on mount. Client-side expiry is bookkeeping;
-  // a backend 401 is authoritative and handled globally by lib/api.ts.
-  const checkSession = useCallback(async () => {
+  const checkSession = useCallback((): Promise<void> => {
+    getWSClient().syncSession()
+    const generation = sessionGeneration.current
     const stored = getSession()
     if (!stored || stored.expiry <= Date.now()) {
+      sessionGeneration.current += 1
       if (stored) clearSession()
+      getWSClient().syncSession()
       setIsAuthenticated(false)
       setSessionExpiry(null)
+      setUsername('')
+      setRole('')
       setIsLoading(false)
-      if (pathname && !isPublicRoute(pathname)) {
-        router.replace('/session-expired')
-      }
-      return
+      setUnauthenticatedRedirect('/session-expired')
+      return Promise.resolve()
     }
 
-    // Revalidate against the backend. If the backend says we're still
-    // authenticated, trust its expiry; otherwise fall back to local bookkeeping.
-    try {
-      const sess = await api.auth.session()
-      if (sess?.authenticated) {
-        // Sync local expiry to backend's when available.
-        const remoteExpiry = new Date(sess.expires_at).getTime()
-        const newExpiry = Number.isFinite(remoteExpiry) ? remoteExpiry : stored.expiry
-        setSession({ token: stored.token, expiry: newExpiry, remembered: stored.remembered })
-        setIsAuthenticated(true)
-        setSessionExpiry(new Date(newExpiry))
-        // Echoed identity (handleSession). Absent on the legacy far-future
-        // stub path; in that case leave the existing values so a bootstrap
-        // admin who logged in via the RBAC path keeps their role.
-        if (sess.username) setUsername(sess.username)
-        if (sess.role) setRole(sess.role)
-      } else {
-        clearSession()
-        setIsAuthenticated(false)
-        setSessionExpiry(null)
-        setUsername('')
-        setRole('')
-      }
-    } catch {
-      // Network error / 401 from backend. If the local session is still
-      // valid by time, keep the UI usable; the next protected call will
-      // redirect if the backend truly rejected it. A 401 already cleared
-      // the session via lib/api.ts.
-      if (getSession()) {
-        setIsAuthenticated(true)
-        setSessionExpiry(new Date(stored.expiry))
-      } else {
-        setIsAuthenticated(false)
-        setSessionExpiry(null)
-        setUsername('')
-        setRole('')
-        if (pathname && !isPublicRoute(pathname)) {
-          router.replace('/session-expired')
+    const pending = sessionRequest.current
+    if (pending?.token === stored.token && pending.generation === generation) return pending.promise
+
+    const request = { token: stored.token, generation, promise: Promise.resolve() }
+    sessionRequest.current = request
+    request.promise = (async () => {
+      try {
+        const sess = await api.auth.session()
+        if (generation !== sessionGeneration.current || getSession()?.token !== stored.token) return
+        if (sess?.authenticated) {
+          const remoteExpiry = new Date(sess.expires_at).getTime()
+          const newExpiry = Number.isFinite(remoteExpiry) ? remoteExpiry : stored.expiry
+          setSession({ token: stored.token, expiry: newExpiry, remembered: stored.remembered })
+          setIsAuthenticated(true)
+          setUnauthenticatedRedirect(null)
+          setSessionExpiry(new Date(newExpiry))
+          setUsername(sess.username || '')
+          setRole(sess.role || '')
+        } else {
+          setUnauthenticatedRedirect('/session-expired')
+          clearSession()
+          setIsAuthenticated(false)
+          setSessionExpiry(null)
+          setUsername('')
+          setRole('')
         }
+      } catch (err) {
+        const current = getSession()
+        if (generation !== sessionGeneration.current || (current && current.token !== stored.token)) return
+        setUsername('')
+        setRole('')
+        const rejected = err instanceof ApiError && (err.status === 401 || err.status === 403)
+        if (!rejected && current) {
+          setIsAuthenticated(true)
+          setSessionExpiry(new Date(current.expiry))
+        } else {
+          clearSession()
+          setIsAuthenticated(false)
+          setSessionExpiry(null)
+          setUnauthenticatedRedirect('/session-expired')
+        }
+      } finally {
+        getWSClient().syncSession()
+        if (generation === sessionGeneration.current) setIsLoading(false)
+        if (sessionRequest.current === request) sessionRequest.current = null
       }
-    } finally {
-      setIsLoading(false)
-    }
-  }, [pathname, router])
-
-  useEffect(() => {
-    checkSession()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    })()
+    return request.promise
   }, [])
 
-  // Periodic local-expiry check.
+  useEffect(() => {
+    const refresh = () => { void checkSession() }
+    const ws = getWSClient()
+    const previousAuthStale = ws.onAuthStale
+    ws.onAuthStale = refresh
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== SESSION_KEY && event.key !== null) return
+      sessionGeneration.current += 1
+      setUsername('')
+      setRole('')
+      refresh()
+    }
+    refresh()
+    window.addEventListener('focus', refresh)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      sessionGeneration.current += 1
+      if (ws.onAuthStale === refresh) ws.onAuthStale = previousAuthStale
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [checkSession])
+
   useEffect(() => {
     if (!isAuthenticated) return
     const interval = setInterval(() => {
       const s = getSession()
       if (!s || s.expiry <= Date.now()) {
+        sessionGeneration.current += 1
         clearSession()
+        getWSClient().syncSession()
         setIsAuthenticated(false)
         setSessionExpiry(null)
         setUsername('')
         setRole('')
-        router.replace('/session-expired')
+        setUnauthenticatedRedirect('/session-expired')
+      } else if (document.visibilityState === 'visible') {
+        void checkSession()
       }
     }, 60000)
     return () => clearInterval(interval)
-  }, [isAuthenticated, router])
+  }, [isAuthenticated, checkSession])
 
-  // settleIdentity re-resolves username/role from /api/auth/session and is
-  // shared by both the immediate-success login path and login2FA, so admin-only
-  // UI (Users nav, backup buttons) appears without waiting for the next poll.
-  // Failing here is non-fatal: checkSession will fill it in on the next mount.
-  const settleIdentity = useCallback(async () => {
-    try {
-      const sess = await api.auth.session()
-      if (sess?.username) setUsername(sess.username)
-      if (sess?.role) setRole(sess.role)
-    } catch {
-      /* identity re-resolve is best-effort */
-    }
-  }, [])
-
-  // storeSessionAndExpiry persists the session token + sets the expiry clocks
-  // used by both login paths. The backend's expires_at is authoritative; if it
-  // is missing (shouldn't happen on the RBAC path, but the legacy far-future
-  // stub path omits it) we fall back to a local duration derived from rememberMe.
   const storeSessionAndExpiry = useCallback((token: string, expiresAt: string | undefined, rememberMe: boolean) => {
     const remoteExpiry = expiresAt ? new Date(expiresAt).getTime() : NaN
     const expiry = Number.isFinite(remoteExpiry)
       ? remoteExpiry
       : Date.now() + (rememberMe ? REMEMBER_DURATION : SESSION_DURATION)
+    sessionGeneration.current += 1
+    setUnauthenticatedRedirect(null)
+    setIsLoading(false)
     setSession({ token, expiry, remembered: rememberMe })
     setIsAuthenticated(true)
     setSessionExpiry(new Date(expiry))
+    setUsername('')
+    setRole('')
   }, [])
 
   const login = useCallback(
@@ -201,7 +214,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { success: false, error: t('login.loginFailed') }
         }
         storeSessionAndExpiry(res.token, res.expires_at, rememberMe)
-        await settleIdentity()
+        await checkSession()
         return { success: true }
       } catch (err) {
         // Map the backend's AuthError (invalid password / locked out / 2FA
@@ -217,7 +230,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return { success: false, error: msg }
       }
     },
-    [t, settleIdentity, storeSessionAndExpiry],
+    [t, checkSession, storeSessionAndExpiry],
   )
 
   const login2FA = useCallback(
@@ -229,7 +242,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         const res = await api.auth.login2FA(challengeToken, code)
         storeSessionAndExpiry(res.token, res.expires_at, rememberMe)
-        await settleIdentity()
+        await checkSession()
         return { success: true }
       } catch (err) {
         // Backend reasons: "invalid 2FA code", "challenge expired",
@@ -239,32 +252,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return { success: false, error: msg }
       }
     },
-    [t, settleIdentity, storeSessionAndExpiry],
+    [t, checkSession, storeSessionAndExpiry],
   )
 
   const logout = useCallback(async () => {
-    try {
-      await api.auth.logout()
-    } catch {
-      // best-effort
-    }
+    sessionGeneration.current += 1
+    const revoke = api.auth.logout()
+    setUnauthenticatedRedirect('/')
     clearSession()
+    getWSClient().syncSession()
     setIsAuthenticated(false)
+    setIsLoading(false)
     setSessionExpiry(null)
     setUsername('')
     setRole('')
-    router.replace('/')
-  }, [router])
+    try {
+      await revoke
+    } catch {
+      // Local logout is independent of backend reachability.
+    }
+  }, [])
 
-  // isAdmin is derived (not stored) so a role update from checkSession's
-  // /auth/session round-trip flips admin affordances immediately. The legacy
-  // bootstrap admin gets role="admin" from the backend, so they are not gated
-  // out; a viewer (role="viewer") sees only read UI.
   const isAdmin = role === 'admin'
 
   return (
     <AuthContext.Provider
-      value={{ isAuthenticated, isLoading, login, login2FA, logout, sessionExpiry, username, role, isAdmin }}
+      value={{ isAuthenticated, isLoading, unauthenticatedRedirect, login, login2FA, logout, refreshSession: checkSession, sessionExpiry, username, role, isAdmin }}
     >
       {children}
     </AuthContext.Provider>
@@ -281,16 +294,16 @@ export function useAuth() {
 
 // Protected route wrapper.
 export function RequireAuth({ children }: { children: ReactNode }) {
-  const { isAuthenticated, isLoading } = useAuth()
+  const { isAuthenticated, isLoading, unauthenticatedRedirect } = useAuth()
   const { t } = useI18n()
   const router = useRouter()
   const pathname = usePathname()
 
   useEffect(() => {
-    if (!isLoading && !isAuthenticated) {
-      router.replace(`/unauthorized?from=${encodeURIComponent(pathname || '/dashboard')}`)
+    if (!isLoading && !isAuthenticated && !isPublicRoute(pathname || '/')) {
+      router.replace(unauthenticatedRedirect || `/unauthorized?from=${encodeURIComponent(pathname || '/dashboard')}`)
     }
-  }, [isAuthenticated, isLoading, router, pathname])
+  }, [isAuthenticated, isLoading, unauthenticatedRedirect, router, pathname])
 
   if (isLoading) {
     return (

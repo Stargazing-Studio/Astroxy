@@ -12,6 +12,7 @@ import (
 // are camelCase and match the contract exactly. Nullable timestamps use
 // omitempty + pointer helpers.
 type nodeDTO struct {
+	Enabled             bool    `json:"enabled"`
 	ID                  string  `json:"id"`
 	Name                string  `json:"name"`
 	Protocol            string  `json:"protocol"`
@@ -28,6 +29,7 @@ type nodeDTO struct {
 	ForwardSuccessCount int     `json:"forwardSuccessCount"`
 	ForwardFailureCount int     `json:"forwardFailureCount"`
 	Source              string  `json:"source"`
+	SourceID            string  `json:"sourceId"`
 	LatestError         *string `json:"latestError"`
 	UploadTotal         uint64  `json:"uploadTotal"`
 	DownloadTotal       uint64  `json:"downloadTotal"`
@@ -56,6 +58,7 @@ type nodeDTO struct {
 func toNodeDTO(p model.Proxy) nodeDTO {
 	uri, _ := sub.URI(p)
 	return nodeDTO{
+		Enabled:        p.Enabled,
 		ID:             p.ID,
 		Name:           p.DisplayName(),
 		Protocol:       protocolLabel(p.Scheme),
@@ -70,6 +73,7 @@ func toNodeDTO(p model.Proxy) nodeDTO {
 		SuccessCount:   p.SuccessCount,
 		FailureCount:   p.FailureCount,
 		Source:         p.Source,
+		SourceID:       p.SourceID,
 		LatestError:    strPtrOrEmpty(p.LatestError),
 		UploadTotal:    p.UploadTotal,
 		DownloadTotal:  p.DownloadTotal,
@@ -102,6 +106,9 @@ func nodeDTOWithMetrics(p model.Proxy, m *metrics.Metrics) nodeDTO {
 	snap := m.Snapshot(p.ID)
 	d.ForwardSuccessCount = int(snap.SuccessCount)
 	d.ForwardFailureCount = int(snap.FailureCount)
+	d.ActiveConns = int(snap.Active)
+	d.UploadTotal += snap.Upload
+	d.DownloadTotal += snap.Download
 	return d
 }
 
@@ -158,12 +165,16 @@ type sourceDTO struct {
 	URL             string  `json:"url"`
 	Type            string  `json:"type"`
 	Format          string  `json:"format"`
+	Scheme          string  `json:"scheme"`
+	TimeoutS        int     `json:"timeout_s"`
 	Status          string  `json:"status"`
 	Enabled         bool    `json:"enabled"`
 	RefreshInterval string  `json:"refreshInterval"`
 	LastRefresh     *string `json:"lastRefresh"`
 	NextRefresh     *string `json:"nextRefresh"`
 	NodeCount       int     `json:"nodeCount"`
+	CheckedCount    int     `json:"checkedCount"`
+	HealthyCount    int     `json:"healthyCount"`
 	Quality         string  `json:"quality"`
 	LastError       *string `json:"lastError"`
 }
@@ -176,12 +187,16 @@ func toSourceDTO(s store.Source) sourceDTO {
 		URL:             s.URL,
 		Type:            s.Type,
 		Format:          s.Format,
+		Scheme:          s.Scheme,
+		TimeoutS:        s.TimeoutS,
 		Status:          sourceStatus(s),
 		Enabled:         s.Enabled,
 		RefreshInterval: s.RefreshInterval,
 		LastRefresh:     ptrTime(s.LastRefresh),
 		NextRefresh:     ptrTime(s.NextRefresh),
 		NodeCount:       s.NodeCount,
+		CheckedCount:    s.CheckedCount,
+		HealthyCount:    s.HealthyCount,
 		Quality:         s.Quality,
 		LastError:       strPtrOrEmpty(s.LastError),
 	}

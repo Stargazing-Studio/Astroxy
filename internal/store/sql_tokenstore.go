@@ -15,7 +15,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
@@ -41,8 +40,9 @@ type SQLTokenStore struct {
 // auth.SessionStore, matching BoltTokenStore so auth.New's type assertion
 // works against either backend.
 var (
-	_ auth.TokenStore   = (*SQLTokenStore)(nil)
-	_ auth.SessionStore = (*SQLTokenStore)(nil)
+	_ auth.TokenStore         = (*SQLTokenStore)(nil)
+	_ auth.SessionStore       = (*SQLTokenStore)(nil)
+	_ auth.SharedSessionStore = (*SQLTokenStore)(nil)
 )
 
 // NewSQLTokenStore wraps db as a TokenStore/SessionStore. driver is the
@@ -62,9 +62,10 @@ func NewSQLTokenStore(db *sql.DB, driver string) *SQLTokenStore {
 	// Defensive CREATE TABLE IF NOT EXISTS so this constructor also works
 	// when the token store is instantiated without a full sqlStore (e.g. in a
 	// test). When paired with a sqlStore the table already exists and this is
-	// a no-op.
-	jsonType := jsonColumnType(driver)
-	_, _ = db.ExecContext(context.Background(), fmt.Sprintf("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data %s NOT NULL)", jsonType))
+	// a no-op. The statement comes from sqlCreateTable so the primary-key type
+	// follows the driver (MySQL needs a bounded VARCHAR key — a bare TEXT key is
+	// rejected by InnoDB with error 1170).
+	_, _ = db.ExecContext(context.Background(), sqlCreateTable(driver, "sessions", false))
 	return s
 }
 
@@ -132,18 +133,24 @@ func (s *SQLTokenStore) DeleteAll() error {
 // overwrites any validity-only record written by Save, so the richer record
 // (carrying username + role) is the one that survives.
 func (s *SQLTokenStore) SaveSession(token string, info auth.SessionInfo) error {
+	return s.WriteSession(context.Background(), token, info)
+}
+
+func (s *SQLTokenStore) WriteSession(ctx context.Context, token string, info auth.SessionInfo) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
 	data, err := json.Marshal(sessionRecord{
-		Expiry:   info.Expiry,
-		Username: info.Username,
-		Role:     info.Role,
+		Expiry:      info.Expiry,
+		Username:    info.Username,
+		Role:        info.Role,
+		Bootstrap:   info.Bootstrap,
+		UserVersion: info.UserVersion,
 	})
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(context.Background(), s.upsertSession, token, data)
+	_, err = s.db.ExecContext(ctx, s.upsertSession, token, data)
 	return err
 }
 
@@ -153,22 +160,27 @@ func (s *SQLTokenStore) SaveSession(token string, info auth.SessionInfo) error {
 // middleware treats it as the bootstrap admin — matching the legacy behavior
 // where a password-only session is the admin.
 func (s *SQLTokenStore) LookupSession(token string) (auth.SessionInfo, bool) {
+	info, err := s.ReadSession(context.Background(), token)
+	return info, err == nil
+}
+
+func (s *SQLTokenStore) ReadSession(ctx context.Context, token string) (auth.SessionInfo, error) {
 	if s.db == nil {
-		return auth.SessionInfo{}, false
+		return auth.SessionInfo{}, ErrTokenStoreUnsupported
 	}
 	var raw []byte
-	err := s.db.QueryRowContext(context.Background(), "SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM sessions WHERE id = "+sqlPlaceholder(s.driver, 1), token).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return auth.SessionInfo{}, false
+		return auth.SessionInfo{}, auth.ErrSessionInvalid
 	}
 	if err != nil {
-		return auth.SessionInfo{}, false
+		return auth.SessionInfo{}, err
 	}
 	var rec sessionRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return auth.SessionInfo{}, false
+		return auth.SessionInfo{}, err
 	}
-	return auth.SessionInfo{Expiry: rec.Expiry, Username: rec.Username, Role: rec.Role}, true
+	return auth.SessionInfo{Expiry: rec.Expiry, Username: rec.Username, Role: rec.Role, Bootstrap: rec.Bootstrap, UserVersion: rec.UserVersion}, nil
 }
 
 // DeleteSession removes a single session. Safe to call with an unknown token.
@@ -182,24 +194,16 @@ func (s *SQLTokenStore) DeleteAllSessions() error {
 	return s.DeleteAll() // same table
 }
 
-// DeleteSessionsByUsername removes every persisted session whose bound username
-// matches. It iterates the sessions table, unmarshals each record, and deletes
-// the ones whose Username equals the given value. Used by
-// auth.InvalidateUserSessions to revoke a single user's persisted sessions
-// (e.g. after a password change) without affecting other users. Safe to call
-// with an unknown username (a no-op). A nil db yields ErrTokenStoreUnsupported,
-// matching the other methods.
-//
-// The scan AND the deletes run inside ONE transaction — mirroring
-// BoltTokenStore's single-Update shape — so a concurrent SaveSession for the
-// same username cannot slip a new session in between the scan and the deletes
-// and survive the revocation. If the transaction cannot even be started the
-// method degrades to a non-atomic best-effort sweep on the raw pool: in that
-// mode there is no atomicity guarantee at all (a racing SaveSession may escape
-// revocation, matching the pre-transaction behavior of this method), but
-// per-row deletes still make progress on a driver/DSN that rejects explicit
-// transactions.
+// DeleteSessionsByUsername removes the matching snapshot in one transaction.
 func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
+	return s.deleteUserSessions(username, nil)
+}
+
+func (s *SQLTokenStore) DeleteSessionsByVersion(username, version string) error {
+	return s.deleteUserSessions(username, &version)
+}
+
+func (s *SQLTokenStore) deleteUserSessions(username string, version *string) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
@@ -208,29 +212,17 @@ func (s *SQLTokenStore) DeleteSessionsByUsername(username string) error {
 	}
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
-		// Degraded best-effort path (no atomicity); see doc comment above.
-		return s.deleteSessionsByUsername(context.Background(), s.db, username)
+		return err
 	}
-	if err := s.deleteSessionsByUsername(context.Background(), tx, username); err != nil {
+	if err := s.deleteSessionsByUsername(context.Background(), tx, username, version); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
 }
 
-// sqlQuerier is satisfied by both *sql.DB and *sql.Tx, letting the sweep body
-// below run on either handle: inside a transaction for atomicity, or directly
-// on the pool only as the degraded fallback when BeginTx itself fails.
-type sqlQuerier interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
-// deleteSessionsByUsername scans the sessions table via q and deletes every
-// row bound to username, all on that single handle. Matching IDs are fully
-// collected and the rows closed before any delete runs — required on a
-// *sql.Tx, which multiplexes a single connection.
-func (s *SQLTokenStore) deleteSessionsByUsername(ctx context.Context, q sqlQuerier, username string) error {
+// Close the result set before writing on the same transaction connection.
+func (s *SQLTokenStore) deleteSessionsByUsername(ctx context.Context, q *sql.Tx, username string, version *string) error {
 	rows, err := q.QueryContext(ctx, "SELECT id, data FROM sessions")
 	if err != nil {
 		return err
@@ -250,7 +242,7 @@ func (s *SQLTokenStore) deleteSessionsByUsername(ctx context.Context, q sqlQueri
 			// LookupSession, so leaving it in place is safe.
 			continue
 		}
-		if rec.Username == username {
+		if rec.Username == username && (version == nil || rec.UserVersion == *version) {
 			toDelete = append(toDelete, id)
 		}
 	}

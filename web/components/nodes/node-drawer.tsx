@@ -1,8 +1,8 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
 import { QualityBadge } from '@/components/quality-badge'
@@ -46,31 +46,43 @@ import {
 } from 'lucide-react'
 
 interface NodeDrawerProps {
+  readOnly?: boolean
   node: ProxyNode | null
   open: boolean
   onClose: () => void
-  // onChanged fires after any mutating action (probe/blacklist/remove/enable/
-  // disable) succeeds so the parent list/stats can refresh. Probe does not
-  // mutate the node list, but it does update latency/health so a refresh keeps
-  // the parent table in sync with the drawer's fresh probe result.
   onChanged?: () => void
 }
 
 type ActionType = 'probe' | 'blacklist' | 'remove' | 'enable' | 'disable'
 
-export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) {
+export function NodeDrawer(props: NodeDrawerProps) {
+  if (!props.open || !props.node) return null
+  return <NodeDetails key={props.node.id} {...props} node={props.node} />
+}
+
+function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = false }: NodeDrawerProps & { node: ProxyNode }) {
   const { t, locale } = useI18n()
   const [activeTab, setActiveTab] = useState('overview')
   const [confirmAction, setConfirmAction] = useState<ActionType | null>(null)
   const [loadingAction, setLoadingAction] = useState<ActionType | null>(null)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const detail = useFetch<ProxyNode>(
+    (signal) => api.nodes.get(initialNode.id, signal),
+    [initialNode.id],
+  )
+  const node = detail.data || initialNode
 
-  // Fetch events relevant to this node whenever it changes.
+
   const eventsFetch = useFetch<HealthEvent[]>(
-    () => (node ? api.events.list(100) : Promise.resolve([])),
-    [node?.id],
+    (signal) => activeTab === 'timeline' ? api.events.list(100, signal) : Promise.resolve([]),
+    [node.id, activeTab === 'timeline'],
   )
 
-  if (!node) return null
+  const actionsDisabled = readOnly || loadingAction !== null || detail.loading || !!detail.error
 
   const successRate =
     node.successCount + node.failureCount > 0
@@ -86,21 +98,14 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
 
   // Filter timeline events for this node (match by name or id).
   const nodeEvents = (eventsFetch.data || [])
-    .filter((e) => e.nodeName === node.name || e.nodeId === node.id)
+    .filter((e) => e.nodeId ? e.nodeId === node.id : e.nodeName === node.name)
     .slice(0, 10)
 
   const handleCopyUri = async () => {
-    // Prefer the server-built canonical share-link (ss/vmess/trojan/vless/…
-    // with credentials + transport intact) so the copied URI round-trips back
-    // into a v2ray client. Fall back to a plain scheme://host:port for the
-    // HTTP-family schemes when the backend did not build one (should not
-    // happen in practice — sub.URI emits one — but be defensive: a missing
-    // uri must still copy something usable rather than an empty string).
-    let uri = node.uri
+    const uri = node.uri
     if (!uri) {
-      const host = node.host || node.name
-      const port = node.port || 443
-      uri = `${node.protocol.toLowerCase()}://${host}:${port}`
+      toast.error(t('nodes.uriUnavailable'))
+      return
     }
     try {
       await navigator.clipboard.writeText(uri)
@@ -111,6 +116,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
   }
 
   const handleAction = async (action: ActionType) => {
+    if (actionsDisabled) return
     if (action === 'remove' || action === 'blacklist') {
       setConfirmAction(action)
       return
@@ -119,77 +125,90 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
   }
 
   const executeAction = async (action: ActionType) => {
+    if (actionsDisabled) return
     setLoadingAction(action)
-    setConfirmAction(null)
 
     try {
       if (action === 'probe') {
         const res = await api.nodes.probe(node.id)
-        toast.success(t('nodeDrawer.probeCompleted'), {
-          description: res.healthy
-            ? t('nodeDrawer.probeHealthy', { name: node.name, latency: res.latency })
-            : res.error || t('nodeDrawer.probeNoResponse', { name: node.name }),
-        })
+        if (mounted.current) await detail.refresh()
+        if (res.healthy) {
+          toast.success(t('nodeDrawer.probeCompleted'), {
+            description: t('nodeDrawer.probeHealthy', { name: node.name, latency: res.latency }),
+          })
+        } else {
+          toast.error(t('nodesTable.probeFailed'), {
+            description: res.error || t('nodeDrawer.probeNoResponse', { name: node.name }),
+          })
+        }
       } else if (action === 'blacklist') {
-        await api.nodes.blacklist(node.id)
+        const updated = await api.nodes.blacklist(node.id)
+        if (mounted.current) detail.setData(updated)
         toast.success(t('nodeDrawer.blacklistedTitle'), { description: t('nodeDrawer.blacklistedDesc', { name: node.name }) })
       } else if (action === 'remove') {
         await api.nodes.remove(node.id)
         toast.success(t('nodeDrawer.removedTitle'), { description: t('nodeDrawer.removedDesc', { name: node.name }) })
       } else if (action === 'enable') {
-        await api.nodes.enable(node.id)
+        const updated = await api.nodes.enable(node.id)
+        if (mounted.current) detail.setData(updated)
         toast.success(t('nodeDrawer.enabledTitle'), { description: t('nodeDrawer.enabledDesc', { name: node.name }) })
       } else if (action === 'disable') {
-        await api.nodes.disable(node.id)
+        const updated = await api.nodes.disable(node.id)
+        if (mounted.current) detail.setData(updated)
         toast.success(t('nodeDrawer.disabledTitle'), { description: t('nodeDrawer.disabledDesc', { name: node.name }) })
       }
-      // Every action above mutated node state (probe updates latency/health;
-      // the others change list membership or status) so refresh the parent
-      // list + stats. Fire on success only — a thrown action falls to catch.
       onChanged?.()
+      if (mounted.current) {
+        setConfirmAction(null)
+        if (action === 'remove') onClose()
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodeDrawer.actionFailed')
       toast.error(t('nodeDrawer.actionFailed'), { description: msg })
     } finally {
-      setLoadingAction(null)
+      if (mounted.current) setLoadingAction(null)
     }
 
-    if (action === 'remove') {
-      onClose()
-    }
   }
 
   return (
     <>
-      <Sheet open={open} onOpenChange={onClose}>
-        <SheetContent className="w-[520px] overflow-y-auto border-l border-border bg-card p-0 sm:max-w-[520px]">
-          <SheetHeader className="sticky top-0 z-10 border-b border-border bg-card/95 px-6 py-4 backdrop-blur-sm">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted">
+      <Sheet open={open} onOpenChange={(next) => { if (!next) onClose() }}>
+        <SheetContent className="w-full max-w-full overflow-y-auto border-l border-border bg-card p-0 sm:max-w-[520px]">
+          <SheetHeader className="shrink-0 border-b border-border bg-card px-4 py-4 pr-12 sm:px-6 sm:pr-12">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 flex-1 items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">
                   <Globe className="h-5 w-5 text-muted-foreground" />
                 </div>
-                <div>
-                  <SheetTitle className="text-lg font-semibold text-foreground">
+                <div className="min-w-0">
+                  <SheetTitle className="break-words text-lg font-semibold text-foreground">
                     {node.name}
                   </SheetTitle>
-                  <p className="text-xs text-muted-foreground">
+                  <SheetDescription className="text-sm text-muted-foreground">
                     {node.protocol} · {node.country || node.countryCode || '-'}
-                  </p>
+                  </SheetDescription>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 pl-[52px] sm:pl-0">
                 <StatusBadge status={node.status} />
-                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={handleCopyUri}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={t('nodeDrawer.copyUri')} onClick={handleCopyUri}>
                   <Copy className="h-4 w-4" />
                 </Button>
               </div>
             </div>
           </SheetHeader>
 
+          {detail.error && (
+            <div role="alert" className="mx-4 rounded-lg border border-destructive/40 p-4 text-sm sm:mx-6">
+              <p>{t('nodeDrawer.loadFailed', { msg: detail.error })}</p>
+              <Button variant="outline" size="sm" className="mt-3" onClick={() => detail.refresh()}>{t('common.retry')}</Button>
+            </div>
+          )}
+
           {/* Tabs */}
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1">
-            <div className="sticky top-[73px] z-10 border-b border-border bg-card/95 px-6 backdrop-blur-sm">
+            <div className="sticky top-0 z-10 border-b border-border bg-card/95 px-6 backdrop-blur-sm">
               <TabsList className="h-10 w-full justify-start gap-4 rounded-none bg-transparent p-0">
                 <TabsTrigger
                   value="overview"
@@ -222,7 +241,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
             <TabsContent value="overview" className="mt-0 p-6">
               <div className="space-y-6">
                 {/* Stats grid */}
-                <div className="grid grid-cols-3 gap-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
                   <div className="rounded-lg bg-muted/50 p-4">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <Clock className="h-4 w-4" />
@@ -383,7 +402,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                     </div>
                     <div className="flex items-center justify-between py-2">
                       <span className="text-muted-foreground">{t('nodeDrawer.id')}</span>
-                      <span className="font-mono text-xs text-muted-foreground">{node.id}</span>
+                      <span className="ml-3 break-all text-right font-mono text-xs text-muted-foreground">{node.id}</span>
                     </div>
                   </div>
                 </div>
@@ -471,7 +490,13 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
             {/* Timeline Tab */}
             <TabsContent value="timeline" className="mt-0 p-6">
               <div className="space-y-4">
-                {nodeEvents.length > 0 ? (
+                {eventsFetch.error && (
+                  <div role="alert" className="rounded-lg border border-destructive/40 p-4 text-sm">
+                    <p>{t('nodeDrawer.eventsFailed', { msg: eventsFetch.error })}</p>
+                    <Button variant="outline" size="sm" className="mt-3" onClick={() => eventsFetch.refresh()}>{t('common.retry')}</Button>
+                  </div>
+                )}
+                {eventsFetch.loading ? <p className="text-sm text-muted-foreground">{t('common.loading')}</p> : nodeEvents.length > 0 ? (
                   <div className="relative space-y-4">
                     {/* Timeline line */}
                     <div className="absolute left-[15px] top-2 bottom-2 w-0.5 bg-border" />
@@ -510,7 +535,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                       )
                     })}
                   </div>
-                ) : (
+                ) : eventsFetch.error ? null : (
                   <div className="flex flex-col items-center justify-center py-12 text-center">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
                       <Clock className="h-6 w-6 text-muted-foreground" />
@@ -531,7 +556,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                   className="w-full justify-start gap-3 h-12" 
                   variant="secondary"
                   onClick={() => handleAction('probe')}
-                  disabled={loadingAction !== null}
+                  disabled={actionsDisabled}
                 >
                   {loadingAction === 'probe' ? (
                     <Loader2 className="h-5 w-5 animate-spin" />
@@ -556,12 +581,12 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                   </div>
                 </Button>
 
-                {node.status === 'blacklisted' ? (
+                {node.status === 'blacklisted' || node.status === 'disabled' ? (
                   <Button
                     className="w-full justify-start gap-3 h-12"
                     variant="secondary"
                     onClick={() => handleAction('enable')}
-                    disabled={loadingAction !== null}
+                    disabled={actionsDisabled}
                   >
                     {loadingAction === 'enable' ? (
                       <Loader2 className="h-5 w-5 animate-spin" />
@@ -578,7 +603,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                     className="w-full justify-start gap-3 h-12"
                     variant="secondary"
                     onClick={() => handleAction('blacklist')}
-                    disabled={loadingAction !== null}
+                    disabled={actionsDisabled}
                   >
                     {loadingAction === 'blacklist' ? (
                       <Loader2 className="h-5 w-5 animate-spin" />
@@ -596,7 +621,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                   className="w-full justify-start gap-3 h-12"
                   variant="secondary"
                   onClick={() => handleAction('disable')}
-                  disabled={loadingAction !== null}
+                  disabled={actionsDisabled || node.status === 'disabled'}
                 >
                   {loadingAction === 'disable' ? (
                     <Loader2 className="h-5 w-5 animate-spin" />
@@ -613,7 +638,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
                   className="w-full justify-start gap-3 h-12 text-destructive hover:text-destructive"
                   variant="secondary"
                   onClick={() => handleAction('remove')}
-                  disabled={loadingAction !== null}
+                  disabled={actionsDisabled}
                 >
                   {loadingAction === 'remove' ? (
                     <Loader2 className="h-5 w-5 animate-spin" />
@@ -632,7 +657,7 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
       </Sheet>
 
       {/* Confirm Dialog */}
-      <AlertDialog open={!!confirmAction} onOpenChange={(open) => !open && setConfirmAction(null)}>
+      <AlertDialog open={!!confirmAction} onOpenChange={(next) => { if (!next && !loadingAction) setConfirmAction(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -646,8 +671,8 @@ export function NodeDrawer({ node, open, onClose, onChanged }: NodeDrawerProps) 
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction onClick={() => executeAction(confirmAction!)}>
+            <AlertDialogCancel disabled={!!loadingAction}>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction disabled={!!loadingAction} onClick={(event) => { event.preventDefault(); if (confirmAction) void executeAction(confirmAction) }}>
               {t('common.confirm')}
             </AlertDialogAction>
           </AlertDialogFooter>

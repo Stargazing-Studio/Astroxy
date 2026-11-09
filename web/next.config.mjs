@@ -6,7 +6,9 @@ const nextConfig = {
     unoptimized: true,
   },
   typescript: {
-    ignoreBuildErrors: true,
+    // Type errors must fail the build; the old ignoreBuildErrors=true hid
+    // real regressions (see docs/DEEP_REVIEW_2026-09-08.md R37).
+    ignoreBuildErrors: false,
   },
 }
 

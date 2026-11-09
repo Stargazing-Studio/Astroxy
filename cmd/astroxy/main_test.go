@@ -2,16 +2,80 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
+
+func TestSeedSourcesUsesGlobalIntervalUnlessOverridden(t *testing.T) {
+	st := store.NewMemStore()
+	cfg := &config.Config{Sources: []config.SourceConfig{
+		{Name: "global", URL: "https://example.com/list", Type: "listparser", Enabled: true},
+		{Name: "custom", URL: "https://example.com/custom", Type: "subscription", Enabled: true, RefreshInterval: "1h"},
+	}}
+	require.NoError(t, seedSources(st, cfg))
+	for _, sc := range cfg.Sources {
+		src, err := st.GetSource(context.Background(), store.SourceID(sc.Name, sc.URL))
+		require.NoError(t, err)
+		assert.Equal(t, sc.RefreshInterval, src.RefreshInterval)
+		if sc.RefreshInterval == "" {
+			assert.Equal(t, 10*time.Minute, src.EffectiveRefreshInterval(10*time.Minute))
+		}
+		require.NoError(t, st.DeleteSource(context.Background(), src.ID))
+	}
+	require.NoError(t, seedSources(st, cfg))
+	sources, err := st.ListSources(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, sources)
+}
+
+// TestLeaseStoreEntryOpts_GuardsTypedNil verifies the call-site guard in
+// leaseStoreEntryOpts: on a default deployment (no lease_store_path) the entry
+// service must be constructed with NO lease-store option at all.
+//
+// Regression: entry.WithLeaseStore takes the sticky.LeaseStore interface, so a
+// nil *sticky.BoltLeaseStore was previously wrapped into a non-nil interface
+// that slipped past the option's own nil check. The service then held a
+// nil-receiver store whose Restore/Persist return ErrLeaseStoreClosed, logging
+// "lease store closed" at boot and shutdown on every default startup.
+func TestLeaseStoreEntryOpts_GuardsTypedNil(t *testing.T) {
+	t.Run("typed-nil store attaches no option", func(t *testing.T) {
+		var typedNil *sticky.BoltLeaseStore // nil pointer, concrete type
+		opts := leaseStoreEntryOpts(typedNil)
+		require.Empty(t, opts, "a nil lease store must not attach an option")
+
+		// End-to-end through the service: no option means the default in-memory
+		// table, whose Restore/Persist are no-ops returning nil. Without the
+		// guard these would return sticky.ErrLeaseStoreClosed.
+		svc := entry.New(entry.Config{}, nil, opts...)
+		require.NoError(t, svc.RestoreLeases(context.Background()))
+		require.NoError(t, svc.PersistLeases(context.Background()))
+	})
+
+	t.Run("non-nil store attaches the option", func(t *testing.T) {
+		ls, err := sticky.OpenBoltLeaseStore(filepath.Join(t.TempDir(), "leases.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ls.Close() })
+
+		opts := leaseStoreEntryOpts(ls)
+		require.Len(t, opts, 1, "a real lease store must attach exactly one option")
+
+		// The persisted-store path still round-trips without error.
+		svc := entry.New(entry.Config{}, nil, opts...)
+		require.NoError(t, svc.RestoreLeases(context.Background()))
+		require.NoError(t, svc.PersistLeases(context.Background()))
+	})
+}
 
 // TestSeedUsers covers the bootstrap-admin seeding path in seedUsers:
 //
@@ -25,7 +89,7 @@ import (
 //     (idempotence: the seeded record is neither duplicated nor overwritten).
 func TestSeedUsers(t *testing.T) {
 	const (
-		id       = "admin"
+		id        = "admin"
 		plaintext = "s3cret-pw"
 	)
 

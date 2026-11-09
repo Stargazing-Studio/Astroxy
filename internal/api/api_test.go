@@ -28,14 +28,14 @@ import (
 
 // fakeScheduler implements the api.Scheduler interface for tests.
 type fakeScheduler struct {
-	mu               sync.Mutex
-	jobID            string
-	err              error
-	checkCalls       int
-	refreshCalls     int
-	refreshAllCalls  int
-	fetchCalls       int
-	fetchErr         error
+	mu              sync.Mutex
+	jobID           string
+	err             error
+	checkCalls      int
+	refreshCalls    int
+	refreshAllCalls int
+	fetchCalls      int
+	fetchErr        error
 }
 
 func (f *fakeScheduler) TriggerCheck(context.Context) (string, error) {
@@ -106,13 +106,20 @@ func seed(t *testing.T, s store.Store) {
 // that want a different token (e.g. TestSubTokenGate) build their own Server.
 const testSubToken = "test-sub-token"
 
-func newServer(t *testing.T) (*Server, store.Store, *fakeScheduler, *auth.Authenticator) {
+func newServer(t *testing.T, configure ...func(*config.Config)) (*Server, store.Store, *fakeScheduler, *auth.Authenticator) {
 	t.Helper()
 	st := store.NewMemStore()
 	sched := &fakeScheduler{jobID: "job-123"}
 	cfg := &config.Config{}
 	cfg.ApplyDefaults()
 	cfg.Auth.Password = "admin"
+	// enable_metrics defaults to true when loaded from YAML (UnmarshalYAML
+	// seeds it); an empty Config leaves the bool zero, so set it here to mirror
+	// production and keep the /api/metrics route registered.
+	cfg.EnableMetrics = true
+	for _, apply := range configure {
+		apply(cfg)
+	}
 	a := auth.New("admin", auth.WithTTL(time.Hour))
 	s := New(st, sched, cfg, filepath.Join(t.TempDir(), "config.yaml"), // persist to a temp file
 		WithAuth(a),
@@ -145,6 +152,7 @@ func newServerStrictSSRF(t *testing.T) *Server {
 	cfg := &config.Config{}
 	cfg.ApplyDefaults()
 	cfg.Auth.Password = "admin"
+	cfg.EnableMetrics = true
 	a := auth.New("admin", auth.WithTTL(time.Hour))
 	s := New(st, sched, cfg, filepath.Join(t.TempDir(), "config.yaml"),
 		WithAuth(a),
@@ -641,11 +649,7 @@ func TestConfigGetPut(t *testing.T) {
 }
 
 // TestConfigPutRequiresReloadOnPortChange verifies the B1 fix: requiresReload
-// is true only when a listener-level field (mode/ports/bind/lan/multi-port/
-// port range) actually changes relative to the prior config, not on every
-// save. Before the fix, ApplySettings returned true on every PUT because the
-// UI always sends Mode + non-zero ports, so the UI nagged "reload required"
-// even for a pure systemName/logLevel edit.
+// stays true while listener settings differ from the running configuration.
 func TestConfigPutRequiresReloadOnPortChange(t *testing.T) {
 	s, _, _, _ := newServer(t)
 	tok := loginOK(t, s)
@@ -662,8 +666,7 @@ func TestConfigPutRequiresReloadOnPortChange(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.True(t, resp.RequiresReload, "first save with ports changed from 0 should require reload")
 
-	// Second PUT changes ONLY systemName — ports/mode identical. A pure
-	// non-listener edit must NOT require a reload.
+	// Changing only the name must not clear the outstanding port restart.
 	noChange := `{"systemName":"Astroxy-Renamed","logLevel":"info","mode":"proxy","httpPort":8080,"socksPort":1080,"bindAddress":"0.0.0.0","allowLan":false,"enableMultiPort":false,"portRangeStart":0,"portRangeEnd":0,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
 	w = do(s, "PUT", "/api/config", tok, []byte(noChange))
 	require.Equal(t, http.StatusOK, w.Code)
@@ -673,7 +676,7 @@ func TestConfigPutRequiresReloadOnPortChange(t *testing.T) {
 	}{}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.True(t, resp.OK)
-	assert.False(t, resp.RequiresReload, "a pure systemName change must NOT force a reload")
+	assert.True(t, resp.RequiresReload, "the earlier port change still needs a restart")
 
 	// Third PUT changes the HTTP port — must require a reload.
 	portChange := `{"systemName":"Astroxy-Renamed","logLevel":"info","mode":"proxy","httpPort":9090,"socksPort":1080,"bindAddress":"0.0.0.0","allowLan":false,"enableMultiPort":false,"portRangeStart":0,"portRangeEnd":0,"strategy":"round-robin","maxRetries":3,"retryDelay":1000,"healthCheckInterval":60,"healthCheckTimeout":10,"unhealthyThreshold":3,"autoBlacklist":true,"autoRefresh":true,"refreshInterval":6,"refreshOnStartup":true,"enableGeoIP":true,"geoIPDatabase":"maxmind","preferredRegions":"Any"}`
@@ -1010,10 +1013,7 @@ func TestSubMergeFormatV2Ray(t *testing.T) {
 	assert.Contains(t, string(dec), "://")
 }
 
-// TestSubMergeDedupPrefersEncrypted verifies the cross-protocol dedup keeps the
-// higher-priority scheme when the same host:port appears under multiple schemes.
-// ss (priority 4) must beat http (priority 0) at 1.2.3.4:8388.
-func TestSubMergeDedupPrefersEncrypted(t *testing.T) {
+func TestSubMergePreservesProtocolVariants(t *testing.T) {
 	// External sub carries an ss node at 1.2.3.4:8388.
 	srv := subTestServer("ss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:8388#SS-Node\n", "text/plain")
 	defer srv.Close()
@@ -1031,15 +1031,10 @@ func TestSubMergeDedupPrefersEncrypted(t *testing.T) {
 	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=plain&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
-	// The ss:// node must survive (priority 4 beats http priority 0).
 	assert.Contains(t, body, "ss://")
-	// The local http:// node at the same host:port must be deduped OUT.
-	for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
-		if strings.Contains(line, "1.2.3.4:8388") {
-			assert.True(t, strings.HasPrefix(line, "ss://"),
-				"host:port 1.2.3.4:8388 must only appear as ss:// after dedup, got: %s", line)
-		}
-	}
+	assert.Contains(t, body, "http://1.2.3.4:8388")
+	assert.Len(t, nonEmptyLines(body), 2)
+
 }
 
 // TestSubMergeTokenGate verifies the same subToken gate as /api/sub applies to

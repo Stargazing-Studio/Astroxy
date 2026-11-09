@@ -89,32 +89,18 @@ func httpURI(p model.Proxy) string {
 	if scheme == "" {
 		scheme = "http"
 	}
-	var b strings.Builder
-	b.WriteString(scheme)
-	b.WriteString("://")
+	u := &url.URL{Scheme: scheme, Host: net.JoinHostPort(p.Host, strconv.Itoa(p.Port)), Fragment: nodeFragment(p)}
 	switch {
 	case p.Username != "":
-		b.WriteString(url.QueryEscape(p.Username))
 		if p.Password != "" {
-			b.WriteByte(':')
-			b.WriteString(url.QueryEscape(p.Password))
+			u.User = url.UserPassword(p.Username, p.Password)
+		} else {
+			u.User = url.User(p.Username)
 		}
-		b.WriteByte('@')
 	case p.Password != "":
-		// Password-only auth: emit ":password" so the credential survives the
-		// round-trip instead of being dropped because Username is empty.
-		b.WriteByte(':')
-		b.WriteString(url.QueryEscape(p.Password))
-		b.WriteByte('@')
+		u.User = url.UserPassword("", p.Password)
 	}
-	b.WriteString(p.Host)
-	b.WriteByte(':')
-	b.WriteString(strconv.Itoa(p.Port))
-	if name := nodeFragment(p); name != "" {
-		b.WriteByte('#')
-		b.WriteString(url.PathEscape(name))
-	}
-	return b.String()
+	return u.String()
 }
 
 // ssURI builds ss://base64(method:password)@host:port?plugin=...#name, the

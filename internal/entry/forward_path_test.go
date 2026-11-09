@@ -212,13 +212,11 @@ func TestHandleConnectionSingleNodeRetry(t *testing.T) {
 	assert.Equal(t, []string{"solo", "solo", "solo"}, fw.orderSnapshot())
 	// It eventually succeeded.
 	assert.Equal(t, 1, rec.Successes("solo"))
-	assert.Equal(t, 0, rec.Failures("solo"), "success path does not record a failure")
+	assert.Equal(t, 2, rec.Failures("solo"), "both failed attempts are recorded")
 	assert.Empty(t, bl.hits)
 }
 
-// TestHandleConnectionSingleNodeExhaustsRetry verifies that when a single-node
-// pool fails on every attempt up to MaxRetries+1, the final failure is
-// recorded once (the same-node retry path does not bump the streak mid-loop).
+// TestHandleConnectionSingleNodeExhaustsRetry counts every failed attempt.
 func TestHandleConnectionSingleNodeExhaustsRetry(t *testing.T) {
 	src := &stubSource{nodes: []model.Proxy{{ID: "solo", Scheme: model.SchemeHTTP}}}
 	// solo fails every call.
@@ -232,10 +230,8 @@ func TestHandleConnectionSingleNodeExhaustsRetry(t *testing.T) {
 
 	// Exactly MaxRetries+1 = 3 calls, all on the same node.
 	assert.Equal(t, 3, fw.calls, "single node retried up to MaxRetries+1 times")
-	// The final-failure path records exactly ONE failure (streak=1), not one
-	// per retry attempt — the same-node retry path does not RecordFailure.
-	assert.Equal(t, 1, rec.Failures("solo"), "final failure recorded once")
-	assert.Empty(t, bl.hits, "streak 1 < threshold 5, no blacklist")
+	assert.Equal(t, 3, rec.Failures("solo"), "each failed attempt is recorded")
+	assert.Empty(t, bl.hits, "streak 3 < threshold 5, no blacklist")
 }
 
 // --- M1: abandoned-node RecordFailure on rotation ----------------------------
@@ -319,8 +315,8 @@ func TestPipeIdleTimeoutFires(t *testing.T) {
 // for the idle-timeout path, which only ever has one Read outstanding per
 // direction at a time.
 type deadlineConn struct {
-	rw       io.ReadWriter
-	mu       sync.Mutex
+	rw        io.ReadWriter
+	mu        sync.Mutex
 	rdeadline time.Time
 }
 
@@ -395,7 +391,7 @@ func (c *deadlineConn) SetReadDeadline(t time.Time) error {
 	c.mu.Unlock()
 	return nil
 }
-func (c *deadlineConn) SetDeadline(t time.Time) error      { return c.SetReadDeadline(t) }
-func (c *deadlineConn) SetWriteDeadline(time.Time) error   { return nil }
-func (*deadlineConn) LocalAddr() net.Addr                  { return nil }
-func (*deadlineConn) RemoteAddr() net.Addr                { return nil }
+func (c *deadlineConn) SetDeadline(t time.Time) error    { return c.SetReadDeadline(t) }
+func (c *deadlineConn) SetWriteDeadline(time.Time) error { return nil }
+func (*deadlineConn) LocalAddr() net.Addr                { return nil }
+func (*deadlineConn) RemoteAddr() net.Addr               { return nil }

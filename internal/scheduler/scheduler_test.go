@@ -109,8 +109,9 @@ func TestFetchLoopFiresOnTick(t *testing.T) {
 	f := &fakeFetcher{raws: []model.RawProxy{{Host: "h", Port: 80, Scheme: "http", Raw: "h:80"}}}
 	st := store.NewMemStore()
 	s := New(f, &fakeChecker{markAllAlive: true}, st, Config{
-		FetchInterval: time.Second,
-		CheckInterval: time.Hour, // disable check loop
+		FetchInterval:    time.Second,
+		CheckInterval:    time.Hour, // disable check loop
+		RefreshOnStartup: true,
 	}, WithClock(clk))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -134,12 +135,13 @@ func TestCheckLoopFiresOnTick(t *testing.T) {
 	clk := newFakeClock()
 	st := store.NewMemStore()
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
-		{ID: "x", Host: "h", Port: 80, Scheme: "http"},
+		{ID: "x", Host: "h", Port: 80, Scheme: "http", Enabled: true},
 	}))
 	chk := &fakeChecker{markAllAlive: true}
 	s := New(&fakeFetcher{}, chk, st, Config{
-		FetchInterval: time.Hour,
-		CheckInterval: time.Second,
+		FetchInterval:    time.Hour,
+		CheckInterval:    time.Second,
+		RefreshOnStartup: true,
 	}, WithClock(clk))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -163,7 +165,7 @@ func TestCheckLoopFiresOnTick(t *testing.T) {
 func TestTriggerCheckReturnsJobID(t *testing.T) {
 	st := store.NewMemStore()
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
-		{ID: "x", Host: "h", Port: 80, Scheme: "http"},
+		{ID: "x", Host: "h", Port: 80, Scheme: "http", Enabled: true},
 	}))
 	chk := &fakeChecker{markAllAlive: true}
 	s := New(&fakeFetcher{}, chk, st, Config{
@@ -197,7 +199,7 @@ func TestTriggerCheckReturnsJobID(t *testing.T) {
 func TestTriggerCheckIdempotent(t *testing.T) {
 	st := store.NewMemStore()
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
-		{ID: "x", Host: "h", Port: 80, Scheme: "http"},
+		{ID: "x", Host: "h", Port: 80, Scheme: "http", Enabled: true},
 	}))
 	block := make(chan struct{})
 	chk := &blockingChecker{block: block}
@@ -403,7 +405,7 @@ func TestRefreshSource(t *testing.T) {
 	assert.Equal(t, 1, src.NodeCount)
 	assert.False(t, src.LastRefresh.IsZero())
 	assert.False(t, src.NextRefresh.IsZero())
-	assert.Equal(t, "poor", src.Quality)
+	assert.Equal(t, "unknown", src.Quality)
 
 	// fetch.done on the bus.
 	require.Eventually(t, func() bool {
@@ -476,39 +478,23 @@ func TestFetchAddsNewNode(t *testing.T) {
 	assert.False(t, got.CreatedAt.IsZero(), "new node gets a CreatedAt")
 }
 
-// TestDedupByHostPortKeepsHighestPriority verifies that when the same IP:port
-// appears under several schemes, only the highest-priority scheme survives
-// (ss/trojan/vmess > socks5 > socks4 > https > http) — the pool's
-// cross-protocol dedup so the same endpoint is never tested twice.
-func TestDedupByHostPortKeepsHighestPriority(t *testing.T) {
+func TestDedupByHostPortPreservesProtocols(t *testing.T) {
 	in := []model.Proxy{
 		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeHTTP},
 		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeSocks5},
 		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeSocks4},
-		{Host: "5.6.7.8", Port: 3128, Scheme: model.SchemeHTTP}, // unique, kept
+		{Host: "1.2.3.4", Port: 8080, Scheme: model.SchemeHTTP},
 	}
 	out := dedupByHostPort(in)
-	require.Len(t, out, 2)
-	// 1.2.3.4:8080 resolved to socks5 (priority 3 > socks4=2 > http=0).
-	var got model.Proxy
-	for _, p := range out {
-		if p.Host == "1.2.3.4" && p.Port == 8080 {
-			got = p
-		}
-	}
-	assert.Equal(t, model.SchemeSocks5, got.Scheme)
+	require.Len(t, out, 3)
+	assert.Equal(t, model.SchemeHTTP, out[0].Scheme)
+	assert.Equal(t, model.SchemeSocks5, out[1].Scheme)
+	assert.Equal(t, model.SchemeSocks4, out[2].Scheme)
 }
 
-// TestDedupByHostPortPrefersEncrypted verifies ss beats socks5 for the same
-// endpoint (an encrypted node is harder to block and more anonymous).
-func TestDedupByHostPortPrefersEncrypted(t *testing.T) {
-	in := []model.Proxy{
-		{Host: "9.9.9.9", Port: 1080, Scheme: model.SchemeSocks5},
-		{Host: "9.9.9.9", Port: 1080, Scheme: model.SchemeSS},
-	}
-	out := dedupByHostPort(in)
-	require.Len(t, out, 1)
-	assert.Equal(t, model.SchemeSS, out[0].Scheme)
+func TestDedupByHostPortPreservesEncryptedVariant(t *testing.T) {
+	in := []model.Proxy{{Host: "9.9.9.9", Port: 1080, Scheme: model.SchemeSocks5}, {Host: "9.9.9.9", Port: 1080, Scheme: model.SchemeSS}}
+	require.Len(t, dedupByHostPort(in), 2)
 }
 
 // TestDedupByHostPortSameSchemeKeepsFirst verifies that an exact duplicate
@@ -523,104 +509,65 @@ func TestDedupByHostPortSameSchemeKeepsFirst(t *testing.T) {
 	assert.Equal(t, "srcA", out[0].Source, "first occurrence wins on tie")
 }
 
-// TestFetchDedupsCrossProtocol verifies the full fetch path collapses a
-// cross-protocol duplicate into a single stored node (no redundant testing).
-func TestFetchDedupsCrossProtocol(t *testing.T) {
+func TestFetchPreservesCrossProtocol(t *testing.T) {
 	st := store.NewMemStore()
-	f := &fakeFetcher{raws: []model.RawProxy{
-		{Host: "10.0.0.1", Port: 8080, Scheme: "http", Raw: "10.0.0.1:8080"},
-		{Host: "10.0.0.1", Port: 8080, Scheme: "socks5", Raw: "10.0.0.1:8080"},
-	}}
+	f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.1", Port: 8080, Scheme: "http"}, {Host: "10.0.0.1", Port: 8080, Scheme: "socks5"}, {Host: "10.0.0.1", Port: 8080, Scheme: "http"}}}
 	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
 	require.NoError(t, s.TriggerFetch(context.Background()))
-	all, err := st.List(context.Background(), store.Filter{})
+	nodes, err := st.List(context.Background(), store.Filter{})
 	require.NoError(t, err)
-	require.Len(t, all, 1, "one endpoint -> one node regardless of scheme")
-	assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+	require.Len(t, nodes, 2)
 }
 
-// TestFetchDeletesCrossProtocolOrphans verifies that a pre-existing lower-
-// priority cross-protocol record for an endpoint gets deleted when a higher-
-// priority scheme for the same host:port is fetched — so the pool stops
-// re-testing the same IP:port under a now-superseded scheme.
-func TestFetchDeletesCrossProtocolOrphans(t *testing.T) {
+func TestFetchPreservesExistingProtocol(t *testing.T) {
+	for _, schemes := range [][]string{{"http", "socks5"}, {"socks5", "http"}} {
+		t.Run(schemes[0], func(t *testing.T) {
+			st := store.NewMemStore()
+			ctx := context.Background()
+			old := model.Proxy{ID: model.ProxyID("10.0.0.1", 8080, schemes[0]), Host: "10.0.0.1", Port: 8080, Scheme: schemes[0], Enabled: true, Alive: true, LastCheck: time.Now()}
+			require.NoError(t, st.Save(ctx, old))
+			f := &fakeFetcher{raws: []model.RawProxy{{Host: old.Host, Port: old.Port, Scheme: schemes[1]}}}
+			s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+			require.NoError(t, s.TriggerFetch(ctx))
+			nodes, err := st.List(ctx, store.Filter{})
+			require.NoError(t, err)
+			require.Len(t, nodes, 2)
+			got, err := st.Get(ctx, old.ID)
+			require.NoError(t, err)
+			assert.True(t, got.Alive)
+			assert.Equal(t, old.LastCheck, got.LastCheck)
+		})
+	}
+}
+
+func TestFetchSameProtocolDeduplicates(t *testing.T) {
 	st := store.NewMemStore()
-	// Seed: 10.0.0.1:8080 already stored as http (low priority).
-	require.NoError(t, st.Save(context.Background(), model.Proxy{
-		ID: model.ProxyID("10.0.0.1", 8080, "http"), Host: "10.0.0.1", Port: 8080, Scheme: model.SchemeHTTP, Alive: true,
-	}))
-	// Fetch brings the same endpoint as socks5 (higher priority).
-	f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.1", Port: 8080, Scheme: "socks5", Raw: "10.0.0.1:8080"}}}
+	f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.1", Port: 8080, Scheme: "http"}}}
 	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
 	require.NoError(t, s.TriggerFetch(context.Background()))
-	all, err := st.List(context.Background(), store.Filter{})
-	require.NoError(t, err)
-	require.Len(t, all, 1, "low-priority http orphan deleted, only socks5 kept")
-	assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
-}
-
-// TestFetchKeepsLowerPriorityWhenNotSuperseded verifies we do NOT delete a
-// stored higher-priority node just because a lower-priority scheme for the same
-// endpoint appears in a later fetch (priority gate is one-directional).
-func TestFetchKeepsHigherPriorityOrphan(t *testing.T) {
-	st := store.NewMemStore()
-	// Seed: socks5 (priority 3) already stored and healthy.
-	require.NoError(t, st.Save(context.Background(), model.Proxy{
-		ID: model.ProxyID("10.0.0.2", 1080, "socks5"), Host: "10.0.0.2", Port: 1080, Scheme: model.SchemeSocks5, Alive: true,
-	}))
-	// Fetch brings only the http variant (priority 0) for the same endpoint.
-	f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.2", Port: 1080, Scheme: "http", Raw: "10.0.0.2:1080"}}}
-	s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
 	require.NoError(t, s.TriggerFetch(context.Background()))
-	all, err := st.List(context.Background(), store.Filter{})
+	nodes, err := st.List(context.Background(), store.Filter{})
 	require.NoError(t, err)
-	// Only the higher-priority socks5 remains: the lower-priority http fetch is
-	// skipped (not persisted) rather than adding a redundant record next to it.
-	require.Len(t, all, 1, "lower-priority http not added alongside higher-priority socks5")
-	assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
+	require.Len(t, nodes, 1)
 }
 
-// TestFetchCrossProtocolConvergesToSingleNode verifies that fetching the same
-// endpoint under two schemes in sequence — in EITHER priority order — leaves
-// exactly one stored node, the higher-priority scheme. This is the real
-// "same IP:port tested once" guarantee across what would be separate sources.
-func TestFetchCrossProtocolConvergesToSingleNode(t *testing.T) {
-	t.Run("low_then_high", func(t *testing.T) {
-		st := store.NewMemStore()
-		s := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.3", Port: 8080, Scheme: "http", Raw: "10.0.0.3:8080"}}},
-			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
-		require.NoError(t, s.TriggerFetch(context.Background()))
-		s2 := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.3", Port: 8080, Scheme: "socks5", Raw: "10.0.0.3:8080"}}},
-			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
-		require.NoError(t, s2.TriggerFetch(context.Background()))
-		all, err := st.List(context.Background(), store.Filter{})
-		require.NoError(t, err)
-		require.Len(t, all, 1)
-		assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
-	})
-	t.Run("high_then_low", func(t *testing.T) {
-		st := store.NewMemStore()
-		s := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.4", Port: 8080, Scheme: "socks5", Raw: "10.0.0.4:8080"}}},
-			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
-		require.NoError(t, s.TriggerFetch(context.Background()))
-		s2 := New(&fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.4", Port: 8080, Scheme: "http", Raw: "10.0.0.4:8080"}}},
-			&fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
-		require.NoError(t, s2.TriggerFetch(context.Background()))
-		all, err := st.List(context.Background(), store.Filter{})
-		require.NoError(t, err)
-		require.Len(t, all, 1)
-		assert.Equal(t, model.SchemeSocks5, all[0].Scheme)
-	})
+func TestFetchCrossProtocolInEitherOrder(t *testing.T) {
+	for _, schemes := range [][]string{{"http", "socks5"}, {"socks5", "http"}} {
+		t.Run(schemes[0], func(t *testing.T) {
+			st := store.NewMemStore()
+			for _, scheme := range schemes {
+				f := &fakeFetcher{raws: []model.RawProxy{{Host: "10.0.0.3", Port: 8080, Scheme: scheme}}}
+				s := New(f, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
+				require.NoError(t, s.TriggerFetch(context.Background()))
+			}
+			nodes, err := st.List(context.Background(), store.Filter{})
+			require.NoError(t, err)
+			require.Len(t, nodes, 2)
+		})
+	}
 }
 
-// TestSaveFetchedConcurrentResolvesCrossProtocol verifies saveFetched is safe
-// under the concurrent refresh pattern of RefreshAll: several sources refreshed
-// in parallel each bring the SAME host:port under a different scheme. Without
-// the saveMu serialization, every caller reads the store before any writes, so
-// none sees the others' fresh nodes and all persist — leaving cross-protocol
-// duplicates that never converge. With the lock, the read→dedup→save→delete
-// sequence is atomic per caller and the endpoint collapses to one node.
-func TestSaveFetchedConcurrentResolvesCrossProtocol(t *testing.T) {
+func TestSaveFetchedConcurrentPreservesProtocols(t *testing.T) {
 	st := store.NewMemStore()
 	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour}, WithClock(newFakeClock()))
 	schemes := []string{model.SchemeHTTP, model.SchemeSocks4, model.SchemeSocks5, model.SchemeHTTPS}
@@ -636,18 +583,12 @@ func TestSaveFetchedConcurrentResolvesCrossProtocol(t *testing.T) {
 	wg.Wait()
 	all, err := st.List(context.Background(), store.Filter{})
 	require.NoError(t, err)
-	require.Len(t, all, 1, "concurrent fetches of same host:port under different schemes must collapse to one node")
-	assert.Equal(t, model.SchemeSocks5, all[0].Scheme, "highest-priority scheme wins")
+	require.Len(t, all, len(schemes))
+	for _, scheme := range schemes {
+		_, err := st.Get(context.Background(), model.ProxyID("10.0.0.9", 8080, scheme))
+		require.NoError(t, err)
+	}
 }
-
-// --- Worktree 4: ConfigHash-based dedup -------------------------------------
-//
-// dedupByHostPort now keys on ConfigHash (SHA-256 over Host, Port, Username,
-// Password, Transport; Scheme excluded) instead of raw host:port. This fixes
-// the correctness bug where two nodes on the same host:port with DIFFERENT
-// credentials were collapsed into one, losing a credential set. Cross-protocol
-// siblings (same endpoint, different scheme, same creds) still collapse because
-// Scheme is intentionally excluded from the hash and schemePriority breaks ties.
 
 // TestDedupByHostPort_ConfigHash_DifferentPasswordsKeptBoth verifies the core
 // correctness fix: two nodes on the SAME host:port with DIFFERENT passwords
@@ -687,32 +628,19 @@ func TestDedupByHostPort_ConfigHash_SameConfigDifferentNameDedupsToOne(t *testin
 	assert.NotEmpty(t, out[0].ConfigHash, "kept node has ConfigHash stamped")
 }
 
-// TestDedupByHostPort_ConfigHash_OrderStability verifies that the dedup output
-// preserves the ORIGINAL input order of the KEPT nodes (stable source
-// attribution): the output is sorted by the winning node's original index, so
-// when a later higher-priority duplicate supersedes an earlier one, it appears
-// at its OWN position in the output (not the first occurrence's). This keeps
-// source attribution deterministic across runs.
 func TestDedupByHostPort_ConfigHash_OrderStability(t *testing.T) {
-	// Three distinct configs in a known order; the middle one is duplicated
-	// with a higher-priority scheme that should win and appear at its own
-	// later position (index 3), not the first occurrence's position (index 1).
 	in := []model.Proxy{
-		{Host: "a.a.a.a", Port: 1, Scheme: model.SchemeHTTP, Password: "p1", Source: "A"}, // config 1, index 0
-		{Host: "b.b.b.b", Port: 2, Scheme: model.SchemeHTTP, Password: "p2", Source: "B"}, // config 2 low-pri, index 1
-		{Host: "c.c.c.c", Port: 3, Scheme: model.SchemeHTTP, Password: "p3", Source: "C"}, // config 3, index 2
-		{Host: "b.b.b.b", Port: 2, Scheme: model.SchemeSocks5, Password: "p2", Source: "D"}, // config 2 high-pri, index 3
+		{Host: "a", Port: 1, Scheme: model.SchemeHTTP, Source: "A"},
+		{Host: "b", Port: 2, Scheme: model.SchemeHTTP, Source: "B"},
+		{Host: "c", Port: 3, Scheme: model.SchemeHTTP, Source: "C"},
+		{Host: "b", Port: 2, Scheme: model.SchemeSocks5, Source: "D"},
+		{Host: "b", Port: 2, Scheme: model.SchemeHTTP, Source: "duplicate"},
 	}
 	out := dedupByHostPort(in)
-	require.Len(t, out, 3, "three distinct configs -> three kept nodes")
-	// The kept config-2 node is the socks5 one (higher priority wins the tie),
-	// and it appears at its own original index (3), so the output order is
-	// A(0), C(2), D(3) — NOT A, B, C.
-	assert.Equal(t, "A", out[0].Source)
-	assert.Equal(t, "C", out[1].Source, "config 3 (index 2) comes before the winning config-2 node (index 3)")
-	assert.Equal(t, "D", out[2].Source, "higher-priority config-2 duplicate kept, at its own index")
-	assert.Equal(t, model.SchemeSocks5, out[2].Scheme,
-		"on a config tie the higher-priority scheme is kept")
+	require.Len(t, out, 4)
+	for i, source := range []string{"A", "B", "C", "D"} {
+		assert.Equal(t, source, out[i].Source)
+	}
 }
 
 // TestDedupByHostPort_ConfigHash_StampsConfigHash verifies that dedupByHostPort
@@ -730,7 +658,6 @@ func TestDedupByHostPort_ConfigHash_StampsConfigHash(t *testing.T) {
 			"stamped ConfigHash must match ConfigHashOf")
 	}
 }
-
 
 // TestRefreshSourceError verifies a failing fetch updates the source error.
 func TestRefreshSourceError(t *testing.T) {
@@ -793,7 +720,7 @@ func TestCheckDerivesStatus(t *testing.T) {
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
 		{ID: "ok", Host: "h", Port: 80, Scheme: "http", Enabled: true},
 		{ID: "bad", Host: "h2", Port: 80, Scheme: "http", Enabled: true},
-		{ID: "bl", Host: "h3", Port: 80, Scheme: "http", Enabled: true, Status: model.StatusBlacklisted},
+		{ID: "bl", Host: "h3", Port: 80, Scheme: "http", Enabled: true, Status: model.StatusBlacklisted, AutoBlacklisted: true},
 	}))
 	chk := &fakeChecker{markAllAlive: true}
 	m := newFakeMetrics()
@@ -827,7 +754,7 @@ func TestPublishToBus(t *testing.T) {
 	ch, cancel := bus.Subscribe()
 	defer cancel()
 	st := store.NewMemStore()
-	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{{ID: "x", Host: "h", Port: 80, Scheme: "http"}}))
+	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{{ID: "x", Host: "h", Port: 80, Scheme: "http", Enabled: true}}))
 	s := New(&fakeFetcher{}, &fakeChecker{markAllAlive: true}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour},
 		WithClock(newFakeClock()), WithEventBus(bus))
 	_, _ = s.TriggerCheck(context.Background())
@@ -843,9 +770,9 @@ func TestPublishToBus(t *testing.T) {
 
 // TestRefreshIntervalAndQuality covers the small helpers.
 func TestRefreshIntervalAndQuality(t *testing.T) {
-	assert.Equal(t, time.Hour, refreshInterval("1h"))
-	assert.Equal(t, 6*time.Hour, refreshInterval("bad"))
-	assert.Equal(t, 6*time.Hour, refreshInterval(""))
+	assert.Equal(t, time.Hour, (store.Source{RefreshInterval: "1h"}).EffectiveRefreshInterval(0))
+	assert.Equal(t, 6*time.Hour, (store.Source{RefreshInterval: "bad"}).EffectiveRefreshInterval(0))
+	assert.Equal(t, 6*time.Hour, (store.Source{}).EffectiveRefreshInterval(0))
 	assert.Equal(t, "excellent", qualityFor(100))
 	assert.Equal(t, "good", qualityFor(30))
 	assert.Equal(t, "fair", qualityFor(5))
@@ -857,10 +784,11 @@ func TestRefreshIntervalAndQuality(t *testing.T) {
 // marker and re-derives healthy instead of staying blacklisted forever.
 func TestDeriveStatus_BlacklistedAliveRecovers(t *testing.T) {
 	p := model.Proxy{
-		Status: model.StatusBlacklisted,
-		Alive:  true,
-		Enabled: true,
-		LastCheck: time.Unix(1_700_000_000, 0),
+		Status:          model.StatusBlacklisted,
+		AutoBlacklisted: true,
+		Alive:           true,
+		Enabled:         true,
+		LastCheck:       time.Unix(1_700_000_000, 0),
 	}
 	assert.Equal(t, model.StatusHealthy, deriveStatus(p),
 		"blacklisted + alive probe must re-derive healthy (auto-recover)")
@@ -871,9 +799,9 @@ func TestDeriveStatus_BlacklistedAliveRecovers(t *testing.T) {
 // succeeds).
 func TestDeriveStatus_BlacklistedDeadStaysBlacklisted(t *testing.T) {
 	p := model.Proxy{
-		Status: model.StatusBlacklisted,
-		Alive:  false,
-		Enabled: true,
+		Status:    model.StatusBlacklisted,
+		Alive:     false,
+		Enabled:   true,
 		LastCheck: time.Unix(1_700_000_000, 0),
 	}
 	assert.Equal(t, model.StatusBlacklisted, deriveStatus(p),
@@ -885,9 +813,9 @@ func TestDeriveStatus_BlacklistedDeadStaysBlacklisted(t *testing.T) {
 // can clear Disabled (nodes.go enable path).
 func TestDeriveStatus_DisabledAliveStaysDisabled(t *testing.T) {
 	p := model.Proxy{
-		Status: model.StatusDisabled,
-		Alive:  true,
-		Enabled: true,
+		Status:    model.StatusDisabled,
+		Alive:     true,
+		Enabled:   true,
 		LastCheck: time.Unix(1_700_000_000, 0),
 	}
 	assert.Equal(t, model.StatusDisabled, deriveStatus(p),
@@ -900,9 +828,10 @@ func TestDeriveStatus_DisabledAliveStaysDisabled(t *testing.T) {
 // a StatusFromChecks concern, not a deriveStatus one).
 func TestDeriveStatus_BlacklistedAliveNoLastCheckRecovers(t *testing.T) {
 	p := model.Proxy{
-		Status:  model.StatusBlacklisted,
-		Alive:   true,
-		Enabled: true,
+		Status:          model.StatusBlacklisted,
+		AutoBlacklisted: true,
+		Alive:           true,
+		Enabled:         true,
 	}
 	assert.Equal(t, model.StatusHealthy, deriveStatus(p),
 		"blacklisted + alive (no LastCheck) must still auto-recover to healthy")

@@ -30,12 +30,12 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
-	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/ipquality"
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
@@ -47,32 +47,6 @@ import (
 // version is the build identifier printed by --version / startup banner. Kept
 // in sync with api.version (internal/api/api.go) — both must read 0.2.0-dev.
 var version = "0.2.0-dev"
-
-// multiFetcher aggregates RawProxy results from every enabled source. It is the
-// scheduler.Fetcher adapter over the source manager. It deliberately holds a
-// *source.Manager (not a snapshot slice) so each FetchAll reads the live source
-// set — a Manager.Rebuild triggered by an API source edit is reflected on the
-// very next fetch without restarting the process.
-type multiFetcher struct {
-	mgr    *source.Manager
-	logger *logx.Logger
-}
-
-func (m *multiFetcher) FetchAll(ctx context.Context) ([]model.RawProxy, error) {
-	var all []model.RawProxy
-	for _, s := range m.mgr.Sources() {
-		raws, err := s.Fetch(ctx)
-		if err != nil {
-			m.logger.Warnf("source %s: %v", s.Name(), err)
-			continue
-		}
-		for i := range raws {
-			raws[i].Source = s.Name()
-		}
-		all = append(all, raws...)
-	}
-	return all, nil
-}
 
 // parseGeoInterval parses an MMDB refresh-interval string (e.g. "24h"); a parse
 // error or non-positive duration falls back to 24h.
@@ -139,47 +113,12 @@ func run(args []string) int {
 	}
 	defer st.Close()
 
-	// Geo resolver. Three strategies, in priority order:
-	//  1. Multi-source offline MMDB federation (cfg.Geo.MMDBSources): the
-	//     updater downloads several MMDBs, hot-reloads them on a schedule, and
-	//     the multiResolver queries them in priority order — no online rate
-	//     limits, and one source's blind spots are covered by another. This is
-	//     the default for "actually usable" pools at scale.
-	//  2. Single offline MMDB (cfg.Geo.MMDBPath).
-	//  3. Online http resolver (ip-api.com) — the no-MMDB fallback.
-	var resolver geo.Resolver
-	if len(cfg.Geo.MMDBSources) > 0 {
-		multi := geo.NewMultiResolver()
-		updater := geo.NewMMDBUpdater(cfg.Geo.MMDBDir, cfg.Geo.MMDBSources,
-			parseGeoInterval(cfg.Geo.MMDBRefreshInterval), multi,
-			geo.WithMMDBUserAgent(cfg.UserAgent),
-			geo.WithMMDBLogger(func(format string, args ...any) {
-				appLog.Infof("geo: "+format, args...)
-			}),
-		)
-		updater.InitialBuild() // populate from any already-downloaded MMDBs
-		if multi.SourceCount() == 0 {
-			appLog.Infof("geo: no local MMDB yet; downloading %d sources in background", len(cfg.Geo.MMDBSources))
-		} else {
-			appLog.Infof("geo: federated %d MMDB source(s) from disk; refreshing in background", multi.SourceCount())
-		}
-		geoCtx, geoCancel := context.WithCancel(context.Background())
-		go updater.Start(geoCtx)
-		defer func() { geoCancel(); updater.Stop() }()
-		resolver = multi
-	} else if cfg.Geo.MMDBPath != "" {
-		if r, err := geo.NewMMDBResolver(cfg.Geo.MMDBPath); err == nil {
-			resolver = r
-			appLog.Infof("geo: using MMDB resolver (%s)", cfg.Geo.MMDBPath)
-		} else {
-			appLog.Warnf("geo: MMDB %s unavailable (%v), falling back to online resolver", cfg.Geo.MMDBPath, err)
-		}
+	resolver, closeGeo, err := buildGeoResolver(cfg, appLog)
+	if err != nil {
+		appLog.Errorf("geo: %v", err)
+		return 1
 	}
-	if resolver == nil {
-		resolver = geo.NewHTTPResolver(cfg.Geo.OnlineURL, geo.WithResolverTimeout(time.Duration(cfg.Geo.TimeoutS)*time.Second))
-		appLog.Infof("geo: using online resolver (%s)", cfg.Geo.OnlineURL)
-	}
-	_ = resolver // used by the checker below
+	defer closeGeo()
 
 	// IP-quality evaluator (offline only). Downloads the ASN MMDB + VPN CIDR +
 	// Tor exit lists into the geo dir, hot-swaps them into the evaluator on a
@@ -206,20 +145,27 @@ func run(args []string) int {
 	go qualityUpdater.Start(qualityCtx)
 	defer func() { qualityCancel(); qualityUpdater.Stop() }()
 
-	// Sources.
+	// Sources. The store is the single source of truth for the live source set:
+	// seed configured sources into it on first run, then build the manager from
+	// the persisted records so CRUD, startup recovery, periodic fetch and manual
+	// refresh all read the same set. Building from the store (not cfg.Sources)
+	// means a source deleted via the API stays deleted across restarts instead of
+	// being re-seeded from config.yaml.
 	fetcher := source.NewHTTPFetcher(cfg.UserAgent)
-	mgr, err := source.NewManager(cfg, fetcher)
-	if err != nil {
-		appLog.Errorf("source manager: %v", err)
-		return 1
-	}
-	mf := &multiFetcher{mgr: mgr, logger: appLog}
-
-	// Seed configured sources into the store so the Sources admin page and
-	// per-source refresh (RefreshSource) can resolve them by id. Idempotent:
-	// existing records (matched by SourceID) keep their runtime state.
 	if err := seedSources(st, cfg); err != nil {
 		appLog.Errorf("seed sources: %v", err)
+		return 1
+	}
+	storeSources, err := st.ListSources(context.Background())
+	if err != nil {
+		appLog.Errorf("list sources: %v", err)
+		return 1
+	}
+	mgrCfg := *cfg
+	mgrCfg.Sources = source.ConfigFromStoreSources(storeSources)
+	mgr, err := source.NewManager(&mgrCfg, fetcher)
+	if err != nil {
+		appLog.Errorf("source manager: %v", err)
 		return 1
 	}
 
@@ -246,7 +192,15 @@ func run(args []string) int {
 
 	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.
 	bus := eventbus.New()
-	mtr := metrics.New(24) // 24-bucket traffic time-series.
+	// Metrics are constructed only when enable_metrics is true (R19). When
+	// disabled, mtr stays nil: the public /metrics route is not registered, the
+	// traffic publisher is skipped, and the entry/scheduler metrics are left
+	// unwired (both have nil-safe no-op fallbacks). mtr is a concrete
+	// *metrics.Metrics so it is safe to pass to the value-typed consumers; the
+	// interface-typed options are appended conditionally below to avoid the
+	// typed-nil-interface trap (a nil *Metrics stored in a non-nil interface
+	// would defeat the no-op fallbacks and panic on first use).
+	var mtr *metrics.Metrics
 
 	// C6: durable audit log. Append every audit/sensitive entry to a rolling
 	// JSONL file under the data dir so a restart cannot erase the audit trail.
@@ -311,36 +265,18 @@ func run(args []string) int {
 
 	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the
 	// health endpoint reports listener state; Start is a no-op when disabled.
-	entrySvc := entry.New(entry.Config{
-		BindAddress:         cfg.Entry.BindAddress,
-		HTTPPort:            cfg.Entry.HTTPPort,
-		SOCKSPort:           cfg.Entry.SOCKSPort,
-		AllowLan:            cfg.Entry.AllowLan,
-		EnableMultiPort:     cfg.Entry.EnableMultiPort,
-		PortRangeStart:      cfg.Entry.PortRangeStart,
-		PortRangeEnd:        cfg.Entry.PortRangeEnd,
-		Strategy:            cfg.Strategy,
-		MaxRetries:          cfg.MaxRetries,
-		RetryDelayMs:        cfg.RetryDelayMs,
-		UnhealthyThreshold:  cfg.UnhealthyThreshold,
-		AutoBlacklist:       cfg.AutoBlacklist,
-		AuthToken:           cfg.Entry.AuthToken,
-		AllowPrivateTargets: cfg.Entry.AllowPrivateTargets,
-		APIKeys:             toEntryAPIKeys(cfg.Entry.APIKeys),
-		Rules:               toEntryRules(cfg.Entry.Rules),
-		Sticky: entry.StickyConfig{
-			Enabled:             cfg.Entry.Sticky.Enabled,
-			TTLSeconds:          cfg.Entry.Sticky.TTLSeconds,
-			LoadBalanceStrategy: cfg.Entry.Sticky.LoadBalanceStrategy,
-			LeaseStorePath:      cfg.Entry.Sticky.LeaseStorePath,
-		},
-	}, storeNodeSource{st: st},
-		entry.WithRecorder(mtr),
-		entry.WithBlacklister(storeBlacklister{st: st}),
+	nodeWriteGuard := nodelock.New()
+	entryOpts := []entry.Option{
+		entry.WithBlacklister(storeBlacklister{st: st, guard: nodeWriteGuard}),
 		entry.WithEventBus(bus),
 		entry.WithLogger(appLog),
-		entry.WithLeaseStore(leaseStore),
-	)
+	}
+	entryOpts = append(entryOpts, leaseStoreEntryOpts(leaseStore)...)
+	if cfg.EnableMetrics {
+		mtr = metrics.New(24) // 24-bucket traffic time-series.
+		entryOpts = append(entryOpts, entry.WithRecorder(mtr))
+	}
+	entrySvc := entry.New(entryRuntimeConfig(cfg), &storeNodeSource{st: st}, entryOpts...)
 
 	// Scheduler.
 	// Lease-aware reaping: when sticky is enabled, hand the scheduler a live
@@ -353,24 +289,41 @@ func run(args []string) int {
 	if cfg.Entry.Sticky.Enabled {
 		leaseLookup = entrySvc.LeaseLoadStats().Count
 	}
-	sched := scheduler.New(mf, chk, st, scheduler.Config{
-		FetchInterval:    cfg.FetchInterval(),
+	// nodeWriteGuard is the ONE node read-modify-write lock shared by the
+	// scheduler (saveFetched/persistCheckedBatch) and the api server
+	// (persistProbe). The two paths Get→merge→Save the same node from different
+	// packages; without a shared lock a writeback from one landing inside the
+	// other's Get→Save window reverted Raw/Transport/Name/credentials to the
+	// reader's pre-read snapshot. One instance, injected into both below.
+	schedOpts := []scheduler.Option{
+		scheduler.WithEventBus(bus),
+		scheduler.WithSourceStore(st),
+		scheduler.WithSourceManager(mgr),
+		scheduler.WithLogger(appLog),
+		scheduler.WithLeaseLookup(leaseLookup),
+		scheduler.WithNodeWriteGuard(nodeWriteGuard),
+	}
+	if cfg.EnableMetrics {
+		schedOpts = append(schedOpts, scheduler.WithMetrics(mtr))
+	}
+	// Source-specific intervals override this global default.
+	sched := scheduler.New(nil, chk, st, scheduler.Config{
+		FetchInterval:    cfg.EffectiveRefreshInterval(),
 		CheckInterval:    cfg.CheckInterval(),
 		RefreshOnStartup: cfg.RefreshOnStartup,
 		NodeTTL:          time.Duration(cfg.Scheduler.NodeTTLS) * time.Second,
 		ReaperInterval:   time.Duration(cfg.Scheduler.ReaperIntervalS) * time.Second,
-	}, scheduler.WithEventBus(bus),
-		scheduler.WithSourceStore(st),
-		scheduler.WithSourceManager(mgr),
-		scheduler.WithMetrics(mtr),
-		scheduler.WithLogger(appLog),
-		scheduler.WithLeaseLookup(leaseLookup))
+		DisableFetch:     !cfg.AutoRefresh,
+	}, schedOpts...)
 
 	// API server. The per-IP rate limiter protecting the /distribute read
 	// surface is constructed inside the api package via WithDistributeRateLimit
 	// (the limiter type is unexported, so main cannot build it directly). The
 	// sweeper that prunes idle buckets is started below once the server exists.
-	srv := api.New(st, sched, cfg, *cfgPath,
+	// Declared before New so the config-save hook closure below can call
+	// srv.SetSubToken on the live server.
+	var srv *api.Server
+	srv = api.New(st, sched, cfg, *cfgPath,
 		api.WithClashOptions(clash.Options{URLTestURL: cfg.Checker.SpeedtestURL}),
 		api.WithAuth(authenticator),
 		api.WithSubToken(cfg.Auth.SubToken),
@@ -385,9 +338,13 @@ func run(args []string) int {
 		// admin-page create/update/delete can hot-rebuild the in-memory source set
 		// (s.sourceMgr.Rebuild) and the scheduler's next FetchAll sees the change
 		// without a restart. The same *source.Manager pointer is held by the
-		// multiFetcher, so the API and scheduler observe one live set.
+		// scheduler, so the API and scheduler observe one live set.
 		api.WithSourceManager(mgr),
 		api.WithSourceFetcher(fetcher),
+		// Share the ONE node write guard with the scheduler so a live
+		// /api/nodes/:id/probe writeback and a scheduled fetch/check writeback
+		// are mutually exclusive instead of clobbering each other.
+		api.WithNodeWriteGuard(nodeWriteGuard),
 		// Push live config updates into the running services. Three hot-swap
 		// paths converge here on every PUT /api/config:
 		//   - entry API keys + routing rules: swapped via the dedicated engines.
@@ -406,42 +363,35 @@ func run(args []string) int {
 		// it; failing the whole save would surface a 500 for an otherwise-good
 		// commit and confuse the operator.
 		api.WithConfigSaveHook(func(updated *config.Config) error {
-			entrySvc.UpdateAPIKeys(toEntryAPIKeys(updated.Entry.APIKeys))
 			entrySvc.UpdateRules(toEntryRules(updated.Entry.Rules))
+			// Push the new checker timeout into the already-constructed Checker so
+			// health_check_timeout takes effect without a restart (R19).
+			chk.SetTimeoutS(updated.Checker.TimeoutS)
+			// Rotate the live subscription token so an auth.sub_token change takes
+			// effect without a restart (R38). The value is never logged.
+			srv.SetSubToken(updated.Auth.SubToken)
 			sched.UpdateConfig(scheduler.Config{
-				FetchInterval:    updated.FetchInterval(),
+				FetchInterval:    updated.EffectiveRefreshInterval(),
 				CheckInterval:    updated.CheckInterval(),
 				RefreshOnStartup: updated.RefreshOnStartup,
 				NodeTTL:          time.Duration(updated.Scheduler.NodeTTLS) * time.Second,
 				ReaperInterval:   time.Duration(updated.Scheduler.ReaperIntervalS) * time.Second,
+				DisableFetch:     !updated.AutoRefresh,
 			})
-			entrySvc.UpdateConfig(entry.Config{
-				BindAddress:         updated.Entry.BindAddress,
-				HTTPPort:            updated.Entry.HTTPPort,
-				SOCKSPort:           updated.Entry.SOCKSPort,
-				AllowLan:            updated.Entry.AllowLan,
-				EnableMultiPort:     updated.Entry.EnableMultiPort,
-				PortRangeStart:      updated.Entry.PortRangeStart,
-				PortRangeEnd:        updated.Entry.PortRangeEnd,
-				Strategy:            updated.Strategy,
-				MaxRetries:          updated.MaxRetries,
-				RetryDelayMs:        updated.RetryDelayMs,
-				UnhealthyThreshold:  updated.UnhealthyThreshold,
-				AutoBlacklist:       updated.AutoBlacklist,
-				AuthToken:           updated.Entry.AuthToken,
-				AllowPrivateTargets: updated.Entry.AllowPrivateTargets,
-				APIKeys:             toEntryAPIKeys(updated.Entry.APIKeys),
-				Rules:               toEntryRules(updated.Entry.Rules),
-				Sticky: entry.StickyConfig{
-					Enabled:             updated.Entry.Sticky.Enabled,
-					TTLSeconds:          updated.Entry.Sticky.TTLSeconds,
-					LoadBalanceStrategy: updated.Entry.Sticky.LoadBalanceStrategy,
-					LeaseStorePath:      updated.Entry.Sticky.LeaseStorePath,
-				},
-			})
-			if err := mgr.Rebuild(updated, fetcher); err != nil {
-				appLog.Errorf("config save: source rebuild failed: %v", err)
-				logs.Append("error", "source rebuild failed: "+err.Error())
+			entrySvc.UpdateConfig(entryRuntimeConfig(updated))
+			// Rebuild the live source set from the store (the single source of
+			// truth), not from updated.Sources: a settings save must not revert
+			// sources created/disabled/deleted via the Sources CRUD API.
+			if storeSrcs, err := st.ListSources(context.Background()); err != nil {
+				appLog.Errorf("config save: list sources failed: %v", err)
+				logs.Append("error", "config save: list sources failed: "+err.Error())
+			} else {
+				rbCfg := *updated
+				rbCfg.Sources = source.ConfigFromStoreSources(storeSrcs)
+				if err := mgr.Rebuild(&rbCfg, fetcher); err != nil {
+					appLog.Errorf("config save: source rebuild failed: %v", err)
+					logs.Append("error", "source rebuild failed: "+err.Error())
+				}
 			}
 			// Hot-swap the log level too: log_level is a live field (see logx),
 			// so a PUT /api/config that changes it takes effect immediately
@@ -595,7 +545,10 @@ func startTrafficPublisher(ctx context.Context, bus *eventbus.Bus, mtr *metrics.
 				return
 			case <-t.C:
 				up, down := mtr.Totals()
-				bus.Publish(eventbus.TrafficEvent(up, down, time.Now()))
+				upSpeed, downSpeed := mtr.CurrentSpeeds()
+				event := eventbus.TrafficEvent(up, down, time.Now())
+				event.CurrentUploadSpeed, event.CurrentDownloadSpeed = &upSpeed, &downSpeed
+				bus.Publish(event)
 			}
 		}
 	}()
@@ -609,48 +562,6 @@ func secsDuration(s int) time.Duration {
 		return 0
 	}
 	return time.Duration(s) * time.Second
-}
-
-// storeNodeSource adapts the store to the entry service's NodeSource interface,
-// returning nodes that are both healthy (derived status) and enabled, and whose
-// scheme/transport the entry forwarder can actually speak. Nodes whose
-// transport is unsupported (e.g. vmess over grpc/h2) are filtered out so the
-// selector never hands the client a node that would immediately fail.
-type storeNodeSource struct{ st store.Store }
-
-func (s storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, error) {
-	ps, err := s.st.List(ctx, store.Filter{Status: "healthy"})
-	if err != nil {
-		return nil, err
-	}
-	out := ps[:0]
-	for _, p := range ps {
-		if !p.Enabled {
-			continue
-		}
-		if !forwardable(p) {
-			continue
-		}
-		out = append(out, p)
-	}
-	return out, nil
-}
-
-// NodeByID returns the node with the given id when it is healthy + enabled and
-// its scheme/transport is forwardable. A missing / disabled / unhealthy /
-// unsupported node yields entry.ErrNoHealthy so the entry layer falls back to
-// the default selection strategy rather than failing the connection. The
-// forwardable check is the same one HealthyNodes applies so a rule's Target
-// can never select a node the forwarder can't speak.
-func (s storeNodeSource) NodeByID(ctx context.Context, id string) (model.Proxy, error) {
-	p, err := s.st.Get(ctx, id)
-	if err != nil {
-		return model.Proxy{}, entry.ErrNoHealthy
-	}
-	if !p.Enabled || p.Status != model.StatusHealthy || !forwardable(p) {
-		return model.Proxy{}, entry.ErrNoHealthy
-	}
-	return p, nil
 }
 
 // toEntryAPIKeys converts the config-layer API key list to the entry-layer
@@ -671,6 +582,21 @@ func toEntryRules(rs []config.RuleConfig) []entry.RuleConfig {
 	return append([]entry.RuleConfig(nil), rs...)
 }
 
+// leaseStoreEntryOpts returns the entry option attaching a persisted lease
+// store, or nil when ls is nil (nothing was opened — the default pure
+// in-memory deployment). The guard must live here rather than at
+// entry.WithLeaseStore: that option takes the sticky.LeaseStore interface, and
+// a nil *sticky.BoltLeaseStore wrapped in a non-nil interface would defeat the
+// option's own nil check. The service would then call a nil-receiver store
+// whose Restore/Persist return ErrLeaseStoreClosed, logging "lease store
+// closed" at boot and shutdown on every default deployment.
+func leaseStoreEntryOpts(ls *sticky.BoltLeaseStore) []entry.Option {
+	if ls == nil {
+		return nil
+	}
+	return []entry.Option{entry.WithLeaseStore(ls)}
+}
+
 // forwardable reports whether the entry forwarder can speak p's scheme /
 // transport. It delegates to proxydial.Forwardable, the single source of truth
 // shared with the /api/distribute candidate filter so the entry selector and
@@ -683,14 +609,25 @@ func forwardable(p model.Proxy) bool {
 }
 
 // storeBlacklister persists auto-blacklist decisions from the entry listener.
-type storeBlacklister struct{ st store.Store }
+type storeBlacklister struct {
+	st    store.Store
+	guard *nodelock.Guard
+}
 
 func (b storeBlacklister) Blacklist(nodeID, reason string) error {
+	b.guard.Lock()
+	defer b.guard.Unlock()
 	p, err := b.st.Get(context.Background(), nodeID)
 	if err != nil {
 		return err
 	}
+	if p.Status == model.StatusDisabled || !p.Enabled || (p.Status == model.StatusBlacklisted && !p.AutoBlacklisted) {
+		return nil
+	}
 	p.Status = model.StatusBlacklisted
+	p.AutoBlacklisted = true
+	p.QuarantinedUntil = time.Now().Add(5 * time.Minute)
+	p.NextCheckAt = p.QuarantinedUntil
 	p.LatestError = reason
 	return b.st.Save(context.Background(), p)
 }
@@ -702,49 +639,32 @@ func (b storeBlacklister) Blacklist(nodeID, reason string) error {
 // the auto-blacklist marker (StatusBlacklisted) is lifted; a disabled node
 // stays disabled until an operator re-enables it.
 func (b storeBlacklister) Unblacklist(nodeID string) error {
+	b.guard.Lock()
+	defer b.guard.Unlock()
 	p, err := b.st.Get(context.Background(), nodeID)
 	if err != nil {
 		return err
 	}
-	if p.Status != model.StatusBlacklisted {
+	if p.Status != model.StatusBlacklisted || !p.AutoBlacklisted {
 		return nil
 	}
 	p.Status = ""
+	p.AutoBlacklisted = false
+	p.QuarantinedUntil = time.Time{}
 	return b.st.Save(context.Background(), p)
 }
 
-// seedSources persists the configured sources into the store so the Sources
-// admin page and per-source refresh (RefreshSource) can resolve them by id. It
-// is idempotent: a source whose id already exists keeps its runtime state
-// (lastRefresh / nodeCount / lastError); only missing sources are inserted.
+// seedSources imports configuration only before the source list is initialized.
 func seedSources(st store.Store, cfg *config.Config) error {
-	ctx := context.Background()
-	existing, err := st.ListSources(ctx)
-	if err != nil {
-		return fmt.Errorf("list sources: %w", err)
-	}
-	seen := make(map[string]struct{}, len(existing))
-	for _, s := range existing {
-		seen[s.ID] = struct{}{}
-	}
+	sources := make([]store.Source, 0, len(cfg.Sources))
 	for _, sc := range cfg.Sources {
-		id := store.SourceID(sc.Name, sc.URL)
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		src := store.Source{
-			ID:              id,
-			Name:            sc.Name,
-			URL:             sc.URL,
-			Type:            sc.Type,
-			Enabled:         sc.Enabled,
-			RefreshInterval: "6h",
-		}
-		if err := st.SaveSource(ctx, src); err != nil {
-			return fmt.Errorf("seed source %q: %w", sc.Name, err)
-		}
+		sources = append(sources, store.Source{
+			ID: store.SourceID(sc.Name, sc.URL), Name: sc.Name, URL: sc.URL,
+			Type: sc.Type, Scheme: sc.Scheme, TimeoutS: sc.TimeoutS,
+			Enabled: sc.Enabled, RefreshInterval: sc.RefreshInterval,
+		})
 	}
-	return nil
+	return st.InitSources(context.Background(), sources)
 }
 
 // adminUserID is the stable ID of the bootstrap admin user seeded on first

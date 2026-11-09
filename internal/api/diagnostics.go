@@ -29,6 +29,18 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 // batches persist, so this is real progress (also delivered over /api/ws as
 // check.progress events).
 func (s *Server) handleCheckActive(w http.ResponseWriter, r *http.Request) {
+	if id := r.URL.Query().Get("job_id"); id != "" {
+		if reporter, ok := s.sched.(interface {
+			CheckJob(string) (scheduler.CheckStatus, bool)
+		}); ok {
+			if result, found := reporter.CheckJob(id); found {
+				writeJSON(w, http.StatusOK, result)
+				return
+			}
+		}
+		writeError(w, http.StatusNotFound, errors.New("check result unavailable; the service may have restarted or a newer check has completed"))
+		return
+	}
 	type progressReporter interface {
 		Progress() (jobID string, done, total, healthy, unhealthy int)
 	}
@@ -108,6 +120,7 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	if hours <= 0 {
 		hours = 24
 	}
+	hours = min(hours, 168)
 	if s.metrics == nil {
 		writeJSON(w, http.StatusOK, []trafficBucketDTO{})
 		return
@@ -122,7 +135,7 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 
 // --- Diagnostics (§7) -------------------------------------------------------
 
-// handleDiagProblematic returns nodes sorted by failure rate.
+// handleDiagProblematic ranks nodes with recorded probe failures.
 func (s *Server) handleDiagProblematic(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r, 5, 500)
 	ps, err := s.store.List(r.Context(), store.Filter{})
@@ -130,6 +143,13 @@ func (s *Server) handleDiagProblematic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	failed := ps[:0]
+	for _, p := range ps {
+		if p.FailureCount > 0 {
+			failed = append(failed, p)
+		}
+	}
+	ps = failed
 	sort.SliceStable(ps, func(i, j int) bool {
 		return ps[i].SuccessRate() < ps[j].SuccessRate()
 	})
@@ -151,8 +171,14 @@ func (s *Server) handleDiagTopTraffic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	downloads := make(map[string]uint64)
+	if s.metrics != nil {
+		for _, snapshot := range s.metrics.AllSnapshots() {
+			downloads[snapshot.ID] = snapshot.Download
+		}
+	}
 	sort.SliceStable(ps, func(i, j int) bool {
-		return ps[i].DownloadTotal > ps[j].DownloadTotal
+		return ps[i].DownloadTotal+downloads[ps[i].ID] > ps[j].DownloadTotal+downloads[ps[j].ID]
 	})
 	out := make([]nodeDTO, 0, limit)
 	for i, p := range ps {
@@ -211,6 +237,9 @@ func (s *Server) handleDiagLatencyDist(w http.ResponseWriter, r *http.Request) {
 	}
 	counts := make([]int, len(bands))
 	for _, p := range ps {
+		if p.LatencyMs <= 0 || p.LastCheck.IsZero() {
+			continue
+		}
 		for i, b := range bands {
 			if p.LatencyMs >= b.min && (b.max == 0 || p.LatencyMs < b.max) {
 				counts[i]++

@@ -5,19 +5,21 @@ import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { Source } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
-import { ExternalLink, AlertCircle, RefreshCw, CheckCircle, ArrowRight } from 'lucide-react'
+import { ExternalLink, AlertCircle, RefreshCw, CheckCircle, ArrowRight, Pause } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 
 const statusIcons: Record<string, React.ElementType> = {
   active: CheckCircle,
   error: AlertCircle,
   refreshing: RefreshCw,
+  disabled: Pause,
 }
 
 const statusStyles: Record<string, string> = {
   active: 'text-status-healthy',
   error: 'text-status-unavailable',
   refreshing: 'text-status-pending animate-spin',
+  disabled: 'text-muted-foreground',
 }
 
 const qualityStyles: Record<string, string> = {
@@ -25,6 +27,7 @@ const qualityStyles: Record<string, string> = {
   good: 'bg-chart-2/10 text-chart-2',
   fair: 'bg-status-pending/10 text-status-pending',
   poor: 'bg-status-unavailable/10 text-status-unavailable',
+  unknown: 'bg-muted text-muted-foreground',
 }
 
 interface SourceSummaryProps {
@@ -99,10 +102,10 @@ export function SourceSummary({ sources, loading }: SourceSummaryProps) {
                   <span
                     className={cn(
                       'rounded px-1.5 py-0.5 text-[10px] font-medium',
-                      qualityStyles[source.quality || 'fair'] || qualityStyles.fair,
+                      qualityStyles[source.quality || 'unknown'],
                     )}
                   >
-                    {source.quality ? t(`quality.${source.quality}`) : t('quality.fair')}
+                    {t(`quality.${source.quality || 'unknown'}`)}
                   </span>
                   <span className="text-xs text-muted-foreground">
                     {source.nodeCount}

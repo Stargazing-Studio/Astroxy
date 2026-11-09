@@ -56,9 +56,11 @@ func NewBoltTokenStore(db *bbolt.DB) *BoltTokenStore {
 // either path deserializes cleanly for the other (Lookup reads only Expiry,
 // LookupSession reads the full struct).
 type sessionRecord struct {
-	Expiry   time.Time `json:"expiry"`
-	Username string    `json:"username,omitempty"`
-	Role     string    `json:"role,omitempty"`
+	Expiry      time.Time `json:"expiry"`
+	Username    string    `json:"username,omitempty"`
+	Role        string    `json:"role,omitempty"`
+	Bootstrap   bool      `json:"bootstrap,omitempty"`
+	UserVersion string    `json:"user_version,omitempty"`
 }
 
 // Save persists token → expiry (validity-only), overwriting any prior value.
@@ -153,9 +155,11 @@ func (s *BoltTokenStore) SaveSession(token string, info auth.SessionInfo) error 
 		return ErrTokenStoreUnsupported
 	}
 	data, err := json.Marshal(sessionRecord{
-		Expiry:   info.Expiry,
-		Username: info.Username,
-		Role:     info.Role,
+		Expiry:      info.Expiry,
+		Username:    info.Username,
+		Role:        info.Role,
+		Bootstrap:   info.Bootstrap,
+		UserVersion: info.UserVersion,
 	})
 	if err != nil {
 		return err
@@ -193,7 +197,7 @@ func (s *BoltTokenStore) LookupSession(token string) (auth.SessionInfo, bool) {
 	if err != nil {
 		return auth.SessionInfo{}, false
 	}
-	return auth.SessionInfo{Expiry: rec.Expiry, Username: rec.Username, Role: rec.Role}, true
+	return auth.SessionInfo{Expiry: rec.Expiry, Username: rec.Username, Role: rec.Role, Bootstrap: rec.Bootstrap, UserVersion: rec.UserVersion}, true
 }
 
 // DeleteSession removes a single session. Safe to call with an unknown token.
@@ -215,6 +219,14 @@ func (s *BoltTokenStore) DeleteAllSessions() error {
 // with an unknown username (a no-op). A nil db yields ErrTokenStoreUnsupported,
 // matching the other methods.
 func (s *BoltTokenStore) DeleteSessionsByUsername(username string) error {
+	return s.deleteUserSessions(username, nil)
+}
+
+func (s *BoltTokenStore) DeleteSessionsByVersion(username, version string) error {
+	return s.deleteUserSessions(username, &version)
+}
+
+func (s *BoltTokenStore) deleteUserSessions(username string, version *string) error {
 	if s.db == nil {
 		return ErrTokenStoreUnsupported
 	}
@@ -235,7 +247,7 @@ func (s *BoltTokenStore) DeleteSessionsByUsername(username string) error {
 				// by LookupSession, so leaving it in place is safe.
 				return nil
 			}
-			if rec.Username == username {
+			if rec.Username == username && (version == nil || rec.UserVersion == *version) {
 				// Copy k because b.ForEach reuses the slice across iterations.
 				toDelete = append(toDelete, append([]byte(nil), k...))
 			}

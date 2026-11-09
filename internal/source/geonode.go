@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
-// GeoNode fetches the free geonode proxy JSON API and extracts the listed
-// proxies. The API returns a JSON object with a "data" array of proxy entries
-// each containing ip, port and a "type" array of supported protocols.
+// GeoNode fetches proxy endpoints and their advertised protocols.
 type GeoNode struct {
 	Name_   string
 	URL     string
@@ -35,9 +34,10 @@ func (s *GeoNode) Fetch(ctx context.Context) ([]model.RawProxy, error) {
 // geonodeResponse models the subset of the geonode API we need.
 type geonodeResponse struct {
 	Data []struct {
-		IP   string   `json:"ip"`
-		Port int      `json:"port"`
-		Type []string `json:"type"`
+		IP        string      `json:"ip"`
+		Port      json.Number `json:"port"`
+		Protocols []string    `json:"protocols"`
+		Type      []string    `json:"type"`
 	} `json:"data"`
 }
 
@@ -49,28 +49,38 @@ func ParseGeoNode(body []byte) ([]model.RawProxy, error) {
 	}
 	var out []model.RawProxy
 	for _, e := range resp.Data {
-		if e.IP == "" || e.Port <= 0 {
+		port, err := e.Port.Int64()
+		if e.IP == "" || err != nil || port <= 0 || port > 65535 {
 			continue
 		}
-		scheme := model.SchemeHTTP
-		if len(e.Type) > 0 {
-			if s := geoTypeToScheme(e.Type[0]); s != "" {
-				scheme = s
-			}
+		protocols := e.Protocols
+		if len(protocols) == 0 {
+			protocols = e.Type
 		}
-		out = append(out, model.RawProxy{
-			Host:   e.IP,
-			Port:   e.Port,
-			Scheme: scheme,
-			Raw:    e.IP,
-		})
+		if len(protocols) == 0 {
+			protocols = []string{model.SchemeHTTP}
+		}
+		seen := make(map[string]bool, len(protocols))
+		for _, protocol := range protocols {
+			scheme := geoTypeToScheme(protocol)
+			if scheme == "" || seen[scheme] {
+				continue
+			}
+			seen[scheme] = true
+			out = append(out, model.RawProxy{
+				Host:   e.IP,
+				Port:   int(port),
+				Scheme: scheme,
+				Raw:    e.IP,
+			})
+		}
 	}
 	return out, nil
 }
 
 // geoTypeToScheme maps geonode's protocol strings to our scheme constants.
 func geoTypeToScheme(t string) string {
-	switch t {
+	switch t = strings.ToLower(strings.TrimSpace(t)); t {
 	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks4, model.SchemeSocks5, model.SchemeSS, model.SchemeVMess, model.SchemeTrojan:
 		return t
 	default:

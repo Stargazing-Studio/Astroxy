@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
@@ -18,6 +20,12 @@ import (
 // 1 MiB is generous for all legitimate API payloads (login, node CRUD, config
 // PUT) while preventing memory-exhaustion attacks against public endpoints.
 const maxRequestBody = 1 << 20 // 1 MiB
+
+// bootstrapAdminUsername is the principal label of the legacy password-only
+// login path. It mirrors auth's adminUsername and the seeded managed admin's
+// conventional username: authMiddleware uses it as the fallback identity for a
+// token that carries no username.
+const bootstrapAdminUsername = "admin"
 
 // --- Auth (§1) -------------------------------------------------------------
 
@@ -46,13 +54,16 @@ type loginBody struct {
 //
 // Two login paths:
 //
-//   - Legacy/bootstrap (no username): authenticate against the configured
-//     bootstrap-admin password via s.auth.Login. This preserves every existing
-//     password-only test fixture (loginOK posts {password,remember} only) and
-//     the seeded single-admin deployments.
-//   - RBAC (username present): resolve the user via the store, verify the
-//     bcrypt password, reject disabled accounts, and either issue a session
-//     (2FA off) or issue a 2FA challenge (2FA on) and return
+//   - Bootstrap/legacy (no username): authenticate against the configured
+//     bootstrap-admin password via s.auth.Login. This is only reachable while
+//     no enabled managed admin account exists; once one does, the
+//     username-less form is refused (see resolveUsernameLessLogin), so the
+//     managed password, 2FA enrollment, and disabled state govern every login
+//     and the bootstrap password cannot be used to bypass them. This preserves
+//     the password-only deployments that have not created a managed admin yet.
+//   - RBAC (username present, or resolved as above): resolve the user via the
+//     store, verify the bcrypt password, reject disabled accounts, and either
+//     issue a session (2FA off) or issue a 2FA challenge (2FA on) and return
 //     {requires_2fa: true, challenge_token} so the client completes the login
 //     at /api/auth/login/2fa.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -83,13 +94,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// RBAC path: a username means the caller wants a managed account. Resolve
-	// it from the user store and verify the password + 2FA state here. When
-	// the user store is unavailable (e.g. an in-memory test store without
-	// users wired) we fall through to the legacy password path so a username
-	// against a no-users deployment still authenticates as bootstrap admin.
+	// it from the user store and verify the password + 2FA state here. A
+	// username-less request is the legacy bootstrap form: it is only allowed to
+	// use the bootstrap password while no managed admin account exists. Once
+	// one does, the username-less form is refused outright — see
+	// resolveUsernameLessLogin for why refusing (rather than resolving to some
+	// admin) is the only choice that cannot be bypassed.
 	username := strings.TrimSpace(body.Username)
+	denied := false
+	if username == "" && s.store != nil {
+		username, denied = s.resolveUsernameLessLogin(r.Context())
+	}
+	if denied {
+		s.recordLoginFailure(ip, "", "no-username")
+		writeError(w, http.StatusUnauthorized, auth.ErrInvalidPassword)
+		return
+	}
 	if username != "" && s.store != nil {
+		s.userManageMu.RLock()
+		defer s.userManageMu.RUnlock()
 		if u, err := s.store.GetUserByUsername(r.Context(), username); err == nil {
+			lock := s.userLock(username)
+			lock.Lock()
+			defer lock.Unlock()
+			u, err = s.store.GetUserByUsername(r.Context(), username)
+			if err != nil {
+				writeError(w, http.StatusUnauthorized, auth.ErrInvalidPassword)
+				return
+			}
 			if u.Disabled {
 				s.recordLoginFailure(ip, username, "disabled")
 				writeError(w, http.StatusForbidden, errors.New("account disabled"))
@@ -105,7 +137,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			// (username + role + remember) so /api/auth/login/2fa does not
 			// need to re-authenticate.
 			if u.TotpEnabled {
-				challenge := s.auth.IssueChallenge(u.Username, string(u.Role), body.Remember)
+				challenge := s.auth.IssueUserChallenge(u.Username, string(u.Role), u.SessionVersion, body.Remember)
 				if s.logs != nil {
 					s.logs.AppendWith("audit", "POST /api/auth/login -> 2FA challenge", u.Username, ip, s.nowT())
 				}
@@ -115,7 +147,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-			tok, exp := s.auth.IssueSession(u.Username, string(u.Role), body.Remember)
+			tok, exp, err := s.auth.CreateUserSession(r.Context(), u.Username, string(u.Role), u.SessionVersion, body.Remember)
+			if err != nil {
+				if errors.Is(err, auth.ErrSessionInvalid) {
+					writeError(w, http.StatusUnauthorized, auth.ErrSessionInvalid)
+				} else {
+					writeError(w, http.StatusServiceUnavailable, auth.ErrSessionUnavailable)
+				}
+				return
+			}
+			if verifyErr := s.loginVersionCurrent(r, u); verifyErr != nil {
+				_ = s.auth.InvalidateSession(tok)
+				status := http.StatusUnauthorized
+				if errors.Is(verifyErr, errAccountUnavailable) {
+					status = http.StatusServiceUnavailable
+				}
+				writeError(w, status, verifyErr)
+				return
+			}
 			s.setSessionCookie(w, r, tok, exp)
 			if s.logs != nil {
 				s.logs.AppendWith("audit", "POST /api/auth/login -> 200", u.Username, ip, s.nowT())
@@ -152,8 +201,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	tok, exp, err := s.auth.Login(body.Password, body.Remember, ip)
+	tok, exp, err := s.auth.LoginContext(r.Context(), body.Password, body.Remember, ip)
 	if err != nil {
+		if errors.Is(err, auth.ErrSessionUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, auth.ErrSessionUnavailable)
+			return
+		}
 		if errors.Is(err, auth.ErrLoginLocked) {
 			retryAfter := 30
 			if locked, until := s.auth.CheckLoginLocked(ip); locked {
@@ -189,8 +242,50 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
 }
 
+// resolveUsernameLessLogin decides what a username-less POST /api/auth/login
+// means. It returns the managed username to authenticate as, or denied=true
+// when the request must be refused with the managed path's invalid-credential
+// response.
+//
+// The question it answers is "does ANY enabled managed administrator exist?",
+// NOT "is there an account called admin?". Keying the gate on the literal name
+// meant an operator who deleted the seeded `admin` and created their admins
+// under other usernames reopened the bypass the gate exists to close: the
+// lookup missed, the request fell through to the bootstrap password, and an
+// enrolled 2FA/rotated password on the real admins could be sidestepped by
+// simply omitting the username. Any enabled admin found by role+Disabled
+// closes the gate, whatever it is called.
+//
+// Refusing (rather than resolving to "an" admin) is deliberate: with the name
+// no longer fixed there is no way to know WHICH admin the caller means, and
+// silently picking one would let the bootstrap password try against arbitrary
+// accounts and would let a single-admin installation have its admin chosen by
+// ordering. Refusal cannot be bypassed; a guess can.
+//
+// Fail CLOSED: only a definite "no enabled managed admin" (a successful
+// ListUsers with no matching record) keeps the caller on the legacy bootstrap
+// path. A read error, a cancelled request ctx, or any other failure is treated
+// as "an admin may exist" and refuses — treating an error as absence would
+// silently reopen the bypass whenever the store hiccups.
+//
+// Note the asymmetry with the managed path below: there a string role that is
+// not "admin" falls back to viewer privilege, while here a role other than
+// admin does NOT count as an admin holding the gate open. Both choices are
+// fail-closed, which is the only property this gate needs.
+func (s *Server) resolveUsernameLessLogin(ctx context.Context) (username string, denied bool) {
+	users, err := s.store.ListUsers(ctx)
+	if err != nil {
+		return "", true
+	}
+	for _, u := range users {
+		if u.Role == store.RoleAdmin && !u.Disabled {
+			return "", true
+		}
+	}
+	return "", false
+}
+
 // recordLoginFailure records a failed login attempt against the per-IP rate
-// limiter via the exported RecordLoginFailure. The username is used only for
 // audit attribution; the rate-limit key is always the client IP. Failures from
 // the RBAC path are recorded so the lockout protects the managed-account
 // surface the same way it protects the bootstrap password.
@@ -264,7 +359,8 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	}
 	challenge := strings.TrimSpace(body.ChallengeToken)
 	code := strings.TrimSpace(body.Code)
-	username, role, remember, err := s.auth.LookupChallenge(challenge)
+	identity, err := s.auth.ChallengeFor(challenge)
+	username, remember := identity.Username, identity.Remember
 	if err != nil {
 		if s.logs != nil {
 			s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (bad challenge)", "login:2fa", ip, s.nowT())
@@ -278,13 +374,8 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, errors.New("user store not configured"))
 		return
 	}
-	// Per-user lock around the backup-code verify-then-revoke. Without this,
-	// two concurrent requests submitting the same one-time backup code could
-	// both pass VerifyBackupCode before either persists the revoked slice,
-	// spending the same code twice (TOCTOU). The lock is per-username so
-	// unrelated users are not serialized. We re-read the user under the lock
-	// so the verify + revoke + SaveUser sequence is atomic against a
-	// concurrent second request for the same user.
+	s.userManageMu.RLock()
+	defer s.userManageMu.RUnlock()
 	userLock := s.userLock(username)
 	userLock.Lock()
 	defer userLock.Unlock()
@@ -296,17 +387,14 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, store.ErrUserNotFound)
 		return
 	}
-	// Verify the 2FA code (TOTP first, then backup codes). A backup code is
-	// one-time. ConsumeChallengeIf is called AFTER the code verifies but BEFORE
-	// any side effects (backup-code revoke), so a concurrent sibling that already
-	// consumed the challenge is rejected here without revoking its backup code.
-	// This guarantees exactly one backup code is consumed even when two
-	// concurrent requests present different valid backup codes against the same
-	// challenge token. The userLock serializes same-user requests so only the
-	// first ConsumeChallengeIf returns true; different users cannot share a
-	// challenge (a challenge is bound to one username at IssueChallenge), so
-	// there is no false rejection. LookupChallenge above stays non-destructive
-	// so a wrong code does not burn the challenge (mistype tolerance).
+	if u.SessionVersion != identity.Version || !u.TotpEnabled {
+		writeError(w, http.StatusUnauthorized, auth.ErrChallengeInvalid)
+		return
+	}
+	if u.Disabled {
+		writeError(w, http.StatusForbidden, errAccountDisabled)
+		return
+	}
 	backupIdx := -1
 	if !auth.Validate(u.TotpSecret, code) {
 		backupIdx = store.VerifyBackupCode(u.BackupCodes, code)
@@ -323,31 +411,9 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, errInvalid2FACode)
 			return
 		}
-		// Re-read the user under the per-user lock before revoking so a concurrent
-		// request that also matched the same code sees the now-revoked slice and
-		// fails VerifyBackupCode.
-		fresh, ferr := s.store.GetUserByUsername(r.Context(), username)
-		if ferr == nil {
-			u = fresh
-			backupIdx = store.VerifyBackupCode(u.BackupCodes, code)
-		}
-		if backupIdx < 0 {
-			// The code was already consumed by a concurrent request between
-			// our first verify and our re-read. Treat it as a bad code so the
-			// caller cannot spend the same one-time code twice.
-			s.recordLoginFailure(ip, username, "bad-2fa-code")
-			if s.logs != nil {
-				s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 401 (backup code already used)", username, ip, s.nowT())
-			}
-			writeError(w, http.StatusUnauthorized, errInvalid2FACode)
-			return
-		}
+
 	}
-	// The code is verified (TOTP matched or backup code matched). Atomically
-	// consume the challenge BEFORE revoking the backup code, so that if a
-	// concurrent sibling already consumed the challenge, this caller is rejected
-	// here WITHOUT revoking its backup code. The loser's backup code survives
-	// for a fresh challenge.
+	// Claim this challenge before consuming a shared backup code.
 	consumed := s.auth.ConsumeChallengeIf(challenge)
 	if !consumed {
 		if s.logs != nil {
@@ -356,17 +422,48 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, errors.New("2FA challenge already used"))
 		return
 	}
-	// Revoke the used backup code (if the backup-code path was taken). This
-	// happens AFTER ConsumeChallengeIf succeeded, so only the winning request
-	// revokes. The loser never reaches here — it 401'd above.
 	if backupIdx >= 0 {
-		u.BackupCodes = append(u.BackupCodes[:backupIdx], u.BackupCodes[backupIdx+1:]...)
-		if err := s.store.SaveUser(r.Context(), u); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+		matchedHash := u.BackupCodes[backupIdx]
+		updated, changeErr := s.store.ChangeUser(r.Context(), u.ID, func(current *store.User) (*store.User, error) {
+			if current == nil || current.Disabled || !current.TotpEnabled || current.SessionVersion != identity.Version || current.TotpSecret != u.TotpSecret {
+				return nil, auth.ErrChallengeInvalid
+			}
+			for i, hash := range current.BackupCodes {
+				if hash == matchedHash {
+					current.BackupCodes = append(current.BackupCodes[:i], current.BackupCodes[i+1:]...)
+					return current, nil
+				}
+			}
+			return nil, errInvalid2FACode
+		})
+		if changeErr != nil {
+			status := http.StatusServiceUnavailable
+			if errors.Is(changeErr, auth.ErrChallengeInvalid) || errors.Is(changeErr, errInvalid2FACode) {
+				status = http.StatusUnauthorized
+			}
+			writeError(w, status, changeErr)
 			return
 		}
+		u = *updated
 	}
-	tok, exp := s.auth.IssueSession(username, role, remember)
+	tok, exp, err := s.auth.CreateUserSession(r.Context(), username, string(u.Role), identity.Version, remember)
+	if err != nil {
+		if errors.Is(err, auth.ErrSessionInvalid) {
+			writeError(w, http.StatusUnauthorized, auth.ErrSessionInvalid)
+		} else {
+			writeError(w, http.StatusServiceUnavailable, auth.ErrSessionUnavailable)
+		}
+		return
+	}
+	if verifyErr := s.loginVersionCurrent(r, u); verifyErr != nil {
+		_ = s.auth.InvalidateSession(tok)
+		status := http.StatusUnauthorized
+		if errors.Is(verifyErr, errAccountUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		writeError(w, status, verifyErr)
+		return
+	}
 	s.setSessionCookie(w, r, tok, exp)
 	if s.logs != nil {
 		s.logs.AppendWith("audit", "POST /api/auth/login/2fa -> 200", username, ip, s.nowT())
@@ -374,35 +471,35 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": exp.UTC().Format("2006-01-02T15:04:05Z")})
 }
 
-// handleLogout revokes the caller's session.
+// handleLogout revokes the caller's session. It resolves the token through the
+// same locations authMiddleware accepts (Bearer header, session cookie, then
+// ?token= query) so a cookie-authenticated browser logout actually revokes the
+// server-side session — reading only the Bearer header would leave the cookie's
+// token valid after a "successful" logout.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if s.auth != nil {
-		s.auth.Logout(bearerToken(r))
+		if err := s.auth.Logout(tokenFromRequest(r)); err != nil && s.logs != nil {
+			s.logs.AppendWith("audit", "logout was not persisted (session may survive a restart): "+err.Error(),
+				userFromContext(r.Context()), auth.ClientIPFromRequest(r), s.nowT())
+		}
 	}
 	http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleSession reports the authenticated session's expiry and identity
-// (rehydration). The middleware has already validated the token; we surface
-// the real per-token expiry from the authenticator's SessionFor when present
-// (so the frontend countdown reflects the backend, not a far-future stub) and
-// the username + role so the UI can gate admin-only affordances (e.g. the Users
-// nav item) without an extra round-trip. We keep the far-future fallback for
-// the legacy in-memory-only authenticator that does not carry identity.
+// handleSession returns the identity already authorized by the middleware.
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	tok := tokenFromRequest(r)
-	info, ok := s.auth.SessionFor(tok)
-	if ok && !info.Expiry.IsZero() {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"authenticated": true,
-			"expires_at":     info.Expiry.UTC().Format(time.RFC3339),
-			"username":       info.Username,
-			"role":           info.Role,
-		})
+	info, ok := r.Context().Value(ctxSession).(auth.SessionInfo)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, errSessionUnauthorized)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "expires_at": "2099-01-01T00:00:00Z"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"expires_at":    info.Expiry.UTC().Format(time.RFC3339),
+		"username":      info.Username,
+		"role":          info.Role,
+	})
 }
 
 // --- System (§10) ----------------------------------------------------------
@@ -411,13 +508,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 // server is draining (graceful shutdown in progress) so an external load
 // balancer can route traffic away; "draining" mirrors that flag explicitly.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	var httpOK, socksOK bool
+	listeners := entry.ListenerStatus{MixedPorts: []int{}}
 	if s.entry != nil {
-		httpOK, socksOK = s.entry.Active()
+		if detailed, ok := s.entry.(interface{ ListenerStatus() entry.ListenerStatus }); ok {
+			listeners = detailed.ListenerStatus()
+		} else {
+			listeners.HTTP, listeners.SOCKS = s.entry.Active()
+		}
 	} else {
 		s.cfgMu.RLock()
-		httpOK = s.cfg.Entry.HTTPPort > 0
-		socksOK = s.cfg.Entry.SOCKSPort > 0
+		listeners.HTTP = s.cfg.Entry.HTTPPort > 0
+		listeners.SOCKS = s.cfg.Entry.SOCKSPort > 0
 		s.cfgMu.RUnlock()
 	}
 	draining := s.draining.Load()
@@ -437,7 +538,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"mode":     s.currentMode(),
 		"version":  version,
 		"uptime_s": int(s.nowT().Sub(startTime).Seconds()),
-		"listener": map[string]any{"http": httpOK, "socks": socksOK},
+		"listener": listeners,
 	})
 }
 
@@ -452,11 +553,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 
 // --- Operator controls -----------------------------------------------------
 
-// handleFetch triggers an immediate aggregate fetch across all enabled
-// sources via the scheduler (the same path the fetchLoop runs on schedule).
-// It returns once the fetch is dispatched; per-source completion arrives via
-// /api/events (fetch.start/fetch.done/fetch.error). Use the per-source
-// /api/sources/{id}/refresh for finer control.
+// handleFetch waits for all enabled sources; refresh-all returns a background job instead.
 func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if s.sched == nil {
 		writeError(w, http.StatusServiceUnavailable, errors.New("scheduler not configured"))
@@ -508,6 +605,10 @@ type statsDTO struct {
 	ByRegion             map[string]int `json:"byRegion"`
 	ByCountry            map[string]int `json:"byCountry"`
 	ByTier               map[string]int `json:"byTier"`
+	ProbeSuccessCount    int            `json:"probeSuccessCount"`
+	ProbeFailureCount    int            `json:"probeFailureCount"`
+	ForwardSuccessCount  int64          `json:"forwardSuccessCount"`
+	ForwardFailureCount  int64          `json:"forwardFailureCount"`
 }
 
 // handleStats aggregates the store + metrics into the v2 stats shape.
@@ -530,6 +631,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, p := range ps {
 		stats.TotalNodes++
+		stats.ProbeSuccessCount += p.SuccessCount
+		stats.ProbeFailureCount += p.FailureCount
 		st := string(p.CurrentStatus())
 		stats.ByStatus[st]++
 		switch model.NodeStatus(st) {
@@ -560,6 +663,10 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.metrics != nil {
 		stats.TotalUpload, stats.TotalDownload = s.metrics.Totals()
+		for _, snapshot := range s.metrics.AllSnapshots() {
+			stats.ForwardSuccessCount += snapshot.SuccessCount
+			stats.ForwardFailureCount += snapshot.FailureCount
+		}
 		if s.listenerActive() {
 			stats.CurrentUploadSpeed, stats.CurrentDownloadSpeed = s.metrics.CurrentSpeeds()
 		}
@@ -576,4 +683,18 @@ func decodeJSON(r *http.Request, v any) error {
 	}
 	r.Body = http.MaxBytesReader(nil, r.Body, maxRequestBody)
 	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func (s *Server) loginVersionCurrent(r *http.Request, u store.User) error {
+	current, err := s.store.GetUser(r.Context(), u.ID)
+	if errors.Is(err, store.ErrUserNotFound) {
+		return auth.ErrSessionInvalid
+	}
+	if err != nil {
+		return errAccountUnavailable
+	}
+	if current.Disabled || current.SessionVersion != u.SessionVersion || current.PasswordHash != u.PasswordHash || current.TotpEnabled != u.TotpEnabled || current.TotpSecret != u.TotpSecret {
+		return auth.ErrSessionInvalid
+	}
+	return nil
 }

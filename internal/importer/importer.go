@@ -124,6 +124,7 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 	ps := make([]model.Proxy, 0, len(res.Valid))
 	for _, p := range res.Valid {
 		p.Source = sourceName
+		p.SourceID = store.SourceID(sourceName, "")
 		if p.CreatedAt.IsZero() {
 			p.CreatedAt = time.Now()
 		}
@@ -188,6 +189,11 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 		}
 		// Preserve check/lifecycle/traffic state.
 		f.Alive = old.Alive
+		f.HealthExpiresAt = old.HealthExpiresAt
+		f.AutoBlacklisted = old.AutoBlacklisted
+		f.QuarantinedUntil = old.QuarantinedUntil
+		f.ProbeFailureStreak = old.ProbeFailureStreak
+		f.NextCheckAt = old.NextCheckAt
 		f.Status = old.Status
 		f.LatencyMs = old.LatencyMs
 		f.SpeedKBps = old.SpeedKBps
@@ -215,6 +221,11 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 		f.ASOrg = old.ASOrg
 		f.Name = old.Name
 		f.Tags = old.Tags
+		// EgressIP is the measured exit identity; a re-import of an unchanged
+		// config must not erase it. A changed config gets a different ID (see
+		// rawToProxy), so it is not matched here and the stale identity is
+		// dropped deliberately.
+		f.EgressIP = old.EgressIP
 		// If the import brought no transport metadata, keep the previous one so
 		// a Clash/v2 node doesn't lose its ws/grpc/tls options on re-import.
 		if f.Transport == nil {
@@ -390,10 +401,13 @@ func looksBase64(s string) bool {
 	return len(s) >= 16
 }
 
-// rawToProxy converts a RawProxy to an unchecked Proxy with a stable ID.
+// rawToProxy converts a RawProxy to an unchecked Proxy with a stable ID. The ID
+// is ProxyIdentity (config + scheme) — the same identity rule the scheduler
+// applies — so a re-import of a credentialed node does not collide with a
+// different-credential node on the same host:port, and a credential-less node
+// keeps the legacy ProxyID value so existing records are matched in place.
 func rawToProxy(rp model.RawProxy, sourceName string) model.Proxy {
 	p := model.Proxy{
-		ID:        model.ProxyID(rp.Host, rp.Port, rp.Scheme),
 		Host:      rp.Host,
 		Port:      rp.Port,
 		Scheme:    rp.Scheme,
@@ -407,6 +421,8 @@ func rawToProxy(rp model.RawProxy, sourceName string) model.Proxy {
 		CreatedAt: time.Now(),
 		Name:      rp.Raw,
 	}
+	p.ConfigHash = model.ConfigHashOf(p)
+	p.ID = model.ProxyIdentity(p)
 	if p.Name == "" {
 		p.Name = rp.Host + ":" + strconv.Itoa(rp.Port)
 	}

@@ -30,6 +30,13 @@ type Options struct {
 	// OnlyAlive, when non-nil, controls whether dead proxies are skipped. The
 	// zero value defaults to true (skip dead); set to false to include them.
 	OnlyAlive *bool
+	// OnlyActive, when non-nil, controls whether nodes whose lifecycle status
+	// is disabled or blacklisted are skipped. The zero value defaults to true
+	// (skip them), matching /api/sub and /api/distribute; set to false to emit
+	// them anyway (the subscription endpoints' include_inactive=true escape
+	// hatch). This is independent of OnlyAlive: an Alive node can still be
+	// excluded from distribution by its lifecycle status.
+	OnlyActive *bool
 	// URLTestURL is the target used by url-test groups. Defaults to a sensible
 	// speed-test endpoint when empty.
 	URLTestURL string
@@ -147,6 +154,10 @@ func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 	if opts.OnlyAlive != nil {
 		onlyAlive = *opts.OnlyAlive
 	}
+	onlyActive := true
+	if opts.OnlyActive != nil {
+		onlyActive = *opts.OnlyActive
+	}
 
 	cfg := clashConfig{}
 	type entry struct {
@@ -158,6 +169,9 @@ func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 	for i := range proxies {
 		p := proxies[i]
 		if onlyAlive && !p.Alive {
+			continue
+		}
+		if onlyActive && (p.Status == model.StatusDisabled || p.Status == model.StatusBlacklisted) {
 			continue
 		}
 		n, ok := buildNode(p, i)
@@ -173,7 +187,11 @@ func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 	// Deduplicate node names so the YAML proxies section has no duplicate keys.
 	// Subscriptions often reuse labels, so collisions are common. When a name
 	// is already taken, append "-2", "-3", etc. until unique.
-	seen := map[string]bool{}
+	seen := map[string]bool{"ALL": true, "by-country": true, "by-tier": true, "DIRECT": true, "REJECT": true}
+	for _, e := range entries {
+		seen["country-"+e.cc] = true
+		seen["tier-"+model.SpeedTier(e.lat)] = true
+	}
 	for i := range entries {
 		base := entries[i].n.Name
 		name := base
@@ -214,6 +232,17 @@ func Generate(proxies []model.Proxy, opts Options) ([]byte, error) {
 	}
 	buf.Write(out)
 	return buf.Bytes(), nil
+}
+
+// Renderable reports whether p has a Clash proxy representation — the exact
+// scheme set buildNode emits. Socks4 returns false (Clash/Mihomo has no socks4
+// proxy type) and so does any unknown scheme. Callers that report a node count
+// or traffic total alongside the rendered body (subscription-userinfo) must
+// filter the node set through this predicate, otherwise the reported numbers
+// cover nodes that never appear in the body.
+func Renderable(p model.Proxy) bool {
+	_, ok := buildNode(p, 0)
+	return ok
 }
 
 // buildNode converts a proxy to a YAML node, returning ok=false for schemes we

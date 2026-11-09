@@ -21,14 +21,15 @@ import (
 //     timing; we keep them in seconds here matching the contract.
 //   - refreshInterval is in hours (Config.RefreshIntervalH).
 type Settings struct {
-	SystemName          string `json:"systemName"`
-	LogLevel            string `json:"logLevel"`
-	EnableMetrics       bool   `json:"enableMetrics"`
-	Mode                string `json:"mode"`
-	HTTPPort            int    `json:"httpPort"`
-	SOCKSPort           int    `json:"socksPort"`
-	BindAddress         string `json:"bindAddress"`
-	AllowLan            bool   `json:"allowLan"`
+	SystemName    string `json:"systemName"`
+	LogLevel      string `json:"logLevel"`
+	EnableMetrics bool   `json:"enableMetrics"`
+	Mode          string `json:"mode"`
+	HTTPPort      int    `json:"httpPort"`
+	SOCKSPort     int    `json:"socksPort"`
+	BindAddress   string `json:"bindAddress"`
+	AllowLan      bool   `json:"allowLan"`
+	// Inclusive mixed-protocol range; takes effect on restart.
 	EnableMultiPort     bool   `json:"enableMultiPort"`
 	PortRangeStart      int    `json:"portRangeStart"`
 	PortRangeEnd        int    `json:"portRangeEnd"`
@@ -42,14 +43,16 @@ type Settings struct {
 	AutoRefresh         bool   `json:"autoRefresh"`
 	RefreshInterval     int    `json:"refreshInterval"`
 	RefreshOnStartup    bool   `json:"refreshOnStartup"`
-	EnableGeoIP         bool   `json:"enableGeoIP"`
-	GeoIPDatabase       string `json:"geoIPDatabase"`
-	PreferredRegions    string `json:"preferredRegions"`
+	// Provider changes take effect after a service restart.
+	EnableGeoIP   bool   `json:"enableGeoIP"`
+	GeoIPDatabase string `json:"geoIPDatabase"`
+	// Entry selection prefers this region and falls back when no candidate matches.
+	PreferredRegions string `json:"preferredRegions"`
 
-	// NodeTTL is the per-node time-to-live in seconds surfaced on the settings
-	// page. 0 disables age-based expiry. ApplySettings only overwrites the
-	// config when the field is > 0, so a UI save that omits it cannot wipe an
-	// operator's YAML-set TTL.
+	// Only admins receive this credential; API patches may explicitly clear it.
+	SubToken string `json:"subToken,omitempty"`
+
+	// API patches distinguish zero (disable new expiry) from omission.
 	NodeTTL int `json:"nodeTTL,omitempty"`
 
 	// ReaperInterval is how often the reaper scans for expired nodes, in
@@ -60,7 +63,8 @@ type Settings struct {
 
 	// HasPassword is set on GET responses to indicate an auth password is
 	// configured (the password itself is never returned).
-	HasPassword bool `json:"hasPassword,omitempty"`
+	HasPassword    bool `json:"hasPassword,omitempty"`
+	RequiresReload bool `json:"requiresReload"`
 
 	// PasswordIsDefault is set on GET responses when the configured password is
 	// still the well-known default ("admin"). The UI shows a prominent warning
@@ -68,10 +72,13 @@ type Settings struct {
 	// never set when HasPassword is false.
 	PasswordIsDefault bool `json:"passwordIsDefault,omitempty"`
 
-	// EntryAPIKeys is the per-client entry authentication key list. The keys are
-	// surfaced to the settings page so an operator can review/rotate them. The
-	// Key field is included (these are operational secrets, not the admin login
-	// password) — the UI is expected to mask it.
+	// EntryAPIKeys is the per-client entry authentication key list, surfaced so
+	// the settings page can show which named keys exist. The Key field is
+	// deliberately left empty here: key material is only returned by the
+	// admin-only /api/entry/keys endpoint, so a viewer/operator who can read
+	// GET /api/config cannot exfiltrate the entry credentials from it. Callers
+	// that need the secret (the dedicated key-management page) must use
+	// /api/entry/keys, which is gated to admin.
 	EntryAPIKeys []APIKeyConfig `json:"entryAPIKeys,omitempty"`
 
 	// EntryRules is the domain-routing rule list. Surfaced so the UI can edit
@@ -107,6 +114,7 @@ func ToSettings(c *Config) Settings {
 		EnableGeoIP:        c.EnableGeoIP,
 		GeoIPDatabase:      c.GeoIPDatabase,
 		PreferredRegions:   c.PreferredRegions,
+		SubToken:           c.Auth.SubToken,
 		HasPassword:        c.Auth.Password != "",
 		// PasswordIsDefault flags that the configured password is still the
 		// well-known bootstrap default so the UI can show a "change it before
@@ -115,8 +123,8 @@ func ToSettings(c *Config) Settings {
 		// than importing auth — the config package must not depend on auth
 		// (that would be an import cycle). Only set when a password is present.
 		PasswordIsDefault: c.Auth.Password != "" && c.Auth.Password == DefaultPassword,
-		EntryAPIKeys:       append([]APIKeyConfig(nil), c.Entry.APIKeys...),
-		EntryRules:         append([]RuleConfig(nil), c.Entry.Rules...),
+		EntryAPIKeys:      apiKeyNamesOnly(c.Entry.APIKeys),
+		EntryRules:        append([]RuleConfig(nil), c.Entry.Rules...),
 	}
 	// Health check interval comes from the scheduler check interval (seconds).
 	s.HealthCheckInterval = c.Scheduler.CheckIntervalS
@@ -128,11 +136,23 @@ func ToSettings(c *Config) Settings {
 	return s
 }
 
-// ApplySettings merges a wire Settings DTO into an internal Config, applying
-// the values that map to v2 fields. It does NOT touch the password (the wire
-// form never carries it); callers update the password via a separate path. The
-// returned bool indicates whether the change requires a listener/scheduler
-// restart (port/strategy/health-check changes).
+// apiKeyNamesOnly projects the entry API key list into a name-only view for the
+// ordinary Settings DTO. The secret Key is dropped so GET /api/config (readable
+// by every authenticated role) never leaks entry credentials; the admin-only
+// /api/entry/keys endpoint is the sole source of key material.
+func apiKeyNamesOnly(keys []APIKeyConfig) []APIKeyConfig {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]APIKeyConfig, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, APIKeyConfig{Name: k.Name})
+	}
+	return out
+}
+
+// ApplySettings merges typed settings; the API handles explicitly empty optional fields.
+// The return value is a legacy hint. The API compares against startup configuration.
 func ApplySettings(c *Config, s Settings) bool {
 	c.SystemName = s.SystemName
 	c.LogLevel = s.LogLevel
@@ -157,15 +177,13 @@ func ApplySettings(c *Config, s Settings) bool {
 	c.EnableGeoIP = s.EnableGeoIP
 	c.GeoIPDatabase = s.GeoIPDatabase
 	c.PreferredRegions = s.PreferredRegions
+	// Typed callers cannot distinguish omitted optional fields from zero values.
+	if s.SubToken != "" {
+		c.Auth.SubToken = s.SubToken
+	}
 	if s.HealthCheckInterval > 0 {
 		c.Scheduler.CheckIntervalS = s.HealthCheckInterval
 	}
-	// Node TTL: only overwrite when the field is explicitly set (> 0). A UI
-	// save that omits nodeTTL leaves the YAML/operator-set value intact; an
-	// explicit 0 here would disable age-based expiry, but we cannot distinguish
-	// "omitted" from "explicit 0" over the JSON wire (both deserialize to 0),
-	// so we treat 0 as "do not touch" and require a config.yaml edit to disable.
-	// This matches the HealthCheckInterval handling above.
 	if s.NodeTTL > 0 {
 		c.Scheduler.NodeTTLS = s.NodeTTL
 	}
@@ -185,14 +203,7 @@ func ApplySettings(c *Config, s Settings) bool {
 	// untouched keeps "settings page is the source of truth" true only for the
 	// fields the page actually owns.
 
-	// A reload is required only when the run mode or the listener ports change:
-	// those are the only fields that cannot be hot-swapped. Strategy is now
-	// hot-swapped by entry.UpdateConfig (the selector is rebuilt), and the
-	// scheduler check/fetch/reaper intervals + NodeTTL are hot-swapped by
-	// scheduler.UpdateConfig, so neither forces a listener restart. Mode
-	// changes switch between proxy (full entry listener) and distributor (no
-	// listener), so they force a reload. Rule changes are applied live (the
-	// rule engine reads the slice each connection) so they do NOT force a reload.
+	// Legacy hint for internal callers; the API compares against startup state.
 	requiresReload := s.Mode != "" || s.HTTPPort != 0 || s.SOCKSPort != 0
 	return requiresReload
 }

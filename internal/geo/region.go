@@ -22,6 +22,19 @@ var Regions = []string{
 	RegionOther,
 }
 
+func NormalizeRegionPreference(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "Any") {
+		return "Any", true
+	}
+	for _, region := range Regions {
+		if strings.EqualFold(value, region) {
+			return region, true
+		}
+	}
+	return value, false
+}
+
 // countryRegion maps an ISO-3166 alpha-2 code (upper-case) to a region label.
 // The table is intentionally compact — it covers the common proxy-source
 // countries; unmapped codes fall back to RegionOther (or to the Europe / North

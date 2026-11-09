@@ -26,6 +26,48 @@ import (
 
 // --- HTTP CONNECT ----------------------------------------------------------
 
+// handshakeReader caps how many bytes a single inbound handshake may consume.
+// bufio.Reader.ReadString keeps accumulating fragments while no delimiter
+// arrives — it does not surface ErrBufferFull for an unterminated line — so a
+// client that streams bytes without ever sending a newline would otherwise grow
+// the buffer (and the handler's memory) until its read deadline fired. This
+// returns an error the moment the budget is exhausted.
+type handshakeReader struct {
+	r         io.Reader
+	remaining int
+}
+
+func newHandshakeReader(r io.Reader, limit int) *handshakeReader {
+	return &handshakeReader{r: r, remaining: limit}
+}
+
+func (h *handshakeReader) Read(p []byte) (int, error) {
+	if h.remaining <= 0 {
+		return 0, errors.New("handshake header too long")
+	}
+	if len(p) > h.remaining {
+		p = p[:h.remaining]
+	}
+	n, err := h.r.Read(p)
+	h.remaining -= n
+	return n, err
+}
+
+const (
+	// maxHandshakeHeaderBytes caps the bytes an inbound HTTP CONNECT handshake
+	// (request line + headers) may consume. A client that streams headers
+	// forever — or floods one enormous line — would otherwise pin its handler
+	// goroutine and prevent Stop from draining. 64 KiB is far above any real
+	// CONNECT request.
+	maxHandshakeHeaderBytes = 64 << 10
+
+	// inboundHandshakeTimeout caps how long an accepted client socket may take
+	// to deliver a complete HTTP CONNECT / SOCKS5 handshake. Without it a client
+	// that connects and sends nothing holds the handler (and Stop's wg.Wait)
+	// forever.
+	inboundHandshakeTimeout = 15 * time.Second
+)
+
 // readCONNECTRequest parses a "CONNECT host:port HTTP/1.1" request from the
 // client, consumes the trailing CRLF, and returns the target host:port along
 // with the value of the Proxy-Authorization header (empty if absent). Only
@@ -35,10 +77,19 @@ import (
 // so the caller can apply constant-time token comparison after the request line
 // is parsed. Keeping the read + auth extraction together avoids a second pass
 // over the headers.
+// readCONNECTRequest reads the CONNECT request line + headers from the bounded
+// reader r. The reader MUST enforce a size limit (see newHandshakeReader): the
+// per-line length checks below can only run AFTER a line completes, so a client
+// that streams an unterminated line would otherwise grow the buffer without
+// bound until its handshake deadline fires. The reader turns that stream into
+// an immediate error instead.
 func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 	line, err := r.ReadString('\n')
 	if err != nil {
 		return "", "", err
+	}
+	if len(line) > maxHandshakeHeaderBytes {
+		return "", "", errors.New("header too long")
 	}
 	line = strings.TrimRight(line, "\r\n")
 	parts := strings.SplitN(line, " ", 3)
@@ -49,11 +100,19 @@ func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 	if !strings.EqualFold(method, "CONNECT") {
 		return "", "", fmt.Errorf("unsupported method %q", method)
 	}
-	// Consume headers up to the blank line, capturing Proxy-Authorization.
+	// Consume headers up to the blank line, capturing Proxy-Authorization. The
+	// cumulative header size is capped so a client that streams headers forever
+	// (or floods a single enormous line) cannot pin the handler; it is dropped
+	// once the cap is exceeded.
+	total := len(line)
 	for {
 		hl, err := r.ReadString('\n')
 		if err != nil {
 			return "", "", err
+		}
+		total += len(hl)
+		if total > maxHandshakeHeaderBytes {
+			return "", "", errors.New("header too long")
 		}
 		if hl == "\r\n" || hl == "\n" {
 			break
@@ -68,6 +127,26 @@ func readCONNECTRequest(r *bufio.Reader) (target, proxyAuth string, err error) {
 		}
 	}
 	return target, proxyAuth, nil
+}
+
+func (cfg Config) checkHTTPAuth(header string) (string, bool) {
+	// Keep the original raw-token header accepted by existing clients.
+	if name, ok := cfg.checkAuth(header); ok {
+		return name, true
+	}
+	scheme, encoded, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return "", false
+	}
+	_, secret, ok := strings.Cut(string(decoded), ":")
+	if !ok {
+		return "", false
+	}
+	return cfg.checkAuth(secret)
 }
 
 // --- SOCKS5 handshake ------------------------------------------------------
@@ -114,7 +193,8 @@ var socks5SuccessReply = []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 // appropriate failure reply (0x02 ruleset / 0x01 exhaustion). A failure leaves
 // the connection in a state the caller should close.
 func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (target string, successReply []byte, account string, err error) {
-	br := bufio.NewReader(client)
+	// Read exactly the handshake bytes; pipelined payload belongs to the tunnel.
+	var br io.Reader = client
 	// Greeting: version, nmethods, methods.
 	var ver [1]byte
 	if _, err := io.ReadFull(br, ver[:]); err != nil {
@@ -217,7 +297,7 @@ func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword fun
 // the service can check per-client keys). On mismatch it replies 0x01 (failure)
 // and returns an error so the caller closes the connection; the client MUST
 // close on 0x01 per the RFC.
-func socks5ServerAuth(br *bufio.Reader, client net.Conn, authToken string, authPassword func(password string) (string, bool)) (account string, err error) {
+func socks5ServerAuth(br io.Reader, client net.Conn, authToken string, authPassword func(password string) (string, bool)) (account string, err error) {
 	// Sub-negotiation version (0x01), username length, username, password
 	// length, password.
 	var ver [1]byte
@@ -347,6 +427,15 @@ func (d *drainConn) Read(p []byte) (int, error) {
 	return d.r.Read(p)
 }
 
+// CloseWrite forwards to the underlying conn when it supports half-close, so a
+// pipe's EOF propagation still reaches the peer through this wrapper.
+func (d *drainConn) CloseWrite() error {
+	if cw, ok := d.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 // --- default forwarder -----------------------------------------------------
 
 // tcpForwarder is the default Forwarder. It dials the upstream node and
@@ -365,12 +454,50 @@ type tcpForwarder struct {
 // dialNode or from pipe is surfaced; a pipe error does NOT roll back bytes
 // already exchanged.
 func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.Proxy, target string) (uint64, uint64, error) {
+	start := time.Now()
 	upstream, err := f.dialNode(ctx, node, target)
+	if s, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok {
+		if err != nil {
+			s.connectMs = 0
+		} else {
+			s.connectMs = max(1, time.Since(start).Milliseconds())
+			s.established = true
+		}
+	}
 	if err != nil {
 		return 0, 0, err
 	}
 	defer upstream.Close()
-	return pipe(client, upstream, forwardIdleTimeout(ctx))
+	if sample, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok && sample.traffic != nil {
+		sample.trafficReported = true
+		return pipeContext(ctx, client, upstream, forwardIdleTimeout(ctx), sample.traffic)
+	}
+	return pipeContext(ctx, client, upstream, forwardIdleTimeout(ctx))
+}
+
+// forwardSample carries the bounded connect (handshake / time-to-first-byte)
+// time measured by the forwarder for the current attempt. The Service resets it
+// before each Forward and reads it afterwards to record a handshake-scoped
+// latency sample, rather than the full tunnel lifetime — a long-lived tunnel
+// says nothing about how fast a node is, and would drown the latency signal.
+type forwardSample struct {
+	connectMs       int64
+	established     bool
+	traffic         func(up, down uint64)
+	trafficReported bool
+}
+
+// forwardSampleKey is the context key for the per-attempt forwardSample.
+type forwardSampleKey struct{}
+
+// forwardLatencySample returns the per-attempt connect time when the forwarder
+// measured one, otherwise fallbackMs (the bounded forward duration for this
+// attempt, excluding retry sleeps between attempts).
+func forwardLatencySample(ctx context.Context, fallbackMs int) int {
+	if s, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok && s.connectMs > 0 {
+		return int(s.connectMs)
+	}
+	return fallbackMs
 }
 
 // forwardIdleTimeout extracts the idle timeout threaded through the context by
@@ -407,86 +534,54 @@ type handshakeTimeoutKey struct{}
 // handshake. The returned net.Conn is already handshaked and addressed to
 // target so the caller can pipe bytes directly.
 func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target string) (net.Conn, error) {
-	switch node.Scheme {
-	case model.SchemeSS, model.SchemeVMess, model.SchemeTrojan, model.SchemeSocks4, model.SchemeHysteria2, model.SchemeAnyTLS:
-		d, err := proxydial.New(node)
-		if err != nil {
-			// Unsupported transport (e.g. vmess grpc/h2): refuse rather than
-			// raw-TCP fallback — piping client bytes to a protocol-speaking
-			// node without a handshake just hangs the client. SOCKS4 is routed
-			// here because net/http can't speak socks4://, so the entry layer
-			// must perform the real SOCKS4/4a handshake via proxydial.
-			return nil, fmt.Errorf("entry: cannot forward via %s: %w", node.Scheme, err)
-		}
-		return d.Dial(ctx, node, target)
-	}
-
-	addr := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
-	upstream, err := f.dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	// Cap the upstream handshake reads so a black-hole upstream (accepts the
-	// TCP dial but never speaks the proxy protocol) fails fast instead of
-	// hanging until the dialer's context deadline. Cleared on success so the
-	// pipe idle deadline takes over for the bulk transfer.
-	hsto := forwardHandshakeTimeout(ctx)
-	_ = upstream.SetReadDeadline(time.Now().Add(hsto))
-	defer func() { _ = upstream.SetReadDeadline(time.Time{}) }()
-	switch node.Scheme {
-	case model.SchemeHTTP, model.SchemeHTTPS:
-		// Issue CONNECT through the HTTP proxy. When the node carries
-		// credentials, send Proxy-Authorization (RFC 7235) so authenticating
-		// upstreams accept the tunnel instead of replying 407. A password-only
-		// node (valid RFC 7235 userinfo ":password") is covered too: the gate is
-		// on either field being set, and the creds construction below already
-		// yields ":password" when username is empty.
-		req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
-		if node.Username != "" || node.Password != "" {
-			creds := node.Username + ":" + node.Password
-			req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(creds)) + "\r\n"
-		}
-		req += "\r\n"
-		if _, err := upstream.Write([]byte(req)); err != nil {
-			_ = upstream.Close()
-			return nil, err
-		}
-		if err := readHTTPConnectReply(upstream); err != nil {
-			_ = upstream.Close()
-			return nil, err
-		}
-	case model.SchemeSocks5:
-		if err := socks5ClientHandshake(upstream, target, node.Username, node.Password); err != nil {
-			_ = upstream.Close()
-			return nil, err
-		}
-	}
-	return upstream, nil
+	ctx, cancel := context.WithTimeout(ctx, forwardHandshakeTimeout(ctx))
+	defer cancel()
+	return proxydial.DialWith(ctx, node, target, f.dialer)
 }
 
-// readHTTPConnectReply reads the CONNECT response status line + headers and
-// accepts any 2xx (200–299). The status code is parsed from field 2 of the
-// status line (e.g. "HTTP/1.1 200 OK"); a parse failure falls back to the
-// legacy substring check so a malformed-but-successful reply still tunnels.
-func readHTTPConnectReply(r io.Reader) error {
+// readHTTPConnectReply reads the CONNECT response status line + headers from r
+// and accepts any 2xx (200–299). It returns a net.Conn that replays any bytes
+// the reply's buffer read beyond the header terminator, so a server payload
+// that arrived in the same packet as the 200 header is not lost. Callers MUST
+// close the returned conn. When r is not a net.Conn (a bare reader in tests)
+// the returned conn is a bufConn limited to the reader's remaining bytes.
+func readHTTPConnectReply(r io.Reader) (net.Conn, error) {
 	br := bufio.NewReader(r)
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !isHTTP2xx(line) {
-		return fmt.Errorf("connect failed: %s", strings.TrimSpace(line))
+		return nil, fmt.Errorf("connect failed: %s", strings.TrimSpace(line))
 	}
 	for {
 		hl, err := br.ReadString('\n')
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if hl == "\r\n" || hl == "\n" {
-			return nil
+			break
 		}
 	}
+	if c, ok := r.(net.Conn); ok {
+		return &drainConn{r: br, Conn: c}, nil
+	}
+	return &readOnlyConn{r: br}, nil
 }
+
+// readOnlyConn adapts a bufio.Reader to net.Conn for the non-net.Conn reader
+// case of readHTTPConnectReply (tests passing a bare reader). Reads drain the
+// reader; writes, closes, and deadline changes are no-ops.
+type readOnlyConn struct{ r *bufio.Reader }
+
+func (c *readOnlyConn) Read(p []byte) (int, error)       { return c.r.Read(p) }
+func (c *readOnlyConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *readOnlyConn) Close() error                     { return nil }
+func (c *readOnlyConn) LocalAddr() net.Addr              { return nil }
+func (c *readOnlyConn) RemoteAddr() net.Addr             { return nil }
+func (c *readOnlyConn) SetDeadline(time.Time) error      { return nil }
+func (c *readOnlyConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *readOnlyConn) SetWriteDeadline(time.Time) error { return nil }
 
 // socks5ClientHandshake performs the client side of a SOCKS5 CONNECT to target
 // (host:port) over the upstream connection. When username OR password is
@@ -496,115 +591,6 @@ func readHTTPConnectReply(r io.Reader) error {
 // sub-negotiation: RFC 1929 permits a zero-length username (ULen=0), and some
 // SOCKS5 servers treat the password as a shared token and ignore the username
 // field, so ULen=0 is emitted and no username bytes are appended.
-func socks5ClientHandshake(upstream net.Conn, target, username, password string) error {
-	host, portStr, err := net.SplitHostPort(target)
-	if err != nil {
-		return err
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 || port > 65535 {
-		return fmt.Errorf("bad port: %s", portStr)
-	}
-	// Greeting: offer no-auth, plus user/pass (0x02) when credentials are set.
-	// A password configured with no username (a SOCKS5-only proxy that treats
-	// the password as the shared token) still needs the method offered; the
-	// server-side handshake ignores the username field, so offering 0x02 with a
-	// blank username is valid.
-	if username != "" || password != "" {
-		if _, err := upstream.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
-			return err
-		}
-	} else {
-		if _, err := upstream.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-			return err
-		}
-	}
-	resp := make([]byte, 2)
-	if _, err := io.ReadFull(upstream, resp); err != nil {
-		return err
-	}
-	if resp[0] != 0x05 {
-		return errors.New("socks5: bad version")
-	}
-	switch resp[1] {
-	case 0x00:
-		// no-auth selected (server may pick this even when we offered 0x02)
-	case 0x02:
-		// RFC 1929 username/password sub-negotiation. A password-only node
-		// (username == "") is valid: the greeting above offered 0x02 whenever
-		// either field was set, and RFC 1929 permits a zero-length username
-		// (ULen=0). Some SOCKS5 servers treat the password as a shared token
-		// and ignore the username field, so we do NOT bail on an empty
-		// username here — byte(len(username)) emits 0 and the append below
-		// appends nothing, producing the correct ULen=0 framing.
-		if len(username) > 255 || len(password) > 255 {
-			return errors.New("socks5: credential too long")
-		}
-		sub := []byte{0x01, byte(len(username))}
-		sub = append(sub, username...)
-		sub = append(sub, byte(len(password)))
-		sub = append(sub, password...)
-		if _, err := upstream.Write(sub); err != nil {
-			return err
-		}
-		ack := make([]byte, 2)
-		if _, err := io.ReadFull(upstream, ack); err != nil {
-			return err
-		}
-		if ack[0] != 0x01 || ack[1] != 0x00 {
-			return errors.New("socks5: auth rejected")
-		}
-	default:
-		return fmt.Errorf("socks5: greeting rejected 0x%02x", resp[1])
-	}
-	// Request.
-	req := []byte{0x05, 0x01, 0x00}
-	if ip := net.ParseIP(host); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			req = append(req, 0x01)
-			req = append(req, v4...)
-		} else {
-			req = append(req, 0x04)
-			req = append(req, ip.To16()...)
-		}
-	} else {
-		if len(host) > 255 {
-			return errors.New("socks5: host too long")
-		}
-		req = append(req, 0x03, byte(len(host)))
-		req = append(req, host...)
-	}
-	portBytes := []byte{byte(port >> 8), byte(port & 0xff)}
-	req = append(req, portBytes...)
-	if _, err := upstream.Write(req); err != nil {
-		return err
-	}
-	rep := make([]byte, 4)
-	if _, err := io.ReadFull(upstream, rep); err != nil {
-		return err
-	}
-	if rep[1] != 0x00 {
-		return fmt.Errorf("socks5: connect rejected 0x%02x", rep[1])
-	}
-	// Drain the bind address based on the address type.
-	var rest int
-	switch rep[3] {
-	case 0x01:
-		rest = 4 + 2
-	case 0x04:
-		rest = 16 + 2
-	case 0x03:
-		ln := make([]byte, 1)
-		if _, err := io.ReadFull(upstream, ln); err != nil {
-			return err
-		}
-		rest = int(ln[0]) + 2
-	default:
-		return errors.New("socks5: bad bind atyp")
-	}
-	buf := make([]byte, rest)
-	if _, err := io.ReadFull(upstream, buf); err != nil {
-		return err
-	}
-	return nil
+func socks5ClientHandshake(conn net.Conn, target, username, password string) error {
+	return proxydial.HandshakeSOCKS5(conn, target, username, password)
 }

@@ -4,11 +4,11 @@
 
 Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 在 `/api/ws`。
 
-认证:`POST /api/auth/login` 建立会话。前端把 session token 存在 localStorage(`ep_session`)。受保护的 `/api/*` 端点(除 `/api/auth/*`、`/api/sub*`、`/api/health`、`/api/metrics` 外)需要有效会话 — 接受 `Authorization: Bearer <token>` 头 **或** `session` cookie。浏览器 WebSocket 无法设头,可用 `?token=` 查询参数。缺失/无效 → 401。前端 auth-context 纯客户端会话簿记;后端每次受保护调用都须验证 token。
+认证：`POST /api/auth/login` 建立会话。前端把令牌存入 localStorage 的 `ep_session`。受保护接口接受 `Authorization: Bearer <token>` 或 `session` cookie，WebSocket 还可使用 `?token=`。登录和 2FA 登录、订阅、健康、版本及指标接口使用各自的公开访问规则；`/api/auth/session` 和 `/api/auth/logout` 仍须有效会话。后端每次受保护调用都校验会话和当前账号权限。
 
 **两种登录路径**(详见 §1):
 - **RBAC(用户名登录)** — 当 body 带 `username` 时,后端从用户存储解析该账户,校验 bcrypt 口令,拒绝已禁用账户;账户开启 2FA 时返回 `{ requires_2fa: true, challenge_token }`,客户端再 `POST /api/auth/login/2fa` 提交 TOTP/备份码换发正式 session。会话 token 携带 `username` + `role`(`admin`/`operator`/`viewer`),`GET /api/auth/session` 回显两者供前端按角色 gate admin-only 入口。
-- **Legacy/bootstrap(仅口令,无 username)** — 当 `username` 缺省或对应用户不存在时,回退到 config 的 bootstrap 口令(`auth.password`,默认 `admin`,支持 bcrypt hash,见 §1),以单 admin 身份发 session,兼容历史部署与无 RBAC 用户的环境。空角色与 dev 模式(无 authenticator)等同 admin。
+- **Legacy/bootstrap（仅口令）**：仅在省略 `username` 且不存在已启用的受管管理员时，使用配置中的 bootstrap 口令。明确填写不存在的用户名会返回 `401`。新 bootstrap 会话持久化来源标记；受管账号缺失时不再回退为管理员。
 
 **RBAC 三角色**(详见 §11):`admin`(全权)、`operator`(节点/源/分发/配置读写 + 诊断/抓取/排空,但**不能**管理用户 / 备份恢复 / 配置导入导出)、`viewer`(全只读)。写操作(POST/PUT/DELETE)对 viewer 一律 403;`/api/users*`、`/api/backup`、`/api/restore`、`/api/config/export`、`/api/config/import` 对非 admin 一律 403。
 
@@ -24,14 +24,23 @@ Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 
 - `POST /api/auth/login`
   - body:`{ username?: string, password: string, remember: boolean }`
   - RBAC 路径(`username` 非空且用户存在):解析账户 → 禁用账户 403 `{ error: "account disabled" }` → bcrypt 校验失败 401 → 2FA 已开则 200 `{ requires_2fa: true, challenge_token: string }`(`challenge_token` 为后端发的单次凭据,绑定 username+role+remember;验证前仅 peek 不消耗,失败可重试);否则 200 `{ token: string, expires_at: string(ISO) }`。
-  - Legacy 路径(`username` 缺省或用户不存在):回退到 `auth.password` bootstrap 口令,200 `{ token, expires_at }`,actor 为 `admin`。
-  - 401:`{ error: string }`(口令/用户错);403(账户禁用);429:per-IP 登录限流 + `Retry-After: <seconds>` 头 + `{ error: string }`。成功同时设 `session` cookie(`HttpOnly`、`SameSite=Strict`、TLS 时带 `Secure`)。
+  - 仅在没有已启用的受管管理员时，省略 `username` 可使用 bootstrap 口令。显式提供不存在的用户名返回 `401`；存在受管管理员时，省略用户名也返回 `401`。
+  - 401:`{ error: string }`(口令/用户错);403(账户禁用);429:per-IP 登录限流 + `Retry-After: <seconds>` 头 + `{ error: string }`。会话写入失败返回 `503`，不返回令牌、不设置 Cookie。成功同时设 `session` cookie(`HttpOnly`、`SameSite=Strict`、TLS 时带 `Secure`)。
   - 口令格式:`auth.password` 支持明文 **或** bcrypt hash(`$2` 前缀);bcrypt 时走 `bcrypt.CompareHashAndPassword`,否则维持明文常量时间比较。运维可手动把 config.yaml 的 `password` 换成 bcrypt hash(向后兼容,不强制迁移)。
 - `POST /api/auth/login/2fa`
   - body:`{ challenge_token: string, code: string }`
   - `code` 为 6 位 TOTP 码 **或** 一次性备份码(校验先 TOTP 后备份码);成功消耗 challenge 并换发正式 session。200 `{ token: string, expires_at: string(ISO) }` + 设 `session` cookie;401(失效 challenge / 用户不存在 / TOTP 与备份码均不符)。备份码命中即吊销(从用户 `BackupCodes` 切片移除并持久化);TOTP 失败不消耗 challenge,可重试。
+  - 正式会话写入失败返回 `503`，不设置 Cookie；重新登录后再完成 2FA。已经消费的 challenge 和备份码不会恢复。
 - `POST /api/auth/logout` — 受保护;200 `{ ok: true }`(吊销当前 token,清 `session` cookie)
-- `GET /api/auth/session` — 受保护;200 `{ authenticated: true, expires_at: string(ISO), username?: string, role?: string }`。`username`/`role` 仅在 RBAC 路径发(供前端按角色 gate admin-only 入口);legacy in-memory 路径回退到 `expires_at: "2099-01-01T00:00:00Z"` 不带身份。
+- `GET /api/auth/session` — 受保护；`200 { authenticated: true, expires_at: string(ISO), username: string, role: string }`。返回本次鉴权确认的当前角色和会话期限，前端据此显示权限入口。账号已删除返回 `401`，禁用或角色无效返回 `403`，账号或共享会话存储读取失败返回 `503`。前端收到会话接口的 `401` 或 `403` 时退出；暂时读取失败保留令牌并清空未确认的角色。
+
+会话鉴权、身份查询和订阅令牌读取共用 `resolveSession`。普通受保护请求只解析一次会话，再读取当前账号权限；元信息接口读取失败时仍返回公开统计，但省略订阅令牌。账号恢复可读后，未被撤销的会话可以继续使用。前端在登录、挂载、窗口获得焦点和跨标签页会话变化时读取当前身份；已登录且页面可见时每分钟重查。重叠请求复用，旧会话响应不能覆盖新的登录状态。
+
+持久化会话新增可选 `bootstrap` 标记，不改变数据库表结构或备份版本。既有受管账号的会话继续有效；旧版带 `admin` 身份、但已没有对应账号且没有来源标记的会话需要重新登录，避免与已删除的受管管理员混淆。更早的纯期限记录仍按 legacy 身份兼容，若存在同名 `admin` 账号则应用其当前权限。
+
+会话签发和撤销在单进程内串行。持久化删除失败时，本进程禁止重新加载被撤销的令牌、用户会话或全部旧会话，会话存储恢复写入后，新登录可继续使用。退出及用户撤销失败写入审计日志。单令牌退出、全局 bootstrap 改密和直接撤销仍需成功删除持久化记录；故障消除后应重试，否则残留记录可能在重启后恢复。受管账号改密、停用和关闭 2FA 已持久化新版本，即使旧会话清理失败，后续请求及重启后也拒绝旧版本。SQL 后端每次鉴权读取共享会话记录，成功删除会话后，其他实例的后续请求也返回 `401`，无需等待缓存过期。已经通过鉴权的 HTTP 请求不在这项保证内；WebSocket 的后续事件需再次校验，详见第 6 节。bbolt 保留单进程缓存。
+
+SQL 会话读取故障返回 `503`，客户端保留令牌等待恢复；明确缺失或过期返回 `401`。读取和写入遵守请求取消。账号写入通过 `ChangeUser` 原子更新，受管会话携带账号的 `session_version`。每次鉴权检查版本；改密前已验证的登录或 2FA challenge 即使晚完成，也无法生成可用的旧凭据会话。
 
 ## 2. Dashboard / Stats
 - `GET /api/stats` →
@@ -47,6 +56,10 @@ Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 
     "currentDownloadSpeed": number,
     "totalUpload": number,          // 累计 bytes
     "totalDownload": number,
+    "probeSuccessCount": number,
+    "probeFailureCount": number,
+    "forwardSuccessCount": number,
+    "forwardFailureCount": number,
     "byStatus": { "healthy": N, "pending": N, "unavailable": N, "blacklisted": N, "disabled": N },
     "byProtocol": { "HTTP": N, "HTTPS": N, "SOCKS5": N, "SOCKS4": N, "SS": N, "VMess": N, "Trojan": N, "VLESS": N, "TUIC": N, "Hysteria2": N, "AnyTLS": N },
     "byRegion": { "Asia Pacific": N, "Europe": N, "North America": N, "Oceania": N, "Other": N },
@@ -54,6 +67,8 @@ Base URL:同源(前端由后端在 `/` 提供)。API 在 `/api` 下。WebSocket 
     "byTier": { "ultrafast": N, "fast": N, "medium": N, "slow": N, "auto": N }
   }
   ```
+
+  探测计数汇总整个存储池；转发计数来自本进程的运行指标。当前速度为最近 5 秒上报字节的平均值，空闲 5 秒后归零。默认转发器在连接期间分批上报字节。
 
   > `byProtocol` 的 key 是 `protocolLabel(scheme)` 大写化的协议标签(11 种)。未匹配的 scheme 以原始小写串回退。`byTier` 用 `model.SpeedTier(latencyMs)`。
 
@@ -97,8 +112,10 @@ Node JSON(所有节点响应的单对象 shape):
 
 - **`successCount` / `failureCount`** — probe 存活计数,由 checker/scheduler 探测路径递增,持久化在 model 上。
 - **`forwardSuccessCount` / `forwardFailureCount`** — 真实转发成败,entry listener 写入 `metrics` store(内存,非持久化),由 `nodeDTOWithMetrics(p, m)` overlay 到 DTO;`m` 为 nil 时(如测试)保持 0。entry listener 从不触碰 `model.SuccessCount`。
+- **`activeConnections` / `uploadTotal` / `downloadTotal`**：连接数来自实时指标，流量为存储值加本进程记录的字节数。
+- **`sourceId`**：持久化来源身份，供同名来源区分和筛选。
 - **`ipQualityScore` / `ipQualityType` / `asn` / `asOrg`** — 离线评分(`internal/ipquality`),仅在节点测活确认存活后、对出口 IP 评估。0 + 空 type 表示未评估。ASN/ASOrg 来自 MaxMind GeoLite2-ASN。
-- **`status`** — 由 `Proxy.CurrentStatus()` 派生:`blacklisted`/`disabled` 显式优先 → `Enabled=false` → `disabled` → `LastCheck` 零值 → `pending` → `Alive=true` → `healthy`,否则 `unavailable`。
+- **`status`** — 由 `Proxy.CurrentStatus()` 派生:`blacklisted`/`disabled` 显式优先 → `Enabled=false` → `disabled` → `LastCheck` 零值 → `pending` → `Alive=true` 且健康结果与源 TTL 均未到期 → `healthy`，否则 `unavailable`。
 - **`speedTier`** — `model.SpeedTier(latencyMs)`:`<200`=ultrafast、`<500`=fast、`<1500`=medium、`>=1500`=slow、`<=0`=auto。
 
 端点:
@@ -110,15 +127,19 @@ Node JSON(所有节点响应的单对象 shape):
 - `GET /api/nodes/:id` → Node | 404
 - `POST /api/nodes` — 添加手动节点。body:`{ name, protocol, host, port, ...optional }` → Node (201)
 - `PUT /api/nodes/:id` — 更新节点(手动节点)。body:partial Node → Node
+- 重复创建同一连接配置、或编辑后的配置与另一节点重复时返回 `409`，保留原记录。修改协议、地址或凭据后清除旧健康结果、出口评分和退避状态，等待重新探测；改名保留健康结果。
 - `DELETE /api/nodes/:id` → 204
 - `POST /api/nodes/:id/probe` → `{ latency, healthy, error }`(单节点健康探测,走 checker)
 - `POST /api/nodes/:id/blacklist` → Node(status=blacklisted)
-- `POST /api/nodes/:id/enable` → Node(启用,从 disabled 转 healthy)
+- `POST /api/nodes/:id/enable` → Node（启用，状态由现有健康结果及有效期决定）
 - `POST /api/nodes/:id/disable` → Node(status=disabled)
-- Bulk:`POST /api/nodes/bulk` body:`{ ids: string[], action: "probe"|"blacklist"|"enable"|"disable"|"remove" }` → `{ affected: number }`
+- Bulk:`POST /api/nodes/bulk` body:`{ ids: string[], action: "probe"|"blacklist"|"enable"|"disable"|"remove" }` → `{ affected: number, errors?: [{ id, error }] }`
+  - 重复 ID 只处理一次，`errors` 按请求中的首次出现顺序返回。`probe` 使用检查器的共享并发名额，完成一个节点即回写，整批结束后同步返回。`affected` 是成功处理并回写的节点数，包含已确认不可用的节点，不等于健康节点数。
+  - 取消未完成探测时，保留此前成功回写；未完成节点不会增加探测失败计数。读写失败、节点已删除或配置已改变均计入逐节点错误。
+- 手动和后台探测交错时，已接受结果的最近成功、失败和在线时间不会因旧快照回退。连续失败次数在当前记录上累计，后台回写后重新计算退避；比已存储 `LastCheck` 更早的结果不覆盖当前记录。
 - `GET /api/nodes/regions` → `["Asia Pacific","Europe","North America","Oceania","Other"]`
 - `GET /api/nodes/export?format=csv&<同 list 的 filter/sort 参数>` → CSV 下载(admin/operator/viewer 均可,只读导出)
-  - `format` 仅 `csv`(省略亦同),其它值 → 400 `unsupported export format %q (only csv)`。
+  - `format=csv`（默认）输出 CSV；`format=plain` 输出逐行分享链接。其他格式返回 `400`。两种格式均按会话鉴权，无需订阅令牌，默认包含所有已存储节点。
   - 复用 `GET /api/nodes` 的全部 query(`search`/`protocol`/`region`/`country`/`status`/`tier`/`source`/`anonymity`/`alive`/`enabled`/`sort`/`dir`),同口径过滤 + 排序。
   - 响应:`Content-Type: text/csv; charset=utf-8`、`Content-Disposition: attachment; filename="astroxy-nodes.csv"`,首写 UTF-8 BOM(`EF BB BF`,供 Excel 正确识别编码)。
   - 表头 19 列:`id,name,host,port,protocol,country,country_code,region,tier,status,enabled,anonymity,latency_ms,source,success_count,failure_count,forward_success,forward_failure,latest_error`。`protocol` 为 `protocolLabel(scheme)` 大写标签;`tier` 为 `model.SpeedTier(latencyMs)`;`status` 为 `CurrentStatus()`;`forward_success`/`forward_failure` 来自 metrics overlay(同 §3 DTO)。
@@ -131,23 +152,32 @@ Source JSON:
   "name": "string",
   "url": "string",
   "type": "subscription|manual|list|geonode|clash|base64",
-  "format": "auto|base64|clash|json|raw|csv",
-  "status": "active|error|refreshing",
+  "format": "auto|base64|clash|json|raw",
+  "scheme": "string",
+  "timeout_s": number,
+  "status": "active|disabled|error|refreshing",
   "enabled": boolean,
-  "refreshInterval": "string (e.g. 6h)",
+  "refreshInterval": "string (e.g. 6h; empty inherits global interval)",
   "lastRefresh": "ISO|null",
   "nextRefresh": "ISO|null",
   "nodeCount": number,
-  "quality": "excellent|good|fair|poor",
+  "quality": "unknown|excellent|good|fair|poor",
   "lastError": "string|null"
 }
 ```
 - `GET /api/sources` → Source[]
-- `POST /api/sources` body:`{ name, url, format, refreshInterval, enabled }` → Source (201)
+- `POST /api/sources` body:`{ name, url, format, scheme?, timeout_s?, refreshInterval, enabled }` → Source (201)
 - `PUT /api/sources/:id` → Source
+- 来源身份迁移与运行状态更新在存储事务中完成；刷新完成不会覆盖并发禁用、恢复已删除来源。重复创建或迁移到已存在的身份返回 `409`。来源名称、URL 和刷新间隔需通过校验。
+- `scheme` 用于没有显式协议的地址；`timeout_s` 为非负整数秒，`0` 使用默认 30 秒，超出 Go duration 范围时拒绝。更新字段类型错误返回 `400`。
+- 来源改名或更换 URL 时，在同一事务内同步已有节点的 `SourceID` 和来源名称，保留健康、人工状态和节点名称；无来源 ID 的旧节点不按名称猜测归属。
+- `format=auto` 自动识别 Clash YAML、Base64、GeoNode JSON、分享链接和 `host:port`；显式格式优先于原适配器类型。
+- 定时刷新按各来源的独立周期执行；空 `refreshInterval` 跟随全局周期。创建时省略该字段仍默认 `6h`，显式传 `""` 可跟随全局设置。手动刷新跳过周期限制，同一来源的并发请求共享一个抓取任务；全部来源共用 6 个抓取名额。
+- 到期来源独立启动，慢来源不会阻塞其他来源的下一轮调度。来源失败至少间隔 1 秒再自动尝试，正常周期仍从上次完成时间计算；手动重试跳过该退避。自动调度发布逐源事件，手动全量刷新另有批次开始和结束事件。
+- `nextRefresh` 使用运行中调度器的实际截止时间。关闭自动刷新、禁用来源或手动导入来源时为 `null`。初始化状态单独持久化，删除全部来源或恢复空来源列表后，重启不会重新导入配置种子。
 - `DELETE /api/sources/:id` → 204
-- `POST /api/sources/:id/refresh` → `{ job_id }`(异步刷新)
-- `POST /api/sources/refresh-all` → `{ job_id }`
+- `POST /api/sources/:id/refresh` → `{ job_id }`，等待该来源完成；失败返回错误。来源不存在为 `404`，来源已禁用为 `409`。
+- `POST /api/sources/refresh-all` → `{ job_id }`，异步执行，逐源结果经事件总线上报。
 
 ## 5. Import(粘贴内容)
 - `POST /api/import/parse` body:`{ content: string, format?: "auto"|"raw"|"base64"|"clash"|"json"|"csv" }` →
@@ -157,17 +187,25 @@ Source JSON:
 ## 6. Health Check / Diagnostics jobs
 - `POST /api/check` → `{ job_id }`(已在跑则返回同一 id)
 - `GET /api/check/active` → `{ job_id, done, total, healthy, unhealthy }` | `{}` 无任务
+- `GET /api/check/active?job_id=<id>` → `{ job_id, done, total, healthy, unhealthy, running, err? }`。支持当前任务和最近一次结束结果；重启或结果已被新任务替换时返回 `404`。不带参数的旧接口保持原行为。
+- `unhealthy = done - healthy`，待检查节点不计入不可用。`done` 只计成功回写的批次。任务失败时结束结果和事件均带 `err`；客户端按 `job_id` 区分任务，在丢失事件时轮询指定任务。
 - WebSocket `/api/ws` 流式 JSON 事件(生产代码实际发布):
 
   ```json
   { "type": "check.progress", "done": N, "total": N, "healthy": N, "unhealthy": N, "job_id": "string" }
-  { "type": "check.done", "done": N, "total": N, "healthy": N, "unhealthy": N, "job_id": "string", "duration_ms": N }
-  { "type": "fetch.start", "source": "string?", "job_id": "string?", "total": N }
-  { "type": "fetch.done", "source": "string", "count": N, "job_id": "string", "err": "string?" }
-  { "type": "fetch.error", "source": "string", "job_id": "string", "err": "string" }
+  { "type": "check.done", "done": N, "total": N, "healthy": N, "unhealthy": N, "job_id": "string", "err": "string?" }
+  { "type": "fetch.start", "source": "string?", "sourceId": "string?", "job_id": "string?", "total": N }
+  { "type": "fetch.done", "source": "string", "sourceId": "string?", "count": N, "job_id": "string", "err": "string?" }
+  { "type": "fetch.error", "source": "string", "sourceId": "string?", "job_id": "string", "err": "string" }
   ```
 
-  > 事件类型在 `internal/eventbus` 共定义 8 个,但 `log` / `traffic` / `node.event` 三类目前**无生产者发布**(仅有构造器与消费者脚手架)。WS Origin 校验由 `OriginPatterns` 从 `cfg.API.CORSOrigins` 派生(同源/缺失 Origin 放行);已移除 `InsecureSkipVerify: true`。有 bus 时 `streamBus` 发原始 `eventbus.Event`(`omitempty`);无 bus 时回退 `streamScheduler` 发更扁的 `{type,done,total,healthy,unhealthy,[job_id],[err]}`。
+  事件总线还发布 `log`、`traffic` 和 `node.event`。日志来自调度器及入口；流量来自主程序定时采样；节点事件来自状态变更。事件总线消息的零值字段可能省略，客户端应按 `0` 处理。`duration_ms` 为可选扩展字段，当前调度器未提供。WS Origin 校验使用 CORS 白名单，同时允许同源和缺失 Origin 的请求。
+
+  `traffic.upload` 和 `traffic.download` 为本进程累计字节；`currentUploadSpeed` 和 `currentDownloadSpeed` 为最近 5 秒平均速率，单位 B/s。主程序发送速率零值，确保空闲后清零。旧生产者未提供速率时，界面回退到 `/stats`，不把累计量作为速度。
+
+  WebSocket 每次推送前重新校验会话和当前账号，空闲时每 15 秒复核一次，到期时单独关闭。会话失效用 `4001`，角色变化用 `4003`，存储暂时不可用用 `1013`。前端收到这些关闭码后重新校验身份；临时故障保留令牌，恢复连接后再次确认权限。每次校验和写入各有 5 秒超时。已通过校验、正在写入的事件无法追回。
+
+  `/api/ws` 的认证顺序为 Bearer、显式 `?token=`、session cookie；显式无效令牌不会回退到 cookie。其他接口的原顺序不变。自动重连耗尽后显示提示，可手动重连并刷新数据；成功连接后移除提示。WS 中断后流量速率回退到 `/stats`，收到新样本后恢复实时显示。
 
 ## 7. Diagnostics / Events / Logs
 - `GET /api/events?limit=50` → HealthEvent[]
@@ -175,8 +213,8 @@ Source JSON:
   { "id":"string","nodeId":"string","nodeName":"string","type":"healthy|unhealthy|recovered|blacklisted","timestamp":"ISO","message":"string" }
   ```
 - `GET /api/logs?limit=100&level=&search=` → `{ items: [{id, time, level, message, actor?, ip?}], total }`(事件日志;level 过滤 all/audit/info/warn/error)。后端维护 ring buffer(如最近 1000 条)。新增 `audit` 级别专记变更操作(POST/PUT/DELETE)的 actor + 客户端 IP;`/api/logs?level=audit` 即审计视图。`actor` 为 `"admin"`(会话/Bearer)或 `"key:<name>"`(X-API-Key)或系统日志时为空。
-- `GET /api/traffic?hours=24` → `[{ timestamp, upload, download }]`(按小时桶;listener 关闭时为 0,后端合成 0 让图表能渲染)
-- `GET /api/diagnostics/problematic?limit=5` → Node[](按失败率排序)
+- `GET /api/traffic?hours=24`（最多 168 小时） → `[{ timestamp, upload, download }]`(按小时桶;listener 关闭时为 0,后端合成 0 让图表能渲染)
+- `GET /api/diagnostics/problematic?limit=5` → Node[]（只包含有探测失败记录的节点，按失败率排序）
 - `GET /api/diagnostics/top-traffic?limit=5` → Node[](按 downloadTotal 排序)
 - `GET /api/diagnostics/error-distribution` → `[{ type, count }]`(聚合 latestError 分类:"Connection Timeout"、"Connection Refused"、"SSL Error"、"DNS Resolution"、"Other")
 - `GET /api/diagnostics/latency-distribution` → `[{ range, count }]`(带:0-50、50-100、100-150、150-200、200+)
@@ -208,12 +246,24 @@ Settings JSON(设置页整体保存该对象):
   "refreshOnStartup": boolean,
   "enableGeoIP": boolean,
   "geoIPDatabase": "maxmind|ipinfo|ip2location",
-  "preferredRegions": "string"
+  "preferredRegions": "Any|Asia Pacific|Europe|North America|Oceania|Other",
+  "subToken": "string",           // 仅 admin 可读写；显式空串关闭订阅
+  "nodeTTL": number               // 秒；0 不再给抓取节点设置过期时间
 }
 ```
-- `GET /api/config` → Settings(从不返回 `auth.password`;用 `hasPassword: true` 标记)
-- `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`(持久化到 config 文件;能热改的当场应用,listener/端口变更标记 needsReload)。`requiresReload` 仅在 **mode 切换(proxy↔distributor)** 或 **listener 端口变更(httpPort/socksPort)** 时为 `true` —— 这两类必须重启 listener 才能生效;其余字段(strategy、healthCheckInterval、healthCheckTimeout、maxRetries、retryDelay、unhealthyThreshold、autoBlacklist、nodeTTL、reaperInterval、refreshInterval 等)经 `entry.UpdateConfig` / `scheduler.UpdateConfig` / `source.Manager.Rebuild` 热加载,无需重启。
-- `POST /api/config/reload` → `{ ok: true }`(用新配置重启 listener/scheduler)
+- `GET /api/config` → Settings（附 `requiresReload`；从不返回 `auth.password`，用 `hasPassword: true` 标记）。`subToken` 是公开订阅源的共享凭据，仅 admin 可读写；viewer/operator 的响应省略该值，保存时忽略他们提交的令牌字段。
+- `PUT /api/config` body:Settings → `{ ok: true, requiresReload: boolean }`。支持部分字段更新；未提交的字段保留当前值。保存与热应用串行执行，避免旧请求晚完成时回滚新配置。
+- 管理员显式提交 `subToken: ""` 会清空令牌并关闭公开订阅，旧令牌立即失效；省略该字段保留原值。显式 `nodeTTL: 0` 关闭后续抓取的过期时间设置；已存储节点要等重新抓取后才更新，不批量改写现有期限。
+- 秒、毫秒和小时配置必须能转换为 Go duration，超界请求返回 `400`，不会写入配置或热应用。请求体读取中断也返回 `400`，不会导入已经收到的部分 YAML。
+- `requiresReload` 表示已保存配置与本次进程启动配置之间仍存在待重启差异，包括 `mode`、`httpPort`、`socksPort`、`enableMultiPort`、启用时的端口范围、`bindAddress`、`allowLan`、`enableMetrics`、`enableGeoIP` 和 `geoIPDatabase`。后续保存无关字段或重复应用配置不会清除该状态；恢复为启动配置后才消除差异。导入配置或恢复数据库后保持重启提示。
+- `autoRefresh` 可在运行中开关；缩短刷新、检查或清理周期会立即重建对应定时器，无需等旧周期结束。
+- `healthCheckTimeout` 经 `Checker.SetTimeoutS` 即时生效，无需重启。策略、重试、阈值、检查周期、抓取周期等通过保存 hook 更新；订阅令牌通过 `Server.SetSubToken` 热更新。
+- 入口端口允许 `0`，表示关闭对应监听；两个端口均为 `0` 也是有效配置。
+- `preferredRegions` 默认 `Any`，空值也归一为 `Any`；地区名忽略大小写和首尾空格，非法值返回 `400`。代理入口优先选择该地区的健康节点，没有匹配候选时回退到其他健康节点。五种策略、粘性会话和失败重试共用此规则；显式指定节点的路由优先。保存后作用于新连接，不中断已有隧道，不改变订阅或分发筛选。国家信息缺失时归入 `Other`；关闭 GeoIP 后仍可使用节点已有的国家信息。
+- `geoIPDatabase` 选择 GeoIP 查询来源，保存后需重启。`maxmind` 使用 `geo.mmdb_sources`，未配置来源时使用 `geo.mmdb_path`，无本地文件或文件打开失败时使用 `geo.online_url`。`ipinfo` 使用 `https://ipinfo.io/<IP>/json`；`ip2location` 使用 `https://api.ip2location.io/?ip=<IP>`，均为免密钥在线查询。选中在线服务时不加载或下载 MMDB。`enableGeoIP: false` 优先关闭全部 GeoIP 查询。
+- 在线服务失败或返回无效国家代码时不缓存结果，也不把节点改为不可用；下一次探测可重新查询。已有国家信息按检查器规则保留。
+- `enableMultiPort: true` 时，`portRangeStart` 和 `portRangeEnd` 必须满足 `1 <= start <= end <= 65535`，且不得覆盖已启用的 `httpPort` / `socksPort`。每个范围端口都支持 HTTP CONNECT 和 SOCKS5，共用健康池和现有认证、路由策略，不固定绑定节点。开启、关闭或更改已启用范围均需重启；禁用时修改范围不产生待重启差异。分发模式不建立入口。
+- `POST /api/config/reload` → `{ ok: true, requiresReload: boolean }`。重新应用可动态更新的配置；待重启项仍返回 `requiresReload: true`。端口和运行模式在进程重启后生效，`GET /api/health`、`GET /api/stats` 的 `mode` 报告当前实际运行模式。
 - `GET /api/config/export[?include_secrets=true]` → YAML 下载(admin only,审计为敏感 GET)
   - 默认脱敏:导出的 YAML 把 `auth.password`、`auth.sub_token`、`entry.auth_token`、`entry.api_keys[].key` 替换为 `"<redacted>"`(字符串占位,不泄露真实凭据)。
   - `?include_secrets=true` 仅 admin,返回含真实凭据的完整 YAML。
@@ -224,9 +274,11 @@ Settings JSON(设置页整体保存该对象):
   - 危险操作:导入前前端应 confirm;审计记 `POST /api/config/import`。
 - `logLevel` 现已生效:启动时由 `internal/logx` 解析为 debug/info/warn/error 分级 logger,作用于 main、scheduler、entry 的运行时日志;`PUT /api/config` 改 `logLevel` 后经 save hook 调 `appLog.SetLevel` **热生效,无需重启**(P2 已接 onSave 热更新)。
 
+`GET /api/config` 的 `requiresReload` 为只读状态。设置页刷新后仍显示待重启提示；不会把重新应用 hook 当作监听器已重启。设置页的“撤销修改”恢复最近读取或保存的值，不发送写请求。
+
 ## 8a. Entry 配置(独立段,持久化在同一 YAML)
 
-`entry` 段与 `api/config` 的 Settings 对象分开管理,经 `/api/entry/keys` 端点热改(`api_keys` / `rules`);`auth_token` / `allow_private_targets` 等字段经 `PUT /api/config` 写入后热加载:
+`entry` 与 `/api/config` 的 Settings 对象分开管理。`/api/entry/keys` 只修改 `api_keys`。`auth_token`、`allow_private_targets` 和 `rules` 通过完整配置导入热应用，或修改 YAML 后重启；Settings 局部更新不暴露这些字段。
 
 ```yaml
 entry:
@@ -234,7 +286,7 @@ entry:
   socks_port: 0
   bind_address: "0.0.0.0"
   allow_lan: true
-  auth_token: ""                   # 全局入口 token(空则放行无限制)
+  auth_token: ""                   # 全局入口 token；与 api_keys 同时为空才免认证
   allow_private_targets: false     # false 时直连/转发拒私网目标(SSRF 过滤)
   api_keys:                       # per-client API key(可多客户端,各自可吊销)
     - name: "client-a"
@@ -255,20 +307,22 @@ entry:
 
 字段语义:
 
-- `auth_token` — 全局入口 token;HTTP `Proxy-Authorization` 或 SOCKS5 用户名/密码匹配 `auth_token` 或任一 `api_keys[].key`(常量时间比较)。
+- `auth_token` 为全局入口密钥。HTTP 使用 `Proxy-Authorization: Basic <base64(username:token)>`，密码部分和 SOCKS5 密码均可匹配 `auth_token` 或任一 `api_keys[].key`。用户名不参与密钥匹配；账号归属使用匹配的密钥名称。原有直接传密钥的 HTTP 头仍兼容。
 - `allow_private_targets` — `false`(默认)时,直连分支与转发目标二次过 `IsBlockedURL` SSRF 过滤(loopback/RFC1918/CGNAT/cloud-metadata 等均拒)。
 - `api_keys` — per-client,`name` 唯一(去空白),`key` 非空;短 key(<12)启动时告警。
 - `rules` — 域名级;`*.suffix` 匹配严格子域(不含 apex),`*` 匹配任一域名,IP 字面量永不匹配(走默认 proxy)。
 
 ## 8b. Entry API Keys(per-client 管理)
 
-受 admin session 保护。当后端未注入 `KeyManager`(entry 服务未启动)时返回 `503`。
+这些接口仅管理员可用。读接口返回已保存的密钥；写接口需要 `KeyManager`，未注入时返回 `503`。主程序在分发模式下也会创建密钥管理器，无需开启代理监听器。
 
-- `GET /api/entry/keys` → `{ keys: [{ name: string, key: string }] }`(含 key 明文,admin only)
-- `POST /api/entry/keys` body:`{ name: string, key: string }` → 201 `{ name, key }`(upsert,同名替换);校验失败 400
-- `DELETE /api/entry/keys/:name` → 200 `{ ok: true, deleted: "<name>" }` 或 404
+- `GET /api/entry/keys` → `{ keys: [{ name: string, key: string }] }`，包含完整密钥。
+- `POST /api/entry/keys` body：`{ name: string, key: string, replace?: boolean }` → `201 { name, key }`。名称去除首尾空白，名称与密钥必填。`replace: false` 只新增，同名返回 `409`；`true` 或省略保持原有同名替换行为。校验失败返回 `400`。
+- `DELETE /api/entry/keys/:name` → `200 { ok: true, deleted: string }` 或 `404`。客户端须对名称编码一个 URL 路径段，服务端按路由实际使用的路径解码一次；斜杠和字面百分号均可往返。
 
-持久化 YAML 后经 `KeyManager.UpdateAPIKeys` + `UpdateRules` 热加载,无需重启 listener。
+先持久化 YAML，再热更新入口密钥。写入失败不会改变内存配置和正在使用的凭据。配置整体热更新时，全局口令与客户端密钥在同一配置锁内替换；HTTP 和 SOCKS5 的一次握手使用同一凭据快照，已开始的握手与已建立的隧道不强制断开。
+
+设置页新增密钥发送 `replace: false`。同名替换先显示确认，成功后清空输入并重新隐藏密钥；删除失败保留确认框。导入配置后重新读取密钥，角色失去管理员权限时卸载密钥面板。删除最后一个密钥且没有全局入口口令，会恢复原有的免认证代理模式，删除确认会说明此行为。分发接口仍要求会话或有效的 `X-API-Key`。
 
 ## 8c. 存储后端 (Storage Backends)
 
@@ -314,7 +368,7 @@ store:
 
 ### Schema 概要(JSON 文档列)
 
-SQL 后端用 4 张表,每张表把整条聚合对象 JSON 序列化进 `data` 列(MySQL/SQLite 用 `JSON`,PostgreSQL 用 `JSONB`):
+SQL 后端使用 4 张业务表和 1 张来源初始化状态表，记录以 JSON 存储在 `data` 列(MySQL/SQLite 用 `JSON`,PostgreSQL 用 `JSONB`):
 
 | 表 | 主键 | 其他 |
 |---|---|---|
@@ -322,6 +376,7 @@ SQL 后端用 4 张表,每张表把整条聚合对象 JSON 序列化进 `data` �
 | `sources(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | — |
 | `users(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | — |
 | `sessions(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | — |
+| `metadata(id TEXT PK, data JSON/JSONB NOT NULL)` | `id` | 来源初始化状态 |
 
 `List` 走 `SELECT data → unmarshal → Go 端 matches()` 过滤,**无 SQL filter pushdown**,故过滤语义跨 bbolt/mem/SQL 一致。`BulkSave` 是方言特定的 upsert;`DeleteStale` 下推 `WHERE expires_at IS NOT NULL AND expires_at < $1` 后在 Go 侧排除 `Source=="manual"`。
 
@@ -331,6 +386,8 @@ SQL 后端用 4 张表,每张表把整条聚合对象 JSON 序列化进 `data` �
 
 ```json
 {
+  "format": "astroxy",
+  "version": 1,
   "proxies":  { "<id>": { /* Proxy 记录 */ }, ... },
   "sources":  { "<id>": { /* Source 记录 */ }, ... },
   "users":    { "<id>": { /* User 记录 */ },  ... },
@@ -338,7 +395,7 @@ SQL 后端用 4 张表,每张表把整条聚合对象 JSON 序列化进 `data` �
 }
 ```
 
-每个字段是 `map[id]→record`。bbolt 后端则产出原始 bbolt 文件镜像(`Tx.WriteTo`)。
+各集合是 `map[id]→record`。恢复继续接受没有 `format` 和 `version` 的旧快照，但必须包含完整集合，记录 ID 必须匹配键。SQL 备份遇到损坏记录会报错；不会静默遗漏节点、来源或用户。bbolt 后端产出原始 bbolt 文件镜像（`Tx.WriteTo`）。
 
 **跨后端还原**:JSON 快照(SQL/mem)可被 SQL 或 mem 后端还原;bbolt 的原始文件镜像**仅**可被 bbolt 还原(既有限制)。`sessions` 字段在 memStore 还原时被忽略。详见 §12。
 
@@ -366,6 +423,8 @@ SQL 后端用 4 张表,每张表把整条聚合对象 JSON 序列化进 `data` �
 | `limit` | int | — | sort 后取最低延迟前 N |
 | `sort` | `latency` / `quality` / `country` | `latency` | limit 前排序 |
 | `token` | string | — | 必需(`auth.sub_token` 必须非空,否则端点 401;也可用 `X-Sub-Token` 头) |
+
+控制台下载使用订阅令牌请求文件，成功后才保存。订阅返回 `401` 时显示下载错误，不清除管理会话。链接生成器和下载使用相同的筛选值；数量须为正整数，留空表示不限制。管理员从元信息获得订阅令牌，其他角色可填写管理员提供的令牌。
 
 响应格式:
 
@@ -402,7 +461,7 @@ subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 
 - 抓取器 `source.SubscriptionFetcher{UserAgent, Timeout: 30s}`,单源 body 上限 10 MiB,整体超时 60s。
 - **SSRF 防御**:每个 `url` 先过 `entry.IsBlockedURL` — http/https only,拒 loopback/RFC1918/CGNAT/link-local/cloud-metadata/ULA/multicast/reserved 与非 http(s) scheme(如 `file://`)。
-- 合并:外部节点解析为 `model.Proxy`(`Alive=true`/`Enabled=true`/`Name=Raw`)+ 本地池节点,按 `host:port` 去重(保留高优先级 scheme,与 scheduler 同表)。
+- 合并:外部节点解析为 `model.Proxy`(`Alive=true`/`Enabled=true`/`Name=Raw`)+ 本地池节点,按协议、端点、凭据和传输配置去重。外部节点仅解析导出，未经过本地测活。
 - 失败 URL 不致命:抓取失败的源计入 `x-merge-warnings: <count>` 响应头,其余成功源仍合并输出。
 - 响应格式与 `/api/sub` 相同(filename/clash-yaml/base64/plain 等);未知 format → 400。
 
@@ -463,11 +522,15 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 | `format` | `json` / `clash` / `v2ray` / `plain` / `surge` / `quantumult` / `loon` | `json` | 输出格式;未知 → 400 |
 | `country` | ISO 码(如 `US`) | — | `store.Filter.Country` |
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 后过滤(匹配 `model.SpeedTier(p.LatencyMs)`) |
-| `anonymity` | `transparent`/`anonymous`/`elite`/`unknown` | — | `store.Filter.Anonymity` |
+| `anonymity` | `transparent`/`anonymous`/`elite`/`unknown` | — | `unknown` 包含未设置匿名度的记录，与节点 DTO 一致 |
 | `source` | string | — | `store.Filter.Source`(按源名) |
 | `group` | `country-US` / `tier-fast` / `protocol-vmess` | — | 候选集生成后再按生成组标签过滤(与 `/api/sub` 同标签空间) |
 
-候选集构造:`store.Filter{Alive:true, Enabled:true}` 经 store 过滤后,候选循环再剪除 `!Enabled` / `Status == blacklisted|disabled` / `!proxydial.Forwardable(p)`(vless/hy2/anytls/tuic 等无法被标准客户端转发的协议)以及 tier 不匹配的节点 —— 保证每个分发的节点都能被标准 v2ray/clash 客户端直接消费。`totalAvailable` 为候选集大小(选完去重前的池规模)。选择器按请求新建(round-robin 状态是 per-call 的),选完按 `ID` 去重(避免小池上 round-robin 重复返回同一节点)。
+候选节点必须启用、健康结果未过期、源 TTL 未到期，且不在禁用或黑名单状态。`proxydial.Exportable` 判断默认外部客户端格式的支持能力；SOCKS4 不在该集合内。入口转发另用 `Forwardable` 判定。
+
+选择时从候选集移除已选节点，`count` 不会因重复选择而缩水。`total` 为候选总数，`nodes` 为本次选择结果。`round-robin` / `top-n` 按本次候选顺序取前 N 个，不保存跨请求游标；需要每次变化时使用 `random` 或 `weighted`。
+
+控制台将分发的 `round-robin` 显示为“按存储顺序”。“按条件下载”会按当前条件重新选择节点；它与页面中的上一次结果分别发起请求，随机或加权策略可能产生不同节点。表格勾选用于重测，重测后移除已经删除的节点及对应勾选，保留失败条目供重试。
 
 响应格式:
 
@@ -496,11 +559,11 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
   ```json
   { "nodes": Node[], "refreshed": number }
   ```
-  `nodes` 为重测并持久化后的节点列表,`refreshed` 为成功持久化的计数。
+  `nodes` 为重测并持久化后的节点列表，`refreshed` 为成功回写的节点数。重复 ID 只检查一次，缺失节点省略。其他读取或回写错误通过可选 `errors: [{id, error}]` 返回；界面保留失败节点并展示错误。无 checker 时只返回旧状态，`refreshed=0`。
 
 ### `GET /api/distribute/stats` — 可用池统计
 
-查询参数:无(统计全可用池)。候选过滤与 `/api/distribute` 一致:`store.Filter{Alive:true}` 后循环剪除 `!Enabled` / `Status == blacklisted|disabled` / `!proxydial.Forwardable`,故 `totalAvailable` 与 `/api/distribute` 的 `total` 对齐 —— 二者口径一致,stats 的计数即分发可选池的真实规模。
+查询参数:无(统计全可用池)。候选过滤与 `/api/distribute` 一致:`store.Filter{Alive:true}` 后循环剪除 `!Enabled` / `Status == blacklisted|disabled` / `!proxydial.Exportable`,故 `totalAvailable` 与 `/api/distribute` 的 `total` 对齐 —— 二者口径一致,stats 的计数即分发可选池的真实规模(含 vless/hy2/anytls/tuic 等客户端可直连、但进程内入口无法转发的协议)。
 
 200 响应:
 
@@ -515,14 +578,17 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 
 - `byCountry` 的 key 是 `p.Country`,空值归为 `"unknown"`。
 - `byTier` 的 key 由 `model.SpeedTier(p.LatencyMs)` 派生(同 §2 `byTier`)。
-- `byProtocol` 的 key 是 `protocolLabel(scheme)` 大写化标签(同 §2 `byProtocol`);Forwardable 过滤后仅含可转发协议。
+- `byProtocol` 的 key 是 `protocolLabel(scheme)` 大写化标签(同 §2 `byProtocol`);Exportable 过滤后含全部可导出协议(HTTP/HTTPS/SOCKS4/SOCKS5/SS/VMess/VLESS/Trojan/Hysteria2/AnyTLS/TUIC),无分享链接/Clash 表示的未知 scheme 不出现。
 - 本轮 stats **不加 source/group 维度**(保持统计轻量),后续可扩展。
 
 ## 10. System
-- `GET /api/health` → `{ ok: true, ready: bool, draining: bool, mode, version, uptime_s, listener: { http: bool, socks: bool } }`(免认证)。`ready` 在优雅关闭排空阶段为 false,供外部 LB 在进程停止前摘除流量;`draining` 显式镜像该标志;`mode` 为 `proxy` / `distributor`。**排空期返回 HTTP 503**(body 仍为 `ok:true, ready:false, draining:true`,供人工读 JSON 诊断;只有状态码翻为 503),故 Docker healthcheck(`wget --spider /api/health`)与外部 LB 探针在排空期见非 2xx 即判失败并停止发流量;非排空期维持 200。
+- `GET /api/health` → `{ ok: true, ready: bool, draining: bool, mode, version, uptime_s, listener: { http: bool, socks: bool, mixed_ports: number[] } }`(免认证)。`ready` 在优雅关闭排空阶段为 false,供外部 LB 在进程停止前摘除流量;`draining` 显式镜像该标志;`mode` 为 `proxy` / `distributor`。**排空期返回 HTTP 503**(body 仍为 `ok:true, ready:false, draining:true`,供人工读 JSON 诊断;只有状态码翻为 503),故 Docker healthcheck(`wget --spider /api/health`)与外部 LB 探针在排空期见非 2xx 即判失败并停止发流量;非排空期维持 200。
+
+`listener.http` / `listener.socks` 包含混合端口提供的协议能力；`mixed_ports` 只返回正在监听的范围端口。保存待重启配置不会改变该列表，启动失败、分发模式或停止后为 `[]`。
+
 - `GET /api/version` → `{ version, build, goVersion }`(免认证)
 - `GET /api/metrics` → Prometheus 0.0.4 text exposition(免认证,供 Prometheus 抓取器无 session 拉取)。指标族:`astroxy_up` / `astroxy_nodes_total{status}` / `astroxy_nodes_alive` / `astroxy_traffic_bytes_total{direction}` / `astroxy_check_duration_seconds` / `astroxy_check_alive_ratio` / `astroxy_fetch_duration_seconds{source}` / `astroxy_forward_requests_total{outcome}` / `astroxy_active_connections` / `astroxy_sources_total{status}`
-- `POST /api/fetch` → `{ ok: true }`(受保护)。立即触发一次跨所有启用源的聚合 fetch(同 fetchLoop 的按计划路径);fetch 本身异步完成,逐源结果经 `/api/events`(`fetch.start`/`fetch.done`/`fetch.error`)回传。无 scheduler 时返回 503;TriggerFetch 失败返回 500。逐源细粒度刷新用 `/api/sources/{id}/refresh` 或 `/api/sources/refresh-all`。
+- `POST /api/fetch` → `{ ok: true }`（受保护），立即刷新所有启用的可抓取来源，并等待本轮完成。逐源结果经 `/api/events`（`fetch.start`、`fetch.done` 和 `fetch.error`）回传。无调度器时返回 `503`，抓取失败返回 `500`，成功来源的结果仍保留。需要立即返回任务 ID 时，使用 `/api/sources/refresh-all`。
 - `POST /api/drain` body `{ drain: bool }` → `{ ok: true, draining: bool }`(受保护)。切换排空标志:`drain:true` 后 `/api/health.ready` 立即变 false,供 LB 摘流;`drain:false` 恢复 ready。main 在收到关闭信号后自动置 `drain:true` 再停 entry listener。非 JSON body 返回 400。
 
 ---
@@ -542,9 +608,9 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 | `/api/backup` / `/api/restore`(全库快照/还原) | ✓ | ✗(403) | ✗(403) |
 | `/api/config/export` / `/api/config/import` | ✓ | ✗(403) | ✗(403) |
 | `GET /api/entry/keys`(列出 per-client key 明文) | ✓ | ✗(403) | ✗(403) |
-| `POST /api/entry/keys` / `DELETE /api/entry/keys/:name`(per-client key 写) | ✓ | ✓ | ✗(403) |
+| `POST /api/entry/keys` / `DELETE /api/entry/keys/:name`（写入客户端密钥） | ✓ | ✗（403） | ✗（403） |
 
-`GET /api/config/export`(含或不含 `?include_secrets=true`)**仅 admin**:`rbacAllowed` GET 分支将 `GET /api/config/export` 整体归为 admin-only,默认导出为脱敏占位,但仍是整份运行时配置快照(端口/绑定/源 URL/路由规则);`?include_secrets=true` 返回明文密钥,在 handler 层(`roleFromContext != admin` → 403)再校验一次作为 defense-in-depth。`GET /api/config`(脱敏 Settings,仅 `hasPassword` 布尔)对 operator/viewer 可读。`GET /api/entry/keys` 返回 key 明文,**仅 admin**(见 §8b);但 `POST/DELETE /api/entry/keys` 是 operator 可写的运维操作(同 nodes CRUD 归属)。
+`GET /api/config/export`(含或不含 `?include_secrets=true`)**仅 admin**:`rbacAllowed` GET 分支将 `GET /api/config/export` 整体归为 admin-only,默认导出为脱敏占位,但仍是整份运行时配置快照(端口/绑定/源 URL/路由规则);`?include_secrets=true` 返回明文密钥,在 handler 层(`roleFromContext != admin` → 403)再校验一次作为 defense-in-depth。`GET /api/config`(脱敏 Settings,仅 `hasPassword` 布尔)对 operator/viewer 可读。`GET /api/entry/keys` 返回 key 明文,**仅 admin**(见 §8b);`POST/DELETE /api/entry/keys` 同样仅管理员可用。
 
 空角色与 dev 模式(无 authenticator)等同 admin,保证 legacy/bootstrap 路径与无 RBAC 用户环境不被锁死。API-Key 调用者**不**进入 RBAC(在 `authMiddleware` 即被限定到 `/api/distribute*`)。
 
@@ -561,15 +627,24 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 
 - `GET /api/users` → `{ items: userDTO[], total: number }`(admin)。`total === items.length`(非分页,用户数通常很少)。
 - `GET /api/users/{id}` → `userDTO`(200);用户不存在 404。
-- `POST /api/users` body `{ username: string, password: string, role: "admin"|"operator"|"viewer", disabled?: boolean }` → 201 `userDTO`。校验:`username` 必填(空白→400 `username required`)、`password` 必填(空白→400 `password required`)、`role` 必须是三合法值之一(否则 400 `invalid role (admin|operator|viewer)`)。`password` 经 `bcrypt` 哈希存储,明文从不持久化。`id` 由 username 派生(`store.UserID`),故同名重建是幂等的;若同名已被另一账户占用 → 409 `username taken`。
-- `PUT /api/users/{id}` body `{ role?: string, disabled?: boolean }`(部分更新,省略字段保持原值) → 200 `userDTO`。**username 不可变**(id 由 username 派生,重命名会改 id 并孤立记录;��改名需删后重建)。**最后 admin 守卫**:把当前最后一个已启用 admin 降级为非 admin → 409 `cannot demote the last admin`;禁用最后一个已启用 admin → 409 `cannot disable the last admin`。store 失败按 §statusForUserErr 映射。
+- `POST /api/users` body `{ username: string, password: string, role: "admin"|"operator"|"viewer", disabled?: boolean }` → 201 `userDTO`。校验:`username` 必填(空白→400 `username required`)、`password` 必填(空白→400 `password required`)、`role` 必须是三合法值之一(否则 400 `invalid role (admin|operator|viewer)`)。`password` 经 `bcrypt` 哈希存储,明文从不持久化。`id` 由 username 派生(`store.UserID`),重复创建同名账号（包括并发请求）返回 `409 username already taken`，不会覆盖已有账号。
+- `PUT /api/users/{id}` body `{ role?: string, disabled?: boolean }`(部分更新,省略字段保持原值) → 200 `userDTO`。**username 不可变**(id 由 username 派生,重命名会改 id 并孤立记录;改名需删除后重建)。**最后 admin 守卫**:把当前最后一个已启用 admin 降级为非 admin → 409 `cannot demote the last admin`;禁用最后一个已启用 admin → 409 `cannot disable the last admin`。store 失败按 §statusForUserErr 映射。
 - `DELETE /api/users/{id}` → 204(无 body)。**自保护**:删除自己(`caller != "" && u.Username == caller`)→ 409 `cannot delete your own account`;删除最后一个已启用 admin → 409 `cannot delete the last admin`。用户不存在 404。
-- `POST /api/users/{id}/change-password` body `{ new_password: string }` → 200 `{ ok: true }`。新口令 `bcrypt` 哈希存储;`new_password` 空白 → 400。**注意:此操作不失效该用户现有会话**(auth store 按 token 索引会话而非按用户,无用户→tokens 反查索引;轮换 bootstrap-admin 口令走 `SetPassword` 才会 drop 所有会话)。
+- `POST /api/users/{id}/change-password` body `{ new_password: string }` → 200 `{ ok: true }`。新口令 `bcrypt` 哈希存储;`new_password` 空白 → 400。修改口令后吊销该用户已有会话。
 - `POST /api/users/{id}/enable-2fa` —— **两阶段单端点**:
   - 阶段 1(body 无 `code` 或为空):生成新 TOTP secret,存为 `totpSecret`(`totpEnabled` 仍为 false,故此时登录**不**要求验证码——provisional secret 不阻断登录),返回 200 `{ secret: string(base32), otpauth_uri: string }`。`otpauth_uri` 的 label 为 `Astroxy:<username>`、issuer 为 `Astroxy`,供前端渲染二维码导入验证器。
-  - 阶段 2(body 带 `code`):用已存的 provisional secret 校验 6 位 TOTP。成功 → 置 `totpEnabled=true`、铸造 **8 个一次性备份码**(`bcrypt` 哈希存储,明文仅此一次返回),返回 200 `{ ok: true, backup_codes: string[] }`。失败 → 401 `invalid 2FA code`(challenge 保持 provisional,可换码重试)。
+  - 阶段 2(body 带 `code`):用已存的 provisional secret 校验 6 位 TOTP。成功 → 置 `totpEnabled=true`、铸造 **8 个一次性备份码**(`bcrypt` 哈希存储,明文仅此一次返回),返回 200 `{ ok: true, backup_codes: string[] }`。验证码错误返回 `400 invalid 2FA code`，保留登记密钥和管理员会话，可换码重试。身份失效仍由鉴权层返回 `401`。
+  - 阶段 1 允许无请求体；非法 JSON 或错误字段类型返回 `400`，不修改登记密钥。
   - 已启用 2FA → 409 `2FA already enabled; disable it first`(拒绝重发 secret 以免静默失效用户现有验证器条目)。带 `code` 但无 provisional secret(从未走阶段 1)→ 400 `no provisional 2FA secret; call enable-2fa without a code first`。
 - `POST /api/users/{id}/disable-2fa` → 200 `{ ok: true }`。清空 `totpSecret` / `totpEnabled` / `backupCodes`。用于用户丢失验证器、admin 重新 enrollment,或不再需要 2FA。
+
+账号创建、部分更新、删除和备份码消费使用 `Store.ChangeUser`。内存与 bbolt 在写锁或事务内执行；SQL 在 SERIALIZABLE 事务内读取最新账号、检查最后管理员和用户名冲突，再提交。SQL 的并发提交冲突返回 `409 account changed; reload and try again`，调用方重新读取后重试。口令和备份码的 bcrypt 运算在事务外完成，事务内核对版本或已验证的哈希。
+
+创建账号、修改口令、停用账号或关闭 2FA 会生成新的随机会话版本。删除后同名重建也使用新版本。单独更改角色、重新启用账号、登记或开启 2FA 不替换既有会话版本，管理员可继续查看并保存备份码；新登录仍按当前 2FA 状态校验。清理只删除旧版本会话，改密后新登录不会被晚到的清理误删。
+
+版本字段只存于账号与会话 JSON 中，不出现在用户 DTO，无需新增表或升级备份格式。旧账号与旧会话均缺少版本时继续兼容，首次安全变更后旧会话失效。已鉴权的请求和长连接保持原有生命周期；2FA challenge 和登录限流仍在各进程内，部署多个实例时两步登录需要会话粘性。
+
+前端仅在管理员身份确认后挂载用户管理页和请求列表。列表读取失败显示错误及重试；登记初始化失败可重试，未取得密钥时无法确认。修改自己的密码、禁用自己的 2FA，或主动降低自己的权限后，页面清理当前会话并返回登录页。
 
 ### 备份码格式
 
@@ -581,9 +656,13 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 
 全库快照/还原为 admin-only(`rbacAllowed` 对 `/api/backup`、`/api/restore` 仅放行 admin),且 `/api/backup` 因属敏感读被 `auditMiddleware` 审计(`/api/restore` 是 mutation,本就审计)。
 
-- `POST /api/backup` → 200,流式下载完整、自包含的数据库快照文件 `astroxy-<ts>.db`(`ts` 为 `YYYYMMDD-HHMMSS`)。`Content-Type: application/octet-stream`,`Content-Disposition: attachment; filename="astroxy-<ts>.db"`。底层 `Store.Backup`(bbolt 即 `Tx.WriteTo`)产出有效 bbolt 文件镜像,可后续经 `/api/restore` 还原,或离线用 bbolt 工具检视。**同一份流同时 tee 到配置的 `store.backup_dir`**(若已配置),这样运维下载后即便丢失文件也有一份磁盘安全副本;磁盘写入**best-effort**,失败只记 warn 日志、绝不阻断下载流(已写入的 HTTP 响应无法再切回 JSON 错误,故流式失败时记 error 并中止,客户端会看到截断的下载)。
-- `POST /api/restore` body:上传的快照文件(`application/octet-stream` 或裸字节流)。流程:① **还原前安全副本**——先把当前在线库快照写一份 `pre-restore-<ts>.db` 到 `backup_dir`(best-effort,失败只 warn 不阻断);② `io.LimitReader(body, backupBodyLimit+1)` 读取上传内容,`backupBodyLimit = 256 MiB`(防无界上传耗尽内存/磁盘;bbolt 代理池库通常几十 MB,256 MiB 刻意宽松,且 `store.Restore` 走临时文件而非全量驻 RAM);③ `Store.Restore` 就地重建在线库(**不** close/reopen 共享 `*bbolt.DB` 句柄,故 API server、token store、audit buffer 对还原后数据继续工作)。成功 → 200 `{ ok: true, reloadRequired: true, restoredAt: string(RFC3339 UTC) }`;坏镜像/超限 → 400 `restore failed: <err>`。还原后审计 `audit POST /api/restore -> store rebuilt from uploaded snapshot`。
-- **始终 reloadRequired**:store 层已重建,但 store 之外的长期内存态(scheduler 已 fetch 的节点集、entry listener 的 key 集、各缓存)**不**被 store 级还原失效,故运维应重启以确使所有子系统观察到还原后数据——UI 会明确提示需重启。
+- `POST /api/backup` → `200`，下载完整快照 `astroxy-<ts>.db`，`ts` 为 `YYYYMMDD-HHMMSS`。响应使用 `application/octet-stream`、附件文件名、准确的 `Content-Length` 和 `Cache-Control: no-store`。服务端先在临时文件中完成快照；生成失败返回 JSON `500`，前端显示具体原因。下载期间不再占用备份读取事务。需要可写的系统临时目录及约一份快照大小的可用空间。
+- 配置 `store.backup_dir` 时，完整快照另存为 `astroxy-<ts>-<随机后缀>.db`。副本写入失败记录警告，删除失败副本，继续提供已生成的下载。同一秒的多次操作保留独立文件。
+- `POST /api/restore` 接受原始快照字节，上传上限为 **256 MiB**。完整接收上传后，使用共享节点写入锁串行执行还原前备份和存储替换，防止早先读取的节点在恢复后写回。上传阶段不占用节点写入锁。上传超限返回 `413`；读取中断、非法镜像、JSON 尾随非空白数据或第二个文档返回 `400`，保留现有数据。
+- 配置备份目录时，还原前必须保存 `pre-restore-<ts>-<随机后缀>.db` 并完成文件同步。失败返回 `500`，保留当前数据库，删除不完整副本并记录原因。修复目录或磁盘问题后可重试。恢复保持共享存储句柄可用。成功返回 `200 { ok: true, reloadRequired: true, restoredAt: string(RFC3339 UTC) }`，并记录审计事件。恢复上传先落临时文件；bbolt 解析还会产生一份临时镜像，临时磁盘空间须容纳这些文件。
+- **始终 reloadRequired**：bbolt 入口候选快照会随还原事务失效；运行任务和其他缓存仍需重启同步。入口密钥属于 YAML 配置，不随数据库快照替换。UI 保留重启提示，并立即重新查询当前会话；若快照没有该会话，则需要使用恢复后的账号重新登录。
+- bbolt 恢复检查所需桶、JSON 字段类型、记录 ID 与存储键是否一致，并拒绝嵌套桶；全部通过后才开始替换。复制直接使用独立快照读事务中的值，保持活跃数据库句柄。内存与 bbolt 恢复收到取消时返回错误；事务内取消回滚替换。
+- 恢复成功后清空内存会话缓存及尚未完成的 2FA 挑战，持久化会话按快照重新验证。设置页提前拒绝超限文件，恢复和配置导入执行中不关闭确认框；失败后保留文件和重试入口。
 - 配置:`store.backup_dir`(yaml `backup_dir`),默认 `data/backups`(`ApplyDefaults` 填充)。空值允许——此时跳过磁盘副本,仅做 HTTP 下载/还原前安全副本则需运维自行管理落盘。
 
 ---
@@ -591,20 +670,20 @@ distributor 模式的核心出口,proxy 模式下同样可用(让运维经 API �
 ## 后端实现指引
 - 复用既有包:model、config、source、importer、geo、ipquality、store、checker、proxydial、clash、sub、scheduler、entry、metrics、logbuf、eventbus、auth、api、web。EXTEND,不要重写(除非确有必要)。
 - `internal/auth/` — session token store,compare config 密码,发不透明 token + 过期。内存 + 可选持久化。
-- `internal/eventbus/` — pub/sub(log/traffic/node.event/check.progress/check.done/fetch.start/fetch.done/fetch.error → WS fanout)。scheduler/checker 发布;api WS 订阅。注意:`log`/`traffic`/`node.event` 目前定义但无生产者。
-- `internal/entry/` — HTTP CONNECT + SOCKS5 listener:监听 httpPort/socksPort,策略选节点,转发,计流量 + 成败,超阈值自动黑名单。端口均 0 时"关闭"。支持 per-client API key(`api_keys`)、域名路由规则(`rules`:proxy/direct/reject)、入口 SSRF 过滤(`IsBlockedURL` 拒私网/loopback/cloud-metadata/非 http(s))、全局 `auth_token`。接口化便于测试桩;`KeyManager` 接口供 `/api/entry/keys` 热加载。
-- `internal/metrics/` — 内存计数(每节点 upload/download/success/failure,当前速率 EWMA,traffic 时序 ring buffer)。
+- `internal/eventbus/` — pub/sub(log/traffic/node.event/check.progress/check.done/fetch.start/fetch.done/fetch.error → WS fanout)。scheduler/checker 发布;api WS 订阅。`log`、`traffic` 和 `node.event` 均有运行时生产者。
+- `internal/entry/` — HTTP CONNECT + SOCKS5 listener:监听独立 HTTP/SOCKS5 端口及混合协议范围，按策略选节点,转发,计流量 + 成败,超阈值自动黑名单。独立端口均为 0 且未启用范围时关闭。支持 per-client API key(`api_keys`)、域名路由规则(`rules`:proxy/direct/reject)、入口 SSRF 过滤(`IsBlockedURL` 拒私网/loopback/cloud-metadata/非 http(s))、全局 `auth_token`。接口化便于测试桩;`KeyManager` 接口供 `/api/entry/keys` 热加载。
+- `internal/metrics/` — 内存计数(每节点 upload/download/success/failure,最近 5 秒平均速率,traffic 时序 ring buffer)。
 - `internal/logbuf/` — 近期日志 ring buffer(/api/logs)。
 - `internal/geo/` — 多源 MMDB 联邦(出口 IP 查询)+ region 映射 + MMDBUpdater。
 - `internal/ipquality/` — 离线评分(ASN MMDB + VPN CIDR + Tor + IP2 BIN),仅测活后对出口 IP 评分。
 - `internal/proxydial/` — ss/vless/trojan/socks4/hy2/anytls/tuic 真协议握手;vmess 实现完整 AEAD(v2fly v5.4.1,原生 TCP 测活,ws/grpc/h2/http 返回 `ErrUnsupported`)。
-- 源持久化:store 源配置 + 运行态(lastRefresh、nodeCount、quality、lastError)到 bbolt 或 json sidecar,CRUD 跨重启。
+- 来源配置与运行状态（lastRefresh、nodeCount、quality、lastError）使用同一个 Store；bbolt 和 SQL 跨重启保留，内存后端仅用于当前进程。
 - 状态映射:`model.Proxy.Alive` + checks → healthy/pending/unavailable/blacklisted/disabled。`Status` 字段存显式 blacklist/disabled。
 
 ## 前端实现指引
-- 创建 `lib/api.ts`,为上述每个端点做类型化 fetch wrapper,复用 `fetch` + bearer token(localStorage `ep_session.token`)。401 → 跳 `/session-expired`。
-- 用真实 API 调用 + loading 态替换所有 `mock-data`/`setTimeout`。mock-data 仅保留类型定义(移到 `lib/types.ts`)。
-- 页面在 `web/app/`(Next.js App Router,无 `web/src/`):`/dashboard`、`/nodes`、`/sources`、`/subscriptions`、`/groups`、`/settings`、`/diagnostics`。shadcn 视觉语言(rounded-2xl 卡、状态色)。在 app-sidebar 加导航项。
+- `web/lib/api.ts` 提供类型化请求，复用 `fetch` 和 Bearer 会话；会话失效后进入 `/session-expired`。数据类型集中在 `web/lib/types.ts`。
+- 页面使用真实 API 和独立的加载、失败及空数据状态。`useCheckJob` 按任务 ID 管理探测事件和串行轮询；`useFetch` 取消过期请求。
+- 页面位于 `web/app/`：`/dashboard`、`/nodes`、`/sources`、`/subscriptions`、`/groups`、`/settings`、`/diagnostics` 和 `/users`。导航与操作权限按会话角色显示。
 - `next.config.mjs` 设 `output: 'export'` + `images.unoptimized: true`,产出可被 Go embed 的静态 SPA。确保 client-only auth 在静态导出下工作(无 SSR)。按需处理 basePath。
 - 保留 next-themes 深色/亮色、globals.css token、所有动画。
 

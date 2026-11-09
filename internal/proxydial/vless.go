@@ -15,8 +15,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -25,66 +27,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
-// vlessDialer implements the VLESS client protocol (see
-// https://github.com/v2fly/v2ray-core/blob/master/docs/config/proxy/vless.md,
-// used here as a protocol-spec reference; this is an independent in-package
-// implementation — no third-party vless code is vendored).
-//
-// VLESS request header (sent after the TLS handshake, in cleartext over the TLS
-// tunnel — VLESS itself adds no encryption, relying on TLS for secrecy):
-//
-//	[version:1 = 0x00]
-//	[uuid:16]
-//	[addonLen:1] [addon:addonLen]   // addons; we send none (addonLen = 0)
-//	[command:1 = 0x01 (TCP CONNECT)]
-//	[atyp:1] [addr] [port:2 BE]
-//
-// After the header the connection is a raw bidirectional relay to the target.
-//
-// TLS layer:
-//   - Plain VLESS over TLS uses utls (github.com/refraction-networking/utls,
-//     BSD-3) to forge a real-browser ClientHello instead of Go's default
-//     crypto/tls fingerprint. The fingerprint is selected by
-//     Transport.Fingerprint (chrome/firefox/safari/edge, default chrome). This
-//     matches what Mihomo/sing-box emit for the same node, so a probe that
-//     succeeds here also succeeds through the forward path.
-//   - VLESS + reality: reality is a TLS-layer handshake defined by XTLS where
-//     the client authenticates to the server by embedding an X25519-ECDH +
-//     HKDF-SHA256 + AES-256-GCM blob into the TLS 1.3 session_id (which the
-//     server reads from the raw ClientHello at offset 39), with the SNI set to
-//     the camouflage domain (the "real" site the reality node impersonates).
-//     This build implements the COMPLETE reality session_ticket authentication:
-//     it builds the utls ClientHello with the selected browser fingerprint,
-//     derives authKey = ECDH(utls key-share private key, server public key),
-//     stretches it with HKDF(salt=hello.Random[:20], info="REALITY"), and
-//     overwrites hello.SessionId[:16] with AES-256-GCM-Seal(nonce=hello.Random[20:32],
-//     plaintext=SessionId[:16], aad=hello.Raw). The sealed SessionId is written
-//     back into hello.Raw[39:] before HandshakeContext drives the TLS handshake.
-//     A realityVerifier (set as utls Config.VerifyConnection) then confirms the
-//     server's authenticity: if the leaf cert is an ed25519 key whose signature
-//     equals HMAC-SHA512(authKey, pubkey), the reality auth is verified; otherwise
-//     a normal x509 chain verification runs against the camouflage SNI. This is
-//     a faithful port of Mihomo's GetRealityConn algorithm to standard
-//     refraction-networking/utls v1.8.2, whose public API exposes
-//     HandshakeState.Hello.{SessionId,Random,Raw} and
-//     HandshakeState.State13.KeyShareKeys.{Ecdhe,MlkemEcdhe} (confirmed against
-//     the module source at u_public.go). The only deviation from Mihomo is the
-//     X25519MLKEM768 key-share stripping (Mihomo removes it for compatibility
-//     with old reality servers via BuildRemovedX25519MLKEM768HandshakeState,
-//     which manipulates internal utls extension state we do not reproduce here);
-//     standard TLS 1.3 servers — including current Xray/sing-box reality —
-//     tolerate an X25519MLKEM768 key share they do not support by simply
-//     selecting the X25519 share instead, so leaving it in is safe for the
-//     common case and only affects a narrow set of legacy servers.
-//   - Plain VLESS over raw TCP (Transport.TLS unset) needs no TLS layer.
-//   - flow=xtls-rprx-vision adds a direct-read padding dance layered on the TLS
-//     1.3 application-data frames; we accept the flow field but probe with the
-//     plain VLESS header — a vision server still accepts a plain VLESS connect,
-//     so the node is confirmed reachable (the flow only matters for
-//     high-throughput relay, not for a connectivity probe).
-//   - network ws/grpc/h2/http transport is not implemented in-band (routed
-//     through the proxyDialDoer's HTTP GET path when exercised via the standard
-//     doers); the in-band vless handshake here covers the tcp/TLS case.
+// vlessDialer uses the VLESS TCP wire format, with optional TLS/Reality.
 type vlessDialer struct{}
 
 // realityMaxShortIDLen is the maximum length (in bytes) of a reality short-id.
@@ -167,11 +110,11 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 		return nil, fmt.Errorf("vless: bad port %d", p.Port)
 	}
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	nd := net.Dialer{}
-	raw, err := nd.DialContext(ctx, "tcp", addr)
+	raw, finish, err := dialTCP(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("vless: dial %s: %w", addr, err)
 	}
+	defer finish()
 	var conn net.Conn = raw
 	if useTLS {
 		var tlsConn net.Conn
@@ -189,12 +132,7 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 		}
 		conn = tlsConn
 	}
-	// VLESS request header. socksAddr already encodes addr+port in addrBuf
-	// (port is appended as 2 BE bytes inside socksAddr — see addr.go), so the
-	// header is version + uuid + addonLen + cmd + atyp + addrBuf with NO extra
-	// port bytes. Appending the port again would add 2 stray bytes and corrupt
-	// the frame for a real VLESS server (this is exactly what trojan/anytls/hy2
-	// do: they append atyp + addrBuf and never re-add the port).
+	// VLESS encodes port before address, with domain=2 and IPv6=3.
 	atyp, addrBuf, err := socksAddr(host, portStr)
 	if err != nil {
 		_ = conn.Close()
@@ -205,13 +143,19 @@ func (d *vlessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 	hdr = append(hdr, uuid...) // 16-byte uuid
 	hdr = append(hdr, 0x00)    // addon length = 0
 	hdr = append(hdr, 0x01)    // command: TCP CONNECT
+	hdr = append(hdr, addrBuf[len(addrBuf)-2:]...)
+	if atyp == 3 {
+		atyp = 2
+	} else if atyp == 4 {
+		atyp = 3
+	}
 	hdr = append(hdr, atyp)
-	hdr = append(hdr, addrBuf...)
+	hdr = append(hdr, addrBuf[:len(addrBuf)-2]...)
 	if _, err := conn.Write(hdr); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("vless: write header: %w", err)
 	}
-	return conn, nil
+	return &vlessResponseConn{Conn: conn}, nil
 }
 
 // dialVLESSTLS wraps the raw TCP conn in a utls UConn and drives the TLS
@@ -489,4 +433,31 @@ func hexNibble(c byte) (byte, bool) {
 		return c - 'A' + 10, true
 	}
 	return 0, false
+}
+
+type vlessResponseConn struct {
+	net.Conn
+	once sync.Once
+	err  error
+}
+
+func (c *vlessResponseConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.once.Do(func() {
+		var header [2]byte
+		if _, c.err = io.ReadFull(c.Conn, header[:]); c.err != nil {
+			return
+		}
+		if header[0] != 0 {
+			c.err = fmt.Errorf("vless: invalid response version %d", header[0])
+			return
+		}
+		_, c.err = io.CopyN(io.Discard, c.Conn, int64(header[1]))
+	})
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.Conn.Read(p)
 }

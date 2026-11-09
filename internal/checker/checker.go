@@ -17,15 +17,17 @@ package checker
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
 // Dialer abstracts the TCP dial step. Implementations may simulate timeouts.
@@ -55,13 +57,15 @@ type Measurer interface {
 
 // Result captures the outcome of a connectivity probe.
 type Result struct {
-	LatencyMs int
-	Headers   http.Header
-	EgressIP  string // the IP the probe target saw (used for geo)
+	LatencyMs  int
+	StatusCode int
+	Headers    http.Header
+	EgressIP   string // the IP the probe target saw (used for geo)
 }
 
 // Checker orchestrates a worker pool that checks proxies.
 type Checker struct {
+	slots       chan struct{}
 	dialer      Dialer
 	prober      Prober
 	measurer    Measurer
@@ -90,12 +94,37 @@ type Checker struct {
 	// country attribution — the node host IP is only a fallback. Empty = skip the
 	// egress step entirely (country falls back to the node host IP).
 	echoURLs []string
-	// echoTimeout bounds each egress GET. It is a fraction of the request
-	// timeout so a slow echo endpoint can't stall the worker past its budget.
-	echoTimeout time.Duration
 	// quality scores the exit IP (after liveness) against offline IP-quality
 	// databases (ASN + VPN CIDR + Tor). nil = skip quality scoring.
 	quality QualityEvaluator
+
+	// timeoutMu guards ts, the immutable per-run timeout budget. New populates it
+	// once at construction; SetTimeoutS swaps a fresh budget in at runtime
+	// (config hot-reload). Each Check snapshots it once so an in-flight run never
+	// races a concurrent reload.
+	timeoutMu sync.RWMutex
+	ts        timeoutSet
+}
+
+// timeoutSet is the immutable timeout budget a Check run reads. Separating the
+// derived sub-timeouts (dial/probe/echo) from the raw request timeout lets a
+// runtime change swap the whole set atomically under timeoutMu.
+type timeoutSet struct {
+	request time.Duration
+	dial    time.Duration
+	probe   time.Duration
+	echo    time.Duration
+}
+
+// measure is the budget reserved for the speed measurement: the full request
+// timeout minus the probe timeout, with a one-second floor so a sliver is always
+// available even when probe nearly equals request.
+func (ts timeoutSet) measure() time.Duration {
+	d := ts.request - ts.probe
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
 }
 
 // QualityEvaluator scores an IP's quality (0-100 + type label) using offline
@@ -200,7 +229,7 @@ const (
 	// share so a reachable node is confirmed alive without waiting on a body
 	// download; the egress GET gets the remainder so a slow echo endpoint can't
 	// stall the worker. The speed measurement uses whatever is left after the
-	// probe (see measureTimeout).
+	// probe (see timeoutSet.measure).
 	probeTimeoutNumerator = 3
 	echoTimeoutNumerator  = 2
 	timeoutDenominator    = 5
@@ -220,7 +249,6 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 		timeout:     time.Duration(timeoutS) * time.Second,
 		speedtest:   speedtestURL,
 		dlBytes:     downloadBytes,
-		geo:         noopGeo{},
 	}
 	for _, o := range opts {
 		o(c)
@@ -240,39 +268,71 @@ func New(concurrency, timeoutS int, speedtestURL string, downloadBytes int, opts
 	if c.concurrency <= 0 {
 		c.concurrency = defaultCheckConcurrency
 	}
-	// The TCP-reachability dial gets its own (shorter) timeout. Most dead free
-	// proxies silently drop SYN packets and only fail on the full request
-	// timeout, which at 8s caps throughput at concurrency/8 nodes/sec — far too
-	// slow to check ~15k nodes in a reasonable window, so the user sees a tiny
-	// usable count because the run never finished. A 3s dial ceiling lets silent
-	// hosts fail fast while the proxied-request timeout stays generous for slow
-	// but alive proxies. WithDialTimeout overrides this.
-	if c.dialTimeout <= 0 {
-		const dialCeiling = 3 * time.Second
-		c.dialTimeout = c.timeout
-		if c.dialTimeout > dialCeiling {
-			c.dialTimeout = dialCeiling
-		}
+	c.slots = make(chan struct{}, c.concurrency)
+	// Seed the atomic timeout budget. Explicit per-field overrides
+	// (WithDialTimeout / WithProbeTimeout) win over the derived values;
+	// production wiring sets none of them.
+	c.ts = deriveTimeouts(c.timeout)
+	if c.dialTimeout > 0 {
+		c.ts.dial = c.dialTimeout
 	}
-	// The connectivity probe gets the larger share of the budget so a
-	// reachable node is confirmed alive without waiting on a body download;
-	// the remainder is reserved for the speed measurement on alive nodes.
-	// WithProbeTimeout overrides this.
-	if c.probeTimeout <= 0 {
-		c.probeTimeout = c.timeout * probeTimeoutNumerator / timeoutDenominator
-		if c.probeTimeout < time.Second {
-			c.probeTimeout = time.Second
-		}
-	}
-	// The egress GET is bounded to ~2/5 of the request budget — enough to fetch a
-	// tiny echo body on a reachable node without stealing the whole per-node slot.
-	if c.echoTimeout <= 0 {
-		c.echoTimeout = c.timeout * echoTimeoutNumerator / timeoutDenominator
-		if c.echoTimeout < time.Second {
-			c.echoTimeout = time.Second
-		}
+	if c.probeTimeout > 0 {
+		c.ts.probe = c.probeTimeout
 	}
 	return c
+}
+
+// deriveTimeouts computes the per-request, dial, probe, and echo budgets from
+// the raw request timeout, mirroring the construction-time derivation.
+//
+// The TCP-reachability dial gets its own (shorter) ceiling: most dead free
+// proxies silently drop SYN packets and only fail on the full request timeout,
+// which at 8s caps throughput at concurrency/8 nodes/sec — far too slow to
+// check ~15k nodes in a reasonable window. A 3s dial ceiling lets silent hosts
+// fail fast while the proxied-request timeout stays generous for slow but alive
+// proxies. The connectivity probe gets the larger share of the budget so a
+// reachable node is confirmed alive without waiting on a body download; the
+// remainder is reserved for the speed measurement. The egress GET is bounded to
+// ~2/5 of the request budget.
+func deriveTimeouts(request time.Duration) timeoutSet {
+	const dialCeiling = 3 * time.Second
+	ts := timeoutSet{request: request}
+	ts.dial = request
+	if ts.dial > dialCeiling {
+		ts.dial = dialCeiling
+	}
+	ts.probe = request * probeTimeoutNumerator / timeoutDenominator
+	if ts.probe < time.Second {
+		ts.probe = time.Second
+	}
+	ts.echo = request * echoTimeoutNumerator / timeoutDenominator
+	if ts.echo < time.Second {
+		ts.echo = time.Second
+	}
+	return ts
+}
+
+// SetTimeoutS updates the per-request timeout (seconds) at runtime and
+// re-derives the dial/probe/echo sub-timeouts from it. This is the config
+// hot-reload path (PUT /api/config health_check_timeout); a non-positive value
+// is ignored so a zero field cannot disable the checker's timeouts. Explicit
+// WithDialTimeout / WithProbeTimeout overrides are not preserved. Safe to call
+// concurrently with an in-flight Check: the new budget lands in ts under
+// timeoutMu and the next Check snapshots it.
+func (c *Checker) SetTimeoutS(seconds int) {
+	if seconds <= 0 {
+		return
+	}
+	c.timeoutMu.Lock()
+	c.ts = deriveTimeouts(time.Duration(seconds) * time.Second)
+	c.timeoutMu.Unlock()
+}
+
+// timeoutSnapshot returns the current timeout budget under the read lock.
+func (c *Checker) timeoutSnapshot() timeoutSet {
+	c.timeoutMu.RLock()
+	defer c.timeoutMu.RUnlock()
+	return c.ts
 }
 
 // Progress reports incremental check progress to the caller after each node is
@@ -292,12 +352,13 @@ func (c *Checker) Check(ctx context.Context, ps []model.Proxy) []model.Proxy {
 // progress callback receives the freshly checked proxies since the last call,
 // giving the caller the chance to persist them immediately so healthy nodes
 // surface during a long run instead of only at the very end. When progress is
-// nil this behaves exactly like Check. batchSize <= 0 disables batching (one
-// final call).
+// nil this behaves exactly like Check. Results flush every 250 ms or at the
+// requested batch size, whichever comes first.
 func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progress Progress, batchSize ...int) []model.Proxy {
 	if len(ps) == 0 {
 		return ps
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	conc := c.concurrency
 	if conc > len(ps) {
 		conc = len(ps)
@@ -313,56 +374,99 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 		batch = 1
 	}
 
-	jobs := make(chan model.Proxy, len(ps))
-	results := make(chan model.Proxy, len(ps))
-
+	var results chan model.Proxy
+	if progress != nil {
+		results = make(chan model.Proxy, min(len(ps), 4*conc))
+	}
+	checked := make([]model.Proxy, len(ps))
+	var completed atomic.Int64
+	ts := c.timeoutSnapshot()
+	var next atomic.Int64
 	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 	for i := 0; i < conc; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for p := range jobs {
-				// A panic in checkOne (e.g. a nil pointer in a malformed node)
-				// must not kill the worker and silently drop every remaining job
-				// it would have processed — recover, mark the node dead with the
-				// panic reason, and keep draining the queue.
-				func() {
+			for ctx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(ps) {
+					return
+				}
+				select {
+				case c.slots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				p := ps[idx]
+				r := func() (r model.Proxy) {
+					defer func() { <-c.slots }()
 					defer func() {
-						if r := recover(); r != nil {
-							p.Alive = false
-							p.LatestError = fmt.Sprintf("probe panic: %v", r)
-							results <- p
+						if v := recover(); v != nil {
+							r = p
+							r.Alive = false
+							r.LastCheck = time.Now()
+							r.LatestError = fmt.Sprintf("probe panic: %v", v)
 						}
 					}()
-					results <- c.checkOne(ctx, p)
+					return c.checkOne(ctx, p, ts)
 				}()
+				if ctx.Err() != nil {
+					return
+				}
+				if progress == nil {
+					checked[int(completed.Add(1)-1)] = r
+					continue
+				}
+				select {
+				case results <- r:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}()
 	}
-
-	for _, p := range ps {
-		jobs <- p
+	if progress == nil {
+		wg.Wait()
+		return checked[:int(completed.Load())]
 	}
-	close(jobs)
 	go func() { wg.Wait(); close(results) }()
 
-	out := make([]model.Proxy, 0, len(ps))
-	batchBuf := make([]model.Proxy, 0, batch)
-	for r := range results {
-		out = append(out, r)
-		batchBuf = append(batchBuf, r)
-		if progress != nil && len(batchBuf) >= batch {
-			if err := progress(batchBuf); err != nil {
-				batchBuf = batchBuf[:0]
+	out := checked[:0]
+	batchBuf := make([]model.Proxy, 0, min(batch, len(ps)))
+	flush := func() error {
+		if len(batchBuf) == 0 {
+			return nil
+		}
+		err := progress(batchBuf)
+		batchBuf = batchBuf[:0]
+		return err
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case r, ok := <-results:
+			if !ok {
+				_ = flush()
 				return out
 			}
-			batchBuf = batchBuf[:0]
+			out = append(out, r)
+			batchBuf = append(batchBuf, r)
+			if len(batchBuf) >= batch {
+				if err := flush(); err != nil {
+					return out
+				}
+			}
+		case <-ticker.C:
+			if err := flush(); err != nil {
+				return out
+			}
 		}
 	}
-	if progress != nil && len(batchBuf) > 0 {
-		_ = progress(batchBuf)
-	}
-	return out
 }
 
 // checkOne performs the full verification for a single proxy in five phases:
@@ -384,22 +488,38 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 //     score + type label (residential/datacenter/vpn/tor/proxy) + ASN/org.
 //
 // Anonymity is classified from the step-2 probe response headers.
-func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
+func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) model.Proxy {
 	now := time.Now()
 	p.LastCheck = now
+	p.HealthExpiresAt = now.Add(model.HealthMaxAge)
+	p.Alive = false
 
-	// Step 1: TCP reachability. Use the (shorter) dial timeout so silent-drop
-	// hosts fail fast instead of burning the full request timeout per node.
-	conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), c.dialTimeout)
-	if err != nil {
-		p.Alive = false
-		if err != context.Canceled {
-			p.LatestError = err.Error()
-		}
+	// Step 1: TCP reachability, for TCP-based protocols only. Use the
+	// (shorter) dial timeout so silent-drop hosts fail fast instead of burning
+	// the full request timeout per node.
+	//
+	// QUIC-based protocols (hysteria2/tuic) listen on UDP and may expose NO TCP
+	// listener at all: a refused TCP dial says nothing about a live QUIC
+	// service. Gating them on TCP reachability killed every UDP-only node before
+	// its protocol handshake could run. They skip this precheck and rely on the
+	// step-2 handshake — the proxyDialDoer actually speaks QUIC to the node, so
+	// a dead node still fails (there is no TCP-dial false-alive here).
+	if ctx.Err() != nil {
 		return p
 	}
-	if conn != nil {
-		_ = conn.Close()
+	p.SpeedKBps = 0
+	if !isQUICScheme(p.Scheme) {
+		conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), ts.dial)
+		if err != nil {
+			p.Alive = false
+			if err != context.Canceled {
+				p.LatestError = err.Error()
+			}
+			return p
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
 	}
 
 	// Pick the doer pair for this scheme. HTTP/HTTPS/SOCKS5 use the standard
@@ -411,14 +531,17 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 
 	// Step 2: connectivity probe. Loop primary + fallbacks; alive on the first
 	// target that relays a response. This is the sole gate for Alive.
-	probeCtx, probeCancel := context.WithTimeout(ctx, c.probeTimeout)
-	var (
-		res        Result
-		reachedIdx = -1
-		lastErr    error
-	)
+	var res Result
+	reachedIdx := -1
+	var lastErr error
 	for i, target := range c.probeTargets() {
-		r, err := prober.Probe(probeCtx, p, target, c.probeTimeout)
+		if ctx.Err() != nil {
+			p.LatestError = ctx.Err().Error()
+			return p
+		}
+		attempt, cancel := context.WithTimeout(ctx, ts.probe)
+		r, err := prober.Probe(attempt, p, target, ts.probe)
+		cancel()
 		if err == nil {
 			res = r
 			reachedIdx = i
@@ -426,11 +549,10 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 			break
 		}
 		lastErr = err
-		if err == context.Canceled {
+		if ctx.Err() != nil || errors.Is(err, proxydial.ErrUnsupported) {
 			break
 		}
 	}
-	probeCancel()
 	if lastErr != nil {
 		// No target reachable → dead. Surface the last failure so the UI's
 		// error-distribution diagnostics can categorize it (timeout / refused /
@@ -450,10 +572,10 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	p.LatencyMs = res.LatencyMs
 	p.Anonymity = classifyAnonymity(res.Headers)
 	p.LatestError = ""
-	if reachedIdx >= 0 {
-		measureCtx, measureCancel := context.WithTimeout(ctx, c.measureTimeout())
+	if reachedIdx >= 0 && res.StatusCode != http.StatusNoContent {
+		measureCtx, measureCancel := context.WithTimeout(ctx, ts.measure())
 		measureStart := time.Now()
-		n, mErr := measurer.Measure(measureCtx, p, c.probeTargets()[reachedIdx], c.dlBytes, c.measureTimeout())
+		n, mErr := measurer.Measure(measureCtx, p, c.probeTargets()[reachedIdx], c.dlBytes, ts.measure())
 		measureElapsed := time.Since(measureStart)
 		measureCancel()
 		if mErr == nil && n > 0 {
@@ -476,8 +598,8 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	// better than no country. echoCtx bounds the echo fetch.
 	egressIP := res.EgressIP
 	if egressIP == "" {
-		echoCtx, echoCancel := context.WithTimeout(ctx, c.echoTimeout)
-		egressIP = captureEgressIP(echoCtx, prober, p, c.echoURLs, c.echoTimeout)
+		echoCtx, echoCancel := context.WithTimeout(ctx, ts.echo)
+		egressIP = captureEgressIP(echoCtx, prober, p, c.echoURLs, ts.echo)
 		echoCancel()
 	}
 	// Persist the captured EXIT IP onto the node so the pool survives a restart
@@ -487,8 +609,15 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 	// and p.EgressIP stays empty, signalling "exit IP unknown"; attributeCountry
 	// then falls back to the node's host IP for geo attribution only, and the
 	// empty EgressIP is what callers (rotation, IP-quality re-score) see.
+	if p.EgressIP != egressIP {
+		p.IPQualityScore, p.IPQualityType, p.ASN, p.ASOrg = 0, "", 0, ""
+	}
 	p.EgressIP = egressIP
-	c.attributeCountry(ctx, &p, egressIP)
+	if c.geo != nil {
+		geoCtx, geoCancel := context.WithTimeout(ctx, ts.echo)
+		c.attributeCountry(geoCtx, &p, egressIP)
+		geoCancel()
+	}
 
 	// Step 5: IP-quality scoring (offline only). Run only on the EXIT IP (the
 	// same IP country was attributed from) and only when an evaluator is
@@ -505,23 +634,18 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy) model.Proxy {
 }
 
 // doersForScheme returns the (prober, measurer) pair for the given scheme.
-func (c *Checker) doersForScheme(scheme string) (Prober, Measurer) {
-	if !supportsHTTPRequest(scheme) {
-		pd := &proxyDialDoer{}
-		return pd, pd
-	}
-	return c.prober, c.measurer
-}
+func (c *Checker) doersForScheme(scheme string) (Prober, Measurer) { return c.prober, c.measurer }
 
-// measureTimeout is the budget reserved for the speed measurement: the full
-// request timeout minus the probe timeout, with a small floor so a sliver of
-// time is always available even when probeTimeout nearly equals timeout.
-func (c *Checker) measureTimeout() time.Duration {
-	d := c.timeout - c.probeTimeout
-	if d < time.Second {
-		d = time.Second
+// isQUICScheme reports whether scheme is a QUIC-based (UDP) proxy protocol. A
+// QUIC node may have no TCP listener at all, so the TCP-reachability precheck
+// must not gate it and the prober must speak QUIC itself (proxydial).
+func isQUICScheme(scheme string) bool {
+	switch scheme {
+	case model.SchemeHysteria2, model.SchemeTUIC:
+		return true
+	default:
+		return false
 	}
-	return d
 }
 
 // probeTargets returns the primary speedtest URL followed by any configured
@@ -567,12 +691,13 @@ func (c *Checker) attributeCountry(ctx context.Context, p *model.Proxy, egressIP
 	if code, name, err := c.geo.Country(ctx, ip); err == nil && code != "" {
 		p.Country = code
 		p.CountryName = name
+		p.Region = geo.RegionOf(code)
 	}
 }
 
 // addr formats host:port for the dialer.
 func addr(p model.Proxy) string {
-	return fmt.Sprintf("%s:%d", p.Host, p.Port)
+	return net.JoinHostPort(p.Host, fmt.Sprint(p.Port))
 }
 
 // supportsHTTPRequest reports whether the scheme can be exercised through a
@@ -605,6 +730,20 @@ func classifyAnonymity(h http.Header) string {
 }
 
 // --- Default (real) implementations ----------------------------------------
+
+// Only a successful target response proves relay connectivity.
+func probeStatusError(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusProxyAuthRequired:
+		return fmt.Errorf("probe: proxy authentication required (%d)", resp.StatusCode)
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return fmt.Errorf("probe: upstream gateway error (%d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("probe: target returned status %d", resp.StatusCode)
+	}
+	return nil
+}
 
 // realDialer uses net.Dialer.
 type realDialer struct{}
@@ -642,86 +781,15 @@ type realDoer struct{}
 // to read anonymity/egress-IP headers. The body is discarded immediately. This
 // is the connectivity gate for Alive; a timeout here means the proxy could not
 // reach the target, not that it is slow.
-func (*realDoer) Probe(ctx context.Context, p model.Proxy, targetURL string, timeout time.Duration) (Result, error) {
-	client := &http.Client{Timeout: timeout}
-	client.Transport = proxyTransport(p)
-	// Probe connections are one-shot (a different proxy per call), so keep-alive
-	// only leaks idle sockets into TIME_WAIT. CloseIdleConnections on exit forces
-	// immediate socket release instead of waiting on the GC finalizer — under
-	// high concurrency (hundreds of nodes) the finalizer lag otherwise exhausts
-	// the OS ephemeral port pool and later dials fail instantly (WSAENOBUFS),
-	// which surfaces as "the back half of a check run all come back dead".
-	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return Result{}, err
-	}
-	// Don't ask the server for a body we're going to throw away.
-	req.Header.Set("Accept", "text/html,*/*;q=0.8")
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return Result{}, err
-	}
-	defer resp.Body.Close()
-	// Drain + discard the body so the connection can be closed promptly rather
-	// than lingering until the server gives up. io.Copy to io.Discard is enough
-	// for a connectivity probe (the targets are tiny 204/trace responses); we do
-	// NOT read downloadBytes here — that's Measure's job, run only on alive nodes.
-	_, _ = io.Copy(io.Discard, resp.Body)
-	latency := int(time.Since(start).Milliseconds())
-	return Result{LatencyMs: latency, Headers: resp.Header, EgressIP: egressIPFromResponse(resp)}, nil
+func (*realDoer) Probe(ctx context.Context, p model.Proxy, target string, timeout time.Duration) (Result, error) {
+	return (&proxyDialDoer{}).Probe(ctx, p, target, timeout)
 }
 
-// Measure downloads downloadBytes through the proxy to gauge KBps. It is called
-// ONLY on nodes already confirmed reachable by Probe, so an error here means the
-// speed is unknown (SpeedKBps stays 0) — NOT that the node is dead. The caller
-// interprets a non-nil error as "no speed", never as "dead".
-func (*realDoer) Measure(ctx context.Context, p model.Proxy, targetURL string, downloadBytes int, timeout time.Duration) (int, error) {
-	client := &http.Client{Timeout: timeout}
-	client.Transport = proxyTransport(p)
-	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	buf := make([]byte, downloadBytes)
-	n, _ := io.ReadFull(resp.Body, buf)
-	return n, nil
+func (*realDoer) Measure(ctx context.Context, p model.Proxy, target string, size int, timeout time.Duration) (int, error) {
+	return (&proxyDialDoer{}).Measure(ctx, p, target, size, timeout)
 }
 
-// proxyTransport returns an http.Transport routed through the given proxy.
-// Only HTTP/HTTPS/SOCKS5 reach here (SOCKS4 is handled by proxyDialDoer via a
-// real handshake, since net/http can't speak socks4://).
 func proxyTransport(p model.Proxy) http.RoundTripper {
-	tr := &http.Transport{
-		// Probes hit a different proxy each call, so there is nothing to reuse.
-		// Disabling keep-alive prevents idle conns from piling up in TIME_WAIT
-		// and exhausting the ephemeral port pool under high concurrency.
-		DisableKeepAlives: true,
-		MaxIdleConns:      0,
-	}
-	switch p.Scheme {
-	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5:
-		tr.Proxy = http.ProxyURL(proxyURL(p))
-	}
-	return tr
+	return (&proxyDialDoer{}).client(p, 0).Transport
 }
-
-// proxyURL builds the proxy URL including credentials when present.
-func proxyURL(p model.Proxy) *urlURL {
-	// Defined in helpers.go to keep this file focused.
-	return buildProxyURL(p)
-}
-
-// noopGeo is the zero-value Resolver that returns no country and no error.
-type noopGeo struct{}
-
-func (noopGeo) Country(context.Context, string) (string, string, error) {
-	return "", "", nil
-}
+func proxyURL(p model.Proxy) *urlURL { return buildProxyURL(p) }

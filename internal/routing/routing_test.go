@@ -15,11 +15,26 @@ type fakeLatency struct {
 	ok       bool
 	avgAuth  int
 	compAuth int
+	// byNode is an optional per-node per-domain override: key nodeID →
+	// domain → value. When set for a node it takes precedence over domain/val.
+	byNode map[string]map[string]int
 }
 
 func (f *fakeLatency) Lookup(domain string, nowNs int64) (int, bool) {
 	if domain == f.domain {
 		return f.val, f.ok
+	}
+	return 0, false
+}
+
+func (f *fakeLatency) LookupForNode(nodeID, egressIP, domain string, nowNs int64) (int, bool) {
+	if f.byNode == nil {
+		return 0, false
+	}
+	if m, ok := f.byNode[nodeID]; ok {
+		if v, ok := m[domain]; ok {
+			return v, true
+		}
 	}
 	return 0, false
 }

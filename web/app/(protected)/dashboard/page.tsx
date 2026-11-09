@@ -13,7 +13,7 @@ import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { useFetch } from '@/hooks/use-fetch'
-import { getWSClient } from '@/lib/api'
+import { useTrafficSpeed } from '@/hooks/use-traffic-speed'
 import {
   DashboardStats,
   DistributeStats,
@@ -22,7 +22,6 @@ import {
   Settings,
   Source,
   TrafficData,
-  WSTrafficEvent,
 } from '@/lib/types'
 import { formatBytesI18n, formatSpeedI18n } from '@/lib/format-i18n'
 import { useI18n } from '@/lib/i18n'
@@ -153,7 +152,7 @@ export default function DashboardPage() {
   const distributeStatsFetch = useFetch<DistributeStats>(() => api.distribute.stats(), [], { pollMs: 30000 })
 
   // Live traffic via WebSocket.
-  const [liveTraffic, setLiveTraffic] = useState<{ upload?: number; download?: number }>({})
+  const liveTraffic = useTrafficSpeed()
 
   const refreshAll = useCallback(() => {
     statsFetch.refresh()
@@ -164,14 +163,6 @@ export default function DashboardPage() {
     configFetch.refresh()
     distributeStatsFetch.refresh()
   }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch, configFetch, distributeStatsFetch])
-
-  useEffect(() => {
-    const ws = getWSClient()
-    const off = ws.onTraffic((e: WSTrafficEvent) => {
-      setLiveTraffic({ upload: e.upload, download: e.download })
-    })
-    return () => off()
-  }, [])
 
   const stats = statsFetch.data
   const uploadSpeed = liveTraffic.upload ?? stats?.currentUploadSpeed ?? 0

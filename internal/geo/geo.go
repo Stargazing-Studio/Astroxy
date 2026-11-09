@@ -1,13 +1,4 @@
-// Package geo provides IP → country resolution. A Resolver interface is
-// implemented by an optional mmdb-backed resolver (opened from a local
-// MaxMind GeoLite2 / GeoIP2 database file) and an always-available online
-// resolver hitting ip-api.com with an in-memory cache.
-//
-// No MMDB file is bundled (licensing). The MMDB resolver is opt-in: when the
-// configured path is missing the constructor returns a clear error so the
-// caller can fall back to the online resolver.
-//
-// The HTTP transport is injected so tests can stub it.
+// Package geo resolves IP countries from local MMDBs or cached online lookups.
 package geo
 
 import (
@@ -20,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/oschwald/geoip2-golang"
@@ -43,10 +33,7 @@ type httpResolver struct {
 	mu     sync.Mutex
 	ttl    time.Duration
 
-	// inflift serializes concurrent lookups for the same IP so 50 checker
-	// goroutines probing one egress IP do not fan out into 50 ip-api calls
-	// (which would blow the free-tier rate limit). Each IP gets its own lock.
-	inflight map[string]*sync.Mutex
+	inflight map[string]*lookupGate
 	ifMu     sync.Mutex
 }
 
@@ -63,10 +50,12 @@ type result struct {
 	err        error
 }
 
-// ipAPIResponse models the ip-api.com /json/<ip> response.
+// Country fields used by ip-api, IPinfo and IP2Location.io.
 type ipAPIResponse struct {
 	CountryCode string `json:"countryCode"`
 	Country     string `json:"country"`
+	ISOCode     string `json:"country_code"`
+	CountryName string `json:"country_name"`
 	Status      string `json:"status"`
 	Message     string `json:"message"`
 }
@@ -116,7 +105,7 @@ func NewHTTPResolver(urlTemplate string, opts ...ResolverOption) Resolver {
 		client:   http.DefaultClient,
 		cache:    make(map[string]entry),
 		ttl:      10 * time.Minute,
-		inflight: make(map[string]*sync.Mutex),
+		inflight: make(map[string]*lookupGate),
 	}
 	for _, o := range opts {
 		o(r)
@@ -124,38 +113,48 @@ func NewHTTPResolver(urlTemplate string, opts ...ResolverOption) Resolver {
 	return r
 }
 
-// ipLock returns the per-IP mutex used to single-flight concurrent lookups. Each
-// lookup that creates an entry is responsible for removing it via ipUnlock once
-// no waiters remain, so the inflight map does not grow unboundedly over the
-// process lifetime (one entry per ever-queried IP is a memory leak).
-func (r *httpResolver) ipLock(ip string) *sync.Mutex {
-	r.ifMu.Lock()
-	defer r.ifMu.Unlock()
-	m, ok := r.inflight[ip]
-	if !ok {
-		m = &sync.Mutex{}
-		r.inflight[ip] = m
+func NewProviderResolver(provider string, opts ...ResolverOption) (Resolver, error) {
+	switch provider {
+	case "ipinfo":
+		return NewHTTPResolver("https://ipinfo.io/%s/json", opts...), nil
+	case "ip2location":
+		return NewHTTPResolver("https://api.ip2location.io/?ip=%s", opts...), nil
+	default:
+		return nil, fmt.Errorf("unknown online GeoIP provider %q", provider)
 	}
-	return m
 }
 
-// ipUnlock removes the per-IP mutex from the inflight map once the last goroutine
-// holding it is done. It only deletes the entry when the stored mutex is still
-// the one the caller holds (another goroutine may have already swapped in a new
-// one); and only when TryLock succeeds (no other goroutine is waiting on it). A
-// waiter still blocked on Lock() means a follower will re-enter the gate and
-// recreate its own entry, so we leave the current one in place for them.
-func (r *httpResolver) ipUnlock(ip string, m *sync.Mutex) {
-	// If we cannot acquire the lock uncontended, another goroutine is waiting
-	// on it; leave the entry so the follower re-checks the cache under the gate.
-	if !m.TryLock() {
-		return
-	}
-	m.Unlock()
+type lookupGate struct {
+	slot chan struct{}
+	refs int
+}
+
+func (r *httpResolver) acquireIP(ctx context.Context, ip string) (func(), error) {
 	r.ifMu.Lock()
-	defer r.ifMu.Unlock()
-	if cur, ok := r.inflight[ip]; ok && cur == m {
-		delete(r.inflight, ip)
+	gate := r.inflight[ip]
+	if gate == nil {
+		gate = &lookupGate{slot: make(chan struct{}, 1)}
+		r.inflight[ip] = gate
+	}
+	gate.refs++
+	r.ifMu.Unlock()
+	releaseRef := func() {
+		r.ifMu.Lock()
+		gate.refs--
+		if gate.refs == 0 {
+			delete(r.inflight, ip)
+		}
+		r.ifMu.Unlock()
+	}
+	select {
+	case gate.slot <- struct{}{}:
+		return func() {
+			<-gate.slot
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
 	}
 }
 
@@ -178,18 +177,17 @@ func (r *httpResolver) Country(ctx context.Context, ip string) (string, string, 
 	}
 	r.mu.Unlock()
 
-	// Single-flight: only the first goroutine for this IP does the fetch; the
-	// rest wait, then read whatever it cached.
-	mu := r.ipLock(ip)
-	mu.Lock()
-
-	// Re-check under the gate: the leader may have populated the cache while
-	// we were queued.
+	release, err := r.acquireIP(ctx, ip)
+	if err != nil {
+		return "", "", err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	r.mu.Lock()
 	if e, ok := r.cache[ip]; ok && time.Since(e.stamp) < r.ttl {
 		r.mu.Unlock()
-		mu.Unlock()
-		r.ipUnlock(ip, mu)
 		return e.code, e.name, e.err
 	}
 	r.mu.Unlock()
@@ -200,12 +198,6 @@ func (r *httpResolver) Country(ctx context.Context, ip string) (string, string, 
 		r.cache[ip] = entry{result: result{code, name, nil}, stamp: time.Now()}
 		r.mu.Unlock()
 	}
-	// Release the per-IP lock, then clean up the inflight entry. The cleanup
-	// must happen AFTER the unlock so ipUnlock's TryLock sees a free lock (no
-	// waiter). When a follower is still queued on the lock, TryLock fails and
-	// the entry is left in place for the follower's own cache re-check.
-	mu.Unlock()
-	r.ipUnlock(ip, mu)
 	return code, name, err
 }
 
@@ -221,12 +213,16 @@ func (r *httpResolver) fetch(ctx context.Context, ip string) (string, string, er
 		return "", "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", "", fmt.Errorf("geo http %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	const maxResponseBytes = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return "", "", err
+	}
+	if len(body) > maxResponseBytes {
+		return "", "", fmt.Errorf("geo response exceeds 1 MiB")
 	}
 	var api ipAPIResponse
 	if err := json.Unmarshal(body, &api); err != nil {
@@ -235,7 +231,21 @@ func (r *httpResolver) fetch(ctx context.Context, ip string) (string, string, er
 	if api.Status == "fail" {
 		return "", "", fmt.Errorf("geo api: %s", api.Message)
 	}
-	return strings.ToUpper(api.CountryCode), api.Country, nil
+	code, name := api.CountryCode, api.Country
+	if code == "" {
+		code = api.ISOCode
+		if api.CountryName != "" {
+			name = api.CountryName
+		}
+	}
+	if code == "" && isISOCountryCode(strings.ToUpper(api.Country)) {
+		code, name = api.Country, ""
+	}
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if !isISOCountryCode(code) {
+		return "", "", fmt.Errorf("geo response has no valid country code")
+	}
+	return code, name, nil
 }
 
 // mmdbResolver is an offline resolver backed by a MaxMind GeoLite2 / GeoIP2
@@ -256,6 +266,9 @@ func NewMMDBResolver(path string) (Resolver, error) {
 	}
 	db, err := geoip2.Open(path)
 	if err != nil {
+		if db != nil {
+			_ = db.Close()
+		}
 		return nil, fmt.Errorf("mmdb open %s: %w", path, err)
 	}
 	return &mmdbResolver{reader: db}, nil
@@ -308,73 +321,46 @@ func (r *mmdbResolver) Close() error {
 
 // --- Multi-source federation ----------------------------------------------
 
-// multiResolver queries several Resolvers in priority order and returns the
-// first successful, valid result. It is the offline GeoIP strategy: each source
-// has different coverage and blind spots (MaxMind misses some cloud ranges,
-// community CN-optimized DBs carry ASN labels that isISOCountryCode rejects),
-// so federating covers gaps no single source handles.
-//
-// The set of underlying resolvers can be swapped at runtime via Replace to
-// support hot-reloading refreshed MMDB files without restarting the process.
-// The active list is stored in an atomic pointer so Country readers never hold
-// a lock while calling the underlying resolvers. Old lists are closed after a
-// grace period (deferredCloseDelay) so any in-flight Country call that loaded
-// the old pointer finishes before its resolvers are closed.
+// Lookups hold the read lock until their database reader is no longer in use.
 type multiResolver struct {
-	list atomic.Pointer[[]Resolver]
+	mu     sync.RWMutex
+	list   []Resolver
+	closed bool
 }
 
-// deferredCloseDelay is how long Replace waits before closing the superseded
-// resolver list. It must exceed the worst-case Country call duration so an
-// in-flight reader that loaded the old pointer is never closed mid-call. 30s
-// is generous: MMDB lookups are sub-millisecond; the gap only needs to cover
-// slow disk I/O or a briefly stalled goroutine. It is a var so tests can
-// shorten it.
-var deferredCloseDelay = 30 * time.Second
-
-// NewMultiResolver builds a federating resolver over the given resolvers (first
-// = highest priority). Resolvers with a Close method are closed on Replace /
-// Close.
 func NewMultiResolver(resolvers ...Resolver) *multiResolver {
-	m := &multiResolver{}
-	m.list.Store(&resolvers)
-	return m
+	return &multiResolver{list: append([]Resolver(nil), resolvers...)}
 }
 
-// Replace atomically swaps the underlying resolvers, closing the old ones that
-// implement io.Closer after a grace period. It is safe to call while Country
-// lookups are in flight: Country loads the list pointer atomically, so a reader
-// that already has the old list keeps using it undisturbed; the old list is
-// closed only after deferredCloseDelay.
 func (r *multiResolver) Replace(resolvers []Resolver) {
-	old := r.list.Swap(&resolvers)
-	if old == nil {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		_ = closeAll(resolvers)
 		return
 	}
-	deferCloseList(*old)
+	old := r.list
+	r.list = append([]Resolver(nil), resolvers...)
+	_ = closeAll(old)
+	r.mu.Unlock()
 }
 
-// SourceCount returns the number of federated sources currently active.
 func (r *multiResolver) SourceCount() int {
-	p := r.list.Load()
-	if p == nil {
-		return 0
-	}
-	return len(*p)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.list)
 }
 
-// Country returns the first source's valid result; later sources see the IP
-// only when earlier ones returned an error or a non-country code.
 func (r *multiResolver) Country(ctx context.Context, ip string) (string, string, error) {
-	p := r.list.Load()
-	if p == nil {
-		return "", "", fmt.Errorf("no geo source configured")
-	}
-	list := *p
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	var firstErr error
-	for _, r := range list {
-		code, name, err := r.Country(ctx, ip)
-		if err == nil && code != "" {
+	for _, source := range r.list {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		code, name, err := source.Country(ctx, ip)
+		if err == nil && isISOCountryCode(code) {
 			return code, name, nil
 		}
 		if firstErr == nil {
@@ -387,26 +373,13 @@ func (r *multiResolver) Country(ctx context.Context, ip string) (string, string,
 	return "", "", firstErr
 }
 
-// Close releases all underlying resolvers that implement io.Closer. It swaps in
-// a nil list so any concurrent Country call that already loaded the old list
-// keeps running; the old list is closed immediately since Close is only called
-// at shutdown.
 func (r *multiResolver) Close() error {
-	old := r.list.Swap(nil)
-	if old == nil {
-		return nil
-	}
-	return closeAll(*old)
-}
-
-// deferCloseList spawns a goroutine that closes every resolver in list after
-// deferredCloseDelay. This gives in-flight Country calls that loaded the old
-// list pointer time to finish before their resolvers' file handles are closed.
-func deferCloseList(list []Resolver) {
-	go func() {
-		time.Sleep(deferredCloseDelay)
-		_ = closeAll(list)
-	}()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	old := r.list
+	r.list = nil
+	return closeAll(old)
 }
 
 // closeAll closes every resolver in the slice that implements io.Closer,

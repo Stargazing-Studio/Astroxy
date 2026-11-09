@@ -23,11 +23,11 @@ export type SourceType =
   | 'clash'
   | 'base64'
 
-export type SourceFormat = 'auto' | 'base64' | 'clash' | 'json' | 'raw' | 'csv'
+export type SourceFormat = 'auto' | 'base64' | 'clash' | 'json' | 'raw'
 
-export type SourceStatus = 'active' | 'error' | 'refreshing'
+export type SourceStatus = 'active' | 'error' | 'refreshing' | 'disabled'
 
-export type SourceQuality = 'excellent' | 'good' | 'fair' | 'poor'
+export type SourceQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'unknown'
 
 export type ImportFormat = 'auto' | 'raw' | 'base64' | 'clash' | 'json' | 'csv'
 
@@ -49,6 +49,7 @@ export interface ProxyNode {
   country?: string
   countryCode?: string
   status: NodeStatus
+  enabled?: boolean
   latency: number
   activeConnections?: number
   successCount: number
@@ -56,6 +57,7 @@ export interface ProxyNode {
   forwardSuccessCount?: number
   forwardFailureCount?: number
   source?: string
+  sourceId?: string
   latestError?: string | null
   uploadTotal?: number
   downloadTotal?: number
@@ -91,6 +93,8 @@ export interface Source {
   format?: SourceFormat
   status: SourceStatus
   enabled?: boolean
+  scheme?: string
+  timeout_s?: number
   refreshInterval?: string
   lastRefresh?: string | null
   nextRefresh?: string | null
@@ -115,6 +119,10 @@ export interface HealthEvent {
 }
 
 export interface DashboardStats {
+  probeSuccessCount?: number
+  probeFailureCount?: number
+  forwardSuccessCount?: number
+  forwardFailureCount?: number
   totalNodes: number
   healthyNodes: number
   pendingNodes: number
@@ -154,6 +162,7 @@ export interface RuleConfig {
 }
 
 export interface Settings {
+  requiresReload?: boolean
   systemName: string
   logLevel: LogLevelSetting
   enableMetrics: boolean
@@ -178,6 +187,11 @@ export interface Settings {
   enableGeoIP: boolean
   geoIPDatabase: GeoIPDatabase
   preferredRegions: string
+  // subToken is the subscription token that gates the public /api/sub feed. It
+  // is echoed only to an admin caller; empty means "not configured" (the feed
+  // fail-closes with 401). ApplySettings ignores an empty value, so a form that
+  // loaded a blanked token cannot wipe it.
+  subToken?: string
   entryAPIKeys?: APIKeyConfig[]
   entryRules?: RuleConfig[]
 }
@@ -191,6 +205,9 @@ export interface DistributeParams {
   country?: string
   tier?: string
   format?: string
+  anonymity?: string
+  source?: string
+  sourceId?: string
 }
 
 export interface DistributeResult {
@@ -201,6 +218,7 @@ export interface DistributeResult {
 export interface DistributeRefreshResult {
   nodes: ProxyNode[]
   refreshed: number
+  errors?: { id: string; error: string }[]
 }
 
 export interface DistributeStats {
@@ -296,9 +314,7 @@ export interface SubMeta {
   loonUrl?: string
   groups: SubGroup[]
   stats?: SubStats
-  // subToken is echoed back to authenticated operators so they can build
-  // copy-ready subscription URLs with ?token= without looking up the token.
-  // Absent for anonymous callers (they must already present the token).
+  // Only an administrator session receives the shared subscription token.
   subToken?: string
 }
 
@@ -307,7 +323,7 @@ export interface SystemHealth {
   ok: boolean
   version?: string
   uptime_s?: number
-  listener?: { http: boolean; socks: boolean }
+  listener?: { http: boolean; socks: boolean; mixed_ports?: number[] }
   // Dual-mode indicators returned by /api/health. All optional so the type
   // stays backward-compatible with older backends that only sent ok/version.
   mode?: 'proxy' | 'distributor'
@@ -374,6 +390,12 @@ export interface WSCheckProgress {
 }
 export interface WSCheckDone extends WSCheckProgress {
   duration_ms?: number
+  err?: string
+}
+
+export interface CheckJobStatus extends WSCheckDone {
+  job_id: string
+  running: boolean
 }
 export interface WSLogEvent {
   level: LogLevel
@@ -383,6 +405,8 @@ export interface WSLogEvent {
 export interface WSTrafficEvent {
   upload: number
   download: number
+  currentUploadSpeed?: number
+  currentDownloadSpeed?: number
   ts?: string
 }
 export interface WSNodeEvent {
@@ -394,18 +418,21 @@ export interface WSNodeEvent {
 }
 export interface WSFetchDone {
   source: string
+  sourceId?: string
   count: number
   job_id?: string
   err?: string
 }
 export interface WSFetchStart {
   source?: string
+  sourceId?: string
   count?: number
   job_id?: string
   total?: number
 }
 export interface WSFetchError {
   source: string
+  sourceId?: string
   job_id?: string
   err: string
 }

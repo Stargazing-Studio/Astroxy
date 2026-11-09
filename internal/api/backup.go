@@ -1,142 +1,143 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
 )
 
-// backupBodyLimit caps the size of an uploaded restore image. A bbolt snapshot
-// of a proxy pool is modest (tens of MB even for very large pools), but the
-// restore endpoint accepts an arbitrary file upload, so we cap it well above
-// any realistic snapshot while preventing an unbounded upload from exhausting
-// memory or disk. 256 MiB is deliberately generous: a restore from a
-// pathological or future-size database still succeeds, and the temp-file path
-// in store.Restore spills to disk rather than holding it all in RAM.
 const backupBodyLimit = 256 << 20 // 256 MiB
 
-// handleBackup streams a complete, self-contained database snapshot to the
-// client. It calls Store.Backup, which for bbolt is Tx.WriteTo — a valid
-// bbolt file image the operator can later restore via POST /api/restore or
-// inspect/offline with bbolt tooling. The download is admin-only
-// (rbacAllowed gates /api/backup) and audited via sensitiveReadPrefixes, so
-// every snapshot exfiltration is recorded.
-//
-// A copy is also written to the configured backup_dir (when set) so an
-// operator who downloads but loses the file still has an on-disk safety copy;
-// the on-disk write is best-effort and never blocks the download stream.
+// Finish the snapshot before sending headers; store errors must not look like downloads.
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	ts := s.nowT().Format("20060102-150405")
 	filename := "astroxy-" + ts + ".db"
+	snapshot, err := os.CreateTemp("", "astroxy-backup-*.db")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("create backup file: %w", err))
+		return
+	}
+	defer func() {
+		_ = snapshot.Close()
+		_ = os.Remove(snapshot.Name())
+	}()
+	if err := s.store.Backup(r.Context(), snapshot); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("create backup: %w", err))
+		return
+	}
+	if _, err := snapshot.Seek(0, io.SeekStart); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("read backup file: %w", err))
+		return
+	}
 
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-
-	// Tee the stream to the on-disk backup dir when configured. The file is
-	// written best-effort: a write failure is logged but never breaks the
-	// download the operator asked for.
-	var sink io.Writer = w
-	var closers []io.Closer
 	s.cfgMu.RLock()
 	backupDir := s.cfg.Store.BackupDir
 	s.cfgMu.RUnlock()
 	if backupDir != "" {
-		if f, err := openBackupFile(backupDir, filename); err == nil {
-			sink = io.MultiWriter(w, f)
-			closers = append(closers, f)
-		} else {
-			// Best-effort: fall through to streaming-only. Logged so an
-			// operator notices a misconfigured backup_dir.
-			if s.logs != nil {
-				s.logs.AppendWith("warn", "backup: could not write on-disk copy to "+filepath.Join(backupDir, filename)+": "+err.Error(), actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
-			}
+		err := writeBackupFile(backupDir, "astroxy-"+ts+"-*.db", func(w io.Writer) error {
+			_, err := io.Copy(w, snapshot)
+			return err
+		})
+		if err != nil && s.logs != nil {
+			s.logs.AppendWith("warn", "backup: could not save on-disk copy: "+err.Error(), actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
 		}
 	}
-	defer func() {
-		for _, c := range closers {
-			_ = c.Close()
-		}
-	}()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, filename, time.Time{}, snapshot)
+}
 
-	if err := s.store.Backup(r.Context(), sink); err != nil {
-		// We may have already written part of the response body (headers +
-		// partial stream), so we cannot switch to a JSON error here. Log and
-		// abort; the client observes a truncated download.
-		if s.logs != nil {
-			s.logs.AppendWith("error", "backup: stream failed: "+err.Error(), actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
-		}
+func writeBackupFile(dir, pattern string, write func(io.Writer) error) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return err
+	}
+	err = write(f)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return err
+	}
+	return nil
+}
+
+// Restart also reloads in-memory state outside the restored store.
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength > backupBodyLimit {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("backup exceeds the 256 MiB restore limit"))
 		return
 	}
-}
-
-// openBackupFile creates backupDir (if needed) and opens filename inside it for
-// writing. It is a helper so handleBackup's happy path stays readable.
-func openBackupFile(dir, filename string) (*os.File, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+	upload, err := os.CreateTemp("", "astroxy-upload-*.db")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("create restore upload file: %w", err))
+		return
 	}
-	return os.OpenFile(filepath.Join(dir, filename), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-}
+	defer func() {
+		_ = upload.Close()
+		_ = os.Remove(upload.Name())
+	}()
+	limited := http.MaxBytesReader(w, r.Body, backupBodyLimit)
+	if _, err := io.Copy(upload, limited); err != nil {
+		status := http.StatusBadRequest
+		var sizeErr *http.MaxBytesError
+		if errors.As(err, &sizeErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeError(w, status, fmt.Errorf("read restore upload: %w", err))
+		return
+	}
+	if _, err := upload.Seek(0, io.SeekStart); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("read restore upload file: %w", err))
+		return
+	}
 
-// handleRestore replaces the live store contents from an uploaded snapshot.
-// It reads the body (capped at backupBodyLimit), writes a pre-restore safety
-// copy of the live database to backup_dir (best-effort), then calls
-// Store.Restore. Restore rebuilds the live database in place — it does NOT
-// close/reopen the shared *bbolt.DB handle — so the API server, token store,
-// and audit buffer keep working against the restored data.
-//
-// Restore is always reload-required in the response: the live store is rebuilt,
-// but long-lived in-memory state outside the store (the scheduler's fetched
-// node set, the entry listener's key set, caches) is not invalidated by a
-// store-level restore, so the operator should restart to guarantee every
-// subsystem observes the restored data. Admin-only (rbacAllowed gates
-// /api/restore).
-func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
-	// Pre-restore safety copy: snapshot the live DB to disk before we touch it
-	// so a bad restore can be rolled back by hand. Best-effort — a failure here
-	// does not block the restore, but is logged loudly.
+	// Upload latency must not hold the shared node write lock.
+	s.userManageMu.Lock()
+	defer s.userManageMu.Unlock()
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
 	s.cfgMu.RLock()
 	backupDir := s.cfg.Store.BackupDir
 	s.cfgMu.RUnlock()
 	if backupDir != "" {
 		ts := s.nowT().Format("20060102-150405")
-		name := "pre-restore-" + ts + ".db"
-		path := filepath.Join(backupDir, name)
-		if f, err := openBackupFile(backupDir, name); err == nil {
-			if berr := s.store.Backup(r.Context(), f); berr != nil && s.logs != nil {
-				s.logs.AppendWith("warn", "restore: pre-restore safety copy failed: "+berr.Error(), actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
+		if err := writeBackupFile(backupDir, "pre-restore-"+ts+"-*.db", func(w io.Writer) error {
+			return s.store.Backup(r.Context(), w)
+		}); err != nil {
+			if s.logs != nil {
+				s.logs.AppendWith("warn", "restore: pre-restore safety copy failed: "+err.Error(), actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
 			}
-			_ = f.Close()
-		} else if s.logs != nil {
-			s.logs.AppendWith("warn", "restore: could not open pre-restore safety copy at "+path+": "+err.Error(), actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
+			writeError(w, http.StatusInternalServerError, fmt.Errorf("restore stopped: could not save the safety copy; current data is unchanged: %w", err))
+			return
 		}
 	}
 
-	// Read the uploaded image, capped at backupBodyLimit.
-	limited := io.LimitReader(r.Body, backupBodyLimit+1)
-	if err := s.store.Restore(r.Context(), limited); err != nil {
+	if err := s.store.Restore(r.Context(), upload); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("restore failed: %w", err))
 		return
 	}
 
-	// Restore replaced the persisted sessions bucket, but the Authenticator's
-	// in-memory fast-path map still holds tokens issued against the pre-restore
-	// store. Drop them so every live session must re-validate against the
-	// restored persisted store on its next request — a compromised session that
-	// exists only in memory (not in the restored snapshot) is revoked here
-	// without a process restart. We deliberately do NOT call DeleteAllSessions:
-	// Restore has already populated the persisted store with the snapshot's
-	// legitimate sessions, and wiping them would revoke users who are still
-	// valid in the restored state.
+	// Revalidate cached sessions against the restored tokens; keep persisted sessions.
 	if s.auth != nil {
 		s.auth.InvalidateAllTokens()
 	}
+	s.cfgMu.Lock()
+	s.restartPending = true
+	s.cfgMu.Unlock()
 
-	// Audit a successful restore: it rewrites the entire store, so it is one
-	// of the most consequential mutations an operator can make.
 	if s.logs != nil {
 		s.logs.AppendWith("audit", "POST /api/restore -> store rebuilt from uploaded snapshot", actorFromContext(r.Context()), ipFromContext(r.Context(), r), s.nowT())
 	}

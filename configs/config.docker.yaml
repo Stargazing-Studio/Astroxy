@@ -1,0 +1,434 @@
+# Runtime mode:
+#   proxy       — full forward proxy: the entry listener (HTTP CONNECT + SOCKS5)
+#                 is started and all traffic is forwarded through the pool. The
+#                 API can refresh the proxy pool.
+#   distributor — node distribution only: no entry listener is started; the API
+#                 serves nodes for clients to use directly.
+mode: proxy
+sources:
+    - name: proxyscrape-http
+      type: listparser
+      url: https://api.proxyscrape.com/v2/?request=getproxies&protocol=http
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: speedx-http
+      type: listparser
+      url: https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: monosans-http
+      type: listparser
+      url: https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: clarketm-http
+      type: listparser
+      url: https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: proxyscrape-socks5
+      type: listparser
+      url: https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: speedx-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: speedx-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: monosans-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: freefq-v2
+      type: v2base64
+      url: https://raw.githubusercontent.com/freefq/free/master/v2
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: pawdroid-v2
+      type: v2base64
+      url: https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    # --- additional verified sources (fetched + confirmed returning proxy data) ---
+    - name: jetkai-http
+      type: listparser
+      url: https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: roosterkid-http
+      type: listparser
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: shiftytr-http
+      type: listparser
+      url: https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: a2u-http
+      type: listparser
+      url: https://raw.githubusercontent.com/a2u/free-proxy-list/master/free-proxy-list.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+    - name: jetkai-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: shiftytr-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: roosterkid-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS4_RAW.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: monosans-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+    - name: jetkai-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: shiftytr-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: hookzof-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: roosterkid-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+    - name: roosterkid-v2
+      type: v2base64
+      url: https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_BASE64.txt
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    # --- free Clash YAML subscription sources (vmess/vless/trojan/ss/hy2) ---
+    - name: anaer-clash
+      type: clashyaml
+      url: https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: v2rayaggregator-eternity
+      type: clashyaml
+      url: https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.yml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: barabama-clashmeta
+      type: clashyaml
+      url: https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/clashmeta.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: barabama-yudou66
+      type: clashyaml
+      url: https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/yudou66.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+    - name: barabama-nodefree
+      type: clashyaml
+      url: https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/nodefree.yaml
+      enabled: true
+      scheme: ""
+      timeout_s: 30
+checker:
+    concurrency: 100
+    timeout_s: 5
+    # A proxy is alive if it can reach ANY probe target. cloudflare's
+    # generate_204 is the primary (most universally reachable); the fallbacks
+    # recover exits that can reach gstatic/baidu/etc but not cloudflare.
+    speedtest_url: https://cp.cloudflare.com/generate_204
+    speedtest_fallbacks:
+        - https://www.gstatic.com/generate_204
+        - https://www.baidu.com/
+    # Endpoints that echo the caller's IP, used to capture each alive node's EXIT
+    # IP (the IP the wider internet sees — may differ from the node's own host IP
+    # for relaying proxies). Tried in order after a node is confirmed alive; the
+    # first that yields a parseable IP wins. Country is then attributed from the
+    # exit IP via the offline MMDB federation below — never an online IP service.
+    egress_echo_urls:
+        - http://1.1.1.1/cdn-cgi/trace   # body "ip=<addr>" (Cloudflare)
+        - http://checkip.amazonaws.com/  # bare IP
+        - http://api.ipify.org/          # bare IP
+    # 256KB is enough to confirm a proxy can actually relay bytes and measure a
+    # rough speed; 1MB kept slow-but-alive nodes holding an ephemeral port for
+    # the full 5s timeout, which under high concurrency exhausted the Windows
+    # port pool and made the back half of a run fail instantly.
+    download_bytes: 262144
+scheduler:
+    fetch_interval_s: 600
+    check_interval_s: 300
+    # Per-node time-to-live. When > 0, every fetched node gets
+    # ExpiresAt = now + node_ttl_s and the reaper loop deletes any node whose
+    # expiry has passed. 0 (default) disables expiry — nodes live until
+    # manually removed or blacklisted. Manual nodes (created via /api/nodes)
+    # never expire regardless of this setting.
+    node_ttl_s: 86400
+    # How often the reaper scans the store for expired nodes. Defaults to
+    # 3600 (1h) via ApplyDefaults; a misconfigured 0 is clamped to the default
+    # so it never spins in a tight loop. Only matters when node_ttl_s > 0.
+    reaper_interval_s: 3600
+store:
+    # Storage backend driver: "" or "bbolt" (default, single embedded file at
+    # path) | "sqlite" | "mysql" | "postgres". Leave empty for the zero-migration
+    # bbolt default. Selecting sqlite/mysql/postgres requires a dsn; path is
+    # then unused. The offline IP-quality databases (mmdb_dir, ip_quality, asn,
+    # vpn/tor lists, ip2proxy) are independent of this setting and are always
+    # file-based.
+    driver: ""
+    path: data/astroxy.db
+    # Connection string for the SQL backends. Ignored for bbolt. Examples:
+    #   sqlite:   "file:data/astroxy-sqlite.db?_pragma=journal_mode(WAL)"
+    #   mysql:    "astroxy:pass@tcp(127.0.0.1:3306)/astroxy?parseTime=true&loc=Local"
+    #   postgres: "postgres://astroxy:pass@127.0.0.1:5432/astroxy?sslmode=disable"
+    dsn: ""
+    # Directory where POST /api/backup tees a copy of each downloaded snapshot
+    # (astroxy-<ts>.db) and where POST /api/restore writes its pre-restore safety
+    # copy (pre-restore-<ts>.db). Both writes are best-effort. Empty (default via
+    # ApplyDefaults: data/backups) skips the on-disk copy for /api/backup and
+    # skips the pre-restore safety copy for /api/restore. Set to an absolute path
+    # (or volume mount in Docker) to retain snapshots across restarts.
+    backup_dir: data/backups
+api:
+    addr: 0.0.0.0:8090
+    # TLS certificate + key. When BOTH are set the server serves HTTPS; when
+    # BOTH are empty (default) it serves plain HTTP. Setting only one is
+    # rejected at startup. Production behind a TLS-terminating reverse proxy
+    # should leave both empty and let the proxy own TLS. Setting them directly
+    # is useful for standalone exposure, and for the login cookie to gain the
+    # Secure flag (set when r.TLS != nil, which is only true when the server
+    # itself terminates TLS).
+    #   cert_file: /etc/astroxy/cert.pem
+    #   key_file:  /etc/astroxy/key.pem
+    cert_file: ""
+    key_file: ""
+    # HTTP server stage timeouts (seconds) to mitigate slowloris-style
+    # resource exhaustion. 0 (default) leaves the stage unbounded — backward
+    # compatible, but unsafe to expose directly. Sane production values:
+    # read 10, write 30, idle 60.
+    read_timeout_s: 0
+    write_timeout_s: 0
+    idle_timeout_s: 0
+    # Per-IP token-bucket rate-limit on the /distribute + /distribute/stats read
+    # surface (the paths most exposed to abusive node-scraping). DistributeRate
+    # is the refill rate (tokens/sec, default 5.0); DistributeBurst bounds how
+    # many tokens a single IP may accumulate (default 10). The bucket key is the
+    # raw TCP RemoteAddr, unspoofable from the application layer. Set
+    # distribute_rate to 0 to explicitly disable limiting.
+    distribute_rate: 5.0
+    distribute_burst: 10
+    # How often main.go publishes an EventTraffic snapshot from
+    # metrics.Totals() onto the event bus (and thus /api/events + /api/ws).
+    # Default 10s. 0 disables the periodic publisher (the /api/traffic hourly
+    # series is unaffected — it reads the metrics ring directly).
+    traffic_sample_interval_s: 10
+    # CORS origin allowlist for credentialed (cookie/session) cross-site
+    # requests. When non-empty, only these origins receive
+    # Access-Control-Allow-Credentials: true + a reflected Allow-Origin. When
+    # empty (or omitted), the API falls back to a wildcard policy that NEVER
+    # carries credentials (safer than "*" + credentials, which enabled CSRF).
+    # Add your reverse-proxy / public origin here when serving behind one,
+    # e.g. "https://astroxy.example.com".
+    cors_origins:
+        - http://127.0.0.1:8090
+        - http://localhost:8090
+geo:
+    mmdb_path: ""
+    mmdb_dir: data/geo
+    # Federation: each source's blind spots are covered by another. MaxMind
+    # GeoLite2-Country is the global baseline; Loyalsoldier is CN-optimized (and
+    # also carries ASN labels that isISOCountryCode rejects cleanly); db-ip lite
+    # adds an independent country view that resolves ranges the other two miss.
+    # Queried in priority order; first valid 2-letter ISO country wins.
+    mmdb_sources:
+        - https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-Country.mmdb
+        - https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb
+        - https://download.db-ip.com/free/dbip-country-lite.mmdb
+    mmdb_refresh_interval: 24h
+    online_url: http://ip-api.com/json/%s
+    timeout_s: 5
+# IP-quality scoring runs ONLY on alive nodes, AFTER liveness, using OFFLINE
+# databases only (no online IP/country service). The exit IP (captured by the
+# egress-echo step) is scored: ASN MMDB (datacenter detection via org-name
+# keywords), VPN CIDR list (X4BNet), Tor exit list. A 0-100 score + type label
+# (residential/datacenter/vpn/tor) is attached to each node and surfaced in the
+# UI. All sources are plain HTTP/text/MMDB. Empty URL lists disable a signal;
+# all-empty disables scoring entirely. Dir defaults to data/geo (shared).
+ip_quality:
+    dir: data/geo
+    refresh_interval: 24h
+    asn_sources:
+        - https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-ASN.mmdb
+    vpn_sources:
+        - https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt
+    tor_sources:
+        - https://check.torproject.org/torbulkexitlist
+    # IP2Proxy BIN (IP2Location PX11 LITE). Empty = disabled. To enable, sign up
+    # free at ip2location.com and set your token URL:
+    #   - https://www.ip2location.com/download/?product=PX11LITEBIN&token=YOUR_TOKEN
+    # The reader also accepts any PX*/DB* BIN, so a GitHub-mirrored copy works too.
+    ip2proxy_sources: []
+user_agent: Astroxy/1.0
+auth:
+    password: admin
+    # Fail-closed subscription gate. /api/sub and /api/sub/merge REQUIRE a
+    # non-empty sub_token; requests must present it via ?token=<sub_token> or
+    # the X-Sub-Token header, else 401. When empty (this default) BOTH endpoints
+    # return 401 and serve no subscriptions at all — you MUST set a token and
+    # distribute a URL embedding ?token=... to clients. The token is never
+    # echoed to anonymous callers of /api/sub/meta.
+    sub_token: ""
+entry:
+    http_port: 8081
+    socks_port: 1080
+    # Container override of the host/dev config: the entry listener must bind
+    # all interfaces or Docker's DNAT cannot reach it. Published-port traffic is
+    # delivered to the container's eth0, never to container loopback, so the
+    # 127.0.0.1 default makes 8081/1080 unreachable from the host.
+    # NOTE: this also makes the listener reachable from any sibling container on
+    # the same Docker network — see the auth_token note below.
+    # Host-side publishing stays bound to 127.0.0.1 in docker-compose.yml.
+    bind_address: 0.0.0.0
+    allow_lan: true
+    # Inclusive HTTP CONNECT + SOCKS5 range; restart to apply.
+    enable_multi_port: false
+    port_range_start: 0
+    port_range_end: 0
+    # Shared secret clients must present to use the entry listener. HTTP CONNECT
+    # clients send `Proxy-Authorization: Basic <base64(username:auth_token)>`; SOCKS5 clients do
+    # the RFC 1929 username/password sub-negotiation with password = auth_token.
+    # Empty (default) keeps the listener OPEN (backward compatible) — the service
+    # logs "open proxy" at startup. Set a strong random token whenever the
+    # listener is reachable beyond 127.0.0.1, e.g.:
+    #   auth_token: "pt-9f3c4a8e7b2d1f6a5c0e"
+    # REPLACE THIS. With allow_lan/0.0.0.0 above the entry listener is reachable
+    # from other containers on the same Docker network, so an empty token would
+    # ship an open proxy. This placeholder is deliberately non-empty
+    # (fail-closed); set a strong random secret before exposing the listener.
+    # Clients present it as `Proxy-Authorization: Basic <base64(username:auth_token)>` (HTTP) or
+    # the RFC 1929 password (SOCKS5).
+    # Listener-level bind/port changes are NOT hot-applied — run
+    # `docker compose restart` after editing them.
+    auth_token: "CHANGE-ME-docker-entry-token"
+    # Per-client entry API keys, layered ON TOP of auth_token. A client passes
+    # authentication when its presented token matches auth_token OR any of these
+    # keys (constant-time compare per key). This lets an operator issue separate
+    # keys to different clients (phone / laptop / shared with a friend) and
+    # revoke one without rotating the rest. Each key has a Name (human-readable,
+    # surfaced in logs; unique within the list) and a Key (the secret). When
+    # both auth_token and api_keys are empty the listener is open (warned at
+    # startup). Managed at runtime via the /api/entry/keys endpoints.
+    #   api_keys:
+    #       - name: phone
+    #         key: "k-1a2b3c4d5e6f7g8h9i0j"
+    #       - name: laptop
+    #         key: "k-9z8y7x6w5v4u3t2s1r0q"
+    api_keys: []
+    # Sticky session: when enabled, each authenticated account (API key name,
+    # "token", or "anon") is pinned to the same egress IP for ttl_seconds.
+    # On node failure the lease rotates to another node sharing the same
+    # egress IP before falling back to a fresh pick. TTL defaults to 300s
+    # when enabled but unset. load_balance_strategy picks the P2C scoring
+    # formula for new leases: balanced (default) | prefer-low-latency |
+    # prefer-idle-ip. Disabled by default — no behavior change unless opted in.
+    sticky:
+        enabled: false
+        ttl_seconds: 300
+        load_balance_strategy: balanced   # balanced|prefer-low-latency|prefer-idle-ip
+        # lease_store_path: ""   # bbolt 文件路径；空=纯内存（默认，重启丢租约）。
+                                   # 设置后启动 Restore 恢复未过期租约，关闭 Persist 全量快照。
+                                   # 建议放数据目录，如 "data/leases.db"。仅在 sticky.enabled=true 时生效。
+    # Domain-routing rules consulted before forwarding. Each rule matches a
+    # target domain (exact or wildcard `*.suffix`) and selects an action:
+    #   proxy  : forward through the pool (default). When Target is non-empty,
+    #            pin to that node ID instead of using the strategy selector.
+    #   direct : bypass the pool and dial the target locally. Still gated by the
+    #            SSRF filter so a "direct" rule cannot reach internal / cloud-
+    #            metadata addresses unless allow_private_targets is also set.
+    #   reject : refuse the connection immediately.
+    # The first matching rule wins; when no rule matches the default action is
+    # proxy. IP-literal targets never match a rule (rules are domain-only).
+    #   rules:
+    #       - match: "google.com"
+    #         action: "proxy"
+    #         target: ""
+    #       - match: "*.cn"
+    #         action: "direct"
+    #       - match: "banned.example"
+    #         action: "reject"
+    rules: []
+    # Disable the SSRF target filter so clients may tunnel to loopback / RFC 1918 /
+    # CGNAT / link-local (incl. cloud metadata 169.254.169.254) / multicast /
+    # reserved addresses. Reserved for trusted intranet deployments that
+    # deliberately proxy to internal services. Defaults to false (filter on);
+    # the service logs a warning when enabled.
+    allow_private_targets: false
+strategy: round-robin
+max_retries: 1
+retry_delay_ms: 200
+unhealthy_threshold: 3
+auto_blacklist: true
+# auto_refresh / refresh_interval_h: WIRED. auto_refresh=true starts the
+# periodic fetch loop every refresh_interval_h hours; auto_refresh=false
+# suppresses the periodic fetch entirely (refresh_on_startup still runs once at
+# boot). A refresh_interval_h <= 0 falls back to scheduler.fetch_interval_s.
+auto_refresh: true
+refresh_interval_h: 0
+refresh_on_startup: true
+# false disables GeoIP resolution and background MMDB updates.
+enable_geoip: true
+# maxmind: configured MMDBs/fallback; ipinfo/ip2location: keyless online lookup.
+# Changing the provider requires a service restart.
+geoip_database: maxmind
+# Preferred region for new entry connections; falls back to other healthy nodes.
+preferred_regions: Any
+system_name: Astroxy
+log_level: info
+# enable_metrics: WIRED. false skips metrics construction and does not register
+# the public /api/metrics route (it returns 404); true (default) keeps both.
+enable_metrics: true

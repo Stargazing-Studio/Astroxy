@@ -5,6 +5,7 @@ import './globals.css'
 import { ThemeProvider } from '@/components/theme-provider'
 import { AuthProvider } from '@/lib/auth-context'
 import { I18nProvider } from '@/lib/i18n'
+import { Toaster } from '@/components/ui/sonner'
 
 const inter = Inter({
   subsets: ['latin'],
@@ -46,6 +47,7 @@ export default function RootLayout({
               throws "useI18n must be used within I18nProvider" during prerender. */}
           <I18nProvider>
             <AuthProvider>{children}</AuthProvider>
+            <Toaster closeButton />
           </I18nProvider>
         </ThemeProvider>
         <Analytics />

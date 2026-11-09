@@ -9,10 +9,12 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -35,6 +37,9 @@ var ErrInvalidPassword = errors.New("invalid password")
 // ErrLoginLocked is returned by Login or CheckLoginLocked when the calling IP
 // is temporarily locked out after too many consecutive failed attempts.
 var ErrLoginLocked = errors.New("too many failed login attempts, try again later")
+
+var ErrSessionInvalid = errors.New("invalid or expired session")
+var ErrSessionUnavailable = errors.New("session storage unavailable; try again")
 
 // DefaultPassword is the placeholder password used when the configured password
 // is blank. It is intentionally a well-known value (documented in the API
@@ -77,17 +82,14 @@ type TokenStore interface {
 // Role is carried as a string (mirroring store.Role values: "admin" /
 // "operator" / "viewer") so the auth package does not need to import store.
 type SessionInfo struct {
-	Expiry   time.Time
-	Username string
-	Role     string
+	Expiry      time.Time
+	Username    string
+	Role        string
+	Bootstrap   bool
+	UserVersion string
 }
 
-// SessionStore is the optional persistence backend that carries the full
-// session (identity + expiry), not just validity. When the configured
-// TokenStore also implements SessionStore (the bbolt adapter does), the
-// Authenticator upgrades to it so a token's username + role survive restarts;
-// otherwise identity is kept in-memory only and a restart re-establishes it on
-// the next login. Implementations must be safe for concurrent use.
+// SessionStore persists identity and expiry. Shared backends also implement SharedSessionStore.
 type SessionStore interface {
 	SaveSession(token string, info SessionInfo) error
 	LookupSession(token string) (SessionInfo, bool)
@@ -98,6 +100,17 @@ type SessionStore interface {
 	// user's sessions across restarts (e.g. after a password change) without
 	// touching other users' sessions. Safe to call with an unknown username.
 	DeleteSessionsByUsername(username string) error
+}
+
+// SharedSessionStore makes the shared record authoritative on every request.
+type SharedSessionStore interface {
+	SessionStore
+	ReadSession(ctx context.Context, token string) (SessionInfo, error)
+	WriteSession(ctx context.Context, token string, info SessionInfo) error
+}
+
+type SessionVersionStore interface {
+	DeleteSessionsByVersion(username, version string) error
 }
 
 // Role string constants carried in SessionInfo. They mirror store.Role values
@@ -138,9 +151,7 @@ const challengeTTL = 5 * time.Minute
 type Authenticator struct {
 	password string
 	ttl      time.Duration
-	// tokens maps a session token to its full session info (identity +
-	// expiry). The in-memory map is the fast path; the optional persist /
-	// sessions backends are the restart-survival fallback.
+	// SQL sessions are revalidated even when present in this cache.
 	tokens map[string]SessionInfo
 	// challenges maps a 2FA challenge token to the identity that passed the
 	// password step and is pending TOTP verification. Challenge tokens are
@@ -149,18 +160,26 @@ type Authenticator struct {
 	// via ExchangeChallenge.
 	challenges map[string]challengeInfo
 	persist    TokenStore
-	// sessions is the optional full-session persistence backend. When the
-	// configured TokenStore also implements SessionStore (the bbolt adapter
-	// does), New upgrades to it so username + role survive restarts; when
-	// it does not (e.g. the in-memory test TokenStore), identity is kept
-	// in-memory only and a restart re-establishes it on the next login.
-	sessions SessionStore
-	clock    func() time.Time
+	sessions   SessionStore
+	clock      func() time.Time
 
 	// failures maps client IP -> failure state. Sized-bounded by
 	// lockoutResetTTL garbage collection on each Login call.
 	failures map[string]*ipFailure
 	failMu   sync.Mutex
+
+	// revocation is a monotonically increasing generation counter bumped by
+	// every revocation event (single-session, per-user, or global). SessionFor
+	// snapshots it before its lock-free persisted lookup and refuses to re-warm
+	// the in-memory cache when the generation moved — closing the race where a
+	// lookup that began before a revocation reinserts the revoked session after
+	// it. Protected by mu.
+	revocation uint64
+	// Failed deletes must not reload old rows during this process's lifetime.
+	blockedTokens   map[string]bool
+	blockedUsers    map[string]bool
+	blockPersisted  bool
+	blockedVersions map[userVersion]bool
 
 	mu sync.Mutex
 }
@@ -173,6 +192,13 @@ type challengeInfo struct {
 	username string
 	role     string
 	remember bool
+	version  string
+}
+
+type userVersion struct{ username, version string }
+type ChallengeIdentity struct {
+	Username, Role, Version string
+	Remember                bool
 }
 
 // Option configures an Authenticator.
@@ -194,12 +220,15 @@ func WithClock(f func() time.Time) Option { return func(a *Authenticator) { a.cl
 // treated as the contract default "admin".
 func New(password string, opts ...Option) *Authenticator {
 	a := &Authenticator{
-		password:   normalizePassword(password),
-		ttl:        defaultTTL,
-		tokens:     make(map[string]SessionInfo),
-		challenges: make(map[string]challengeInfo),
-		failures:   make(map[string]*ipFailure),
-		clock:      time.Now,
+		password:        normalizePassword(password),
+		ttl:             defaultTTL,
+		tokens:          make(map[string]SessionInfo),
+		challenges:      make(map[string]challengeInfo),
+		failures:        make(map[string]*ipFailure),
+		clock:           time.Now,
+		blockedTokens:   make(map[string]bool),
+		blockedUsers:    make(map[string]bool),
+		blockedVersions: make(map[userVersion]bool),
 	}
 	for _, o := range opts {
 		o(a)
@@ -230,43 +259,42 @@ func normalizePassword(p string) string {
 // to detect changes.
 func (a *Authenticator) Password() string { return a.password }
 
-// SetPassword updates the configured password (used by config reload) and
-// invalidates every outstanding session — both the in-memory token map and the
-// persistent TokenStore — so rotating the password kicks out anyone still
-// holding an old token.
-func (a *Authenticator) SetPassword(p string) {
+// SetPassword revokes all sessions and returns any persistent deletion error.
+func (a *Authenticator) SetPassword(p string) error {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.password = normalizePassword(p)
 	a.invalidateAllLocked()
-	persist := a.persist
-	sessions := a.sessions
-	a.mu.Unlock()
-	if persist != nil {
-		_ = persist.DeleteAll()
+	a.challenges = make(map[string]challengeInfo)
+	var err error
+	if a.sessions != nil {
+		err = a.sessions.DeleteAllSessions()
+	} else if a.persist != nil {
+		err = a.persist.DeleteAll()
 	}
-	if sessions != nil {
-		_ = sessions.DeleteAllSessions()
+	a.blockPersisted = err != nil
+	if err == nil {
+		clear(a.blockedTokens)
+		clear(a.blockedUsers)
 	}
+	return err
 }
 
-// invalidateAllLocked clears the in-memory session map. Caller must hold a.mu.
+// invalidateAllLocked clears the in-memory session map and bumps the revocation
+// generation so any in-flight SessionFor lookup cannot re-warm a token into the
+// fresh map. Caller must hold a.mu.
 func (a *Authenticator) invalidateAllLocked() {
 	a.tokens = make(map[string]SessionInfo)
+	a.revocation++
 }
 
-// InvalidateAllTokens clears every in-memory session token so all live
-// sessions must re-validate against the persisted store on their next request.
-// Used after a store Restore: the persisted sessions bucket was just replaced,
-// so any token that only exists in the live in-memory map (e.g. a compromised
-// session not present in the restored snapshot) must be dropped. This does NOT
-// touch the persisted token store — Restore has already rebuilt it and we want
-// the restored sessions to remain valid. It is the same clear SetPassword uses
-// to drop in-memory sessions, minus the password change and minus wiping the
-// persisted store.
+// InvalidateAllTokens drops cached sessions and pending challenges after restore.
+// Persisted sessions remain available for revalidation.
 func (a *Authenticator) InvalidateAllTokens() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.invalidateAllLocked()
+	a.challenges = make(map[string]challengeInfo)
 }
 
 // Login validates the password and, on success, issues a new opaque token with
@@ -278,6 +306,10 @@ func (a *Authenticator) InvalidateAllTokens() {
 // clientIP is the caller's remote address (use realip / RemoteAddr). It is
 // only used for rate-limit bookkeeping and is never persisted.
 func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string, time.Time, error) {
+	return a.LoginContext(context.Background(), pw, remember, clientIP)
+}
+
+func (a *Authenticator) LoginContext(ctx context.Context, pw string, remember bool, clientIP string) (string, time.Time, error) {
 	now := a.clock()
 
 	// Check + enforce the per-IP lockout BEFORE touching the password, so a
@@ -287,10 +319,8 @@ func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string
 	}
 
 	a.mu.Lock()
-	pwOK := a.equalPassword(pw)
-	a.mu.Unlock()
-
-	if !pwOK {
+	if !a.equalPassword(pw) {
+		a.mu.Unlock()
 		a.recordFailure(clientIP, now)
 		return "", time.Time{}, ErrInvalidPassword
 	}
@@ -305,19 +335,12 @@ func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string
 		ttl = rememberedTTL
 	}
 	expiry := now.Add(ttl)
-	info := SessionInfo{Expiry: expiry, Username: adminUsername, Role: roleAdmin}
+	info := SessionInfo{Expiry: expiry, Username: adminUsername, Role: roleAdmin, Bootstrap: true}
 	tok := newToken()
-	a.mu.Lock()
-	a.tokens[tok] = info
-	a.pruneLocked(now)
-	persist := a.persist
-	sessions := a.sessions
+	err := a.saveSessionLocked(ctx, tok, info)
 	a.mu.Unlock()
-	if persist != nil {
-		_ = persist.Save(tok, expiry)
-	}
-	if sessions != nil {
-		_ = sessions.SaveSession(tok, info)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 	return tok, expiry, nil
 }
@@ -329,31 +352,56 @@ func (a *Authenticator) Login(pw string, remember bool, clientIP string) (string
 // additional managed users.
 const adminUsername = "admin"
 
-// IssueSession mints a session token for an identity the caller has already
-// authenticated out-of-band (the RBAC user store + 2FA path). It is the RBAC
-// counterpart to Login: Login proves the bootstrap-admin password and issues
-// in one step; IssueSession is called after /api/users/{id}/login-style
-// verification (password + optional TOTP) has resolved a store.User. The
-// issued token carries the user's username + role so authMiddleware can
-// enforce RBAC without a second lookup.
+// IssueSession returns an empty token on persistence failure; APIs use CreateSession.
 func (a *Authenticator) IssueSession(username, role string, remember bool) (string, time.Time) {
+	token, expiry, _ := a.CreateSession(context.Background(), username, role, remember)
+	return token, expiry
+}
+
+// CreateSession reports persistence failures before issuing a usable token.
+func (a *Authenticator) CreateSession(ctx context.Context, username, role string, remember bool) (string, time.Time, error) {
+	return a.CreateUserSession(ctx, username, role, "", remember)
+}
+
+func (a *Authenticator) CreateUserSession(ctx context.Context, username, role, version string, remember bool) (string, time.Time, error) {
 	now := a.clock()
 	ttl := a.ttl
 	if remember {
 		ttl = rememberedTTL
 	}
 	expiry := now.Add(ttl)
-	info := SessionInfo{Expiry: expiry, Username: username, Role: role}
+	info := SessionInfo{Expiry: expiry, Username: username, Role: role, UserVersion: version}
 	tok := newToken()
 	a.mu.Lock()
-	a.tokens[tok] = info
-	a.pruneLocked(now)
-	sessions := a.sessions
+	err := a.saveSessionLocked(ctx, tok, info)
 	a.mu.Unlock()
-	if sessions != nil {
-		_ = sessions.SaveSession(tok, info)
+	if err != nil {
+		return "", time.Time{}, err
 	}
-	return tok, expiry
+	return tok, expiry, nil
+}
+
+func (a *Authenticator) saveSessionLocked(ctx context.Context, token string, info SessionInfo) error {
+	if a.blockedVersions[userVersion{info.Username, info.UserVersion}] {
+		return ErrSessionInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrSessionUnavailable, err)
+	}
+	var err error
+	if shared, ok := a.sessions.(SharedSessionStore); ok {
+		err = shared.WriteSession(ctx, token, info)
+	} else if a.sessions != nil {
+		err = a.sessions.SaveSession(token, info)
+	} else if info.Bootstrap && a.persist != nil {
+		err = a.persist.Save(token, info.Expiry)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSessionUnavailable, err)
+	}
+	a.tokens[token] = info
+	a.pruneLocked(a.clock())
+	return nil
 }
 
 // IssueChallenge mints a short-lived challenge token for an identity that has
@@ -364,6 +412,10 @@ func (a *Authenticator) IssueSession(username, role string, remember bool) (stri
 // IssueSession. The challenge encodes the username + role + remember choice so
 // the second step does not need to re-authenticate.
 func (a *Authenticator) IssueChallenge(username, role string, remember bool) string {
+	return a.IssueUserChallenge(username, role, "", remember)
+}
+
+func (a *Authenticator) IssueUserChallenge(username, role, version string, remember bool) string {
 	now := a.clock()
 	tok := newToken()
 	a.mu.Lock()
@@ -372,6 +424,7 @@ func (a *Authenticator) IssueChallenge(username, role string, remember bool) str
 		username: username,
 		role:     role,
 		remember: remember,
+		version:  version,
 	}
 	a.mu.Unlock()
 	return tok
@@ -414,18 +467,23 @@ func (a *Authenticator) ExchangeChallenge(challenge string) (username, role stri
 // verify via ConsumeChallenge. Returns ErrChallengeInvalid when the token is
 // unknown/expired.
 func (a *Authenticator) LookupChallenge(challenge string) (username, role string, remember bool, err error) {
+	info, err := a.ChallengeFor(challenge)
+	return info.Username, info.Role, info.Remember, err
+}
+
+func (a *Authenticator) ChallengeFor(challenge string) (ChallengeIdentity, error) {
 	challenge = strings.TrimSpace(challenge)
 	if challenge == "" {
-		return "", "", false, ErrChallengeInvalid
+		return ChallengeIdentity{}, ErrChallengeInvalid
 	}
 	now := a.clock()
 	a.mu.Lock()
 	info, ok := a.challenges[challenge]
 	a.mu.Unlock()
 	if !ok || !info.expiry.After(now) {
-		return "", "", false, ErrChallengeInvalid
+		return ChallengeIdentity{}, ErrChallengeInvalid
 	}
-	return info.username, info.role, info.remember, nil
+	return ChallengeIdentity{Username: info.username, Role: info.role, Remember: info.remember, Version: info.version}, nil
 }
 
 // ConsumeChallenge deletes a 2FA challenge token. Called by the
@@ -464,103 +522,169 @@ func (a *Authenticator) ConsumeChallengeIf(challenge string) bool {
 	return ok && info.expiry.After(now)
 }
 
-// SessionFor returns the full session info bound to a valid (non-expired)
-// session token, or ok=false when the token is unknown/expired/a challenge
-// token (challenges live in a separate map and are deliberately not sessions).
-// It is the RBAC-aware replacement for the boolean Validate: the api layer
-// uses it in authMiddleware to populate ctxUser/ctxRole for per-route
-// enforcement. Expired tokens are pruned on access.
+// SessionFor is the bool-only compatibility entry point.
 func (a *Authenticator) SessionFor(token string) (SessionInfo, bool) {
+	info, err := a.SessionForContext(context.Background(), token)
+	return info, err == nil
+}
+
+// SessionForContext distinguishes revocation from a temporary shared-store outage.
+func (a *Authenticator) SessionForContext(ctx context.Context, token string) (SessionInfo, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return SessionInfo{}, false
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return SessionInfo{}, fmt.Errorf("%w: %w", ErrSessionUnavailable, err)
 	}
 	now := a.clock()
+	shared, authoritative := a.sessions.(SharedSessionStore)
 	a.mu.Lock()
-	info, ok := a.tokens[token]
-	if ok && !info.Expiry.After(now) {
+	gen := a.revocation
+	info, cached := a.tokens[token]
+	if cached && !info.Expiry.After(now) {
 		delete(a.tokens, token)
-		ok = false
+		cached = false
 	}
 	a.pruneLocked(now)
+	blocked := a.blockPersisted || a.blockedTokens[token]
+	if cached && a.blockedVersions[userVersion{info.Username, info.UserVersion}] {
+		delete(a.tokens, token)
+		cached = false
+	}
 	a.mu.Unlock()
-	if ok {
-		return info, true
+	if cached && !authoritative {
+		return info, nil
 	}
-	// Fall back to optional full-session persistence (bbolt adapter). Only
-	// consulted when the in-memory map missed (e.g. after a restart), and only
-	// when the configured store carries identity (SessionStore). A plain
-	// TokenStore (test helper) has no identity, so this branch is a no-op for
-	// the password-only tests.
-	if a.sessions != nil {
-		if info, found := a.sessions.LookupSession(token); found && info.Expiry.After(now) {
-			// Re-warm the in-memory map so subsequent hits skip persistence.
-			a.mu.Lock()
-			a.tokens[token] = info
-			a.mu.Unlock()
-			return info, true
+	if blocked && !cached {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if a.sessions == nil {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	var found bool
+	if authoritative {
+		var err error
+		info, err = shared.ReadSession(ctx, token)
+		if err != nil && !errors.Is(err, ErrSessionInvalid) {
+			return SessionInfo{}, fmt.Errorf("%w: %w", ErrSessionUnavailable, err)
 		}
+		found = err == nil
+		now = a.clock()
+	} else {
+		info, found = a.sessions.LookupSession(token)
 	}
-	return SessionInfo{}, false
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.revocation != gen || (!cached && a.blockedUsers[info.Username]) || a.blockedVersions[userVersion{info.Username, info.UserVersion}] {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if !found || !info.Expiry.After(now) {
+		delete(a.tokens, token)
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	a.tokens[token] = info
+	return info, nil
 }
 
-// InvalidateSession revokes a single session token (used by /api/auth/logout
-// and by admin force-logout). Safe to call with an unknown token.
-//
-// The in-memory delete and the persisted delete are performed while holding
-// a.mu for the full duration. This closes a race where, between the in-memory
-// delete and the persisted delete, a concurrent SessionFor could re-warm the
-// token into the in-memory map from the persisted store (see SessionFor's
-// fallback path), resurrecting a session the caller just asked to revoke.
-// Holding a.mu across both deletes makes the revocation atomic with respect
-// to SessionFor's re-warm path (which also takes a.mu).
-func (a *Authenticator) InvalidateSession(token string) {
+// InvalidateSession revokes locally and returns any persistent deletion error.
+func (a *Authenticator) InvalidateSession(token string) error {
 	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil
+	}
 	a.mu.Lock()
 	delete(a.tokens, token)
+	a.revocation++
 	sessions := a.sessions
 	persist := a.persist
+	var err error
 	if sessions != nil {
-		_ = sessions.DeleteSession(token)
+		err = sessions.DeleteSession(token)
 	} else if persist != nil {
-		_ = persist.Delete(token)
+		err = persist.Delete(token)
+	}
+	if err != nil {
+		a.blockedTokens[token] = true
+	} else {
+		delete(a.blockedTokens, token)
 	}
 	a.mu.Unlock()
+	return err
 }
 
-// InvalidateUserSessions revokes every session whose bound username matches the
-// given user, both in-memory and in the persisted SessionStore. Used after a
-// password change (handleChangePassword), a user disable (handleUserUpdate), a
-// user delete (handleUserDelete), and after 2FA disablement (handleDisable2FA)
-// so the user's outstanding sessions — including those that only exist in the
-// persisted store, e.g. across a restart — are dropped and the user must
-// re-authenticate with the new password / without 2FA. Other users' sessions
-// are untouched. Safe to call with an unknown username.
-//
-// The in-memory delete is performed while holding a.mu; the persisted delete is
-// performed after releasing a.mu so a slow or stuck DB does not block all other
-// auth operations. This re-opens a narrow race where a concurrent SessionFor
-// could re-warm a revoked token from the persisted store between the two
-// deletes (see SessionFor's fallback path), but the subsequent persisted delete
-// removes it, and the next SessionFor miss will not re-warm it. The trade-off
-// favors availability over the strict atomicity that InvalidateSession
-// preserves (InvalidateSession holds a.mu across both deletes because it
-// revokes a single token, so the persisted call is cheap and bounded).
-func (a *Authenticator) InvalidateUserSessions(username string) {
+// InvalidateUserSessions also drops login challenges and reports persistent deletion failures.
+func (a *Authenticator) InvalidateUserSessions(username string) error {
 	if username == "" {
-		return
+		return nil
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	for tok, info := range a.tokens {
 		if info.Username == username {
 			delete(a.tokens, tok)
 		}
 	}
-	sessions := a.sessions
-	a.mu.Unlock()
-	if sessions != nil {
-		_ = sessions.DeleteSessionsByUsername(username)
+	for tok, ch := range a.challenges {
+		if ch.username == username {
+			delete(a.challenges, tok)
+		}
 	}
+	a.revocation++
+	if a.sessions != nil {
+		err := a.sessions.DeleteSessionsByUsername(username)
+		if err != nil {
+			a.blockedUsers[username] = true
+		} else {
+			delete(a.blockedUsers, username)
+		}
+		return err
+	}
+	return nil
+}
+
+// InvalidateUserVersion preserves sessions created with the replacement credentials.
+func (a *Authenticator) InvalidateUserVersion(username, version string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.blockedVersions[userVersion{username, version}] = true
+	a.revocation++
+	for token, info := range a.tokens {
+		if info.Username == username && info.UserVersion == version {
+			delete(a.tokens, token)
+		}
+	}
+	for token, info := range a.challenges {
+		if info.username == username && info.version == version {
+			delete(a.challenges, token)
+		}
+	}
+	if versioned, ok := a.sessions.(SessionVersionStore); ok {
+		return versioned.DeleteSessionsByVersion(username, version)
+	}
+	if a.sessions != nil {
+		return a.sessions.DeleteSessionsByUsername(username)
+	}
+	return nil
+}
+
+// InvalidateUserChallenges drops every pending 2FA challenge bound to username
+// without touching that user's live sessions. It is used when an account's
+// authority changes but its sessions should survive (e.g. a role change, where
+// authMiddleware re-resolves the current role per request): a challenge issued
+// under the old role must not be redeemable for a session. Safe to call with an
+// unknown username.
+func (a *Authenticator) InvalidateUserChallenges(username string) {
+	if username == "" {
+		return
+	}
+	a.mu.Lock()
+	for tok, ch := range a.challenges {
+		if ch.username == username {
+			delete(a.challenges, tok)
+		}
+	}
+	a.mu.Unlock()
 }
 
 // CheckLoginLocked reports whether clientIP is currently locked out of login.
@@ -698,8 +822,8 @@ func (a *Authenticator) Validate(token string) bool {
 }
 
 // Logout revokes a token. It is safe to call with an unknown token.
-func (a *Authenticator) Logout(token string) {
-	a.InvalidateSession(token)
+func (a *Authenticator) Logout(token string) error {
+	return a.InvalidateSession(token)
 }
 
 // pruneLocked removes expired session + challenge tokens. Caller must hold a.mu.

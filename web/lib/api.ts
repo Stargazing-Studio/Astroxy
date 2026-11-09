@@ -6,6 +6,7 @@
 
 import {
   ActiveCheck,
+  CheckJobStatus,
   APIKeyConfig,
   CountryTierGroup,
   DashboardStats,
@@ -49,18 +50,23 @@ const API_BASE =
   (typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_BASE) || '/api'
 
 // Public (no auth) endpoints from the contract.
-const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/health', '/api/version'])
+const PUBLIC_PATHS = new Set([
+  '/api/auth/login',
+  // Completing a 2FA challenge is unauthenticated by definition: the caller has
+  // no session yet. It must be public so a wrong code's 401 surfaces as a login
+  // failure instead of running handle401 (which would clear the session and
+  // bounce the user to /session-expired).
+  '/api/auth/login/2fa',
+  '/api/health',
+  '/api/version',
+])
 
 function isPublic(path: string): boolean {
-  // /api/sub and /api/auth/* (except logout) are public per contract.
-  return (
-    PUBLIC_PATHS.has(path) ||
-    path.startsWith('/api/sub') ||
-    path === '/api/health' ||
-    path === '/api/version' ||
-    path === '/api/auth/login' ||
-    path === '/api/auth/session'
-  )
+  // /api/sub is public per contract. /api/auth/session and /api/auth/logout are
+  // deliberately NOT public: session revalidation must carry the persisted
+  // Bearer token so the backend can authoritatively accept or reject it (a 401
+  // then clears the session via handle401).
+  return PUBLIC_PATHS.has(path) || path === '/api/sub' || path === '/api/sub/merge'
 }
 
 export class ApiError extends Error {
@@ -86,11 +92,12 @@ function getToken(): string | null {
   }
 }
 
-function handle401(): void {
+function handle401(requestToken: string | null): void {
   if (typeof window === 'undefined') return
+  if (getToken() !== requestToken) return
   clearSession()
   // Avoid redirect loops if already on an auth page.
-  const p = window.location.pathname
+  const p = window.location.pathname.replace(/\/+$/, '') || '/'
   if (p !== '/' && p !== '/session-expired' && p !== '/unauthorized') {
     window.location.assign('/session-expired')
   }
@@ -119,9 +126,8 @@ interface RequestOptions {
 }
 
 function buildUrl(path: string, query?: RequestOptions['query']): string {
-  // `path` may be absolute ("/api/...") or relative ("nodes/123").
-  const base = path.startsWith('/api') ? '' : API_BASE + '/'
-  const url = base + path.replace(/^\//, '')
+  const relative = path.replace(/^\/?api(?:\/|$)/, '').replace(/^\/+/, '')
+  const url = `${API_BASE.replace(/\/+$/, '')}/${relative}`
   if (!query) return url
   const params = new URLSearchParams()
   for (const [k, v] of Object.entries(query)) {
@@ -136,10 +142,8 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const url = buildUrl(path, opts.query)
   const headers: Record<string, string> = { ...(opts.headers || {}) }
   const skipAuth = opts.noAuth || isPublic(path.startsWith('/api') ? path : `/api/${path}`)
-  if (!skipAuth) {
-    const token = getToken()
-    if (token) headers['Authorization'] = `Bearer ${token}`
-  }
+  const requestToken = skipAuth ? null : getToken()
+  if (requestToken) headers['Authorization'] = `Bearer ${requestToken}`
   let body: BodyInit | undefined
   if (opts.rawBody !== undefined) {
     // Binary / verbatim upload: send the body as-is. Do not impose a
@@ -175,24 +179,14 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   }
 
   if (resp.status === 401 && !skipAuth) {
-    handle401()
+    handle401(requestToken)
   }
 
-  if (opts.binary) {
-    const buf = await resp.arrayBuffer()
-    if (!resp.ok) {
-      throw new ApiError(`Request failed: ${resp.status}`, resp.status, buf)
-    }
-    return buf as unknown as T
+  if (opts.binary && resp.ok) {
+    return await resp.arrayBuffer() as T
   }
 
-  if (opts.raw) {
-    const text = await resp.text()
-    if (!resp.ok) {
-      throw new ApiError(text || `Request failed: ${resp.status}`, resp.status, text)
-    }
-    return text as unknown as T
-  }
+  if (opts.raw && resp.ok) return await resp.text() as T
 
   if (resp.status === 204) {
     return undefined as unknown as T
@@ -215,7 +209,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     const msg =
       (parsed && typeof parsed === 'object' && 'error' in parsed
         ? String((parsed as Record<string, unknown>).error)
-        : `Request failed: ${resp.status}`)
+        : opts.raw && typeof parsed === 'string' && parsed ? parsed : `Request failed: ${resp.status}`)
     throw new ApiError(msg, resp.status, parsed)
   }
 
@@ -279,16 +273,22 @@ export interface NodeListParams {
   dir?: 'asc' | 'desc'
   page?: number
   size?: number
+  source?: string
+  sourceId?: string
+  anonymity?: string
+  enabled?: boolean
 }
+
+export type NodeInput = Partial<ProxyNode> & { username?: string; password?: string; enabled?: boolean }
 
 export const nodes = {
   list: (params: NodeListParams = {}, signal?: AbortSignal) =>
     request<Paginated<ProxyNode>>('nodes', { query: params as RequestOptions['query'], signal }),
   get: (id: string, signal?: AbortSignal) =>
     request<ProxyNode>(`nodes/${encodeURIComponent(id)}`, { signal }),
-  create: (body: Partial<ProxyNode> & { name: string; protocol: string; host: string; port: number }) =>
+  create: (body: NodeInput & { name: string; protocol: string; host: string; port: number }) =>
     request<ProxyNode>('nodes', { method: 'POST', body }),
-  update: (id: string, body: Partial<ProxyNode>) =>
+  update: (id: string, body: NodeInput) =>
     request<ProxyNode>(`nodes/${encodeURIComponent(id)}`, { method: 'PUT', body }),
   remove: (id: string) =>
     request<void>(`nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -311,7 +311,7 @@ export const nodes = {
   disable: (id: string) =>
     request<ProxyNode>(`nodes/${encodeURIComponent(id)}/disable`, { method: 'POST' }),
   bulk: (ids: string[], action: 'probe' | 'blacklist' | 'enable' | 'disable' | 'remove') =>
-    request<{ affected: number }>('nodes/bulk', {
+    request<{ affected: number; errors?: { id: string; error: string }[] }>('nodes/bulk', {
       method: 'POST',
       body: { ids, action },
     }),
@@ -321,9 +321,9 @@ export const nodes = {
   // text (the response is text/csv with Content-Disposition: attachment), so
   // the caller can turn it into a Blob and trigger a browser download. Pass
   // the same filters the table currently shows so the CSV matches the view.
-  export: (params: NodeListParams = {}) =>
+  export: (params: NodeListParams = {}, format: 'csv' | 'plain' = 'csv') =>
     request<string>('nodes/export', {
-      query: { ...params, format: 'csv' } as RequestOptions['query'],
+      query: { ...params, format } as RequestOptions['query'],
       raw: true,
     }),
 }
@@ -337,6 +337,8 @@ export interface SourceInput {
   format?: string
   refreshInterval?: string
   enabled?: boolean
+  scheme?: string
+  timeout_s?: number
 }
 
 export const sources = {
@@ -359,10 +361,11 @@ export const sources = {
 // 5. Import
 // ---------------------------------------------------------------------------
 export const importer = {
-  parse: (content: string, format?: string) =>
+  parse: (content: string, format?: string, signal?: AbortSignal) =>
     request<ImportParseResult>('import/parse', {
       method: 'POST',
       body: { content, format },
+      signal,
     }),
   import: (content: string, format?: string) =>
     request<ImportResult>('import', {
@@ -378,6 +381,8 @@ export const check = {
   start: () => request<{ job_id: string }>('check', { method: 'POST' }),
   active: () =>
     request<ActiveCheck | Record<string, never>>('check/active'),
+  status: (jobId: string, signal?: AbortSignal) =>
+    request<CheckJobStatus>('check/active', { query: { job_id: jobId }, signal }),
 }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +426,7 @@ export const config = {
       method: 'PUT',
       body,
     }),
-  reload: () => request<{ ok: true }>('config/reload', { method: 'POST' }),
+  reload: () => request<{ ok: true; requiresReload: boolean }>('config/reload', { method: 'POST' }),
   // export() downloads the full runtime config as YAML. By default secrets are
   // redacted; pass includeSecrets to receive credentials verbatim (admin-only on
   // the backend regardless). Returns the raw YAML text so the caller can turn
@@ -438,7 +443,7 @@ export const config = {
   import: (yaml: string) =>
     request<{ ok: true; reloadRequired: boolean }>('config/import', {
       method: 'POST',
-      body: yaml,
+      rawBody: yaml,
       headers: { 'Content-Type': 'text/yaml; charset=utf-8' },
     }),
 }
@@ -449,6 +454,7 @@ export const config = {
 export interface EntryKeyInput {
   name: string
   key: string
+  replace?: boolean
 }
 
 export const entryKeys = {
@@ -466,6 +472,8 @@ export const entryKeys = {
 export const distribute = {
   get: (params: DistributeParams = {}, signal?: AbortSignal) =>
     request<DistributeResult>('distribute', { query: params as RequestOptions['query'], signal }),
+  download: (params: DistributeParams) =>
+    request<string>('distribute', { query: params as RequestOptions['query'], raw: true }),
   refresh: (ids: string[]) =>
     request<DistributeRefreshResult>('distribute/refresh', {
       method: 'POST',
@@ -501,8 +509,8 @@ export const sub = {
     limit?: number
     sort?: 'latency' | 'quality' | 'country' | string
     token?: string
-  }) =>
-    request<string>('sub', { query: params as RequestOptions['query'], raw: true }),
+  }, signal?: AbortSignal) =>
+    request<string>('sub', { query: params as RequestOptions['query'], raw: true, signal }),
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +591,8 @@ type WSEventHandler = (type: string, payload: unknown) => void
 export class WSClient {
   private url: string
   private socket: WebSocket | null = null
+  private socketToken: string | null = null
+  private revalidateOnOpen = false
   private handlers = new Set<WSEventHandler>()
   private reconnectDelay = 1000
   private maxReconnectDelay = 15000
@@ -594,28 +604,20 @@ export class WSClient {
   // resets it.
   private reconnectAttempts = 0
   private maxReconnectAttempts = 20
-  // True once onopen fired for the current socket. A close that happens before
-  // onopen means the handshake itself failed — almost always a 401 from
-  // authMiddleware (expired/revoked token) or a backend that is down. We use
-  // it to fire onAuthStale so the auth layer can refresh/logout; the REST
-  // 401 path (lib/api.ts handle401) is the authoritative signal, this is a
-  // belt-and-braces fallback for the WS socket specifically.
-  private everOpened = false
-  /** Optional hook fired when the WS rejects the handshake (likely auth). */
+  /** Revalidate the current identity after a rejected or revoked connection. */
   onAuthStale?: () => void
+  onConnect?: () => void
+  onPause?: () => void
   /** Optional hook fired once reconnects are exhausted (backend gone). */
   onDisconnect?: () => void
 
   constructor(path = '/api/ws') {
-    if (typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_BASE) {
-      const base = process.env.NEXT_PUBLIC_API_BASE
-      // Turn into ws(s) URL.
-      this.url = base.replace(/^http/, 'ws').replace(/\/$/, '') + '/' + path.replace(/^\//, '')
-    } else if (typeof window !== 'undefined') {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      this.url = `${proto}//${window.location.host}/${path.replace(/^\//, '')}`
+    if (typeof window !== 'undefined') {
+      const url = new URL(buildUrl(path), window.location.origin)
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+      this.url = url.toString()
     } else {
-      this.url = path
+      this.url = buildUrl(path).replace(/^http/, 'ws')
     }
   }
 
@@ -631,24 +633,34 @@ export class WSClient {
     // a stale one that would keep failing the handshake.
     const token = getToken()
     const url = token ? `${this.url}?token=${encodeURIComponent(token)}` : this.url
-    // A new socket attempt means we did not yet see onopen for it. everOpened
-    // is flipped to true in onopen and used in onclose to tell a handshake
-    // failure (close before open) from a normal dropped connection.
-    this.everOpened = false
+    let everOpened = false
+    this.socketToken = token
     try {
       this.socket = new WebSocket(url)
     } catch {
+      this.revalidateOnOpen = true
+      this.onPause?.()
       this.scheduleReconnect()
       return
     }
-    this.socket.onopen = () => {
-      this.everOpened = true
+    const socket = this.socket
+    socket.onopen = () => {
+      if (this.socket !== socket) return
+      everOpened = true
+      if (this.revalidateOnOpen && token && getToken() === token) this.onAuthStale?.()
+      this.revalidateOnOpen = false
+      this.onConnect?.()
       // Successful handshake: reset the backoff base and the consecutive-failure
       // counter so the next drop starts fresh rather than from an inflated delay.
       this.reconnectDelay = 1000
       this.reconnectAttempts = 0
     }
-    this.socket.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+      if (this.socket !== socket) return
+      if (getToken() !== token) {
+        this.syncSession()
+        return
+      }
       try {
         const data = JSON.parse(typeof ev.data === 'string' ? ev.data : '{}')
         const type = typeof data === 'object' && data ? data.type : undefined
@@ -660,22 +672,18 @@ export class WSClient {
         // ignore non-JSON frames
       }
     }
-    this.socket.onclose = () => {
+    socket.onclose = (event) => {
+      if (this.socket !== socket) return
       this.socket = null
-      // Handshake failure: the socket closed before onopen ever fired. When a
-      // session token is present this is almost always a 401 from authMiddleware
-      // (the backend rejects the upgrade and returns HTTP 401 before
-      // websocket.Accept, which the browser surfaces as an immediate close with
-      // no onopen). Fire onAuthStale so the auth layer can refresh/logout — the
-      // REST handle401 path is authoritative, this covers the WS socket. With
-      // no token the close is a plain backend-down, handled by reconnect below.
-      if (!this.everOpened && token && this.onAuthStale) {
-        this.onAuthStale()
+      this.revalidateOnOpen = true
+      this.onPause?.()
+      if (token && getToken() === token && (!everOpened || [4001, 4003, 1013].includes(event?.code))) {
+        this.onAuthStale?.()
       }
       if (this.shouldReconnect) this.scheduleReconnect()
     }
-    this.socket.onerror = () => {
-      this.socket?.close()
+    socket.onerror = () => {
+      if (this.socket === socket) socket.close()
     }
   }
 
@@ -706,6 +714,28 @@ export class WSClient {
     }, jitter)
   }
 
+  syncSession(): void {
+    const token = getToken()
+    if (this.socketToken === token) return
+    this.disconnect()
+    if (token && this.handlers.size > 0) {
+      this.shouldReconnect = true
+      this.connect()
+    }
+  }
+
+  retry(): void {
+    if (this.handlers.size === 0) return
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    this.shouldReconnect = true
+    this.reconnectAttempts = 0
+    this.reconnectDelay = 1000
+    this.connect()
+  }
+
   subscribe(handler: WSEventHandler): () => void {
     this.handlers.add(handler)
     if (this.handlers.size === 1) {
@@ -731,9 +761,15 @@ export class WSClient {
     }
     if (this.socket) {
       this.socket.onclose = null
+      this.socket.onopen = null
+      this.socket.onmessage = null
+      this.socket.onerror = null
       this.socket.close()
       this.socket = null
+      this.onPause?.()
     }
+    this.socketToken = null
+    this.revalidateOnOpen = false
   }
 
   // Typed convenience helpers.
@@ -762,12 +798,10 @@ export class WSClient {
       if (type === 'node.event') h(payload as WSNodeEvent)
     })
   }
-  // onFetch subscribes to fetch.start / fetch.done / fetch.error. The payload
-  // carries `source` (the source name) so a card can filter to its own node.
-  onFetch(h: (e: WSFetchStart | WSFetchDone | WSFetchError) => void) {
+  onFetch(h: (e: WSFetchStart | WSFetchDone | WSFetchError, type: 'fetch.start' | 'fetch.done' | 'fetch.error') => void) {
     return this.subscribe((type, payload) => {
       if (type === 'fetch.start' || type === 'fetch.done' || type === 'fetch.error') {
-        h(payload as WSFetchStart | WSFetchDone | WSFetchError)
+        h(payload as WSFetchStart | WSFetchDone | WSFetchError, type)
       }
     })
   }
@@ -778,29 +812,20 @@ let _wsClient: WSClient | null = null
 export function getWSClient(): WSClient {
   if (!_wsClient) {
     const ws = new WSClient()
-    // Wire the auth-stale hook once on the singleton: when the WS handshake
-    // fails because the backend rejected the token (close before onopen with
-    // a token present), clear the session and bounce to /session-expired — the
-    // same end-state the REST 401 path (handle401) drives. This is the
-    // belt-and-braces fallback for the WS socket specifically; REST remains
-    // authoritative. Wiring here (rather than at each consumer) is correct
-    // because getWSClient is a lazy singleton, so the hook attaches exactly
-    // once for the lifetime of the tab.
+    // A failed upgrade can be a network or Origin error; only REST 401 revokes the session.
     ws.onAuthStale = () => {
-      clearSession()
+      void auth.session().catch(() => {})
+    }
+    ws.onConnect = () => {
       if (typeof window !== 'undefined') {
-        const p = window.location.pathname
-        if (p !== '/' && p !== '/session-expired' && p !== '/unauthorized') {
-          window.location.assign('/session-expired')
-        }
+        window.dispatchEvent(new CustomEvent('ws:connected'))
       }
     }
-    // Wire the disconnect hook once on the singleton: when reconnect attempts
-    // are exhausted (backend permanently unreachable), dispatch a window
-    // 'ws:disconnected' CustomEvent so a UI surface (e.g. top-bar) can react to
-    // "live updates stopped" without each consumer polling the client. Mirrors
-    // the onAuthStale wiring above. The UI consumer is intentionally left as a
-    // future hook — the event is the stable seam.
+    ws.onPause = () => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ws:paused'))
+      }
+    }
     ws.onDisconnect = () => {
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('ws:disconnected'))

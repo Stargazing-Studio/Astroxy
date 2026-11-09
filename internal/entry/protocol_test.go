@@ -86,13 +86,14 @@ func TestSocks5HandshakeIPv4(t *testing.T) {
 
 // TestReadHTTPConnectReply verifies a 200 reply is accepted.
 func TestReadHTTPConnectReply(t *testing.T) {
-	err := readHTTPConnectReply(bytes.NewReader([]byte("HTTP/1.1 200 OK\r\n\r\n")))
+	c, err := readHTTPConnectReply(bytes.NewReader([]byte("HTTP/1.1 200 OK\r\n\r\n")))
 	assert.NoError(t, err)
+	assert.NotNil(t, c)
 }
 
 // TestReadHTTPConnectReplyFailed verifies a non-2xx is rejected.
 func TestReadHTTPConnectReplyFailed(t *testing.T) {
-	err := readHTTPConnectReply(bytes.NewReader([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n")))
+	_, err := readHTTPConnectReply(bytes.NewReader([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n")))
 	assert.Error(t, err)
 }
 
@@ -129,7 +130,7 @@ func TestIsHTTP2xxStrict(t *testing.T) {
 // HTML error page containing " 2") is rejected instead of tunnelling. This is
 // the regression covered by the strict isHTTP2xx fallback.
 func TestReadHTTPConnectReplyRejectsGarbage(t *testing.T) {
-	err := readHTTPConnectReply(bytes.NewReader([]byte("<html>error 2</html>\r\n\r\n")))
+	_, err := readHTTPConnectReply(bytes.NewReader([]byte("<html>error 2</html>\r\n\r\n")))
 	assert.Error(t, err)
 }
 
@@ -299,8 +300,8 @@ func TestDialNodeHTTPConnectNoCreds(t *testing.T) {
 // the real target and pipes both directions. Used to verify the client
 // sub-negotiation tolerates a zero-length username.
 type authSelectingUpstream struct {
-	t      *testing.T
-	ln     net.Listener
+	t       *testing.T
+	ln      net.Listener
 	gotULen int
 	gotUser string
 	gotPass string
@@ -431,7 +432,7 @@ func (u *authSelectingUpstream) handle(c net.Conn) {
 }
 
 func (u *authSelectingUpstream) addr() string { return u.ln.Addr().String() }
-func (u *authSelectingUpstream) close()      { _ = u.ln.Close() }
+func (u *authSelectingUpstream) close()       { _ = u.ln.Close() }
 
 // TestSocks5ClientHandshakePasswordOnly verifies F2: when the server selects
 // user/pass (0x02) and the node is password-only (username==""), the client

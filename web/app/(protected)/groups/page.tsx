@@ -22,11 +22,11 @@ export default function GroupsPage() {
 
   // Build country × tier matrix.
   const matrix = useMemo(() => {
-    const rows = new Map<string, { country: string; tiers: Record<string, number> }>()
+    const rows = new Map<string, { country: string; code: string; tiers: Record<string, number> }>()
     for (const g of country.data || []) {
       const key = g.countryCode || g.country || '??'
       const label = g.country || g.countryCode || key
-      if (!rows.has(key)) rows.set(key, { country: label, tiers: {} })
+      if (!rows.has(key)) rows.set(key, { country: label, code: key, tiers: {} })
       const tier = g.tier || 'auto'
       rows.get(key)!.tiers[tier] = (rows.get(key)!.tiers[tier] || 0) + g.count
     }
@@ -52,7 +52,9 @@ export default function GroupsPage() {
             </div>
           </div>
 
-          {loading && !country.data ? (
+          {country.error ? (
+            <div role="alert" className="text-sm text-destructive">{t('common.loadFailed')}: {country.error}<Button variant="outline" className="ml-3" onClick={() => country.refresh()}>{t('common.retry')}</Button></div>
+          ) : loading && !country.data ? (
             <Skeleton className="h-48 w-full" />
           ) : matrix.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
@@ -94,7 +96,7 @@ export default function GroupsPage() {
                             <td key={t} className="px-3 py-2.5 text-right">
                               {count > 0 ? (
                                 <Link
-                                  href={`/nodes/?country=${encodeURIComponent(row.country)}&tier=${t}`}
+                                  href={`/nodes/?country=${encodeURIComponent(row.code)}&tier=${t}`}
                                   className="inline-flex rounded-md px-2 py-0.5 text-foreground transition-colors hover:bg-primary/10 hover:text-primary"
                                 >
                                   {count}
@@ -107,7 +109,7 @@ export default function GroupsPage() {
                         })}
                         <td className="px-3 py-2.5 text-right">
                           <Link
-                            href={`/nodes/?country=${encodeURIComponent(row.country)}`}
+                            href={`/nodes/?country=${encodeURIComponent(row.code)}`}
                             className="inline-flex items-center gap-1 font-medium text-primary"
                           >
                             {total}
@@ -137,7 +139,9 @@ export default function GroupsPage() {
             </div>
           </div>
 
-          {loading && !region.data ? (
+          {region.error ? (
+            <div role="alert" className="text-sm text-destructive">{t('common.loadFailed')}: {region.error}<Button variant="outline" className="ml-3" onClick={() => region.refresh()}>{t('common.retry')}</Button></div>
+          ) : loading && !region.data ? (
             <div className="space-y-2">
               {Array.from({ length: 4 }).map((_, i) => (
                 <Skeleton key={i} className="h-10 w-full" />

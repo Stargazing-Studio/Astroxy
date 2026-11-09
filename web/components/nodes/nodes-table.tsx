@@ -50,6 +50,7 @@ import {
 import { useI18n } from '@/lib/i18n'
 
 interface NodesTableProps {
+  readOnly?: boolean
   nodes: ProxyNode[]
   selectedNodes: string[]
   onSelectNode: (id: string) => void
@@ -59,6 +60,7 @@ interface NodesTableProps {
   sortDirection?: 'asc' | 'desc'
   onSort?: (column: string) => void
   onChanged?: () => void
+  visibleColumns?: Partial<Record<string, boolean>>
 }
 
 type ConfirmAction = {
@@ -68,6 +70,7 @@ type ConfirmAction = {
 }
 
 export function NodesTable({
+  readOnly = false,
   nodes,
   selectedNodes,
   onSelectNode,
@@ -77,12 +80,13 @@ export function NodesTable({
   sortDirection,
   onSort,
   onChanged,
+  visibleColumns = {},
 }: NodesTableProps) {
   const { t } = useI18n()
-  const allSelected = nodes.length > 0 && selectedNodes.length === nodes.length
+  const allSelected = nodes.length > 0 && nodes.every(node => selectedNodes.includes(node.id))
   const someSelected = selectedNodes.length > 0 && selectedNodes.length < nodes.length
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null)
-  const [loadingNodeId, setLoadingNodeId] = useState<string | null>(null)
+  const [loadingNodes, setLoadingNodes] = useState<Set<string>>(() => new Set())
 
   const SortIndicator = ({ column }: { column: string }) => {
     if (sortColumn !== column) return null
@@ -98,16 +102,10 @@ export function NodesTable({
   }
 
   const handleCopyUri = async (node: ProxyNode) => {
-    // Prefer the server-built canonical share-link (ss/vmess/trojan/vless/…
-    // with credentials + transport intact) so the copied URI round-trips back
-    // into a v2ray client. Fall back to a plain scheme://host:port for the
-    // HTTP-family schemes when the backend did not build one. Matches the
-    // sibling node-drawer.tsx copy handler so both components agree.
-    let uri = node.uri
+    const uri = node.uri
     if (!uri) {
-      const host = node.host || node.name
-      const port = node.port || 443
-      uri = `${node.protocol.toLowerCase()}://${host}:${port}`
+      toast.error(t('nodes.uriUnavailable'))
+      return
     }
     try {
       await navigator.clipboard.writeText(uri)
@@ -120,7 +118,8 @@ export function NodesTable({
   }
 
   const handleProbe = async (nodeId: string, nodeName: string) => {
-    setLoadingNodeId(nodeId)
+    if (readOnly || loadingNodes.has(nodeId)) return
+    setLoadingNodes(current => new Set(current).add(nodeId))
     try {
       const res = await api.nodes.probe(nodeId)
       if (res.healthy) {
@@ -136,15 +135,15 @@ export function NodesTable({
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodesTable.probeFailed')
       toast.error(t('nodesTable.probeFailed'), { description: msg })
     } finally {
-      setLoadingNodeId(null)
+      setLoadingNodes(current => { const next = new Set(current); next.delete(nodeId); return next })
       onChanged?.()
     }
   }
 
   const executeConfirmAction = async () => {
-    if (!confirmAction) return
+    if (readOnly || !confirmAction || loadingNodes.has(confirmAction.nodeId)) return
 
-    setLoadingNodeId(confirmAction.nodeId)
+    setLoadingNodes(current => new Set(current).add(confirmAction.nodeId))
     try {
       const { type, nodeId, nodeName } = confirmAction
       if (type === 'blacklist') {
@@ -163,13 +162,13 @@ export function NodesTable({
         await api.nodes.probe(nodeId)
         toast.success(t('nodesTable.probeCompleted'), { description: t('nodesTable.probeFinished', { name: nodeName }) })
       }
+      setConfirmAction(null)
+      onChanged?.()
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodesTable.actionFailed')
       toast.error(t('nodesTable.actionFailed'), { description: msg })
     } finally {
-      setLoadingNodeId(null)
-      setConfirmAction(null)
-      onChanged?.()
+      setLoadingNodes(current => { const next = new Set(current); next.delete(confirmAction.nodeId); return next })
     }
   }
 
@@ -187,7 +186,7 @@ export function NodesTable({
                   className={cn(someSelected && 'opacity-50')}
                 />
               </TableHead>
-              <TableHead
+              {visibleColumns.name !== false && <TableHead
                 className="text-xs font-medium cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('name')}
               >
@@ -195,10 +194,10 @@ export function NodesTable({
                   {t('common.name')}
                   <SortIndicator column="name" />
                 </div>
-              </TableHead>
-              <TableHead className="text-xs font-medium">{t('common.protocol')}</TableHead>
-              <TableHead className="text-xs font-medium">{t('common.region')}</TableHead>
-              <TableHead
+              </TableHead>}
+              {visibleColumns.protocol !== false && <TableHead className="text-xs font-medium">{t('common.protocol')}</TableHead>}
+              {visibleColumns.region !== false && <TableHead className="text-xs font-medium">{t('common.region')}</TableHead>}
+              {visibleColumns.status !== false && <TableHead
                 className="text-xs font-medium cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('status')}
               >
@@ -206,8 +205,8 @@ export function NodesTable({
                   {t('common.status')}
                   <SortIndicator column="status" />
                 </div>
-              </TableHead>
-              <TableHead
+              </TableHead>}
+              {visibleColumns.latency !== false && <TableHead
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('latency')}
               >
@@ -215,9 +214,9 @@ export function NodesTable({
                   {t('common.latency')}
                   <SortIndicator column="latency" />
                 </div>
-              </TableHead>
-              <TableHead className="text-xs font-medium text-right">{t('nodesTable.conn')}</TableHead>
-              <TableHead
+              </TableHead>}
+              {visibleColumns.connections !== false && <TableHead className="text-xs font-medium text-right">{t('nodesTable.conn')}</TableHead>}
+              {visibleColumns.success !== false && <TableHead
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort('successRate')}
               >
@@ -225,22 +224,22 @@ export function NodesTable({
                   {t('nodesTable.success')}
                   <SortIndicator column="successRate" />
                 </div>
-              </TableHead>
-              <TableHead className="text-xs font-medium text-right">{t('nodesTable.failures')}</TableHead>
-              <TableHead className="text-xs font-medium text-right" title={t('nodeDrawer.forwardRateHint')}>
+              </TableHead>}
+              {visibleColumns.failures !== false && <TableHead className="text-xs font-medium text-right">{t('nodesTable.failures')}</TableHead>}
+              {visibleColumns.forward !== false && <TableHead className="text-xs font-medium text-right" title={t('nodeDrawer.forwardRateHint')}>
                 {t('nodesTable.forwardSuccess')}
-              </TableHead>
-              <TableHead className="text-xs font-medium text-right" title={t('quality.labelHint')}>
+              </TableHead>}
+              {visibleColumns.quality !== false && <TableHead className="text-xs font-medium text-right" title={t('quality.labelHint')}>
                 {t('quality.label')}
-              </TableHead>
-              <TableHead className="text-xs font-medium">{t('common.source')}</TableHead>
+              </TableHead>}
+              {visibleColumns.source !== false && <TableHead className="text-xs font-medium">{t('common.source')}</TableHead>}
               <TableHead className="w-[40px]" />
             </TableRow>
           </TableHeader>
           <TableBody>
             {nodes.map((node) => {
               const isSelected = selectedNodes.includes(node.id)
-              const isLoading = loadingNodeId === node.id
+              const isLoading = loadingNodes.has(node.id)
               return (
                 <TableRow
                   key={node.id}
@@ -258,7 +257,7 @@ export function NodesTable({
                       aria-label={t('nodesTable.selectNode', { name: node.name })}
                     />
                   </TableCell>
-                  <TableCell>
+                  {visibleColumns.name !== false && <TableCell>
                     <div className="flex items-center gap-2">
                       <CountryBadge code={node.countryCode} name={node.country} />
                       <span className="text-sm font-medium text-foreground">
@@ -266,19 +265,19 @@ export function NodesTable({
                       </span>
                       {isLoading && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />}
                     </div>
-                  </TableCell>
-                  <TableCell>
+                  </TableCell>}
+                  {visibleColumns.protocol !== false && <TableCell>
                     <span className="rounded bg-muted px-2 py-1 font-mono text-xs text-muted-foreground">
                       {node.protocol}
                     </span>
-                  </TableCell>
-                  <TableCell>
+                  </TableCell>}
+                  {visibleColumns.region !== false && <TableCell>
                     <span className="text-sm text-muted-foreground">{node.region}</span>
-                  </TableCell>
-                  <TableCell>
+                  </TableCell>}
+                  {visibleColumns.status !== false && <TableCell>
                     <StatusBadge status={node.status} size="sm" />
-                  </TableCell>
-                  <TableCell className="text-right">
+                  </TableCell>}
+                  {visibleColumns.latency !== false && <TableCell className="text-right">
                     <span
                       className={cn(
                         'text-sm tabular-nums',
@@ -293,42 +292,42 @@ export function NodesTable({
                     >
                       {node.latency > 0 ? `${node.latency}ms` : '-'}
                     </span>
-                  </TableCell>
-                  <TableCell className="text-right">
+                  </TableCell>}
+                  {visibleColumns.connections !== false && <TableCell className="text-right">
                     <span className="text-sm tabular-nums text-muted-foreground">
                       {node.activeConnections}
                     </span>
-                  </TableCell>
-                  <TableCell className="text-right">
+                  </TableCell>}
+                  {visibleColumns.success !== false && <TableCell className="text-right">
                     <span className="text-sm tabular-nums text-status-healthy">
                       {node.successCount.toLocaleString()}
                     </span>
-                  </TableCell>
-                  <TableCell className="text-right">
+                  </TableCell>}
+                  {visibleColumns.failures !== false && <TableCell className="text-right">
                     <span className="text-sm tabular-nums text-status-unavailable">
                       {node.failureCount.toLocaleString()}
                     </span>
-                  </TableCell>
-                  <TableCell className="text-right" title={t('nodeDrawer.forwardRateHint')}>
+                  </TableCell>}
+                  {visibleColumns.forward !== false && <TableCell className="text-right" title={t('nodeDrawer.forwardRateHint')}>
                     <span className="text-sm tabular-nums text-muted-foreground">
                       {(node.forwardSuccessCount ?? 0).toLocaleString()}
                     </span>
-                  </TableCell>
-                  <TableCell className="text-right">
+                  </TableCell>}
+                  {visibleColumns.quality !== false && <TableCell className="text-right">
                     <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} />
-                  </TableCell>
-                  <TableCell>
+                  </TableCell>}
+                  {visibleColumns.source !== false && <TableCell>
                     <span className="text-sm text-muted-foreground">{node.source}</span>
-                  </TableCell>
+                  </TableCell>}
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" className="h-8 w-8">
+                        <Button variant="ghost" size="icon" aria-label={t('nodesTable.actionsFor', { name: node.name })} className="h-8 w-8">
                           <MoreHorizontal className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => handleProbe(node.id, node.name)}>
+                        <DropdownMenuItem disabled={readOnly || isLoading} onClick={() => handleProbe(node.id, node.name)}>
                           <RefreshCw className="mr-2 h-4 w-4" />
                           {t('nodesTable.probe')}
                         </DropdownMenuItem>
@@ -337,19 +336,20 @@ export function NodesTable({
                           {t('nodesTable.copyUri')}
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
-                        {node.status === 'blacklisted' ? (
-                          <DropdownMenuItem onClick={() => setConfirmAction({ type: 'enable', nodeId: node.id, nodeName: node.name })}>
+                        {node.status === 'blacklisted' || node.status === 'disabled' ? (
+                          <DropdownMenuItem disabled={readOnly || isLoading} onClick={() => setConfirmAction({ type: 'enable', nodeId: node.id, nodeName: node.name })}>
                             <Power className="mr-2 h-4 w-4" />
                             {t('common.enable')}
                           </DropdownMenuItem>
                         ) : (
-                          <DropdownMenuItem onClick={() => setConfirmAction({ type: 'blacklist', nodeId: node.id, nodeName: node.name })}>
+                          <DropdownMenuItem disabled={readOnly || isLoading} onClick={() => setConfirmAction({ type: 'blacklist', nodeId: node.id, nodeName: node.name })}>
                             <Ban className="mr-2 h-4 w-4" />
                             {t('common.blackList')}
                           </DropdownMenuItem>
                         )}
                         <DropdownMenuItem
                           className="text-destructive"
+                          disabled={readOnly || isLoading}
                           onClick={() => setConfirmAction({ type: 'remove', nodeId: node.id, nodeName: node.name })}
                         >
                           <Trash2 className="mr-2 h-4 w-4" />
@@ -366,7 +366,7 @@ export function NodesTable({
       </div>
 
       {/* Confirm Dialog */}
-      <AlertDialog open={!!confirmAction} onOpenChange={(open) => !open && setConfirmAction(null)}>
+      <AlertDialog open={!!confirmAction} onOpenChange={(open) => { if (!open && (!confirmAction || !loadingNodes.has(confirmAction.nodeId))) setConfirmAction(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -383,8 +383,8 @@ export function NodesTable({
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction onClick={executeConfirmAction}>
+            <AlertDialogCancel disabled={!!confirmAction && loadingNodes.has(confirmAction.nodeId)}>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction disabled={!!confirmAction && loadingNodes.has(confirmAction.nodeId)} onClick={(event) => { event.preventDefault(); void executeConfirmAction() }}>
               {t('common.confirm')}
             </AlertDialogAction>
           </AlertDialogFooter>

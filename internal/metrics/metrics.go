@@ -1,6 +1,6 @@
 // Package metrics holds in-memory runtime counters for the proxy pool: per-node
-// upload/download totals, success/failure counts, active connections, a current
-// speed EWMA, and an aggregate traffic time-series ring buffer used by
+// upload/download totals, success/failure counts, active connections,
+// five-second traffic rates, and an aggregate traffic time-series ring buffer used by
 // /api/traffic. It is thread-safe and dependency-free.
 //
 // The entry listener and scheduler record outcomes here; the API reads
@@ -16,9 +16,7 @@ import (
 )
 
 const (
-	// ewmaAlpha is the smoothing factor for the current-speed EWMA. A higher value
-	// tracks recent samples more closely.
-	ewmaAlpha = 0.3
+	speedWindowSeconds = 5
 
 	// defaultSeriesBuckets is the default number of per-hour traffic buckets
 	// kept for /api/traffic (168h = one week of hourly buckets).
@@ -41,9 +39,15 @@ type nodeStats struct {
 	success    atomic.Int64
 	failure    atomic.Int64
 	active     atomic.Int64
-	speedUp    atomic.Pointer[float64]
-	speedDown  atomic.Pointer[float64]
+	speedMu    sync.Mutex
+	speed      [speedWindowSeconds]speedSample
 	failStreak atomic.Int64 // consecutive failures for blacklist decisions
+}
+
+type speedSample struct {
+	second   int64
+	upload   uint64
+	download uint64
 }
 
 // Bucket is one aggregate traffic sample in the time-series ring.
@@ -104,8 +108,7 @@ func (m *Metrics) WithClock(f func() time.Time) *Metrics {
 	return m
 }
 
-// stats returns the nodeStats for id, creating it if absent. Caller must hold
-// m.mu OR call from a context where the existence is guaranteed.
+// stats creates counters only on the write path.
 func (m *Metrics) stats(id string) *nodeStats {
 	m.mu.Lock()
 	s, ok := m.node[id]
@@ -118,7 +121,7 @@ func (m *Metrics) stats(id string) *nodeStats {
 }
 
 // RecordTraffic adds upload/download byte counters for a node and updates the
-// aggregate time-series and EWMA speeds. The active connection is assumed
+// aggregate time-series and recent speeds. The active connection is assumed
 // accounted for by the caller via IncActive/DecActive.
 func (m *Metrics) RecordTraffic(nodeID string, upload, download uint64) {
 	if upload == 0 && download == 0 {
@@ -133,31 +136,17 @@ func (m *Metrics) RecordTraffic(nodeID string, upload, download uint64) {
 	m.updateSpeed(s, upload, download)
 }
 
-// updateSpeed maintains a simple EWMA of the current up/down speed in bytes/sec.
-// It is best-effort; the value is read by CurrentSpeeds.
 func (m *Metrics) updateSpeed(s *nodeStats, upload, download uint64) {
-	// Approximate per-second rate: assume one sample per call interval; the
-	// EWMA smooths over time. For a real per-second rate the entry listener
-	// would pass rates directly, but bytes-per-sample EWMA is sufficient for
-	// the dashboard.
-	up := float64(upload)
-	down := float64(download)
-	curUp := s.speedUp.Load()
-	curDown := s.speedDown.Load()
-	if curUp == nil {
-		v := up
-		s.speedUp.Store(&v)
-	} else {
-		v := ewmaAlpha*up + (1-ewmaAlpha)*(*curUp)
-		s.speedUp.Store(&v)
+	second := m.now().Unix()
+	index := (second%speedWindowSeconds + speedWindowSeconds) % speedWindowSeconds
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+	sample := &s.speed[index]
+	if sample.second != second {
+		*sample = speedSample{second: second}
 	}
-	if curDown == nil {
-		v := down
-		s.speedDown.Store(&v)
-	} else {
-		v := ewmaAlpha*down + (1-ewmaAlpha)*(*curDown)
-		s.speedDown.Store(&v)
-	}
+	sample.upload += upload
+	sample.download += download
 }
 
 // RecordSuccess increments the node's success counter and resets the fail streak.
@@ -193,7 +182,15 @@ func (m *Metrics) IncActive(nodeID string) { m.stats(nodeID).active.Add(1) }
 func (m *Metrics) DecActive(nodeID string) { m.stats(nodeID).active.Add(-1) }
 
 // Active returns the live connection count for a node.
-func (m *Metrics) Active(nodeID string) int64 { return m.stats(nodeID).active.Load() }
+func (m *Metrics) Active(nodeID string) int64 {
+	m.mu.Lock()
+	s := m.node[nodeID]
+	m.mu.Unlock()
+	if s == nil {
+		return 0
+	}
+	return s.active.Load()
+}
 
 // NodeSnapshot is the per-node read view.
 type NodeSnapshot struct {
@@ -209,16 +206,22 @@ type NodeSnapshot struct {
 
 // Snapshot returns the per-node counters for nodeID.
 func (m *Metrics) Snapshot(nodeID string) NodeSnapshot {
-	s := m.stats(nodeID)
-	up := s.speedUp.Load()
-	down := s.speedDown.Load()
+	m.mu.Lock()
+	s := m.node[nodeID]
+	m.mu.Unlock()
+	if s == nil {
+		return NodeSnapshot{ID: nodeID}
+	}
 	var cu, cd float64
-	if up != nil {
-		cu = *up
+	second := m.now().Unix()
+	s.speedMu.Lock()
+	for _, sample := range s.speed {
+		if sample.second <= second && sample.second > second-speedWindowSeconds {
+			cu += float64(sample.upload) / speedWindowSeconds
+			cd += float64(sample.download) / speedWindowSeconds
+		}
 	}
-	if down != nil {
-		cd = *down
-	}
+	s.speedMu.Unlock()
 	return NodeSnapshot{
 		ID: nodeID, Upload: s.upload.Load(), Download: s.download.Load(),
 		SuccessCount: s.success.Load(), FailureCount: s.failure.Load(),
@@ -247,8 +250,7 @@ func (m *Metrics) Totals() (upload, download uint64) {
 	return m.totalUpload.Load(), m.totalDownload.Load()
 }
 
-// CurrentSpeeds returns the EWMA current upload/download speeds (bytes/sec)
-// aggregated across all nodes.
+// CurrentSpeeds averages the last five seconds of recorded bytes.
 func (m *Metrics) CurrentSpeeds() (up, down float64) {
 	for _, s := range m.AllSnapshots() {
 		up += s.CurrentUpload

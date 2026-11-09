@@ -6,7 +6,7 @@
 //
 // The package is behind interfaces so tests can stub the node source, the
 // forwarder and the metrics/blacklist side effects without opening real
-// sockets. When both ports are 0 the service is "disabled": Start is a no-op
+// sockets. With no dedicated ports or enabled range, Start is a no-op
 // and Active reports false, so the server runs without listeners and tests
 // exercise the strategy/metrics/blacklist logic directly.
 package entry
@@ -24,8 +24,10 @@ import (
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/latency"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
+	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
 )
@@ -49,13 +51,14 @@ type Config struct {
 	PortRangeStart     int
 	PortRangeEnd       int
 	Strategy           string
+	PreferredRegions   string
 	MaxRetries         int
 	RetryDelayMs       int
 	UnhealthyThreshold int
 	AutoBlacklist      bool
 
 	// AuthToken, when non-empty, requires clients to authenticate on the entry
-	// listener: HTTP CONNECT clients send Proxy-Authorization: Basic <token>,
+	// listener: HTTP CONNECT clients send Proxy-Authorization: Basic <base64(username:token)>,
 	// SOCKS5 clients perform the username/password sub-negotiation (RFC 1929)
 	// with password == AuthToken. Empty (default) leaves the listener open for
 	// backward compatibility — Start logs a warning in that case so operators
@@ -114,10 +117,10 @@ type Config struct {
 // decoupled from the config package — the entry layer owns its own surface
 // and the cmd/astroxy main performs the field-by-field copy.
 type StickyConfig struct {
-	Enabled              bool
-	TTLSeconds           int
-	LoadBalanceStrategy  string
-	LeaseStorePath       string
+	Enabled             bool
+	TTLSeconds          int
+	LoadBalanceStrategy string
+	LeaseStorePath      string
 }
 
 // APIKey is a named per-client entry authentication key. The Name is a
@@ -247,18 +250,19 @@ type Service struct {
 	rulesMu sync.RWMutex
 	rules   *ruleEngine
 
-	// keysMu guards the APIKeys + AuthToken snapshot. Readers fetch the slice
-	// + token under the lock; auth comparisons then run without further
-	// locking. UpdateAPIKeys swaps both atomically.
-	keysMu  sync.RWMutex
-	apiKeys []APIKey
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	listeners   []boundListener
+	wg          sync.WaitGroup
+	cancel      context.CancelFunc
 
-	mu      sync.Mutex
-	httpLn  net.Listener
-	socksLn net.Listener
-	running atomic.Bool
-	wg      sync.WaitGroup
-	cancel  context.CancelFunc
+	// conns tracks every accepted client connection (holding its raw listener
+	// socket, not the polling wrapper) so Stop / ctx cancel can force-close
+	// sockets whose handlers are blocked mid-handshake. Without this a client
+	// that connects and never finishes the handshake pins its handler and
+	// Stop's wg.Wait blocks forever.
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
 
 	// bus receives node lifecycle + log events: when a node is auto-blacklisted
 	// by the entry listener (sustained forward failures) we publish an EventNode
@@ -357,9 +361,9 @@ func (s *Service) LeaseLoadStats() sticky.LoadStats {
 func (s *Service) UpdateAPIKeys(keys []APIKey) {
 	cp := make([]APIKey, len(keys))
 	copy(cp, keys)
-	s.keysMu.Lock()
-	s.apiKeys = cp
-	s.keysMu.Unlock()
+	s.cfgMu.Lock()
+	s.cfg.APIKeys = cp
+	s.cfgMu.Unlock()
 }
 
 // UpdateRules replaces the domain-routing rule set at runtime (called by the
@@ -372,41 +376,12 @@ func (s *Service) UpdateRules(rules []RuleConfig) {
 	s.rulesMu.Unlock()
 }
 
-// UpdateConfig hot-reloads the runtime-tunable entry parameters without
-// restarting the listener. It is called from the API config-save hook when an
-// operator PUTs /api/config. The hot-swapped fields are:
-//
-//   - Strategy  -> rebuilds the selector (NewSelector), un-freezing the
-//     selection policy at runtime. The old selector keeps serving any
-//     in-flight connection that already snapshotted it; the next connection
-//     uses the new one.
-//   - UnhealthyThreshold / AutoBlacklist -> take effect on the next forward
-//     failure, so the auto-blacklist gate honours the new threshold without a
-//     restart.
-//   - AllowPrivateTargets -> swaps the SSRF filter's allowPrivate flag, so an
-//     operator can widen the tunneled target set live (and tighten it back).
-//
-// Listener-level fields (HTTPPort / SOCKSPort / BindAddress / AllowLan /
-// EnableMultiPort / PortRange*) CANNOT be hot-swapped — changing them requires
-// a listener restart, which ApplySettings.requiresReload keeps reporting so
-// the UI prompts for a reload. MaxRetries / RetryDelayMs are accepted here for
-// completeness but are inert (the forwarder does not consult them), so a
-// change is a safe no-op.
-//
-// AuthToken / APIKeys / Rules have their own dedicated hot-swap surfaces
-// (UpdateAPIKeys / UpdateRules) and are NOT touched here to avoid clobbering
-// a more specific reload that landed between the config read and this call.
+// UpdateConfig applies runtime policy to new connections; listeners keep their bound addresses.
+// Global and per-client credentials change together; rules use UpdateRules.
 func (s *Service) UpdateConfig(cfg Config) {
-	// Copy the APIKeys / Rules the selector does not own so a later
-	// UpdateConfig cannot nil them out by accident; the dedicated hot-swap
-	// paths are the source of truth for those.
+	cfg.PreferredRegions, _ = geo.NormalizeRegionPreference(cfg.PreferredRegions)
 	s.cfgMu.Lock()
 	s.cfg = cfg
-	// Rebuild the selector only from the new Strategy. Keep the old APIKeys
-	// / Rules slices in s.cfg intact (UpdateConfig callers pass the current
-	// key/rule sets through, but the dedicated hooks are still the ones that
-	// actually swap the live key/rule engines — copying here just keeps s.cfg
-	// self-consistent for any reader that snapshots the whole struct).
 	s.cfg.APIKeys = append([]APIKey(nil), cfg.APIKeys...)
 	s.cfg.Rules = append([]RuleConfig(nil), cfg.Rules...)
 	s.selector = NewSelector(cfg.Strategy)
@@ -414,9 +389,7 @@ func (s *Service) UpdateConfig(cfg Config) {
 		allowPrivate: cfg.AllowPrivateTargets,
 		resolveHost:  s.filter.resolveHost, // preserve a test-injected resolver
 	}
-	// The sticky table and latency table are long-lived; only stickyCfg
-	// reflects the new config so existing leases and latency samples survive
-	// a reload.
+	// Keep existing leases and latency samples.
 	s.stickyCfg = cfg.Sticky
 	s.cfgMu.Unlock()
 }
@@ -472,9 +445,7 @@ func (s *Service) ValidateAPIKey(presented string) (matchedName string, ok bool)
 	if presented == "" {
 		return "", false
 	}
-	s.keysMu.RLock()
-	keys := s.apiKeys
-	s.keysMu.RUnlock()
+	keys := s.snapshotConfig().APIKeys
 	for _, k := range keys {
 		if constTimeEq([]byte(k.Key), []byte(presented)) {
 			return k.Name, true
@@ -487,34 +458,32 @@ func (s *Service) ValidateAPIKey(presented string) (matchedName string, ok bool)
 // per-client keys). Used by Start to decide whether to log the open-proxy
 // warning.
 func (s *Service) HasAuth() bool {
-	if s.snapshotConfig().AuthToken != "" {
-		return true
-	}
-	s.keysMu.RLock()
-	defer s.keysMu.RUnlock()
-	return len(s.apiKeys) > 0
+	cfg := s.snapshotConfig()
+	return cfg.AuthToken != "" || len(cfg.APIKeys) > 0
 }
 
 // New constructs a Service. A nil recorder is safe (no-op); a nil forwarder
 // uses the default TCP bridging forwarder.
 func New(cfg Config, source NodeSource, opts ...Option) *Service {
+	cfg.PreferredRegions, _ = geo.NormalizeRegionPreference(cfg.PreferredRegions)
+	cfg.APIKeys = append([]APIKey(nil), cfg.APIKeys...)
 	s := &Service{
 		cfg:          cfg,
 		source:       source,
 		selector:     NewSelector(cfg.Strategy),
 		filter:       targetFilterConfig{allowPrivate: cfg.AllowPrivateTargets},
-		apiKeys:      append([]APIKey(nil), cfg.APIKeys...),
 		rules:        newRuleEngine(cfg.Rules),
 		directDialer: netDialer{},
 		sticky:       sticky.NewLeaseTable(),
 		latency:      latency.NewTable(0, 0),
 		stickyCfg:    cfg.Sticky,
+		conns:        map[net.Conn]struct{}{},
 	}
 	for _, o := range opts {
 		o(s)
 	}
 	if s.recorder == nil {
-		s.recorder = noopRecorder{}
+		s.recorder = metrics.New(1)
 	}
 	if s.forwarder == nil {
 		s.forwarder = &tcpForwarder{dialer: netDialer{}}
@@ -525,166 +494,106 @@ func New(cfg Config, source NodeSource, opts ...Option) *Service {
 	return s
 }
 
-// Disabled reports whether the service is configured without listeners.
-func (s *Service) Disabled() bool {
-	cfg := s.snapshotConfig()
-	return cfg.HTTPPort == 0 && cfg.SOCKSPort == 0
+// trackConn registers c so Stop / ctx cancel can force-close it, and returns a
+// wrapper that unblocks a blocked Read once Stop begins. The returned release
+// func unregisters and closes the socket and must be deferred by the handler.
+func (s *Service) trackConn(c net.Conn) (net.Conn, func()) {
+	w := &connWrapper{Conn: c, done: make(chan struct{})}
+	s.connsMu.Lock()
+	s.conns[c] = struct{}{}
+	s.connsMu.Unlock()
+	release := func() {
+		_ = w.Close()
+		s.connsMu.Lock()
+		delete(s.conns, c)
+		s.connsMu.Unlock()
+	}
+	return w, release
 }
 
-// Active reports whether at least one listener is running.
-func (s *Service) Active() (http, socks bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.httpLn != nil, s.socksLn != nil
+// closeTrackedConns force-closes every tracked connection. Called when the
+// listener context is cancelled so a handler stuck in a handshake read returns.
+func (s *Service) closeTrackedConns() {
+	s.connsMu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.connsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
-// Start opens the configured listeners and serves until ctx is cancelled or
-// Stop is called. When disabled it returns nil immediately.
-func (s *Service) Start(ctx context.Context) error {
-	if s.Disabled() {
-		return nil
-	}
-	// Snapshot the listener-level config once. These fields cannot be
-	// hot-swapped (changing a port / bind address requires restarting the
-	// listener, which ApplySettings.requiresReload keeps reporting), so the
-	// snapshot is stable for the lifetime of this Start call; a reload that
-	// changes them is expected to bounce Stop()+Start(). Snapshotting under
-	// cfgMu.RLock keeps the read consistent with any concurrent UpdateConfig
-	// of the hot-swapped fields without holding the lock across net.Listen.
-	cfg := s.snapshotConfig()
-	// Surface the open-proxy risk loudly at startup so a misconfigured deployment
-	// doesn't silently expose an unauthenticated entry listener to the LAN /
-	// internet. The empty-token case is the default (backward-compatible) but
-	// almost certainly not what an operator allowing bind_address 0.0.0.0 wants.
-	if !s.HasAuth() {
-		s.logger.Warnf("entry: entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)")
-		if s.bus != nil {
-			s.bus.Publish(eventbus.LogEvent("warn", "entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)"))
-		}
-	}
-	if cfg.AllowPrivateTargets {
-		s.logger.Warnf("entry: allow_private_targets=true — SSRF filter disabled, clients may reach internal/metadata addresses")
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-
-	if cfg.HTTPPort > 0 {
-		addr := joinHostPort(cfg.BindAddress, cfg.HTTPPort, cfg.AllowLan)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			cancel()
-			return err
-		}
-		s.mu.Lock()
-		s.httpLn = ln
-		s.mu.Unlock()
-		s.running.Store(true)
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.serveHTTP(ctx, ln)
-		}()
-	}
-	if cfg.SOCKSPort > 0 {
-		addr := joinHostPort(cfg.BindAddress, cfg.SOCKSPort, cfg.AllowLan)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			cancel()
-			_ = s.closeHTTP()
-			return err
-		}
-		s.mu.Lock()
-		s.socksLn = ln
-		s.mu.Unlock()
-		s.running.Store(true)
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.serveSOCKS(ctx, ln)
-		}()
-	}
-	if cfg.Sticky.Enabled && s.sticky != nil {
-		s.cleaner = sticky.NewLeaseCleaner(s.sticky, 0, 0) // 0,0 → built-in 13s/4s defaults
-		s.cleaner.Start()
-	}
-	return nil
-}
-
-// Stop closes the listeners and waits for in-flight handlers to finish.
-func (s *Service) Stop() {
-	if s.cancel != nil {
-		s.cancel()
-	}
-	if s.cleaner != nil {
-		s.cleaner.Stop()
-		s.cleaner = nil
-	}
-	_ = s.closeHTTP()
-	_ = s.closeSOCKS()
-	s.wg.Wait()
-	s.running.Store(false)
-}
-
-func (s *Service) closeHTTP() error {
-	s.mu.Lock()
-	ln := s.httpLn
-	s.httpLn = nil
-	s.mu.Unlock()
-	if ln != nil {
-		return ln.Close()
-	}
-	return nil
-}
-
-func (s *Service) closeSOCKS() error {
-	s.mu.Lock()
-	ln := s.socksLn
-	s.socksLn = nil
-	s.mu.Unlock()
-	if ln != nil {
-		return ln.Close()
-	}
-	return nil
-}
-
-// checkAuth reports whether the presented token authenticates the client. A
-// token matches when it equals the global AuthToken OR any of the per-client
-// APIKeys (constant-time per compare). On success it returns the name of the
-// matched key (or "token" for the global AuthToken) so the caller can surface
-// it in logs/metrics; on failure it returns "".
+// connWrapper wraps an accepted connection so a Read blocked in a handshake can
+// be unblocked by Stop. When the caller has NOT set its own read deadline the
+// wrapper polls on a short deadline and re-checks the done channel each time it
+// fires; Close closes done (once) and the socket, so a blocked Read returns
+// rather than waiting for the peer.
 //
-// When no auth is configured at all (empty AuthToken + no APIKeys) the listener
-// is open and every token is accepted — backward compatible. The returned name
-// is "anon" in that case so log lines are unambiguous.
-func (s *Service) checkAuth(presented string) (matchedName string, ok bool) {
-	// Snapshot AuthToken once under cfgMu.RLock so an UpdateConfig that
-	// rotates the global token mid-handshake can't tear the read between the
-	// empty check and the compare. The per-client keys are fetched under
-	// keysMu as before.
-	authToken := s.snapshotConfig().AuthToken
-	// No auth configured: open proxy (warned at Start). Accept anything.
-	if authToken == "" {
-		s.keysMu.RLock()
-		empty := len(s.apiKeys) == 0
-		s.keysMu.RUnlock()
-		if empty {
-			return "anon", true
-		}
+// When the caller HAS set a read deadline (the inbound handshake timeout, or the
+// pipe idle timeout) the wrapper delegates the read unchanged. The polling
+// deadline must not overwrite it, or the caller's timeout would never fire and a
+// silent client would pin its handler forever.
+type connWrapper struct {
+	net.Conn
+	done      chan struct{}
+	closeOnce sync.Once
+
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+// SetReadDeadline records the caller's deadline and forwards it. A zero time
+// means "no deadline" and re-enables the polling loop; any non-zero value
+// switches Read to a straight delegation so the deadline can actually expire.
+func (c *connWrapper) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *connWrapper) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	callerDeadline := c.deadline
+	c.mu.Unlock()
+	if !callerDeadline.IsZero() {
+		return c.Conn.Read(p)
 	}
-	// Try the global token first. The compare is constant-time so a wrong
-	// prefix does not leak via timing.
-	if authToken != "" && constTimeEq([]byte(authToken), []byte(presented)) {
+	for {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(connPollInterval))
+		n, err := c.Conn.Read(p)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			select {
+			case <-c.done:
+				return 0, net.ErrClosed
+			default:
+				continue
+			}
+		}
+		return n, err
+	}
+}
+
+func (c *connWrapper) Close() error {
+	c.closeOnce.Do(func() { close(c.done) })
+	return c.Conn.Close()
+}
+
+func (s *Service) checkAuth(presented string) (string, bool) {
+	return s.snapshotConfig().checkAuth(presented)
+}
+
+// One snapshot for both the auth requirement and credential comparison.
+func (cfg Config) checkAuth(presented string) (string, bool) {
+	if cfg.AuthToken == "" && len(cfg.APIKeys) == 0 {
+		return "anon", true
+	}
+	if cfg.AuthToken != "" && constTimeEq([]byte(cfg.AuthToken), []byte(presented)) {
 		return "token", true
 	}
-	// Try each per-client key. The loop is O(n) but n is small (operator-issued
-	// keys, not a password DB). Each compare is constant-time; the loop runs in
-	// time proportional to the number of keys regardless of the presented value
-	// (no early exit on a partial match), so the set of keys is not leaked via
-	// timing beyond the trivial fact of how many are configured.
-	s.keysMu.RLock()
-	keys := s.apiKeys
-	s.keysMu.RUnlock()
-	for _, k := range keys {
+	for _, k := range cfg.APIKeys {
 		if constTimeEq([]byte(k.Key), []byte(presented)) {
 			return k.Name, true
 		}
@@ -722,34 +631,23 @@ func (s *Service) pinnedNodeID(target string) string {
 	return id
 }
 
-// hasHealthyNode reports whether at least one healthy node is available to
-// serve a connection. It is a preflight gate the entry callers use BEFORE
-// acknowledging the client's tunnel, so a pool-exhausted reply (HTTP 503 /
-// SOCKS5 0x01) is written in place of a success ack instead of racing it. The
-// pinned-node path counts: when the routing rule pins a target, the pinned
-// node is resolved via NodeByID and treated as the sole candidate. A nil
-// source (tests) reports true so the preflight never short-circuits a stubbed
-// path that intends to exercise exhaustion through the empty-pool branch.
-func (s *Service) hasHealthyNode(ctx context.Context, target string) bool {
+func (s *Service) selectConnectionNode(ctx context.Context, target, account string) (model.Proxy, bool) {
 	if s.source == nil {
-		return true
+		return model.Proxy{}, false
 	}
 	if targetID := s.pinnedNodeID(target); targetID != "" {
-		if _, err := s.source.NodeByID(ctx, targetID); err == nil {
-			return true
+		if node, err := s.source.NodeByID(ctx, targetID); err == nil && node.ID != "" {
+			return node, true
 		}
-		return false
 	}
 	nodes, err := s.source.HealthyNodes(ctx)
-	return err == nil && len(nodes) > 0
+	if err != nil {
+		return model.Proxy{}, false
+	}
+	return s.stickySelect(target, account, nodes)
 }
 
-// writeExhaustedReply writes the protocol-appropriate "pool exhausted"
-// response to the client when no healthy node can serve the target. The
-// responder is protocol-specific because HTTP and SOCKS5 signal failure with
-// different bytes, but handleConnection itself is protocol-agnostic (it just
-// selects + forwards). The caller (serveHTTPConn / serveSOCKSConn) supplies
-// the right responder so the shared path stays generic.
+// writeExhaustedReply runs before the protocol's success response.
 func (s *Service) writeExhaustedReply(client net.Conn, protocol string, target string) {
 	switch protocol {
 	case "http":
@@ -773,91 +671,30 @@ func (s *Service) writeExhaustedReply(client net.Conn, protocol string, target s
 // missing / disabled / unhealthy pinned node falls back to the default selector
 // path rather than failing the connection, matching the NodeByID contract.
 //
-// exhaustedResponder, when non-nil, is invoked once if the pool is empty (no
-// healthy node and no pinned node) so the client gets an explicit failure
-// instead of hanging on a bare close. It is supplied by the protocol-specific
-// caller (serveHTTPConn / serveSOCKSConn); handleConnection itself stays
-// protocol-agnostic. When nil (tests, pinned path), exhaustion is silent.
+// exhaustedResponder, when non-nil, reports an empty pool before forwarding.
 func (s *Service) handleConnection(ctx context.Context, client net.Conn, target string, account string, exhaustedResponder func()) {
 	defer func() { _ = client.Close() }()
+	node, ok := s.selectConnectionNode(ctx, target, account)
+	if !ok {
+		if exhaustedResponder != nil {
+			exhaustedResponder()
+		}
+		return
+	}
+	s.forwardConnection(ctx, client, node, target, account)
+}
 
-	var node model.Proxy
-	if targetID := s.pinnedNodeID(target); targetID != "" {
-		if pinned, err := s.source.NodeByID(ctx, targetID); err == nil {
-			node = pinned
-		}
-	}
-	if node.ID == "" {
-		nodes, err := s.source.HealthyNodes(ctx)
-		if err != nil || len(nodes) == 0 {
-			if exhaustedResponder != nil {
-				exhaustedResponder()
-			}
-			return
-		}
-		// Stamp the live in-flight count onto each candidate so the
-		// least-connections selector picks from real data. model.Proxy's
-		// ActiveConnections field is a snapshot that the metrics package never
-		// writes back, so without this it is always 0 and least-connections
-		// degenerates to "always first". We mutate a copy of the slice, not the
-		// source's nodes, so nothing persists.
-		for i := range nodes {
-			nodes[i].ActiveConnections = int(s.recorder.Active(nodes[i].ID))
-		}
-		// Sticky path: when enabled and we have an account, let the lease
-		// table drive selection. DecideStickyLease picks the same egress IP
-		// the account already holds (hit), rotates to another node sharing
-		// that IP on expiry/failure, or creates a fresh lease via the
-		// injected P2C picker. The view is built from the already-filtered
-		// healthy nodes so the sticky decision sees exactly the candidates
-		// the default selector would have seen — a second HealthyNodes call
-		// would bypass the filter and race the pool snapshot. On any sticky
-		// error (e.g. ErrNoLiveNodes), fall through to the default selector
-		// so the connection still has a chance to be served.
-		sc := s.snapshotStickyCfg()
-		if sc.Enabled && account != "" && len(nodes) > 0 {
-			view := newEntryNodeViewFromProxies(nodes)
-			nowNs := time.Now().UnixNano()
-			ttlNs := int64(sc.TTLSeconds) * int64(time.Second)
-			picker := wrapP2C(targetDomainForLatency(target), s.latency, stickyLoadAsRouting{s.sticky.Stats()}, routingStrategy(sc.LoadBalanceStrategy), nowNs, nil)
-			if res, err := s.sticky.DecideStickyLease(view, account, targetDomainForLatency(target), nowNs, ttlNs, picker); err == nil {
-				if n, ok := view.NodeByID(res.Lease.NodeID); ok {
-					// Reconstruct a model.Proxy carrying the sticky node's
-					// identity so the existing forward/record path works
-					// unchanged. We look it up in the filtered slice (not the
-					// view) so model.Proxy fields beyond ID/EgressIP/LatencyMs
-					// are preserved.
-					for _, p := range nodes {
-						if p.ID == n.ID {
-							node = p
-							break
-						}
-					}
-				}
-			}
-		}
-		if node.ID == "" {
-			// Snapshot the selector once under cfgMu.RLock so a concurrent
-			// UpdateConfig (which rebuilds NewSelector on a strategy change) can't
-			// tear the read mid-Select. The selector is individually thread-safe,
-			// so we release the lock before calling Select on it.
-			sel := s.snapshotSelector()
-			selected, ok := sel.Select(nodes)
-			if !ok {
-				if exhaustedResponder != nil {
-					exhaustedResponder()
-				}
-				return
-			}
-			node = selected
-		}
-	}
+func (s *Service) forwardConnection(ctx context.Context, client net.Conn, node model.Proxy, target, account string) {
 	// Thread the hot-path timeouts through the context so the default
 	// forwarder (which the Service does not hold a back-reference to) can apply
 	// the same idle / handshake deadlines the direct path uses. This keeps the
 	// forwarder interface free of Service-specific parameters.
 	ctx = context.WithValue(ctx, idleTimeoutKey{}, s.idleTimeout())
 	ctx = context.WithValue(ctx, handshakeTimeoutKey{}, s.handshakeTimeout())
+	// Per-attempt connect-time sample the forwarder fills in; the success path
+	// records it as this node's latency for the target domain.
+	sample := &forwardSample{}
+	ctx = context.WithValue(ctx, forwardSampleKey{}, sample)
 
 	cfg := s.snapshotConfig()
 	maxRetries := cfg.MaxRetries
@@ -866,8 +703,20 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	}
 	retryDelay := time.Duration(cfg.RetryDelayMs) * time.Millisecond
 
-	s.recorder.IncActive(node.ID)
-	defer s.recorder.DecActive(node.ID)
+	// Active-connection accounting is paired per attempt via a single-slot
+	// marker: inc marks the node currently being attempted and dec clears that
+	// exact marker. Reading the marker (rather than a captured node.ID) in the
+	// deferred dec keeps Inc/Dec balanced even when a retry rotates A→B.
+	activeID := ""
+	inc := func(id string) { s.recorder.IncActive(id); activeID = id }
+	dec := func() {
+		if activeID != "" {
+			s.recorder.DecActive(activeID)
+			activeID = ""
+		}
+	}
+	inc(node.ID)
+	defer dec()
 
 	var up, down uint64
 	var ferr error
@@ -877,65 +726,44 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	// broke immediately because next.ID == node.ID was always true (M2).
 	failed := make(map[string]struct{})
 	var start time.Time
-	retry:
+retry:
 	for attempt := 0; ; attempt++ {
+		sample.connectMs = 0
+		sample.established = false
+		sample.trafficReported = false
+		sample.traffic = func(up, down uint64) { s.recorder.RecordTraffic(node.ID, up, down) }
 		start = time.Now()
 		up, down, ferr = s.forwarder.Forward(ctx, client, node, target)
 		if ferr == nil {
 			break
 		}
-		// Mark this node as tried-and-failed so the next selection filters it.
+		if !sample.trafficReported {
+			s.recorder.RecordTraffic(node.ID, up, down)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if sample.established || up > 0 || down > 0 {
+			return
+		}
+		s.recordNodeFailure(node, ferr)
 		failed[node.ID] = struct{}{}
-		// No more retries: record the final failure below.
 		if attempt >= maxRetries {
-			break
+			return
 		}
-		// Retry: rotate to a fresh healthy node. If the pool is now empty
-		// (everything went unhealthy between selection and retry) we stop
-		// retrying rather than hammering a dead pool.
-		nodes, err := s.source.HealthyNodes(ctx)
-		if err != nil || len(nodes) == 0 {
-			break
-		}
-		// Filter out nodes already tried (and failed) on this connection so a
-		// retry selects a node we haven't ruled out yet. A fresh slice keeps
-		// the source's slice untouched.
-		candidates := make([]model.Proxy, 0, len(nodes))
-		for i := range nodes {
-			if _, bad := failed[nodes[i].ID]; !bad {
-				candidates = append(candidates, nodes[i])
-			}
-		}
-		if len(candidates) == 0 {
-			// Every healthy node has already failed. Fall back to retrying the
-			// current node (single-node pool, or a pool that shrank to one)
-			// rather than aborting — the retry budget (attempt < maxRetries)
-			// above still bounds the loop. This is the same-node retry path.
-			candidates = []model.Proxy{node}
-		}
-		for i := range candidates {
-			candidates[i].ActiveConnections = int(s.recorder.Active(candidates[i].ID))
-		}
-		sel := s.snapshotSelector()
-		next, ok := sel.Select(candidates)
+		// Retry through the SAME sticky-aware selection the initial pick used,
+		// so a failure rotates to another node sharing the account's egress IP
+		// and updates the lease, instead of silently moving to a different IP
+		// while the lease still names the failed node.
+		next, ok := s.selectRetryNode(ctx, target, account, failed, node)
 		if !ok {
 			break
 		}
 		if next.ID != node.ID {
-			// Rotating away from a failed node: record the failure on the
-			// abandoned node BEFORE moving the active marker off it, so its
-			// streak reflects the attempt that just failed (M1). Blacklisting
-			// stays at the final-failure path below, which only fires for the
-			// last-tried node — we do not blacklist mid-rotation.
-			s.recorder.RecordFailure(node.ID)
-			s.recorder.DecActive(node.ID)
+			dec()
 			node = next
-			s.recorder.IncActive(node.ID)
+			inc(node.ID)
 		}
-		// next.ID == node.ID: the selector handed back the same node we just
-		// failed (single-node retry). Don't shuffle the active marker or bump
-		// the streak — the final-failure / success path below records the
-		// outcome for the still-active node.
 		if retryDelay > 0 {
 			select {
 			case <-time.After(retryDelay):
@@ -945,29 +773,10 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 			}
 		}
 	}
-	s.recorder.RecordTraffic(node.ID, up, down)
+	if !sample.trafficReported {
+		s.recorder.RecordTraffic(node.ID, up, down)
+	}
 	if ferr != nil {
-		streak := s.recorder.RecordFailure(node.ID)
-		// Snapshot the hot-swappable blacklist policy once so a config
-		// reload that changes AutoBlacklist/UnhealthyThreshold mid-failure
-		// can't apply half the old and half the new threshold.
-		bcfg := s.snapshotConfig()
-		if bcfg.AutoBlacklist && bcfg.UnhealthyThreshold > 0 && streak >= int64(bcfg.UnhealthyThreshold) {
-			if s.blacklist != nil {
-				_ = s.blacklist.Blacklist(node.ID, ferr.Error())
-			}
-			// Surface the blacklist as a runtime log (so /api/logs carries it) and
-			// a node lifecycle event (so /api/events surfaces the status flip). We
-			// only publish once — at the exact tick the streak crossed the
-			// threshold — not on every subsequent failure of an already-blacklisted
-			// node.
-			msg := fmt.Sprintf("node %s blacklisted after %d failures: %v", node.ID, streak, ferr)
-			s.logger.Warnf("entry: %s", msg)
-			if s.bus != nil {
-				s.bus.Publish(eventbus.LogEvent("warn", msg))
-				s.bus.Publish(eventbus.NodeEvent(node.ID, node.Name, string(model.StatusBlacklisted), msg))
-			}
-		}
 		return
 	}
 	s.recorder.RecordSuccess(node.ID)
@@ -980,17 +789,86 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 	// one record; an IP-literal target has no domain and is skipped.
 	if s.latency != nil {
 		if dom := targetDomainForLatency(target); dom != "" {
-			s.latency.Record(dom, int(time.Since(start).Milliseconds()), time.Now().UnixNano())
+			s.latency.RecordLatency(node.ID, node.EgressIP, dom, forwardLatencySample(ctx, int(time.Since(start).Milliseconds())), time.Now().UnixNano())
 		}
 	}
-	// Auto-recover: a successful forward means the node is reachable again, so
-	// clear any persisted blacklist marker so the next probe/selection can
-	// re-derive the node as healthy. Unblacklist is idempotent (a non-blacklisted
-	// node is a no-op), so calling it unconditionally avoids a separate status
-	// query. Disabled is untouched — only StatusBlacklisted is cleared.
-	if s.blacklist != nil {
-		_ = s.blacklist.Unblacklist(node.ID)
+
+}
+
+// stickySelect picks a node from candidates (already filtered healthy nodes)
+// using the sticky lease table when sticky is enabled and an account is
+// present; otherwise it falls back to the configured selector. It is the single
+// selection path shared by the initial pick and the retry rotation, so a retry
+// honours the same same-egress-IP preference and updates the lease as the
+// initial selection. Returns ok=false when nothing can be selected.
+func (s *Service) stickySelect(target, account string, candidates []model.Proxy) (model.Proxy, bool) {
+	if len(candidates) == 0 {
+		return model.Proxy{}, false
 	}
+	region := s.snapshotConfig().PreferredRegions
+	if region != "" && region != "Any" {
+		matched := 0
+		for _, node := range candidates {
+			if geo.RegionOf(node.Country) == region {
+				candidates[matched] = node
+				matched++
+			}
+		}
+		if matched > 0 {
+			candidates = candidates[:matched]
+		}
+	}
+	dom := targetDomainForLatency(target)
+	sc := s.snapshotStickyCfg()
+	if sc.Enabled && account != "" {
+		view := newEntryNodeViewFromProxies(candidates)
+		nowNs := time.Now().UnixNano()
+		ttlNs := int64(sc.TTLSeconds) * int64(time.Second)
+		picker := wrapP2C(dom, s.latency, stickyLoadAsRouting{s.sticky.Stats()}, routingStrategy(sc.LoadBalanceStrategy), nowNs, nil)
+		if res, err := s.sticky.DecideStickyLease(view, account, dom, nowNs, ttlNs, picker); err == nil {
+			for _, p := range candidates {
+				if p.ID == res.Lease.NodeID {
+					return p, true
+				}
+			}
+		}
+	}
+	// Snapshot the selector under cfgMu so a concurrent UpdateConfig (strategy
+	// change) cannot tear the read.
+	selector := s.snapshotSelector()
+	if _, ok := selector.(*leastConnectionsSelector); ok {
+		for i := range candidates {
+			candidates[i].ActiveConnections = int(s.recorder.Active(candidates[i].ID))
+		}
+	}
+	return selector.Select(candidates)
+}
+
+// selectRetryNode re-selects a node after a failed forward through the same
+// sticky-aware path as the initial pick. exclude holds node IDs already failed
+// on this connection. When every healthy node has failed it returns current so
+// the single-node retry path still applies.
+func (s *Service) selectRetryNode(ctx context.Context, target, account string, exclude map[string]struct{}, current model.Proxy) (model.Proxy, bool) {
+	nodes, err := s.source.HealthyNodes(ctx)
+	if err != nil || len(nodes) == 0 {
+		return model.Proxy{}, false
+	}
+	candidates := make([]model.Proxy, 0, len(nodes))
+	for _, n := range nodes {
+		if _, bad := exclude[n.ID]; bad {
+			continue
+		}
+		candidates = append(candidates, n)
+	}
+	if len(candidates) == 0 {
+		for _, n := range nodes {
+			if n.ID == current.ID {
+				return n, true
+			}
+		}
+		return model.Proxy{}, false
+	}
+	return s.stickySelect(target, account, candidates)
 }
 
 // handleConnectionDirect bypasses the pool and dials the target locally. It
@@ -1020,35 +898,7 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 		return
 	}
 	defer upstream.Close()
-	_, _, _ = pipe(client, upstream, s.idleTimeout())
-}
-
-// serveHTTP accepts connections and serves HTTP CONNECT proxying.
-func (s *Service) serveHTTP(ctx context.Context, ln net.Listener) {
-	backoff := initialAcceptBackoff
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			s.logger.Warnf("entry: http accept: %v", err)
-			// Transient errors (EMFILE, EAGAIN, resource exhaustion) must not
-			// kill the listener permanently. Sleep briefly and keep accepting;
-			// the backoff is capped so a sustained error storm doesn't spin.
-			sleepAccept(backoff)
-			if backoff < maxAcceptBackoff {
-				backoff *= 2
-			}
-			continue
-		}
-		backoff = initialAcceptBackoff
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			s.serveHTTPConn(ctx, c)
-		}(conn)
-	}
+	_, _, _ = pipeContext(ctx, client, upstream, s.idleTimeout())
 }
 
 // serveHTTPConn reads the CONNECT request line and bridges to the target via
@@ -1057,25 +907,44 @@ func (s *Service) serveHTTP(ctx context.Context, ln net.Listener) {
 // the client before bridging so the client knows the tunnel is up.
 //
 // Security: when AuthToken or APIKeys is configured the client must present a
-// matching Proxy-Authorization: Basic <token> header (constant-time compare
+// matching Proxy-Authorization: Basic <base64(username:token)> header (constant-time compare
 // against the global token and every per-client key) or a 407 is sent and the
 // connection is closed. The target is also run through the SSRF filter; a
 // blocked target yields a 403. Domain-routing rules are consulted after auth
 // + SSRF: reject -> 403, direct -> local dial, proxy -> pool (default).
 func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
-	br := bufio.NewReader(client)
+	// Wrap in the size-capped reader BEFORE bufio so an unterminated request
+	// line cannot grow the buffer without bound (readCONNECTRequest's own
+	// per-line cap only runs once a line completes).
+	br := bufio.NewReader(newHandshakeReader(client, maxHandshakeHeaderBytes))
+	// Bound the inbound handshake: a client that connects and never sends a
+	// complete request would otherwise pin this handler (and Stop's wg.Wait)
+	// forever. Cleared once the request is parsed so the tunnel is not
+	// deadline-bound.
+	_ = client.SetReadDeadline(time.Now().Add(inboundHandshakeTimeout))
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = client.Close()
+		case <-stopWatch:
+		}
+	}()
 	target, proxyAuth, err := readCONNECTRequest(br)
 	if err != nil {
 		_ = client.Close()
 		return
 	}
+	_ = client.SetReadDeadline(time.Time{})
 	// account is the authenticated identity (APIKey name / "token" / "anon")
 	// threaded through to handleConnection for per-account sticky lease
 	// keying. It stays "" when no auth is configured, which disables the
 	// sticky path for that connection (sticky requires an account id).
 	var account string
-	if s.HasAuth() {
-		name, ok := s.checkAuth(proxyAuth)
+	authCfg := s.snapshotConfig()
+	if authCfg.AuthToken != "" || len(authCfg.APIKeys) > 0 {
+		name, ok := authCfg.checkHTTPAuth(proxyAuth)
 		if !ok {
 			_, _ = client.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"astroxy\"\r\nContent-Length: 0\r\n\r\n"))
 			_ = client.Close()
@@ -1122,14 +991,9 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		s.handleConnectionDirect(ctx, &drainConn{r: br, Conn: client}, target)
 		return
 	}
-	// Preflight: if no healthy node can serve this target, refuse the tunnel
-	// with an explicit 503 BEFORE writing the success ack. Doing this here (not
-	// inside handleConnection's exhaustedResponder) keeps the 503 from racing the
-	// 200 "Connection Established" bytes the client would otherwise see first.
-	// The exhaustedResponder passed to handleConnection stays as a race-condition
-	// fallback for the window between this check and selection (a node can flip
-	// unhealthy in between), but the common exhaustion case now replies cleanly.
-	if !s.hasHealthyNode(ctx, target) {
+	// Select once before acknowledging; exhaustion cannot append a 503 to a 200.
+	node, ok := s.selectConnectionNode(ctx, target, account)
+	if !ok {
 		s.writeExhaustedReply(client, "http", target)
 		_ = client.Close()
 		return
@@ -1142,34 +1006,8 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	}
 	// The bufConn yields any bytes the handshake buffered beyond the request
 	// before reading the socket again.
-	s.handleConnection(ctx, &drainConn{r: br, Conn: client}, target, account, func() {
-		s.writeExhaustedReply(client, "http", target)
-	})
-}
-
-// serveSOCKS accepts connections and serves SOCKS5.
-func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
-	backoff := initialAcceptBackoff
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			s.logger.Warnf("entry: socks accept: %v", err)
-			sleepAccept(backoff)
-			if backoff < maxAcceptBackoff {
-				backoff *= 2
-			}
-			continue
-		}
-		backoff = initialAcceptBackoff
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			s.serveSOCKSConn(ctx, c)
-		}(conn)
-	}
+	defer client.Close()
+	s.forwardConnection(ctx, &drainConn{r: br, Conn: client}, node, target, account)
 }
 
 // serveSOCKSConn performs the SOCKS5 handshake then bridges to the target via
@@ -1185,11 +1023,27 @@ func (s *Service) serveSOCKS(ctx context.Context, ln net.Listener) {
 // ruleset rejection, 0x01 for pool exhaustion) without racing the success frame
 // on the wire.
 func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
-	target, successReply, account, err := socks5HandshakeWithAuth(client, s.authForSocks(), s.checkAuth)
+	if _, buffered := client.(*drainConn); !buffered {
+		client = &drainConn{Conn: client, r: bufio.NewReader(client)}
+	}
+	// Bound the inbound SOCKS5 handshake for the same reason as the HTTP path.
+	_ = client.SetReadDeadline(time.Now().Add(inboundHandshakeTimeout))
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = client.Close()
+		case <-stopWatch:
+		}
+	}()
+	authCfg := s.snapshotConfig()
+	target, successReply, account, err := socks5HandshakeWithAuth(client, authCfg.authForSocks(), authCfg.checkAuth)
 	if err != nil {
 		_ = client.Close()
 		return
 	}
+	_ = client.SetReadDeadline(time.Time{})
 	// SSRF check: same policy as the HTTP path. A blocked target gets a SOCKS5
 	// 0x02 (connection not allowed by ruleset) reply before the connection is
 	// dropped, so a well-behaved SOCKS client surfaces the refusal rather than
@@ -1228,14 +1082,8 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		s.handleConnectionDirect(ctx, client, target)
 		return
 	}
-	// Pool preflight: if no healthy node can serve this target, refuse with a
-	// SOCKS5 0x01 (general failure) BEFORE acknowledging the tunnel. Doing this
-	// here (not inside handleConnection's exhaustedResponder) keeps the 0x01
-	// refusal from racing the success frame on the wire. The exhaustedResponder
-	// passed to handleConnection stays as a race-condition fallback for the
-	// window between this check and selection (a node can flip unhealthy in
-	// between), but the common exhaustion case now replies cleanly.
-	if !s.hasHealthyNode(ctx, target) {
+	node, ok := s.selectConnectionNode(ctx, target, account)
+	if !ok {
 		s.writeExhaustedReply(client, "socks", target)
 		_ = client.Close()
 		return
@@ -1245,23 +1093,16 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	s.handleConnection(ctx, client, target, account, func() {
-		s.writeExhaustedReply(client, "socks", target)
-	})
+	defer client.Close()
+	s.forwardConnection(ctx, client, node, target, account)
 }
 
-// authForSocks returns the marker the SOCKS5 handshake should use to decide
-// whether to advertise user/password auth (method 0x02). When any auth is
-// configured (global token OR per-client keys) it returns a non-empty sentinel
-// so the handshake offers method 0x02; the actual password compare is then
-// delegated to s.checkAuth via the authPassword callback. When no auth is
-// configured at all it returns "" so the handshake selects no-auth (backward
-// compatible open-proxy behaviour, warned at Start).
 func (s *Service) authForSocks() string {
-	if s.HasAuth() {
-		// A non-empty value tells socks5HandshakeWithAuth to require user/pass.
-		// The actual secret compare is handled by the s.checkAuth callback passed
-		// as the authPassword argument; this marker only gates method selection.
+	return s.snapshotConfig().authForSocks()
+}
+
+func (cfg Config) authForSocks() string {
+	if cfg.AuthToken != "" || len(cfg.APIKeys) > 0 {
 		return "__astroxy_auth_required__"
 	}
 	return ""
@@ -1365,26 +1206,66 @@ func (netDialer) DialContext(ctx context.Context, network, address string) (net.
 // ErrNoHealthy is returned when no healthy node is available.
 var ErrNoHealthy = errors.New("no healthy node available")
 
-// pipe bridges two connections bidirectionally, returning bytes read from a
-// (up) and bytes read from b (down). It returns when either side closes or
-// errors. Each direction runs in its own goroutine; an idle read deadline
-// (idleTimeout) is applied to the reader and refreshed on every successful
-// read, so a half-open peer that never sends EOF (a dead upstream that the
-// kernel still considers connected) tears the tunnel down within the idle
-// window instead of stranding the goroutines forever.
+// pipe bridges two connections bidirectionally with no cancellation context.
+// It is the backwards-compatible wrapper around pipeContext used by tests; the
+// production paths pass their connection context so a Stop / cancel tears the
+// tunnel down instead of relying on the idle deadline.
 func pipe(a, b net.Conn, idleTimeout time.Duration) (up, down uint64, err error) {
+	return pipeContext(context.Background(), a, b, idleTimeout)
+}
+
+// pipeContext returns bytes written upstream and downstream after both copy loops stop.
+// Traffic callbacks receive serialized deltas every 250 ms and a final flush before return.
+func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, traffic ...func(up, down uint64)) (up, down uint64, err error) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	var upN, downN uint64
 	var firstErr error
 	var once sync.Once
+	doneCh := make(chan struct{})
+	monitorDone := make(chan struct{})
+	var cancelled <-chan struct{}
+	if ctx != nil {
+		cancelled = ctx.Done()
+	}
+	go func() {
+		defer close(monitorDone)
+		var ticks <-chan time.Time
+		var uploaded, downloaded uint64
+		report := func() {}
+		if len(traffic) > 0 && traffic[0] != nil {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			ticks = ticker.C
+			report = func() {
+				up, down := atomic.LoadUint64(&upN), atomic.LoadUint64(&downN)
+				if up != uploaded || down != downloaded {
+					traffic[0](up-uploaded, down-downloaded)
+					uploaded, downloaded = up, down
+				}
+			}
+		}
+		for {
+			select {
+			case <-cancelled:
+				_ = a.Close()
+				_ = b.Close()
+				cancelled = nil
+			case <-ticks:
+				report()
+			case <-doneCh:
+				report()
+				return
+			}
+		}
+	}()
 
 	// copyTo bridges src -> dst with a refreshable read deadline. Each Read
 	// resets the deadline to now+idle; if no data arrives within that window
 	// the read returns a timeout error and we tear the tunnel down. We can't
 	// use io.Copy here because it doesn't let us refresh the deadline between
 	// reads, so a stuck peer would block forever.
-	copyTo := func(dst io.Writer, src net.Conn, counter *uint64) {
+	copyTo := func(dst net.Conn, src net.Conn, counter *uint64) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
@@ -1392,11 +1273,16 @@ func pipe(a, b net.Conn, idleTimeout time.Duration) (up, down uint64, err error)
 			n, rerr := src.Read(buf)
 			if n > 0 {
 				_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
-				if _, werr := dst.Write(buf[:n]); werr != nil {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+				written, werr := dst.Write(buf[:n])
+				if written != n && werr == nil {
+					werr = io.ErrShortWrite
+				}
+				atomic.AddUint64(counter, uint64(written))
+				if werr != nil {
 					once.Do(func() { firstErr = werr })
 					break
 				}
-				atomic.AddUint64(counter, uint64(n))
 			}
 			if rerr != nil {
 				// A clean close (io.EOF) is the normal end of a tunnel and must
@@ -1421,9 +1307,18 @@ func pipe(a, b net.Conn, idleTimeout time.Duration) (up, down uint64, err error)
 	go copyTo(b, a, &upN)
 	go copyTo(a, b, &downN)
 	wg.Wait()
+	close(doneCh)
+	<-monitorDone
+	// A cancel-driven close surfaces as a read error on both conns; that is a
+	// shutdown, not a node failure, so do not attribute it to the upstream.
+	if ctx != nil && ctx.Err() != nil {
+		firstErr = nil
+	}
 	// Clear deadlines so a reused conn (tests) doesn't inherit them.
 	_ = a.SetReadDeadline(time.Time{})
 	_ = b.SetReadDeadline(time.Time{})
+	_ = a.SetWriteDeadline(time.Time{})
+	_ = b.SetWriteDeadline(time.Time{})
 	return upN, downN, firstErr
 }
 
@@ -1439,6 +1334,11 @@ type closeWriter interface {
 const (
 	initialAcceptBackoff = 5 * time.Millisecond
 	maxAcceptBackoff     = 1 * time.Second
+
+	// connPollInterval is how often connWrapper re-checks the stop channel while
+	// a Read is blocked, bounding how long Stop waits for a handshake read to
+	// notice cancellation.
+	connPollInterval = 100 * time.Millisecond
 )
 
 // sleepAccept pauses the Accept loop after a transient error. It respects ctx
@@ -1457,3 +1357,24 @@ func sleepAccept(d time.Duration) {
 
 // nowE is a small indirection so tests can override timing if needed.
 var nowE = func() time.Time { return time.Now() }
+
+func (s *Service) recordNodeFailure(node model.Proxy, err error) {
+	streak := s.recorder.RecordFailure(node.ID)
+	cfg := s.snapshotConfig()
+	if !cfg.AutoBlacklist || cfg.UnhealthyThreshold <= 0 || streak < int64(cfg.UnhealthyThreshold) {
+		return
+	}
+	if s.blacklist != nil {
+		if saveErr := s.blacklist.Blacklist(node.ID, err.Error()); saveErr != nil {
+			s.logger.Warnf("entry: blacklist %s: %v", node.ID, saveErr)
+			return
+		}
+	}
+	if streak == int64(cfg.UnhealthyThreshold) {
+		msg := fmt.Sprintf("node %s quarantined after %d failures: %v", node.ID, streak, err)
+		s.logger.Warnf("entry: %s", msg)
+		if s.bus != nil {
+			s.bus.Publish(eventbus.NodeEvent(node.ID, node.Name, string(model.StatusBlacklisted), msg))
+		}
+	}
+}

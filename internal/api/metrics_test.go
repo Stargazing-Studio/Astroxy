@@ -204,6 +204,9 @@ func TestMetricsEndpointNilMetrics(t *testing.T) {
 	st := store.NewMemStore()
 	cfg := &config.Config{}
 	cfg.ApplyDefaults()
+	// Mirror the loaded-config default so the /api/metrics route is registered;
+	// this test asserts the nil-metrics handler, not the disabled-metrics gate.
+	cfg.EnableMetrics = true
 	s := New(st, &fakeScheduler{jobID: "j"}, cfg, "")
 	// s.metrics is nil.
 

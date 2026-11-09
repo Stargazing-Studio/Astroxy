@@ -12,9 +12,9 @@ import (
 // superset chain: admin ⊇ operator ⊇ viewer.
 //
 //   - admin:    full access, including user management (/api/users*), config
-//               import/export, backup/restore.
+//     import/export, backup/restore.
 //   - operator: read/write on nodes, sources, distribution, and config; no user
-//               management, no backup/restore.
+//     management, no backup/restore.
 //   - viewer:   read-only across the console.
 type Role string
 
@@ -60,13 +60,9 @@ type User struct {
 	TotpEnabled  bool      `json:"totp_enabled"`
 	BackupCodes  []string  `json:"backup_codes,omitempty"` // bcrypt hashes
 	CreatedAt    time.Time `json:"created_at"`
-	// PasswordChangedAt records when the password was last changed. It is
-	// stamped by handleChangePassword and persisted (json round-trips) so it
-	// is available for audit and future session-staleness checks; current
-	// per-user session revocation is performed by InvalidateUserSessions
-	// scanning by Username, not by comparing a session-stamped
-	// PasswordChangedAt. Zero means "never changed / legacy record".
+	// Audit time; SessionVersion controls credential invalidation.
 	PasswordChangedAt time.Time `json:"password_changed_at,omitempty"`
+	SessionVersion    string    `json:"session_version,omitempty"`
 	// Disabled suspends a user without deleting them; a disabled user cannot
 	// log in and their outstanding sessions are not honored (the login path
 	// rejects them before issuing a token).
@@ -118,6 +114,9 @@ func VerifyBackupCode(codes []string, code string) int {
 // embeds it, so every store implementation must provide users CRUD. Tests
 // that build a memStore get it for free.
 type UserStore interface {
+	// ChangeUser runs once on a private snapshot; nil creates/deletes an account.
+	// The callback must not call the store. Identity and last-admin checks are atomic.
+	ChangeUser(ctx context.Context, id string, change func(*User) (*User, error)) (*User, error)
 	SaveUser(ctx context.Context, u User) error
 	GetUser(ctx context.Context, id string) (User, error)
 	GetUserByUsername(ctx context.Context, username string) (User, error)

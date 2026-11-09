@@ -6,8 +6,8 @@ import (
 	"net"
 	"strconv"
 
-	shadowsocks "github.com/shadowsocks/go-shadowsocks2/core"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	shadowsocks "github.com/shadowsocks/go-shadowsocks2/core"
 )
 
 // ssDialer implements ss (AEAD ciphers: aes-128-gcm, aes-256-gcm,
@@ -36,11 +36,11 @@ func (d *ssDialer) Dial(ctx context.Context, p model.Proxy, target string) (net.
 		return nil, fmt.Errorf("ss: bad target %q: %w", target, err)
 	}
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	dialer := net.Dialer{}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, finish, err := dialTCP(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("ss: dial %s: %w", addr, err)
 	}
+	defer finish()
 	conn := ciph.StreamConn(raw)
 	// Write the SOCKS target address so the node connects upstream.
 	atyp, addrBuf, err := socksAddr(host, portStr)

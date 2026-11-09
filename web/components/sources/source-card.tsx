@@ -6,7 +6,6 @@ import { Source } from '@/lib/types'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
 import { api, ApiError, getWSClient } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Progress } from '@/components/ui/progress'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,10 +34,12 @@ import {
   Trash2,
   Clock,
   Loader2,
+  Pause,
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 
 interface SourceCardProps {
+  readOnly?: boolean
   source: Source
   onEdit?: (source: Source) => void
   onDelete?: (sourceId: string) => void
@@ -49,6 +50,7 @@ const statusIcons = {
   active: CheckCircle,
   error: AlertCircle,
   refreshing: RefreshCw,
+  disabled: Pause,
 }
 
 const statusStyles = {
@@ -67,6 +69,11 @@ const statusStyles = {
     bg: 'bg-status-pending/10',
     labelKey: 'sourceCard.statusRefreshing',
   },
+  disabled: {
+    icon: 'text-muted-foreground',
+    bg: 'bg-muted',
+    labelKey: 'sourceCard.statusDisabled',
+  },
 }
 
 const qualityStyles = {
@@ -74,17 +81,18 @@ const qualityStyles = {
   good: 'bg-chart-2/10 text-chart-2 border-chart-2/20',
   fair: 'bg-status-pending/10 text-status-pending border-status-pending/20',
   poor: 'bg-status-unavailable/10 text-status-unavailable border-status-unavailable/20',
+  unknown: 'bg-muted text-muted-foreground border-border',
 }
 
-export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardProps) {
+export function SourceCard({ source, onEdit, onDelete, onChanged, readOnly = false }: SourceCardProps) {
   const { t, locale } = useI18n()
   const StatusIcon = statusIcons[source.status]
   const statusStyle = statusStyles[source.status]
 
   const [isRefreshing, setIsRefreshing] = useState(false)
-  const [refreshProgress, setRefreshProgress] = useState(0)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [countdown, setCountdown] = useState('')
+  const refreshDisabled = readOnly || isRefreshing || source.status === 'disabled' || source.enabled === false || source.type === 'manual'
 
   // Calculate countdown to next refresh
   useEffect(() => {
@@ -122,47 +130,20 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
   }, [source.nextRefresh, t])
 
   const handleRefresh = async () => {
+    if (refreshDisabled) return
     setIsRefreshing(true)
-    setRefreshProgress(0)
-
-    // Visual progress while the refresh job runs in the background.
-    const interval = setInterval(() => {
-      setRefreshProgress((prev) => {
-        if (prev >= 90) {
-          clearInterval(interval)
-          return prev
-        }
-        return prev + Math.random() * 20
-      })
-    }, 200)
-
     try {
       await api.sources.refresh(source.id)
-      setRefreshProgress(100)
-      toast.success(t('sourceCard.refreshStarted'), {
-        description: t('sourceCard.refreshStartedDesc', { name: source.name }),
-      })
+      toast.success(t('sourceCard.refreshCompleted'))
       onChanged?.()
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('sourceCard.refreshFailed')
       toast.error(t('sourceCard.refreshFailed'), { description: msg })
     } finally {
-      clearInterval(interval)
-      setTimeout(() => {
-        setIsRefreshing(false)
-        setRefreshProgress(0)
-      }, 500)
+      setIsRefreshing(false)
     }
   }
 
-  // Stable refs for the WS effect so the subscription persists across parent
-  // re-renders. The "refresh all" flow calls sourcesFetch.refresh() on every
-  // onChanged, which makes the parent pass a NEW onChanged closure to every
-  // card; if onChanged were in the effect deps, the WS subscription would be
-  // torn down + re-subscribed on each re-render, racing the fetch.start event
-  // and dropping it — so cards never flip to refreshing. Keeping the effect dep
-  // to just source.name (stable) subscribes once per card and the callbacks
-  // read the latest props via refs.
   const onChangedRef = useRef(onChanged)
   const tRef = useRef(t)
   useEffect(() => {
@@ -170,84 +151,37 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
     tRef.current = t
   }, [onChanged, t])
 
-  // WS subscription: mirror the single-source refresh state during a "refresh
-  // all" run. The backend publishes fetch.start (per source, carrying the source
-  // name) then fetch.done/fetch.error when each source finishes. Without this,
-  // clicking "refresh all" leaves every card idle-looking even though sources
-  // are refreshing in the background — only the single-card refresh button
-  // showed progress.
   useEffect(() => {
-    const ws = getWSClient()
-    let animInterval: ReturnType<typeof setInterval> | null = null
-    let fallbackTimer: ReturnType<typeof setTimeout> | null = null
-    const REFRESH_TIMEOUT_MS = 5 * 60 * 1000
-    const startAnim = () => {
-      setIsRefreshing(true)
-      setRefreshProgress(0)
-      animInterval = setInterval(() => {
-        setRefreshProgress((prev) => (prev >= 90 ? prev : prev + Math.random() * 20))
-      }, 200)
-      // Safety net: if fetch.done/error never arrives (e.g. WS drop, backend
-      // crash mid-refresh), clear the refreshing state after a timeout so the
-      // card doesn't freeze forever.
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+    const off = getWSClient().onFetch((event, type) => {
+      if (event.sourceId ? event.sourceId !== source.id : !event.source || event.source !== source.name) return
       if (fallbackTimer) clearTimeout(fallbackTimer)
-      fallbackTimer = setTimeout(() => {
-        if (animInterval) clearInterval(animInterval)
-        animInterval = null
-        setRefreshProgress(100)
-        onChangedRef.current?.()
-        setTimeout(() => {
+      if (type === 'fetch.start') {
+        setIsRefreshing(true)
+        fallbackTimer = setTimeout(() => {
           setIsRefreshing(false)
-          setRefreshProgress(0)
-        }, 500)
-      }, REFRESH_TIMEOUT_MS)
-    }
-    const stopAnim = () => {
-      if (animInterval) clearInterval(animInterval)
-      animInterval = null
-      if (fallbackTimer) clearTimeout(fallbackTimer)
-      fallbackTimer = null
-      setRefreshProgress(100)
-      onChangedRef.current?.()
-      setTimeout(() => {
-        setIsRefreshing(false)
-        setRefreshProgress(0)
-      }, 500)
-    }
-    const off = ws.onFetch((e) => {
-      if (!e.source || e.source !== source.name) return
-      if ('err' in e && e.err) {
-        // fetch.error: show failure then clear.
-        toast.error(tRef.current('sourceCard.refreshFailed'), { description: e.err })
-        stopAnim()
-        return
-      }
-      // fetch.start with a source name = this source just began refreshing.
-      // fetch.done with a source name = this source finished (count = nodes).
-      // The backend emits fetch.done for both per-source completion and the
-      // aggregate "all done" (no source name); we only react to events that
-      // carry our source name so the aggregate doesn't double-fire.
-      const count = 'count' in e ? e.count : undefined
-      if (count !== undefined) {
-        // per-source fetch.done (count set, source set) → finished.
-        stopAnim()
+          onChangedRef.current?.()
+        }, 5 * 60 * 1000)
       } else {
-        // fetch.start (no count) → just began.
-        startAnim()
+        setIsRefreshing(false)
+        onChangedRef.current?.()
+        if (type === 'fetch.error' && 'err' in event) {
+          toast.error(tRef.current('sourceCard.refreshFailed'), { description: event.err })
+        }
       }
     })
     return () => {
-      if (animInterval) clearInterval(animInterval)
       if (fallbackTimer) clearTimeout(fallbackTimer)
       off()
     }
-  }, [source.name])
+  }, [source.id, source.name])
 
   const handleOpenUrl = () => {
     window.open(source.url, '_blank', 'noopener,noreferrer')
   }
 
   const handleDelete = async () => {
+    if (readOnly) return
     try {
       await api.sources.remove(source.id)
       onDelete?.(source.id)
@@ -292,27 +226,28 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
             <span
               className={cn(
                 'rounded-full border px-2.5 py-0.5 text-[10px] font-medium',
-                qualityStyles[(source.quality ?? 'poor') as keyof typeof qualityStyles]
+                qualityStyles[source.quality ?? 'unknown']
               )}
             >
-              {source.quality ? t(`quality.${source.quality}`) : t('quality.poor')}
+              {t(`quality.${source.quality || 'unknown'}`)}
             </span>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 opacity-0 group-hover:opacity-100 transition-opacity"
+                  className="h-8 w-8"
+                  aria-label={`${t('common.actions')}: ${source.name}`}
                 >
                   <MoreVertical className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem onClick={handleRefresh} disabled={isRefreshing}>
+                <DropdownMenuItem onClick={handleRefresh} disabled={refreshDisabled}>
                   <RefreshCw className={cn("mr-2 h-4 w-4", isRefreshing && "animate-spin")} />
                   {t('sourceCard.refreshNow')}
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => onEdit?.(source)}>
+                <DropdownMenuItem disabled={readOnly || source.type === 'manual'} onClick={() => onEdit?.(source)}>
                   <Pencil className="mr-2 h-4 w-4" />
                   {t('common.edit')}
                 </DropdownMenuItem>
@@ -323,6 +258,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   className="text-destructive"
+                  disabled={readOnly}
                   onClick={() => setShowDeleteDialog(true)}
                 >
                   <Trash2 className="mr-2 h-4 w-4" />
@@ -335,11 +271,9 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
 
         {/* Refresh progress */}
         {isRefreshing && (
-          <div className="mt-4 animate-fade-in">
-            <Progress value={refreshProgress} className="h-1" />
-            <p className="mt-1 text-xs text-muted-foreground text-center">
-              {t('sourceCard.refreshing')} {Math.round(refreshProgress)}%
-            </p>
+          <div role="status" className="mt-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            <span>{t('sourceCard.refreshing')}</span>
           </div>
         )}
 
@@ -384,6 +318,8 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
                   ? 'bg-status-pending animate-pulse'
                   : source.status === 'active'
                     ? 'bg-status-healthy'
+                    : source.status === 'disabled'
+                      ? 'bg-muted-foreground'
                     : source.status === 'error'
                       ? 'bg-status-unavailable'
                       : 'bg-status-pending'
@@ -398,7 +334,7 @@ export function SourceCard({ source, onEdit, onDelete, onChanged }: SourceCardPr
             size="sm"
             className="h-7 gap-1.5 text-xs"
             onClick={handleRefresh}
-            disabled={isRefreshing}
+            disabled={refreshDisabled}
           >
             <RefreshCw className={cn("h-3 w-3", isRefreshing && "animate-spin")} />
             {t('common.refresh')}

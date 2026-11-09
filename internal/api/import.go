@@ -46,15 +46,17 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, errors.New("no store"))
 		return
 	}
+	s.nodeWriteGuard.Lock()
 	res, err := importer.Import(r.Context(), s.store, body.Content, body.Format, name)
+	s.nodeWriteGuard.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"imported": res.Imported,
-		"valid":    res.Valid,
-		"invalid":  res.Invalid,
+		"imported":  res.Imported,
+		"valid":     res.Valid,
+		"invalid":   res.Invalid,
 		"duplicate": res.Duplicate,
 	})
 }

@@ -46,7 +46,7 @@ mode: proxy       # 或 distributor
 
 ## 2. 认证
 
-受保护的 `/api/*` 端点(除 `/api/auth/*`、`/api/sub*`、`/api/health`、`/api/version`、`/api/metrics` 外)需要认证。Astroxy 支持三种认证方式:
+会话登录、2FA 登录、订阅、健康和版本接口可公开访问。`/api/auth/session`、`/api/auth/logout` 及管理接口需要认证。Astroxy 支持三种认证方式:
 
 ### 2.1 Session Token(会话令牌)
 
@@ -56,7 +56,7 @@ mode: proxy       # 或 distributor
 # 登录获取 token
 curl -X POST http://127.0.0.1:8090/api/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"password":"admin","remember":false}'
+  -d '{"username":"admin","password":"admin","remember":false}'
 
 # 响应:{"token":"<session-token>","expires_at":"2026-08-16T12:00:00Z"}
 ```
@@ -96,7 +96,7 @@ X-API-Key 在认证中间件中最先检查:当 `KeyManager` 已注入且 header
 
 ### 2.3 Sub Token(订阅令牌)
 
-仅用于订阅端点(`/api/sub`、`/api/sub/merge`)。当 `config.auth.sub_token` 非空时,订阅请求需携带匹配的 sub token:
+仅用于订阅端点(`/api/sub`、`/api/sub/merge`)。订阅端点为 **fail-closed**:`config.auth.sub_token` 必须非空,否则端点直接返回 `401`,不会公开分发节点池。配置后订阅请求需携带匹配的 sub token:
 
 ```bash
 # 查询参数方式
@@ -107,7 +107,7 @@ curl http://127.0.0.1:8090/api/sub?format=clash \
   -H "X-Sub-Token: <sub_token>"
 ```
 
-`sub_token` 为空(默认)时,订阅端点完全公开,Clash 等客户端无会话可直接拉取。
+`sub_token` 未配置(默认空)时,订阅端点一律返回 `401 subscription token not configured` —— 必须显式设置 `config.auth.sub_token`,并把内嵌 `?token=<sub_token>` 的订阅 URL 分发给客户端,Clash 等无会话客户端才能拉取。
 
 ### 2.4 认证方式选择
 
@@ -115,7 +115,7 @@ curl http://127.0.0.1:8090/api/sub?format=clash \
 |---|---|
 | 管理 UI、运维脚本 | Session Token(Bearer header) |
 | 分发模式客户端、自动化拉取 | X-API-Key |
-| Clash / V2ray 客户端订阅拉取 | Sub Token(或无 token 公开访问) |
+| Clash / V2ray 客户端订阅拉取 | Sub Token(必须显式配置,否则 401) |
 | 浏览器 WebSocket | Session Token via `?token=` 查询参数 |
 
 ---
@@ -185,6 +185,8 @@ curl -X POST http://127.0.0.1:8090/api/nodes/bulk \
 | `dir` | `asc`/`desc` |
 | `page` / `size` | 分页 |
 
+按会话导出全部分享链接可用 `GET /api/nodes/export?format=plain`；导出 CSV 使用 `format=csv`。两者复用列表筛选参数，均无需订阅令牌。
+
 ### 3.2 触发检查
 
 ```bash
@@ -197,9 +199,18 @@ curl -X POST http://127.0.0.1:8090/api/check \
 curl http://127.0.0.1:8090/api/check/active \
   -H "Authorization: Bearer <token>"
 # 响应:{"job_id":"abc123","done":50,"total":120,"healthy":40,"unhealthy":10}
+
+# 按任务 ID 查询；任务结束后仍可读取最近一次结果
+curl "http://127.0.0.1:8090/api/check/active?job_id=abc123" \
+  -H "Authorization: Bearer <token>"
+# 响应额外包含 running:false 和可选 err
 ```
 
+查询任务时使用启动返回的 `job_id`。`unhealthy = done - healthy`，尚未检查的节点不计入不可用。WebSocket 丢失结束事件时可轮询指定任务。服务重启或结果被下一次已完成任务替换后返回 `404`。
+
 ### 3.3 源管理
+
+定时刷新优先使用来源自己的 `refreshInterval`；传空字符串可跟随全局周期。单来源刷新等待完成后响应，`refresh-all` 立即返回任务 ID。同一来源的重叠刷新共享任务。来源已禁用时，先启用再刷新。创建和编辑可指定 `scheme` 及 `timeout_s`；`0` 秒使用默认 30 秒。改名和更换 URL 会在事务中迁移已有节点归属。
 
 ```bash
 # 刷新所有源
@@ -220,7 +231,7 @@ curl http://127.0.0.1:8090/api/sources \
 curl -X POST http://127.0.0.1:8090/api/sources \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
-  -d '{"name":"my-source","url":"https://example.com/sub","format":"auto","refreshInterval":"6h","enabled":true}'
+  -d '{"name":"my-source","url":"https://example.com/sub","format":"auto","refreshInterval":"6h","enabled":true,"scheme":"socks5","timeout_s":30}'
 ```
 
 ### 3.4 统计与诊断
@@ -230,7 +241,7 @@ curl -X POST http://127.0.0.1:8090/api/sources \
 curl http://127.0.0.1:8090/api/stats \
   -H "Authorization: Bearer <token>"
 
-# 诊断:问题节点(按失败率排序)
+# 诊断：有探测失败记录的节点，按失败率排序
 curl "http://127.0.0.1:8090/api/diagnostics/problematic?limit=5" \
   -H "Authorization: Bearer <token>"
 
@@ -266,13 +277,13 @@ curl "http://127.0.0.1:8090/api/logs?limit=100&level=warn&search=" \
 curl http://127.0.0.1:8090/api/config \
   -H "Authorization: Bearer <token>"
 
-# 更新配置(热改字段当场应用,端口变更需 reload)
+# 更新配置(保存并热应用可热改字段;listener/端口/运行模式变更需重启进程;sub_token 经保存 hook 热应用)
 curl -X PUT http://127.0.0.1:8090/api/config \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{"strategy":"round-robin","autoBlacklist":true}'
 
-# 重载配置(listener/scheduler)
+# 重新应用动态配置；不重启监听器或切换运行模式
 curl -X POST http://127.0.0.1:8090/api/config/reload \
   -H "Authorization: Bearer <token>"
 
@@ -283,11 +294,18 @@ curl http://127.0.0.1:8090/api/entry/keys \
 curl -X POST http://127.0.0.1:8090/api/entry/keys \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
-  -d '{"name":"client-c","key":"new-long-random-key"}'
+  -d '{"name":"client-c","key":"new-long-random-key","replace":false}'
 
 curl -X DELETE http://127.0.0.1:8090/api/entry/keys/client-c \
   -H "Authorization: Bearer <token>"
 ```
+
+新增时传 `replace: false`，同名会返回 `409`。确认轮换后传 `replace: true`；省略此字段仍按原有规则替换同名密钥。删除带斜杠的名称时，编码为单个路径段，例如 `branch/laptop` 使用 `/api/entry/keys/branch%2Flaptop`。密钥变更对后续握手生效，已有隧道继续使用。
+
+
+> `GET /api/config`、`PUT /api/config` 和 `POST /api/config/reload` 的 `requiresReload` 表示仍有配置需要重启进程。保存端口、绑定地址、运行模式、指标或 GeoIP 开关后，该状态会跨后续保存和页面刷新保留；重新应用配置不会假报监听已切换。`autoRefresh`、检查周期、`healthCheckTimeout` 和 `auth.sub_token` 保存后动态生效。多端口范围支持 HTTP CONNECT 和 SOCKS5，启用或更改已启用的范围后需重启。`GET /api/health` 的 `listener.mixed_ports` 返回实际绑定端口；保存成功不表示已经切换监听。
+
+更新时省略字段会保留原值。管理员提交 `{"subToken":""}` 会关闭公开订阅并使旧令牌立即失效；操作员不能修改该字段。`{"nodeTTL":0}` 关闭后续抓取的过期时间设置，已有期限在重新抓取前保留。超出运行时范围的周期或超时会返回 `400`。
 
 ---
 
@@ -311,7 +329,7 @@ GET /api/distribute?count=N&strategy=round-robin&country=US&tier=fast&format=jso
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 过滤速度档位 |
 | `format` | `json`/`clash`/`v2ray`/`plain` | `json` | 输出格式 |
 
-**可选节点范围(forwardable 过滤)**:`/api/distribute` 只返回进程内转发器能实际拨号的节点,即 `HTTP`/`HTTPS`/`SOCKS5`/`SOCKS4`/`SS`/`VMess`/`Trojan`。`VLESS`/`Hysteria2`/`AnyTLS`/`TUIC` 节点即使健康且已启用也不会出现 —— 这些协议的入站转发未实现,把这类节点分发给客户端只会拿到一个立即失败的连接。`count` 与 `stats` 中的 `totalAvailable` 均以该过滤后的候选池为准。(注:`VMess over ws/grpc` 的传输校验发生在拨号阶段而非选择阶段,因此 vmess-over-ws 节点会通过该过滤、出现在分发结果中,与入口选择器行为一致。)
+可选节点必须启用，健康结果和源 TTL 均未到期。`proxydial.Exportable` 判断外部客户端的默认格式支持；HTTP、HTTPS、SOCKS5、SS、VMess、VLESS、Trojan、Hysteria2、AnyTLS 和 TUIC 可导出，SOCKS4 不在默认 Clash 格式的支持集合内。入口转发另用 `Forwardable` 判断。选择不放回，`count` 不因重复选择而缩水。
 
 `format=json` 返回 `{"nodes":[Node…],"total":N}` —— `nodes` 是选中节点数组(单对象 shape 同 `GET /api/nodes`),`total` 是过滤后候选池的大小(可能大于 `nodes` 数量,因为 `count` 限制了返回条数)。其他 format 与 `/api/sub` 行为一致(见[订阅 API](#5-订阅-api)),只包含选中节点。
 
@@ -341,7 +359,7 @@ POST /api/distribute/refresh
 body: {"ids": ["id1", "id2"]}
 ```
 
-触发指定节点的重新测活,返回刷新后的节点状态。响应与 `GET /api/distribute?format=json` 同构:`nodes` 为刷新后节点数组(每项同 nodeDTO shape),`refreshed` 为实际重新探测并持久化的节点数。`ids` 上限 500。未找到的 ID 静默跳过(不计入 `refreshed`)。
+触发指定节点的重新测活,返回刷新后的节点状态。响应与 `GET /api/distribute?format=json` 同构:`nodes` 为刷新后节点数组(每项同 nodeDTO shape),`refreshed` 为实际重新探测并持久化的节点数。`ids` 上限 500。未找到的 ID 静默跳过（不计入 `refreshed`）。其他读取或回写错误返回可选 `errors: [{id, error}]`，调用方应保留失败条目并提示重试。重复 ID 只处理一次。未接入 checker 的开发实例仅返回旧状态，`refreshed=0`。
 
 ```bash
 curl -X POST http://127.0.0.1:8090/api/distribute/refresh \
@@ -367,7 +385,7 @@ curl -X POST http://127.0.0.1:8090/api/distribute/refresh \
 GET /api/distribute/stats
 ```
 
-返回当前候选池(forwardable 过滤后的健康+启用节点)的聚合统计:总数、按国家/档位/协议分布。`totalAvailable` 与 `GET /api/distribute` 响应的 `total` 同源(都基于 forwardable 过滤),可直接用作"可分发节点规模"的依据。
+返回当前候选池(可导出性过滤后的健康+启用节点)的聚合统计:总数、按国家/档位/协议分布。`totalAvailable` 与 `GET /api/distribute` 响应的 `total` 同源(都基于 `proxydial.Exportable`),可直接用作"可分发节点规模"的依据。
 
 ```bash
 curl http://127.0.0.1:8090/api/distribute/stats \
@@ -382,7 +400,7 @@ curl http://127.0.0.1:8090/api/distribute/stats \
 # }
 ```
 
-`byProtocol` 的键为 `protocolLabel` 大写形式:`HTTP`/`HTTPS`/`SOCKS5`/`SOCKS4`/`SS`/`VMess`/`Trojan`(与 `GET /api/nodes`、`GET /api/distribute` 的 `protocol` 字段一致)。`VLESS`/`Hysteria2`/`AnyTLS`/`TUIC` 因不参与分发,不会出现在 `byProtocol` 中。`byTier` 键为 `ultrafast`/`fast`/`medium`/`slow`/`auto`。国家码缺失的节点归入 `"unknown"`。
+`byProtocol` 的键为 `protocolLabel` 大写形式:`HTTP`/`HTTPS`/`SOCKS5`/`SOCKS4`/`SS`/`VMess`/`VLESS`/`Trojan`/`Hysteria2`/`AnyTLS`/`TUIC`(与 `GET /api/nodes`、`GET /api/distribute` 的 `protocol` 字段一致;可导出协议全部计入,无表示的未知 scheme 不计)。`byTier` 键为 `ultrafast`/`fast`/`medium`/`slow`/`auto`。国家码缺失的节点归入 `"unknown"`。
 
 ### 4.4 通用端点(两种模式均可用)
 
@@ -391,7 +409,7 @@ curl http://127.0.0.1:8090/api/distribute/stats \
 - `GET /api/nodes` — 节点列表(分页 + 过滤)
 - `POST /api/check` — 触发测活
 - `POST /api/sources/refresh-all` — 刷新所有源
-- `GET /api/sub` — 订阅输出(公开,详见[订阅 API](#5-订阅-api))
+- `GET /api/sub` — 订阅输出(需有效 sub token,详见[订阅 API](#5-订阅-api))
 - `GET /api/stats` — 统计(含 `mode` 字段)
 - `GET /api/health` — 健康检查(含 `mode` 字段)
 
@@ -399,7 +417,7 @@ curl http://127.0.0.1:8090/api/distribute/stats \
 
 ## 5. 订阅 API
 
-订阅端点为公开路由(Clash 等客户端无会话),当 `config.auth.sub_token` 非空时需 `?token=` 或 `X-Sub-Token` 头匹配。
+订阅端点为 **fail-closed**:Clash 等客户端虽无会话,但必须有有效 sub token —— `config.auth.sub_token` 必须非空且请求需 `?token=` 或 `X-Sub-Token` 头匹配,否则返回 401;`sub_token` 未配置(空)时端点一律 401。
 
 ### 5.1 六格式订阅输出
 
@@ -421,10 +439,10 @@ GET /api/sub?format=<format>&alive=true&country=US&tier=fast&limit=50&sort=laten
 curl "http://127.0.0.1:8090/api/sub?format=clash&token=<sub_token>"
 
 # V2ray 订阅,只要美国的 fast 节点,取前 20
-curl "http://127.0.0.1:8090/api/sub?format=v2ray&country=US&tier=fast&limit=20&sort=latency"
+curl "http://127.0.0.1:8090/api/sub?format=v2ray&country=US&tier=fast&limit=20&sort=latency&token=<sub_token>"
 
 # Plain share-link
-curl "http://127.0.0.1:8090/api/sub?format=plain"
+curl "http://127.0.0.1:8090/api/sub?format=plain&token=<sub_token>"
 ```
 
 响应头包含 `subscription-userinfo: upload=N; download=N; total=N; expire=0`(聚合每节点流量)、`profile-update-interval: 1`、`profile-title: base64("Astroxy")`。
@@ -435,7 +453,7 @@ curl "http://127.0.0.1:8090/api/sub?format=plain"
 GET /api/sub/meta
 ```
 
-返回所有六格式订阅 URL、Clash 分组信息、以及按 country/tier/scheme 的统计。
+返回六格式订阅 URL、Clash 分组和 country/tier/scheme 统计。管理员可携带会话 Bearer 令牌获取 `subToken`；匿名、操作员和查看者均不回显共享令牌。
 
 ```bash
 curl http://127.0.0.1:8090/api/sub/meta
@@ -450,7 +468,7 @@ GET /api/sub/merge?url=<外链1>&url=<外链2>&format=clash
 subconverter 风格:拉取外部订阅 + 本地池节点合并后输出。支持 `clash`/`v2ray`/`plain` 三种输出格式。每个 URL 经 SSRF 过滤(拒内网/环回/file:// 等),单源 body 上限 10 MiB,失败 URL 计入 `x-merge-warnings` 响应头但不影响其余源。
 
 ```bash
-curl "http://127.0.0.1:8090/api/sub/merge?url=https://sub1.example.com/clash&url=https://sub2.example.com/base64&format=clash"
+curl "http://127.0.0.1:8090/api/sub/merge?url=https://sub1.example.com/clash&url=https://sub2.example.com/base64&format=clash&token=<sub_token>"
 ```
 
 ---
@@ -461,13 +479,13 @@ curl "http://127.0.0.1:8090/api/sub/merge?url=https://sub1.example.com/clash&url
 WS /api/ws?token=<session-token>
 ```
 
-WebSocket 端点需认证(浏览器无法设自定义头,用 `?token=` 查询参数)。Origin 校验与 CORS 同源:已配置 CORS 白名单时只回放白名单 origin,空表降级时跳过 Origin 校验(仅放行同源与无 Origin 请求)。
+WebSocket 端点需认证(浏览器无法设自定义头,用 `?token=` 查询参数)。Origin 校验与 CORS 同源:已配置 CORS 白名单时只回放白名单 origin,空白名单时仍只允许同源与无 Origin 请求。
 
 连接建立后,Astroxy 推送 JSON 格式的事件:
 
 ```json
 { "type": "check.progress", "done": 50, "total": 120, "healthy": 40, "unhealthy": 10, "job_id": "abc123" }
-{ "type": "check.done", "done": 120, "total": 120, "healthy": 80, "unhealthy": 40, "job_id": "abc123", "duration_ms": 15000 }
+{ "type": "check.done", "done": 120, "total": 120, "healthy": 80, "unhealthy": 40, "job_id": "abc123" }
 { "type": "fetch.start", "source": "proxyscrape-http", "job_id": "def456", "total": 3 }
 { "type": "fetch.done", "source": "proxyscrape-http", "count": 150, "job_id": "def456" }
 { "type": "fetch.error", "source": "proxyscrape-http", "job_id": "def456", "err": "context deadline exceeded" }
@@ -478,12 +496,14 @@ WebSocket 端点需认证(浏览器无法设自定义头,用 `?token=` 查询参
 | `type` | 字段 | 说明 |
 |---|---|---|
 | `check.progress` | done, total, healthy, unhealthy, job_id | 测活进度(实时) |
-| `check.done` | done, total, healthy, unhealthy, job_id, duration_ms | 测活完成 |
+| `check.done` | done, total, healthy, unhealthy, job_id, err? | 测活结束；err 非空表示失败 |
 | `fetch.start` | source, job_id, total | 源抓取开始 |
 | `fetch.done` | source, count, job_id, err? | 源抓取完成 |
 | `fetch.error` | source, job_id, err | 源抓取失败 |
 
-> `log`、`traffic`、`node.event` 三类事件在 eventbus 中已定义,但目前无生产者发布。
+`log`、`traffic` 和 `node.event` 均有运行时生产者。调度器和入口发布日志与节点事件，主程序定时发布流量。`duration_ms` 为可选扩展字段，当前调度器未提供。
+
+`traffic` 事件的 `upload`、`download` 是累计字节。速度使用 `currentUploadSpeed`、`currentDownloadSpeed`，单位 B/s，口径为最近 5 秒平均值；空闲后显式发送 `0`。
 
 当 eventbus 未配置时,WS 回退到 scheduler 的 legacy channel,推送更扁的 `{type, done, total, healthy, unhealthy, [job_id], [err]}` 结构。
 
@@ -491,7 +511,7 @@ WebSocket 端点需认证(浏览器无法设自定义头,用 `?token=` 查询参
 
 ## 7. 多语言示例
 
-以下示例演示如何登录获取 session token 并调用 API。替换 `BASE_URL`、`PASSWORD`、`API_KEY` 为你的实际值。
+以下示例使用尚未启用 2FA 的受管账户登录并调用 API；已启用 2FA 时先完成挑战。替换 `BASE_URL`、`PASSWORD`、`API_KEY` 为你的实际值。
 
 ### 7.1 curl
 
@@ -502,7 +522,7 @@ PASSWORD="admin"
 # 登录获取 token
 TOKEN=$(curl -s -X POST "$BASE_URL/api/auth/login" \
   -H "Content-Type: application/json" \
-  -d "{\"password\":\"$PASSWORD\",\"remember\":false}" \
+  -d "{\"username\":\"admin\",\"password\":\"$PASSWORD\",\"remember\":false}" \
   | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
 
 # 用 token 获取节点列表
@@ -527,7 +547,7 @@ API_KEY = "your-api-key"
 session = requests.Session()
 
 # 登录
-resp = session.post(f"{BASE_URL}/api/auth/login", json={"password": PASSWORD, "remember": True})
+resp = session.post(f"{BASE_URL}/api/auth/login", json={"username": "admin", "password": PASSWORD, "remember": True})
 token = resp.json()["token"]
 
 # 用 session token 拉取节点
@@ -586,7 +606,7 @@ func main() {
 	apiKey := "your-api-key"
 
 	// 登录获取 session token
-	loginBody, _ := json.Marshal(map[string]any{"password": password, "remember": false})
+	loginBody, _ := json.Marshal(map[string]any{"username": "admin", "password": password, "remember": false})
 	resp, err := http.Post(baseURL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
 	if err != nil {
 		panic(err)
@@ -650,7 +670,7 @@ const API_KEY = "your-api-key";
 const loginResp = await fetch(`${BASE_URL}/api/auth/login`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ password: PASSWORD, remember: true }),
+  body: JSON.stringify({ username: "admin", password: PASSWORD, remember: true }),
 });
 const { token } = await loginResp.json();
 
@@ -707,7 +727,8 @@ ws.onmessage = (event) => {
   if (ev.type === "check.progress") {
     console.log(`Check: ${ev.done}/${ev.total} (healthy: ${ev.healthy})`);
   } else if (ev.type === "check.done") {
-    console.log(`Check done: ${ev.healthy}/${ev.total} in ${ev.duration_ms}ms`);
+    if (ev.err) console.error(`Check failed: ${ev.err}`);
+    else console.log(`Check done: ${ev.healthy}/${ev.total}`);
   }
 };
 ws.onopen = () => console.log("WS connected");
@@ -728,7 +749,7 @@ ws.onerror = (err) => console.error("WS error:", err);
 | `404` | Not Found | 资源不存在(如节点 ID 未找到) |
 | `429` | Too Many Requests | 登录限流(返回 `Retry-After` 头) |
 | `500` | Internal Server Error | 服务端错误 |
-| `503` | Service Unavailable | 依赖未就绪(如 `/api/entry/keys` 在 entry 未启动时) |
+| `503` | Service Unavailable | 依赖未就绪（如写入入口密钥时未注入密钥管理器） |
 
 错误响应 body 格式:
 

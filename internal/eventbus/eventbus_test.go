@@ -104,6 +104,20 @@ func TestCloseIdempotent(t *testing.T) {
 	b.Close()
 }
 
+func TestSubscribeAfterClose(t *testing.T) {
+	b := New()
+	b.Close()
+	ch, cancel := b.Subscribe()
+	defer cancel()
+	select {
+	case _, ok := <-ch:
+		assert.False(t, ok)
+	default:
+		t.Fatal("subscription to closed bus must close immediately")
+	}
+	assert.Zero(t, b.Subscribers())
+}
+
 // TestEventConstructors verifies the helper constructors set the right fields.
 func TestEventConstructors(t *testing.T) {
 	ts := time.Now()

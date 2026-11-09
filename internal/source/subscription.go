@@ -7,6 +7,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -17,6 +18,28 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
+
+type Subscription struct {
+	Name_, URL, Scheme string
+	Fetcher            Fetcher
+}
+
+func (s *Subscription) Name() string { return s.Name_ }
+
+func (s *Subscription) Fetch(ctx context.Context) ([]model.RawProxy, error) {
+	if s.Fetcher == nil {
+		return nil, ErrNoFetcher
+	}
+	body, err := s.Fetcher.Fetch(ctx, s.URL)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := parseSubscription(body, s.Name_, s.Scheme)
+	if err == nil && len(nodes) == 0 && len(bytes.TrimSpace(body)) > 0 {
+		err = fmt.Errorf("subscription contains no supported nodes; check the URL and format")
+	}
+	return nodes, err
+}
 
 // maxSubscriptionBytes caps a fetched subscription body at 10 MiB. External
 // subscriptions are untrusted and can be hostile (a 2 GiB blob would OOM the
@@ -105,30 +128,24 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, url string) ([]byte, er
 	return body, nil
 }
 
-// ParseSubscription auto-detects the subscription format and parses it into a
-// list of RawProxy. Detection is heuristic and imperfect (see notes below);
-// the caller should prefer an explicit parser when the format is known.
-//
-// Detection order:
-//  1. If the body looks like Clash YAML (starts with "proxies:" or contains a
-//     "\nproxies:" line near the top), parse it as Clash YAML. This is the
-//     cheapest check and catches the common Mihomo/Clash subscription shape.
-//  2. Otherwise try ParseV2Base64 (which itself falls back to plaintext URI
-//     lines when the body is not base64).
-//
-// Known imperfections:
-//   - A YAML document that does not carry a top-level "proxies:" key but is
-//     still valid Clash YAML (extremely rare; the convention is universal) will
-//     fall through to the v2base64 parser, which will likely yield no nodes.
-//   - A base64-encoded Clash YAML blob is not supported; the v2base64 parser
-//     would decode it to YAML text but does not re-detect. This is a corner
-//     case that does not occur in practice (base64 wrapping is a v2ray
-//     convention; Clash subscriptions are served as plain YAML).
+// ParseSubscription detects Clash, GeoNode JSON, URI lists and host:port lists,
+// with an optional outer base64 layer.
 func ParseSubscription(body []byte, sourceName string) ([]model.RawProxy, error) {
+	return parseSubscription(body, sourceName, model.SchemeHTTP)
+}
+
+func parseSubscription(body []byte, sourceName, defaultScheme string) ([]model.RawProxy, error) {
+	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf}))
+	if decoded, err := decodeBase64(body); err == nil {
+		body = bytes.TrimSpace(decoded)
+	}
 	if looksLikeClashYAML(body) {
 		return ParseClashYAML(body, sourceName)
 	}
-	return ParseV2Base64(body, sourceName)
+	if bytes.HasPrefix(body, []byte("{")) {
+		return ParseGeoNode(body)
+	}
+	return ParseList(string(body), defaultScheme, sourceName), nil
 }
 
 // looksLikeClashYAML reports whether body resembles a Clash/Mihomo subscription

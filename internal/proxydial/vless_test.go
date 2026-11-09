@@ -75,18 +75,7 @@ func TestParseVLESSUUID(t *testing.T) {
 	})
 }
 
-// TestVLESSHandshakeHeader verifies the full VLESS request header the client
-// writes by stubbing the TCP dial with a loopback server (same listener pattern
-// as anytls_test.go). TLS is disabled so the VLESS header travels over raw TCP
-// and the server reads it directly — no TLS handshake is attempted.
-//
-// This is also the B1 regression guard: the header must be EXACTLY the spec
-// length (version 1 + uuid 16 + addonLen 1 + cmd 1 + atyp 1 + addr+port) with
-// NO trailing bytes. The old code appended the port twice (socksAddr already
-// encodes port, then Dial appended it again), producing a 36-byte header that a
-// real VLESS server would mis-parse. The server now reads exactly 34 bytes and
-// then a follow-up Read of 1 byte must return io.EOF — proving no stray port
-// bytes remain on the socket.
+// TestVLESSHandshakeHeader rejects trailing bytes after the request header.
 func TestVLESSHandshakeHeader(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -177,22 +166,9 @@ func TestVLESSHandshakeHeader(t *testing.T) {
 		if hdr[18] != 0x01 {
 			t.Errorf("cmd = %#x, want 0x01", hdr[18])
 		}
-		// [19] atyp = domain
-		if hdr[19] != 0x03 {
-			t.Errorf("atyp = %#x, want 0x03 (domain)", hdr[19])
-		}
-		// [20] domain length
-		if hdr[20] != 11 {
-			t.Errorf("domain len = %d, want 11", hdr[20])
-		}
-		// [21..31] domain
-		if got := string(hdr[21:32]); got != "example.com" {
-			t.Errorf("domain = %q, want %q", got, "example.com")
-		}
-		// [32..33] port big-endian 80
-		if hdr[32] != 0x00 || hdr[33] != 0x50 {
-			t.Errorf("port = %02x %02x, want 00 50", hdr[32], hdr[33])
-		}
+		require.Equal(t, []byte{0, 80, 2, 11}, hdr[19:23])
+		require.Equal(t, "example.com", string(hdr[23:34]))
+
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for server to read header")
 	}

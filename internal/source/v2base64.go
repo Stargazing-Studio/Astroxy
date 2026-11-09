@@ -80,6 +80,9 @@ func decodeBase64(body []byte) ([]byte, error) {
 // hysteria2:// / hy2:// or anytls:// URI.
 func parseV2URI(uri string) (model.RawProxy, bool) {
 	switch {
+	case strings.HasPrefix(uri, "http://"), strings.HasPrefix(uri, "https://"),
+		strings.HasPrefix(uri, "socks4://"), strings.HasPrefix(uri, "socks5://"):
+		return parseProxyURI(uri)
 	case strings.HasPrefix(uri, "ss://"):
 		return parseSS(uri)
 	case strings.HasPrefix(uri, "vmess://"):
@@ -97,6 +100,23 @@ func parseV2URI(uri string) (model.RawProxy, bool) {
 	default:
 		return model.RawProxy{}, false
 	}
+}
+
+func parseProxyURI(raw string) (model.RawProxy, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return model.RawProxy{}, false
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return model.RawProxy{}, false
+	}
+	p := model.RawProxy{Host: u.Hostname(), Port: port, Scheme: u.Scheme, Raw: u.Fragment}
+	if u.User != nil {
+		p.Username = u.User.Username()
+		p.Password, _ = u.User.Password()
+	}
+	return p, true
 }
 
 // parseSS handles the two common SS encodings:

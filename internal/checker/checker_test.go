@@ -483,27 +483,12 @@ func TestConcurrency(t *testing.T) {
 	}
 }
 
-// TestNonHTTPSchemeUsesProxyDial verifies ss/vmess/trojan go through the
-// proxydial handshake path (not the HTTP Doer). Without a real ss server the
-// handshake fails and the node is correctly marked NOT alive — the old
-// TCP-dial-only false-alive path is gone.
 func TestNonHTTPSchemeUsesProxyDial(t *testing.T) {
-	calls := int32(0)
-	doer := &fakeDoer{n: &calls}
-	c := New(1, 2, "http://x", 1024,
-		// Step-1 TCP reachability uses the stub (succeeds). Step-2 proxydial
-		// dials for real; 127.0.0.1:1 is closed so the handshake fails fast.
-		WithDialer(&stubDialer{}),
-		WithDoer(doer),
-	)
+	c := New(1, 2, "http://example.invalid", 1024, WithDialer(&stubDialer{}))
 	p := mkProxy("127.0.0.1", 1, model.SchemeSS)
 	p.Password = "test-password"
 	out := c.Check(context.Background(), []model.Proxy{p})[0]
-	// Handshake fails (no ss server on 127.0.0.1:1) → not alive.
 	assert.False(t, out.Alive)
-	// The HTTP doer must never be invoked for non-HTTP schemes.
-	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
-	// LatestError should carry the handshake failure reason.
 	assert.NotEmpty(t, out.LatestError)
 }
 

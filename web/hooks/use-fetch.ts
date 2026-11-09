@@ -9,28 +9,11 @@ export interface FetchState<T> {
 }
 
 export interface UseFetchOptions {
-  /** Refetch interval in ms. When > 0, re-runs the fetcher on a timer. */
   pollMs?: number
-  /** Skip the initial fetch on mount (caller triggers refresh manually). */
   skipInitial?: boolean
 }
 
-/**
- * Minimal data-fetching hook with loading/error states and manual refresh.
- * `fetcher` must be stable (useCallback) to avoid refetch loops; pass a
- * `deps` array to control when it re-runs. Set `options.pollMs` to re-run on a
- * timer (auto-refresh) without resetting loading state each tick.
- *
- * Robustness:
- *   - In-flight dedup: concurrent calls (poll + refresh-all + manual refresh)
- *     share one Promise so they never fire duplicate requests.
- *   - Abort-on-unmount: the controller aborts the in-flight request on unmount
- *     or when a new fetch supersedes it, so a slow response never writes state
- *     into a component that has moved on. The fetcher receives the signal.
- *   - Poll backoff: after `maxPollErrors` (3) consecutive poll failures the
- *     interval is cleared and polling stops — a permanently-down backend no
- *     longer spams requests. A manual refresh() or refresh-all re-arms it.
- */
+// Polls share pending reads; explicit refresh supersedes pre-mutation requests.
 export function useFetch<T>(
   fetcher: (signal?: AbortSignal) => Promise<T>,
   deps: ReadonlyArray<unknown> = [],
@@ -42,135 +25,87 @@ export function useFetch<T>(
   const [error, setError] = useState<string | null>(null)
   const fetcherRef = useRef(fetcher)
   fetcherRef.current = fetcher
-  const mountedRef = useRef(true)
-  // The single in-flight promise — concurrent callers await this instead of
-  // starting a second request.
-  const inFlightRef = useRef<Promise<void> | null>(null)
-  // The controller for the currently in-flight request. Aborted on unmount
-  // and when a newer fetch supersedes it.
-  const abortRef = useRef<AbortController | null>(null)
-  // Consecutive poll-failure counter + the active poll interval id, kept on
-  // refs so the interval callback can read/stop them without re-subscribing.
-  const pollErrRef = useRef(0)
-  const pollIdRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const maxPollErrors = 3
+  const mountedRef = useRef(false)
+  const requestRef = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null)
+  const pollErrors = useRef(0)
+  const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  const run = useCallback(async () => {
-    // Dedup: if a fetch is already in flight, await it and return. This keeps
-    // poll + refresh-all + manual refresh from launching parallel requests
-    // against the same endpoint.
-    if (inFlightRef.current) return inFlightRef.current
-    // Abort any previous in-flight request (shouldn't exist given the dedup,
-    // but defensive if a caller bypassed it) and start a fresh controller.
-    if (abortRef.current) abortRef.current.abort()
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
-    const promise = (async () => {
+  const stopPolling = useCallback(() => {
+    if (pollTimer.current) clearInterval(pollTimer.current)
+    pollTimer.current = null
+  }, [])
+
+  const run = useCallback((foreground: boolean) => {
+    if (!mountedRef.current) return Promise.resolve()
+    if (!foreground && requestRef.current) return requestRef.current.promise
+    requestRef.current?.controller.abort()
+    const controller = new AbortController()
+    if (foreground) {
       setLoading(true)
       setError(null)
+    }
+    let pending: Promise<T>
+    try {
+      pending = fetcherRef.current(controller.signal)
+    } catch (err) {
+      pending = Promise.reject(err)
+    }
+    const promise = (async () => {
       try {
-        const result = await fetcherRef.current(ctrl.signal)
-        if (mountedRef.current && !ctrl.signal.aborted) {
-          setData(result)
-          pollErrRef.current = 0
-        }
-      } catch (err) {
-        if (!mountedRef.current) return
-        if (err instanceof DOMException && err.name === 'AbortError') return
-        const msg = err instanceof Error ? err.message : 'Failed to load data'
-        if (mountedRef.current) setError(msg)
-      } finally {
-        if (mountedRef.current) setLoading(false)
-        inFlightRef.current = null
-        if (abortRef.current === ctrl) abortRef.current = null
-      }
-    })()
-    inFlightRef.current = promise
-    return promise
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps)
-
-  // Poll tick: re-invokes the fetcher directly (bypassing in-flight dedup —
-  // intentional for polling) without flipping loading to true so the UI stays
-  // stable between ticks. After `maxPollErrors` (3) consecutive poll failures
-  // the interval is cleared and polling stops; a manual refresh or refresh-all
-  // re-arms it via startPolling().
-  const tick = useCallback(() => {
-    fetcherRef
-      .current()
-      .then((result) => {
-        if (!mountedRef.current) return
+        const result = await pending
+        if (!mountedRef.current || controller.signal.aborted) return
         setData(result)
         setError(null)
-        pollErrRef.current = 0
-      })
-      .catch((err) => {
-        if (!mountedRef.current) return
-        if (err instanceof DOMException && err.name === 'AbortError') return
+        pollErrors.current = 0
+      } catch (err) {
+        if (!mountedRef.current || controller.signal.aborted) return
         setError(err instanceof Error ? err.message : 'Failed to load data')
-        pollErrRef.current += 1
-        if (pollErrRef.current >= maxPollErrors && pollIdRef.current) {
-          // Stop polling: the backend looks down; the app:refresh handler
-          // re-arms it via startPolling() once the error counter is reset.
-          clearInterval(pollIdRef.current)
-          pollIdRef.current = null
+        pollErrors.current += 1
+        if (pollErrors.current >= 3) stopPolling()
+      } finally {
+        if (requestRef.current?.controller === controller) {
+          requestRef.current = null
+          if (mountedRef.current) setLoading(false)
         }
-      })
-  }, [maxPollErrors])
+      }
+    })()
+    requestRef.current = { controller, promise }
+    return promise
+  }, [stopPolling])
 
-  // (Re)start the poll interval. Clears any existing interval first so it is
-  // safe to call from mount, on pollMs change, and from the app:refresh handler.
   const startPolling = useCallback(() => {
-    if (!pollMs || pollMs <= 0) return
-    if (pollIdRef.current) {
-      clearInterval(pollIdRef.current)
-      pollIdRef.current = null
-    }
-    pollIdRef.current = setInterval(tick, pollMs)
-  }, [pollMs, tick])
+    stopPolling()
+    if (pollMs > 0) pollTimer.current = setInterval(() => { void run(false) }, pollMs)
+  }, [pollMs, run, stopPolling])
+
+  const refresh = useCallback(() => {
+    pollErrors.current = 0
+    startPolling()
+    return run(true)
+  }, [run, startPolling])
 
   useEffect(() => {
     mountedRef.current = true
-    if (!skipInitial) run()
-    return () => {
-      mountedRef.current = false
-      // Abort the in-flight request on unmount so a late response does not
-      // setState on an unmounted component.
-      if (abortRef.current) abortRef.current.abort()
-      if (pollIdRef.current) clearInterval(pollIdRef.current)
-    }
-  }, [run, skipInitial])
-
-  // Auto-refresh polling. The poll re-invokes the fetcher without flipping
-  // loading to true so the UI stays stable between ticks. After 3 consecutive
-  // poll failures the interval is cleared and polling stops; a manual refresh
-  // or refresh-all re-arms it (by clearing the error counter + calling
-  // startPolling()).
-  useEffect(() => {
+    pollErrors.current = 0
+    setData(null)
+    setError(null)
+    setLoading(!skipInitial)
+    if (!skipInitial) void run(true)
     startPolling()
     return () => {
-      if (pollIdRef.current) clearInterval(pollIdRef.current)
-      pollIdRef.current = null
+      mountedRef.current = false
+      requestRef.current?.controller.abort()
+      requestRef.current = null
+      stopPolling()
     }
-  }, [startPolling])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [...deps, run, skipInitial, startPolling, stopPolling])
 
-  // Respond to the global "refresh all" event dispatched by the top-bar refresh
-  // button so a single click re-fetches data on every page without each page
-  // having to wire up its own handler. This also re-arms polling if it had
-  // stopped after consecutive errors: run() resets the in-flight dedup and the
-  // error counter, and startPolling() recreates the interval the poll effect
-  // had cleared.
   useEffect(() => {
-    if (typeof window === 'undefined') return
-    const handler = () => {
-      pollErrRef.current = 0
-      run()
-      // Re-arm the poll timer if the 3-error backoff had cleared it.
-      if (pollMs > 0 && !pollIdRef.current) startPolling()
-    }
+    const handler = () => { void refresh() }
     window.addEventListener('app:refresh', handler)
     return () => window.removeEventListener('app:refresh', handler)
-  }, [run, pollMs, startPolling])
+  }, [refresh])
 
-  return { data, loading, error, refresh: run, setData }
+  return { data, loading, error, refresh, setData }
 }

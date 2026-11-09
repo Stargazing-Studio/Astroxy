@@ -7,10 +7,10 @@
 一个 Go 后端的代理池软件:
 
 - **抓取**:定时从公开免费代理源(HTTP/SOCKS 列表、Clash YAML、V2ray base64 订阅)抓取。
-- **测活(三阶段)**:TCP 可达性 → 多目标连通性探测(primary + fallbacks)→ 速度测量;probe 与 measure 分离,测速失败不杀节点。
+- **测活(三阶段)**:按协议预检 → 多目标 HTTPS 探测（primary + fallbacks）→ 可选速度测量;probe 与 measure 分离,测速失败不杀节点。
 - **出口 IP 定位**:国家从代理**出口 IP**(echo 端点回显)识别,不是节点 host IP;离线 MMDB 联邦(MaxMind + Loyalsoldier + db-ip)。
 - **IP 质量检测**:离线评分(ASN MMDB + VPN CIDR + Tor exit + IP2Location PX11 BIN),0–100 分 + 类型,仅对存活节点测活后评分。
-- **去重**:按 `host:port` 去重(非 `host:port:scheme`),保留最高优先级 scheme;清理跨协议孤儿。
+- **去重**：按协议、端点、凭据和传输配置去重，保留同端点的不同协议。
 - **分组**:按国家与速度档位分组。
 - **订阅生成**:六格式(Clash YAML / V2ray base64 / Plain share-link / Surge / QuantumultX / Loon),支持 limit/sort/country/tier/group 过滤 + token gate;另有 `/api/sub/merge` 外部订阅合并端点(subconverter 风格)。
 - **入口转发**:HTTP CONNECT + SOCKS5 监听,策略选节点,计流量/成败,超阈值自动黑名单;支持 per-client API key 鉴权 + 域名路由规则(proxy/direct/reject)。
@@ -49,11 +49,11 @@ Astroxy/
     geo/           # 多源 MMDB 联邦 + region 映射 + MMDBUpdater
     ipquality/     # 离线 IP 质量评分(ASN + VPN + Tor + IP2)
     store/         # 存储层 + Filter(bbolt 默认 + SQLite/MySQL/PostgreSQL SQL 后端)
-    scheduler/     # 定时 fetch/check + 去重 + 孤儿清理 + WS 事件
+    scheduler/     # 定时抓取、测活、退避、TTL 清理和 WS 事件
     clash/         # 生成 Clash 订阅 YAML
     sub/           # 生成 V2ray base64 / Plain share-link URI
     entry/         # HTTP CONNECT + SOCKS5 监听 + 转发 + 自动黑名单
-    metrics/       # 每节点流量/成败计数 + 速率 EWMA + 时序 ring buffer
+    metrics/       # 每节点流量/成败计数 + 最近 5 秒平均速率 + 时序 ring buffer
     logbuf/        # 日志 ring buffer(/api/logs)
     eventbus/      # pub/sub:check/fetch/log/traffic/node 事件 → WS fanout
     auth/          # 会话 token store
@@ -105,7 +105,7 @@ flowchart TD
 
 ```go
 type Proxy struct {
-    ID          string // host:port:scheme 稳定哈希
+    ID          string // 完整连接配置身份；无凭据、无传输节点保留旧 ID
     Host        string
     Port        int
     Scheme      string // http|https|socks5|socks4|ss|vmess|trojan|vless|hysteria2|anytls|tuic
@@ -119,6 +119,10 @@ type Proxy struct {
     SpeedKBps   float64
     Anonymity   string
     LastCheck, LastSeen, CreatedAt time.Time
+    HealthExpiresAt, NextCheckAt time.Time
+    AutoBlacklisted bool
+    QuarantinedUntil time.Time
+    ProbeFailureStreak int
     Raw         string
     Tags        []string
     Transport   *Transport // vmess/ss/hy2/anytls/vless-reality 传输元数据
@@ -151,7 +155,7 @@ type Proxy struct {
 | `StatusBlacklisted` | `blacklisted` | 手动/自动黑名单(显式) |
 | `StatusDisabled` | `disabled` | 运维禁用(显式) |
 
-派生优先级:`blacklisted` / `disabled` 显式值优先 → 否则 `Enabled=false` → `disabled` → `LastCheck` 零值 → `pending` → `Alive=true` → `healthy`,否则 `unavailable`。
+派生优先级:`blacklisted` / `disabled` 显式值优先 → 否则 `Enabled=false` → `disabled` → `LastCheck` 零值 → `pending` → `Alive=true` 且健康结果、源 TTL 均未到期 → `healthy`，否则 `unavailable`。
 
 **速度档位**(`SpeedTier(latencyMs)`):
 
@@ -167,28 +171,35 @@ type Proxy struct {
 
 可插拔 `Source` 接口。实现:
 
+- `subscription` — 自动识别 Clash、Base64、GeoNode JSON、分享链接和普通列表；Sources 页的 `auto` 使用此适配器。
 - `listparser` — 公开 HTTP/SOCKS4/SOCKS5 列表(proxyscrape、TheSpeedX、monosans、clarketm 等)。
 - `v2base64` — V2ray base64 订阅解析(freefq、pawdroid 等),产出 ss/vmess/trojan/vless/hy2/anytls/tuic share-link。
 - `clashyaml` — Clash YAML 订阅(anaer-clash、v2rayaggregator、barabama 等),按 proxy `type` 还原。
 - `importer` — 粘贴导入(`POST /api/import/parse` 预览,`POST /api/import` 落库为 manual 源)。
 
+来源运行状态通过 `Store.UpdateSource` 在事务中修改，刷新只合并时间、节点数和质量统计。改名或改变来源身份时，同一事务同步节点归属。来源 ID 与显示名称分开传递；节点的 `SourceID` 用于区分同名来源。删除或禁用来源与抓取节点入库共用写锁，旧抓取结果不能重新建立来源。
+
+定时循环为到期来源登记独立任务，共享 6 个抓取名额。同一来源只能有一个任务；慢来源运行期间，其他来源仍按自己的周期调度。失败来源保留独立重试截止时间。任务完成与来源列表读取协调，避免用旧刷新时间重复派发刚完成的任务。退出时等待全部来源任务收尾，包含单来源同步调用。
+
+`Store.InitSources` 在事务内完成首次导入，并独立记录初始化状态。旧数据库已有来源时只接管现有记录，不覆盖配置或运行状态。空列表也是有效状态，备份恢复后仍保持为空。GeoNode JSON 接受数字或字符串端口，按 `protocols` 保留各个协议，并兼容旧 `type` 字段。
+
 ## 6. 校验器(`internal/checker`)— 三阶段测活
 
 `(*Checker).checkOne` 五步:
 
-1. **TCP 可达性** — `DialContext("tcp", host:port)` 短超时;失败即 `Alive=false` 返回。
-2. **连通性探测(Probe)** — 循环 `probeTargets()`(primary + 4 个 fallback:gstatic/cloudflare/baidu/1.1.1.1 trace/detectportal),首个成功者记 `Alive=true`。**这是 Alive 的唯一闸门**。
-3. **速度测量(Measure)** — 仅对已确认存活的节点、对刚成功的目标测 `downloadBytes` 下载;失败只留 `SpeedKBps=0`,**不杀节点**。
-4. **国家归因** — 捕获代理**出口 IP**(tunnel GET 到 echo 端点),用 MMDB 联邦查询;仅当无出口 IP 时回退节点 host IP。
-5. **IP 质量评分** — 离线,仅对存活节点 + 出口 IP 评分。
+1. TCP 协议先做短超时预检。HY2、TUIC 使用 UDP，直接进入各自的协议探测。
+2. 每个目标独立分配探测超时。默认目标为 Cloudflare HTTPS 204，备用目标为 Gstatic HTTPS 204 和百度 HTTPS。禁止自动重定向；非 2xx 响应失败，`generate_204` 仅接受 204。
+3. 有响应体的目标可测速。204 跳过下载；测速失败只留下 `SpeedKBps=0`，不改变探测成功结果。
+4. 出口 IP 经相同代理拨号路径查询。回显失败时，地理位置可回退到节点 host IP，`EgressIP` 仍为空。
+5. 对已捕获的出口 IP 做离线质量评分。
 
-接口分离:`Dialer` / `Prober` / `Measurer` 三者解耦,保证"慢或截断的下载永远不会把可达节点翻成死"。
+所有协议的 Probe、Measure、Egress 和入口拨号共用 `proxydial`。HTTP 节点也发送 CONNECT，HTTPS 节点先按 SNI、证书校验和 ALPN 配置建立 TLS，再发送 CONNECT。SOCKS5 的 TLS 设置也参与实际拨号。HTTP CONNECT 的预读业务字节保留到隧道中。
 
-### 协议握手路由
+`New` 提前拒绝尚未实现的传输：VMess/VLESS/Trojan 的非 TCP 传输、SS 插件和 VLESS flow。`Probeable` 用于自动检查，`Forwardable` 用于入口，`Exportable` 用于外部客户端订阅。它们表示不同能力。
 
-- `http` / `https` / `socks5` — `checker.realDoer`,用标准 `http.Transport`(`net/http` 原生支持 http/https/socks5h 代理 URL)。
-- 其余 — `checker.proxyDialDoer`,经 `proxydial.New(p).Dial(...)` 做真协议握手后再 tunnel HTTP GET。覆盖:`ss`、`vless`、`trojan`、`socks4`、`hysteria2`、`anytls`、`tuic`。
-- **vmess 特例** — `proxyDialDoer` 路由到它;`(*vmessDialer).Dial` 对原生 TCP(`netw=="tcp"`/`""`)实现完整 AEAD 握手(v2fly v5.4.1),现在真正测活;`ws`/`grpc`/`h2`/`http` 传输返回 `ErrUnsupported`(不误判健康,节点仍可抓取/订阅往返)。
+多次 Check 共用一个并发信号量。结果每 250 ms 或达到批量阈值时提交，避免少量健康节点被慢节点阻塞。取消的检查不回写健康状态；进度回调失败会取消剩余工作。关闭 GeoIP 时不解析 host；出口变化时清除旧 IP 质量数据，国家更新时同步区域。
+
+Worker 直接领取输入索引，结果通道最多缓冲并发数的 4 倍；无进度回调时直接写入结果切片。回调失败会取消并等待 worker 退出。国家查询和 DNS 回退共用独立超时，失败只保留已有国家信息，不改变已确认的存活状态。同一 IP 的在线查询共用可取消的等待队列，取消等待者不会中断其他查询。
 
 ## 7. 真协议握手(`internal/proxydial`)
 
@@ -205,10 +216,16 @@ type Proxy struct {
 
 ## 8. 地理定位(`internal/geo`)— 出口 IP + 多源 MMDB 联邦
 
+启动时由 `buildGeoResolver` 按 `enable_geoip` 和 `geoip_database` 构造解析器。`maxmind` 沿用离线来源、本地文件和配置在线备用服务；`ipinfo` 与 `ip2location` 使用各自的免密钥在线接口，并跳过 MMDB 更新器。开关或来源变更都需重启，设置 API 持续报告待重启状态。退出时先停止更新器，再关闭解析器。
+
+在线解析统一支持 ip-api、IPinfo 和 IP2Location.io 的国家字段；只缓存有效的两位国家代码，单个响应最多读取 1 MiB。网络、限额、格式和空结果错误保留重试机会。
+
 - **出口 IP 捕获**(`internal/checker/egress.go`):经代理 tunnel GET 到 echo 端点(默认 `1.1.1.1/cdn-cgi/trace`、`checkip.amazonaws.com`、`api.ipify.org`),解析 `ip=<addr>` / JSON `{"ip"|"origin"}` / 纯 IP 体三种格式,`net.ParseIP` 校验。这是 GeoIP DB 必须分类的"互联网实际看到的 IP"。
 - **多源联邦**(`multiResolver`):按优先级查多个 `Resolver`,首个返回有效 ISO 国家码者胜出。`mmdbResolver.Country` 还会拒绝部分社区 MMDB 存在的 ASN 风格 IsoCode(如 `GOOGLE`),让调用方 fallthrough 到下一个源。
 - **默认三源**(`configs/config.yaml`):MaxMind GeoLite2-Country(P3TERX 镜像)+ Loyalsoldier Country(CN 优化)+ db-ip lite。
-- **存储与刷新**:MMDB 落 `data/geo/`,文件名取 URL sha256 前 10 hex + `.mmdb`;`MMDBUpdater` 24h 刷新,`Replace` 原子换 resolver 列表并关旧句柄。
+- **存储与刷新**：MMDB 保存在 `data/geo/`，文件名使用 URL SHA-256 的前 10 个十六进制字符。默认每 24 小时刷新，下载并发执行，加载顺序始终遵循 `mmdb_sources`。失败来源继续读取其最后可用文件；内容相同的数据库只加载一次。
+- **目录兼容**：配置来源优先，目录内其他 `.mmdb` 按文件名作为补充，启动和刷新使用同一顺序。手动文件名不受限制。仅移除来源 URL 会停止下载，已有文件仍可能作为补充；完全停用时还需移走对应文件并重启。
+- **关闭与替换**：查询持有读锁，替换和关闭等待现有查询完成，再释放旧句柄。取消定时器的同时取消正在进行的下载，重复停止或先停止后启动不会挂住。下载校验用的临时读取器在重命名前关闭。
 - **region 映射**(`internal/geo/region.go`):ISO 国家码 → Asia Pacific / Europe / North America / Oceania / Other。
 
 ## 9. IP 质量评分(`internal/ipquality`)— 离线
@@ -226,12 +243,22 @@ type Proxy struct {
 
 ## 10. 调度器(`internal/scheduler`)
 
-- **RefreshOnStartup**(`Config.RefreshOnStartup`,顶层标量):启动时先 `runFetch` 再 `runCheck`(顺序,非并发),避免校验仍在拉取中的旧节点。关闭时两者并发。
-- **定时**:`fetch_interval_s`(默认 600)/ `check_interval_s`(默认 300)。
-- **去重 `dedupByHostPort`**:按 `host:port` 折叠(非 `host:port:scheme`),保留最高 `schemePriority`:加密/转发协议(ss/trojan/vmess/hy2/anytls/vless/tuic)=4 > socks5=3 > socks4=2 > https=1 > http/unknown=0。同 scheme 同 host:port 时第一条胜。
-- **孤儿清理 `saveFetched`**:`saveMu` 串行化;fresh 批与 store 现有记录按 host:port 交叉比对,fresh 被更高优先级 stored 兄弟压制则 drop(低优 fetch 永不驱逐高优已知节点),stored 被 fresh 超越则删除孤儿。删除失败非致命(下轮再清)。
-- **WS 事件**:每源 `fetch.start`(聚合 + per-source)、`fetch.done`(per-source + 聚合)、`fetch.error`(per-source + bulk)。批量 `runFetch` 也发 `fetch.done`/`fetch.error`。经 `publish` 翻译为 `eventbus.*` 类型 fanout。
-- **手动触发用 app 根 ctx**(非请求 ctx),避免请求结束后批跑半截 0 节点存活;批跑用 `checker.Progress` 流式上报进度。
+- 启动刷新开启时，先抓取再检查；关闭时等待定时器，不立即刷新。
+- `refresh_interval_h > 0` 使用小时配置；`0` 使用 `scheduler.fetch_interval_s`，默认 600 秒。默认检查周期为 300 秒。
+- 各来源的 `refreshInterval` 优先于全局默认周期；空值继承全局设置。配置种子的 YAML 字段为 `refresh_interval`。定时任务只抓取到期来源，手动任务强制刷新全部或指定来源。
+- 自动刷新可动态开关。配置变更唤醒调度器并重建发生变化的定时器；不用等待旧周期。关闭启动刷新时，首轮周期从进程启动时刻计算，后续从上次刷新完成时刻计算。来源列表使用同一规则显示下次刷新时间。
+- 各类刷新共用 6 个来源抓取名额，同一来源的重叠请求共享任务和结果。手动导入来源不参与周期抓取。退出时取消排队任务，不把取消写成来源失败。
+- `model.Deduplicate` 按完整配置去重。抓取只刷新源材料和节点 TTL，保留健康、隔离和人工状态。旧身份仅在配置一致时迁移。
+- 全池扫描期间，每个检查周期复查已存活且到期的节点。全部检查共用 Checker 并发上限，健康回写按探测时间保留更新的结果。
+- 失败检查指数退避，最长 1 小时。人工禁用、人工黑名单、未结束的自动隔离和不支持的传输跳过自动检查。
+- 健康结果有效期为 `max(15 分钟, 2 × 检查周期)`。入口、默认订阅和分发都拒绝过期健康结果。源节点 TTL 独立控制删除时间。
+- 调度器、API 和入口隔离操作共享 `nodelock.Guard`。回写重读当前记录，只合并健康字段；删除或配置变更后的旧探测结果丢弃。
+
+抓取入库只读取本批节点及可能存在的旧身份。同一批次每个来源只查询一次；来源检查和节点合并仍处于共享写锁内。探测回写也按 ID 批量读取，避免逐节点建立读事务。
+- 自动隔离冷却 5 分钟后，必须由新探测恢复。恢复同时清除转发连续失败计数；人工黑名单只有显式启用才解除。
+- 源质量按已检查节点的存活比例计算。未检查的源为 `unknown`，抓取数量不代表健康数量。
+- 手动批量任务使用应用根 context，进度经事件总线上报。服务退出会等待任务结束。
+- 来源事件携带 `sourceId`。前端按 ID 区分同名来源，按事件类型判断完成；节点数为零时也能结束刷新状态。
 
 ## 11. 订阅生成(`internal/clash` + `internal/sub` + `internal/api/sub.go`)
 
@@ -246,9 +273,9 @@ type Proxy struct {
 | `country` | ISO 码 | — | `store.Filter.Country` |
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 后过滤(匹配 `SpeedTier`) |
 | `group` | `country-US` / `tier-fast` | — | 后过滤(去前缀,匹配 country 或 tier) |
-| `limit` | int | — | sort 后取最低延迟前 N |
+| `limit` | int | — | 先筛选当前格式可导出的节点，再排序取前 N |
 | `sort` | `latency` / `quality` / `country` | `latency` | limit 前排序 |
-| `token` | string | — | `auth.sub_token` 非空时必需;也可用 `X-Sub-Token` 头 |
+| `token` | string | — | **必需**:`auth.sub_token` 必须非空且匹配(否则 401);也可用 `X-Sub-Token` 头 |
 
 响应:
 
@@ -261,16 +288,16 @@ type Proxy struct {
 
 `sub.URI(p)` 按 scheme 还原:`http/https/socks5/socks4` → `scheme://[user[:pass]@]host:port#name`;`ss` → SIP003 `ss://base64(cipher:pass)@host:port?plugin=..#name`;`vmess` → `vmess://base64(json)`;`trojan/vless/tuic/hysteria2/anytls` → 各自 builder 重发完整 transport 元数据(ws/grpc/tls/sni/alpn/reality/obfs)。
 
-### `/api/sub/merge` — 外部订阅合并(公开)
+### `/api/sub/merge` — 外部订阅合并(fail-closed,需 sub token)
 
 subconverter 风格:拉取一个或多个外部订阅 + 本地池节点,合并后按指定格式输出。
 
 - 查询:`url`(可重复,每个都是外部订阅 URL)+ `format`(`clash`/`v2ray`/`plain`,默认 `clash`);其余过滤参数同 `/api/sub`。
 - 抓取器:`source.SubscriptionFetcher{UserAgent, Timeout: 30s}`,单源 body 上限 10 MiB(`io.LimitReader`),60s 整体超时。
 - **SSRF 防护**:每个 `url` 先过 `entry.IsBlockedURL` — 只允许 http/https scheme,解析主机 IP,拒绝 loopback/RFC1918/CGNAT/link-local/cloud-metadata(169.254.169.254)/ULA/multicast/reserved;非 http(s)(如 `file://`)直接拒。`WithSSRFCheck` option 仅供测试注入宽松 guard。
-- 合并:外部节点 `Alive=true`/`Enabled=true`/`Name=Raw`,与本地池节点合并;按 `host:port` 去重(保留高优先级 scheme,优先级表与 `scheduler.schemePriority` 一致)。
+- 合并:外部节点 `Alive=true`/`Enabled=true`/`Name=Raw`,与本地池节点合并;按完整连接配置去重，保留不同协议和凭据。外部订阅仅解析、导出，不代表已完成本地测活。
 - 失败 URL 不致命:抓取失败的源计入 `x-merge-warnings: <count>` 响应头,其余成功源仍照常合并输出。
-- 同 `/api/sub` 的 `sub_token` gate(非空时需 `?token=` 或 `X-Sub-Token`)。
+- 同 `/api/sub` 的 fail-closed sub_token gate:`auth.sub_token` 必须非空且请求需 `?token=` 或 `X-Sub-Token` 匹配,否则 401(未配置时端点一律 401)。
 
 ### `/api/sub/meta` — 订阅元数据
 
@@ -317,7 +344,7 @@ Astroxy 的存储层支持 4 种后端,通过 `config.yaml` 的 `store.driver` �
 
 ### Schema(JSON 文档列)
 
-SQL 后端用"JSON 文档列"模型——每个聚合对象整条 `JSON` marshal 进 `data` 列,不拆字段,跨方言一致。4 张表:
+SQL 后端使用 JSON 文档列，包含 4 张业务表和 1 张初始化状态表：
 
 | 表 | 主键 | data 列 | 其他列 |
 |---|---|---|---|
@@ -325,6 +352,7 @@ SQL 后端用"JSON 文档列"模型——每个聚合对象整条 `JSON` marshal
 | `sources` | `id TEXT` | `data JSON/JSONB NOT NULL` | — |
 | `users` | `id TEXT` | `data JSON/JSONB NOT NULL` | — |
 | `sessions` | `id TEXT` | `data JSON/JSONB NOT NULL` | — |
+| `metadata` | `id TEXT` | `data JSON/JSONB NOT NULL` | 来源初始化标记 |
 
 整个 `model.Proxy`(含 `Transport` 元数据)被 JSON 序列化进 `data`;`expires_at` 仅镜像 `Proxy.ExpiresAt` 用于过期下推。
 
@@ -332,10 +360,18 @@ SQL 后端用"JSON 文档列"模型——每个聚合对象整条 `JSON` marshal
 
 `List` 执行 `SELECT data → unmarshal → 复用 Go 端 store.matches()` 过滤,**不做 SQL filter pushdown**。这样 bbolt / 内存 / SQL 三类后端的过滤语义完全一致——过滤逻辑只有一份实现,不会因方言差异而漂移。`BulkSave` 是方言特定的 upsert(ON CONFLICT / INSERT ... ON DUPLICATE KEY / INSERT ... ON CONFLICT)。`DeleteStale` 下推 `WHERE expires_at IS NOT NULL AND expires_at < $1` 做粗筛,再在 Go 侧排除 `Source=="manual"`(手动节点不过期)。
 
+`store.GetMany` 省略不存在的 ID，其他读取错误直接返回。bbolt 使用一个读事务；SQL 每 100 个 ID 执行一次参数化查询；自定义 Store 保留逐节点读取兼容。SQL `BulkSave` 每个事务复用一条预处理 upsert，任意失败回滚整批，事务启动失败不退回逐行写入。内存后端在写入前校验整批 ID。
+
 ### 备份快照格式
 
-- **SQL 与内存后端** 产出 JSON 快照 `{proxies, sources, users, sessions}`,每个是 `map[id]→record`。
+- **SQL 与内存后端** 产出带 `format: "astroxy"`、`version: 1` 的 JSON 快照，各集合为 `map[id]→record`；恢复兼容无版本标记的旧快照。
 - **bbolt 后端** 产出原始 bbolt 文件镜像(`Tx.WriteTo`)。
+
+SQL 备份显式请求 `REPEATABLE READ`，在一个快照中读取各集合，关闭事务后再编码输出；损坏记录直接报错。PostgreSQL 的默认 `READ COMMITTED` 每条语句可看到不同快照，不能仅凭“使用了事务”保证全库备份一致。参见 [PostgreSQL 事务隔离文档](https://www.postgresql.org/docs/current/transaction-iso.html)。
+
+HTTP 备份先生成临时文件，再开始下载，隔离存储失败和慢客户端。恢复完整接收并限制上传大小，再持有账号管理锁和共享节点写入锁。配置了备份目录时，安全副本必须写入并同步成功，否则停止恢复。
+
+bbolt 恢复先在独立读事务中校验所有记录，再用单个活跃数据库写事务替换桶。复制期间保持快照读事务打开，直接复用其值，省去全库字节副本。按键序批量写入时使用 90% 页填充率，后续普通事务仍使用默认值。成功后清空会话缓存和登录挑战，前端重新查询当前身份并保留重启提示。文件格式、状态码和临时空间要求见 [API 契约](API_CONTRACT.md#12-backup--restore全库快照与还原)。
 
 **跨后端还原注意**:JSON 快照(SQL/mem)可被 SQL 或 mem 后端还原;bbolt 的原始文件镜像**仅**可被 bbolt 还原(这是既有限制)。`sessions` 字段在 memStore 还原时被忽略。
 
@@ -345,20 +381,28 @@ SQL 后端用"JSON 文档列"模型——每个聚合对象整条 `JSON` marshal
 
 ## 12. 入口转发(`internal/entry`)
 
-HTTP CONNECT + SOCKS5 监听(`entry.http_port` / `entry.socks_port`,均为 0 = 服务"关闭":`Start` 空操作,`Disabled()` 返回 true,可在无监听器下跑纯池管理/测试)。
+入口提供独立的 HTTP CONNECT、SOCKS5 端口和额外的混合协议范围。范围内各端口共享现有健康池及策略，按连接选择节点，不建立固定的端口与节点映射。两个独立端口均为 `0` 且多端口未启用时，`Start` 为空操作，`Disabled()` 返回 true。
+
+`internal/entry/listeners.go` 统一管理监听生命周期。`Start` 先绑定全部端口，成功后才启动接收；失败时关闭已绑定端口。混合端口按首字节区分 SOCKS5 与 HTTP，并保留缓冲数据。握手等待有超时，context 取消关闭监听和已接收连接；`Stop` 等待任务退出，允许随后重新启动。启动、停止串行，监听状态只反映已绑定套接字。
 
 - **选节点**(`Selector`):`round-robin`(默认)/ `random` / `least-latency` / `least-connections` / `weighted`(反延迟权重 `1000/LatencyMs`)。仅从 healthy + enabled + 可转发节点选。
-- **转发**(`tcpForwarder.dialNode`):HTTP/HTTPS 节点走 `CONNECT` 过节点;SOCKS5 走客户端侧 SOCKS5 握手;ss/vmess(不支持)/trojan/socks4/hy2/anytls 走 `proxydial.New(node).Dial(...)`。
-- **计数**(`Recorder`,`internal/metrics` 实现):`RecordTraffic` / `RecordSuccess` / `RecordFailure`(返回新失败连击)/ `ResetFailStreak` / `IncActive` / `DecActive`。`pipe()` 用 `io.Copy` + `atomic.AddUint64` 双向桥接,返回 `(up=客户端入, down=客户端出, err)`。
-- **自动黑名单**:`AutoBlacklist && UnhealthyThreshold>0 && streak>=阈值` → `Blacklister.Blacklist(nodeID, err)`(main.go 的 `storeBlacklister` 置 `Status=StatusBlacklisted` 持久化)。
+- `preferred_regions` 在健康池内先筛选首选地区；没有匹配时保留完整健康池。地区筛选先于粘性租约和普通选择器，失败重试先排除已失败节点，再使用相同偏好。显式指定节点的规则优先。启动和配置保存 hook 共用 `entryRuntimeConfig`，偏好变更对新连接即时生效。
+- HTTP 和 SOCKS5 在回复成功前只选择一次节点；指定节点失效时回退到健康池。只有最少连接策略逐节点读取实时连接数。
+- 主程序的 bbolt 候选快照按数据库已提交事务版本失效，删除、禁用、隔离和备份恢复均会使后续查询重建快照。每次查询仍检查健康期限与节点 TTL，返回的切片和嵌套配置归调用方所有。SQL 后端继续实时读取，兼容其他实例写入。
+- 转发调用 `proxydial.DialWith`，与测活共享握手路径。入口只选 `Forwardable` 为真的节点。
+- 每次拨号失败记录一次失败，可在未建立连接、未传输数据时重试。已经建立的隧道出错直接结束，避免重放业务请求。
+- 默认转发器在隧道期间按方向合并字节，每 250 ms 最多上报一次，结束时提交余量。已实时上报的隧道不再累计终止总量；自定义 Forwarder 仍按返回总量计数。速度采用最近 5 秒平均值，空闲后归零。
+- `pipeContext` 双向转发，读写均有空闲超时，context 取消会关闭连接。客户端断开不触发自动隔离。
+- 连续拨号失败达到 `UnhealthyThreshold` 时，`storeBlacklister` 保存自动隔离标记及 5 分钟冷却时间。
 - **入口 listener 从不触碰 `model.SuccessCount`**:真实转发成败只进 `metrics` store,经 `nodeDTOWithMetrics` overlay 到 DTO 的 `forwardSuccessCount`/`forwardFailureCount`;`model.SuccessCount`/`FailureCount` 仅由 checker/scheduler 探测路径递增(probe 存活)。
 
-### per-client API key(`internal/entry/service.go` + `internal/api/entry_keys.go`)
+### 客户端密钥（`internal/entry/service.go`、`internal/api/entry_keys.go`）
 
-- 配置:`entry.api_keys: [{name, key}]` — 多客户端,各自独立可吊销。
-- 鉴权:HTTP `Proxy-Authorization: Bearer <key>`(或 basic)与 SOCKS5 用户名/密码均匹配 `auth_token`(全局 token)或任一 `api_keys[].key`,常量时间比较(`crypto/subtle`),返回匹配名(`"token"` / key.Name / `"anon"`)用于日志。`HasAuth()` 任一非空即视为开启鉴权。
-- 管理:`GET /api/entry/keys`(列出含 key 明文)、`POST /api/entry/keys`(upsert,同名替换 → 201)、`DELETE /api/entry/keys/{name}`(200 或 404);均受 admin session 保护,持久化 YAML,经 `KeyManager.UpdateAPIKeys` + `UpdateRules` 热加载,无需重启 listener。keyManager 未注入时返回 503。
-- 校验:`config.Validate()` 要求 key name 唯一(去空白)、key 非空;`warnInsecureDefaults()` 对短 key(<12 字符)告警。
+`entry.api_keys` 为命名密钥集合，名称去除首尾空白后必须唯一，密钥非空。HTTP Basic 的密码部分和 SOCKS5 密码可匹配全局入口口令或任一客户端密钥；HTTP 仍接受原有的原始密钥头。SOCKS5 握手只读取协议所需字节，保留紧随请求发送的隧道数据。比较使用 `constTimeEq`，返回密钥名称供连接身份归属使用。两类凭据同时为空时入口允许免认证连接；分发 API 的 `X-API-Key` 只接受客户端密钥。
+
+`cfgMu` 保护入口配置及凭据，取消单独的密钥副本。完整热更新通过 `UpdateConfig` 同时替换全局口令和密钥；单独修改密钥仍使用 `UpdateAPIKeys`。HTTP 和 SOCKS5 在握手开始鉴权时取得快照，认证方式选择和密钥比较共用该快照。
+
+管理接口仅管理员可用，先写 YAML，再更新运行凭据。创建可用 `replace: false` 拒绝同名覆盖，省略时保留已有 upsert 契约；删除名称按路由编码状态解码一次。`KeyManager` 未注入时写操作返回 `503`，读取仍可查看已保存配置。设置页的 `EntryKeysPanel` 独立管理读取、确认和写入状态，失去权限时卸载，配置导入后重新挂载读取。
 
 ### 域名路由规则(`internal/entry/rules.go`)
 
@@ -388,34 +432,46 @@ chi v5 路由,全部经 `RequestID` / `RealIP` / `requestLogger` / `Recoverer` /
 - **公开路由**:`POST /api/auth/login`、`GET /api/health`、`GET /api/version`、`GET /api/metrics`、`GET /api/sub`、`GET /api/sub/meta`、`GET /api/sub/merge`。
 - **受保护路由**(经 `authMiddleware`):`/api/auth/logout`、`/api/auth/session`、`/api/stats`、`/api/nodes*`、`/api/sources*`、`/api/import*`、`/api/check*`、`/api/events`、`/api/logs`、`/api/traffic`、`/api/diagnostics/*`、`/api/config*`、`/api/groups`、`GET/POST/DELETE /api/entry/keys*`、`GET /api/ws`。
 
-`authMiddleware` 三种 token 来源(按序):`Authorization: Bearer <tok>`、`session` cookie、`?token=` 查询参数(浏览器 WebSocket 用)。
+`authMiddleware` 三种 token 来源：`Authorization: Bearer <tok>`、`session` cookie、`?token=` 查询参数。默认按该顺序解析；`/api/ws` 的显式查询令牌优先于 cookie，避免旧 cookie 覆盖当前登录身份。
+
+`internal/api/session.go` 统一解析当前会话与账号权限，供鉴权中间件和公开订阅元信息共用。中间件把已确认的身份传给 `/auth/session`，避免重复读取时的过期、撤销竞争；账号读取失败返回 `503`，不使用旧角色放行。bootstrap 来源标记随会话写入 bbolt 或 SQL 的 JSON 记录。详细升级兼容及持久化撤销失败边界见 [API 契约](API_CONTRACT.md#1-认证)。前端 AuthProvider 共用同一身份校验流程，处理焦点、每分钟校验和跨标签页会话变化；请求按令牌与会话代次去重，晚到响应不得恢复旧身份。
+
+SQLTokenStore 实现 `auth.SharedSessionStore`，每次鉴权按令牌主键读取完整记录，内存命中也需重新确认。`SessionForContext` 区分会话缺失与数据库不可用，`CreateSession` 和 `LoginContext` 在写入成功后才保存本地身份并返回令牌。兼容入口 `SessionFor` 保留布尔结果，`IssueSession` 在写入失败时返回空令牌。bbolt 继续使用单进程缓存和原有持久化接口。SQL 单用户撤销在事务启动失败时返回错误，不再降级为部分删除。
+
+`Store.ChangeUser` 将账号读取、唯一性检查、最后管理员保护与写入放进同一事务。SQL 使用 SERIALIZABLE；序列化冲突、死锁或锁等待返回可重试的账号冲突。原有 `SaveUser` / `DeleteUser` 继续作为底层存储接口，保留其 upsert / 删除契约；管理 API 使用受保护的新入口。内存后端复制备份码切片，避免未提交或调用方修改泄漏进存储。
+
+账号安全变更生成随机 `session_version`，正式会话和登录 challenge 绑定该版本。会话鉴权比较当前账号版本；签发后再次检查账号，拒绝跨实例改密期间晚到的旧请求。备份码消费在事务中确认已验证的哈希仍存在，再移除；清理按旧版本删除会话，保留新凭据建立的连接身份。bbolt 与 SQL 均持久化版本。
 
 ### WS 事件流(`internal/eventbus`)
 
-8 个事件类型已定义,但**生产代码只发布 5 个**(均由 scheduler 的 `publish` 翻译并 fanout):
+8 类事件均有生产者。调度事件由 scheduler 翻译；入口发布日志和节点事件，主程序定时发布流量：
 
 | 事件类型 | 发布? | Payload | 来源 |
 |---|:---:|---|---|
 | `check.progress` | ✅ | `{done,total,healthy,unhealthy,job_id}` | scheduler `runCheckWithJob` |
-| `check.done` | ✅ | `{done,total,healthy,unhealthy,job_id,duration_ms}` | scheduler check 终止 |
+| `check.done` | ✅ | `{done,total,healthy,unhealthy,job_id,duration_ms,err?}` | scheduler check 终止 |
 | `fetch.start` | ✅ | `{source?,count?,job_id?,total}` | scheduler `runRefreshAll`(聚合 + per-source) |
 | `fetch.done` | ✅ | `{source,count,job_id,err?}` | scheduler per-source + 聚合 + bulk |
 | `fetch.error` | ✅ | `{source,job_id,err}` | scheduler per-source + bulk 失败 |
-| `log` | ❌ 无生产者 | `{level,message,timestamp}` | 仅有构造器,`bridgeLogs` 消费但无人发 |
-| `traffic` | ❌ 无生产者 | `{upload,download,ts}` | 仅有构造器,测试用 |
-| `node.event` | ❌ 无生产者 | `{nodeId,nodeName,status,message,timestamp}` | 仅有构造器,`translateEvent` 消费但无人发 |
+| `log` | ✅ | `{level,message,timestamp}` | scheduler、entry；主程序转入日志缓冲区 |
+| `traffic` | ✅ | `{upload,download,ts,currentUploadSpeed,currentDownloadSpeed}` | 累计字节与最近 5 秒平均速率分别发送；两处页面共用 `useTrafficSpeed` |
+| `node.event` | ✅ | `{nodeId,nodeName,status,message,timestamp}` | scheduler 状态变更、entry 隔离 |
 
-`streamBus`(有 bus 时)直接 `json.Marshal(ev)` 发原始 `eventbus.Event`(`omitempty`);无 bus 时回退 `streamScheduler` 发更扁的 `{type,done,total,healthy,unhealthy,[job_id],[err]}`。WS Origin 校验由 `OriginPatterns` 从 `cfg.API.CORSOrigins` 派生(同源/缺失 Origin 放行);已移除 `InsecureSkipVerify: true`。
+`handleWS` 统一处理事件总线和旧调度通道。前者发送原始 `eventbus.Event`，后者发送 `{type,done,total,healthy,unhealthy,[job_id],[err]}`，其中 `unhealthy = max(0, done - healthy)`。旧通道额外保留来源 `source`、`sourceId` 与完成数量 `count`。每次推送前和空闲每 15 秒复核会话，到期单独关闭；校验与写入各限 5 秒。关闭码 `4001` 表示会话失效，`4003` 表示权限变化，`1013` 表示存储暂时不可用。AuthProvider 接管 WS 身份刷新，复用现有请求去重与过时响应保护。客户端用 socket 对象和 token 区分旧回调，账号切换会重建连接；自动重连耗尽后提供手动重试。WS Origin 校验保持 CORS 白名单、同源及缺失 Origin 规则。
 
 ## 14. 前端(`web/`,Next.js App Router)
 
-无 `web/src/`,页面直接在 `web/app/`:`dashboard` / `nodes` / `sources` / `subscriptions` / `groups` / `settings` / `diagnostics` / `unauthorized` / `session-expired`。根 `web/app/layout.tsx` 用 Inter + JetBrains Mono 字体、ThemeProvider、AuthProvider、I18nProvider。
+无 `web/src/`,页面直接在 `web/app/`:`dashboard` / `nodes` / `sources` / `subscriptions` / `groups` / `settings` / `diagnostics` / `unauthorized` / `session-expired`。根 `web/app/layout.tsx` 使用 Inter + JetBrains Mono 字体、ThemeProvider、AuthProvider、I18nProvider 和全站 Sonner 提示组件。
 
-近期新增 UI:
+前端交互与数据契约：
 
 - **节点 IP 质量列** — `web/components/quality-badge.tsx`(`QualityBadge`,带点 + 类型标签 + 可选分数;未评估显示 `—`),在 `nodes-table.tsx` 节点表使用。
-- **订阅页** — `web/app/subscriptions/page.tsx`:Clash/V2ray/Plain 三卡 + URL 构造器(country/tier/limit/sort/token)+ 订阅概览(总数/by-protocol/Top-5 国家/by-tier)+ 生成分组预览(读 `/api/sub/meta`)。
-- **source-card 全部刷新进度** — `web/components/sources/source-card.tsx`:`refreshProgress` 驱动 `<Progress>`;手动刷新 handler 客户端动画进度;WS 订阅 `onFetch` 事件,按 `e.source === source.name` 镜像 per-source 刷新态。
+- **订阅页** — `web/app/subscriptions/page.tsx`:Clash/V2ray/Plain/Surge/Quantumult/Loon 六格式 + URL 构造器(country/tier/limit/sort/token)+ 订阅概览(总数/by-protocol/Top-5 国家/by-tier)+ 生成分组预览(读 `/api/sub/meta`)。
+- **来源刷新**：卡片按 `sourceId` 归属事件；旧事件缺少 ID 时才使用名称。单来源请求等待结束，全部刷新异步启动。
+- **检查进度**：`useCheckJob` 先订阅事件，再启动任务；按任务 ID 过滤事件，串行轮询该任务的状态以恢复丢失的结束事件。后端保留最近一次结束结果。
+- **权限**：查看者的变更操作禁用；管理员和操作员可执行运行操作，配置导入导出、用户和入口密钥管理保留管理员限制。
+- **设置能力**：地区偏好热应用于代理入口，GeoIP 查询来源在重启后生效；多端口范围在重启后建立混合协议监听，设置页区分保存值和实际运行端口。
+- **诊断**：全局成功率读全池汇总，问题节点与流量排行分别查询；连接数和流量读运行指标，未探测节点不进入延迟分布。
 
 ## 15. 构建与嵌入
 

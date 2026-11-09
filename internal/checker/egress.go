@@ -1,7 +1,6 @@
 package checker
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
-	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
 // EgressProber captures the proxy's EXIT IP as seen by an echo endpoint, by
@@ -40,8 +38,8 @@ const (
 
 	// echoBodyParse* are the body keys parseEgressIP recognises.
 	echoBodyKeyIPTrace = "ip=" // Cloudflare cdn-cgi/trace `ip=<addr>` line
-	echoBodyKeyIPJSON = "ip"
-	echoBodyKeyOrigin = "origin"
+	echoBodyKeyIPJSON  = "ip"
+	echoBodyKeyOrigin  = "origin"
 )
 
 // captureEgressIP tries each echo endpoint in order through the prober and
@@ -66,15 +64,14 @@ func captureEgressIP(ctx context.Context, prober Prober, p model.Proxy, echoURLs
 	return ""
 }
 
-// (*realDoer).Egress GETs echoURL through the proxy (HTTP/HTTPS/SOCKS5 via
-// net/http's transport) and parses the exit IP from a small snippet of the body.
-// The body is capped at 4 KiB — echo endpoints return a one-line trace or a bare
-// IP, never more. Keep-alives are disabled for the same port-pool reason as Probe.
-func (d *realDoer) Egress(ctx context.Context, p model.Proxy, echoURL string, timeout time.Duration) (string, error) {
-	client := &http.Client{Timeout: timeout}
-	client.Transport = proxyTransport(p)
+func (d *realDoer) Egress(ctx context.Context, p model.Proxy, target string, timeout time.Duration) (string, error) {
+	return (&proxyDialDoer{}).Egress(ctx, p, target, timeout)
+}
+
+func (d *proxyDialDoer) Egress(ctx context.Context, p model.Proxy, target string, timeout time.Duration) (string, error) {
+	client := d.client(p, timeout)
 	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, echoURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return "", err
 	}
@@ -83,8 +80,9 @@ func (d *realDoer) Egress(ctx context.Context, p model.Proxy, echoURL string, ti
 		return "", err
 	}
 	defer resp.Body.Close()
-	// A trace response is ~300 bytes; egressReadBufSize is a safe cap that still
-	// bounds the read on a misbehaving endpoint.
+	if err = probeStatusError(resp); err != nil {
+		return "", err
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, egressReadBufSize))
 	if err != nil {
 		return "", err
@@ -92,68 +90,10 @@ func (d *realDoer) Egress(ctx context.Context, p model.Proxy, echoURL string, ti
 	if ip := parseEgressIP(body); ip != "" {
 		return ip, nil
 	}
-	// Some echo endpoints put the IP in a response header (Cloudflare sets
-	// CF-Connecting-IP on its own responses); try that before giving up.
-	if ip := egressIPFromResponse(resp); ip != "" {
+	if ip := validIP(egressIPFromResponse(resp)); ip != "" {
 		return ip, nil
 	}
-	return "", fmt.Errorf("egress: no ip in %s", echoURL)
-}
-
-// (*proxyDialDoer).Egress tunnels a GET to echoURL through the proxy via a real
-// protocol handshake (ss/vmess/trojan/socks4/vless), then parses the exit IP from
-// the response body. It mirrors Probe's transport setup but reads a body snippet
-// instead of discarding it.
-func (d *proxyDialDoer) Egress(ctx context.Context, p model.Proxy, echoURL string, timeout time.Duration) (string, error) {
-	target := d.targetHost
-	if target == "" {
-		tu, err := httpURLHostPort(echoURL)
-		if err != nil {
-			return "", fmt.Errorf("egress: bad echo url: %w", err)
-		}
-		target = tu
-	}
-	dialer, err := proxydial.New(p)
-	if err != nil {
-		return "", fmt.Errorf("egress: %w", err)
-	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	conn, err := dialer.Dial(ctx, p, target)
-	if err != nil {
-		return "", fmt.Errorf("egress: handshake: %w", err)
-	}
-	defer conn.Close()
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, echoURL, nil)
-	if err != nil {
-		return "", err
-	}
-	if err := writeHTTPRequest(conn, req); err != nil {
-		return "", fmt.Errorf("egress: write request: %w", err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
-	if err != nil {
-		return "", fmt.Errorf("egress: read response: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, egressReadBufSize))
-	if err != nil {
-		return "", err
-	}
-	if ip := parseEgressIP(body); ip != "" {
-		return ip, nil
-	}
-	if ip := egressIPFromResponse(resp); ip != "" {
-		return ip, nil
-	}
-	return "", fmt.Errorf("egress: no ip in %s", echoURL)
+	return "", fmt.Errorf("egress: no IP in %s", target)
 }
 
 // parseEgressIP extracts a client IP from an echo-endpoint response body. It

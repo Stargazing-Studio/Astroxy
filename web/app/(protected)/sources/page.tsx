@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { AppShell } from '@/components/app-shell'
 import { SourceCard } from '@/components/sources/source-card'
@@ -32,6 +32,7 @@ import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { Plus, RefreshCw, Rss, Upload, Database, Loader2 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
+import { useAuth } from '@/lib/auth-context'
 
 export default function SourcesPage() {
   return (
@@ -48,11 +49,16 @@ export default function SourcesPage() {
 }
 
 function SourcesPageInner() {
+  const { role } = useAuth()
+  const canEdit = role === 'admin' || role === 'operator'
   const searchParams = useSearchParams()
   const defaultTab = searchParams.get('tab') || 'subscriptions'
   const { t } = useI18n()
 
   const [activeTab, setActiveTab] = useState(defaultTab)
+  useEffect(() => {
+    setActiveTab(['subscriptions', 'manual', 'import'].includes(defaultTab) ? defaultTab : 'subscriptions')
+  }, [defaultTab])
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
   const [editingSource, setEditingSource] = useState<Source | null>(null)
   const [isRefreshingAll, setIsRefreshingAll] = useState(false)
@@ -65,9 +71,11 @@ function SourcesPageInner() {
   const [formData, setFormData] = useState({
     name: '',
     url: '',
-    refreshInterval: '6h',
+    refreshInterval: 'global',
     format: 'auto',
     enabled: true,
+    scheme: 'default',
+    timeout: '0',
   })
   const [formErrors, setFormErrors] = useState<Record<string, string>>({})
 
@@ -86,12 +94,19 @@ function SourcesPageInner() {
       errors.url = t('sources.urlRequired')
     } else {
       try {
-        new URL(formData.url)
+        const url = new URL(formData.url)
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+          errors.url = t('sources.urlInvalid')
+        }
       } catch {
         errors.url = t('sources.urlInvalid')
       }
     }
 
+    const timeout = Number(formData.timeout)
+    if (!formData.timeout.trim() || !Number.isSafeInteger(timeout) || timeout < 0) {
+      errors.timeout = t('sources.timeoutInvalid')
+    }
     setFormErrors(errors)
     return Object.keys(errors).length === 0
   }
@@ -117,9 +132,11 @@ function SourcesPageInner() {
     setFormData({
       name: '',
       url: '',
-      refreshInterval: '6h',
+      refreshInterval: 'global',
       format: 'auto',
       enabled: true,
+      scheme: 'default',
+      timeout: '0',
     })
     setFormErrors({})
     setIsAddDialogOpen(true)
@@ -130,15 +147,18 @@ function SourcesPageInner() {
     setFormData({
       name: source.name,
       url: source.url,
-      refreshInterval: source.refreshInterval || '6h',
+      refreshInterval: source.refreshInterval || 'global',
       format: source.format || 'auto',
       enabled: source.enabled ?? source.status === 'active',
+      scheme: source.scheme || 'default',
+      timeout: String(source.timeout_s ?? 0),
     })
     setFormErrors({})
     setIsAddDialogOpen(true)
   }
 
   const handleSave = async () => {
+    if (!canEdit) return
     if (!validateForm()) return
 
     setIsSaving(true)
@@ -148,8 +168,10 @@ function SourcesPageInner() {
           name: formData.name,
           url: formData.url,
           format: formData.format,
-          refreshInterval: formData.refreshInterval,
+          refreshInterval: formData.refreshInterval === 'global' ? '' : formData.refreshInterval,
           enabled: formData.enabled,
+          scheme: formData.scheme === 'default' ? '' : formData.scheme,
+          timeout_s: Number(formData.timeout),
         })
         toast.success(t('sources.updatedTitle'), {
           description: t('sources.updatedDesc', { name: formData.name }),
@@ -159,8 +181,10 @@ function SourcesPageInner() {
           name: formData.name,
           url: formData.url,
           format: formData.format,
-          refreshInterval: formData.refreshInterval,
+          refreshInterval: formData.refreshInterval === 'global' ? '' : formData.refreshInterval,
           enabled: formData.enabled,
+          scheme: formData.scheme === 'default' ? '' : formData.scheme,
+          timeout_s: Number(formData.timeout),
         })
         toast.success(t('sources.addedTitle'), {
           description: t('sources.addedDesc', { name: formData.name }),
@@ -185,29 +209,29 @@ function SourcesPageInner() {
       <div className="space-y-6 animate-fade-in">
         {/* Summary Card */}
         <div className="rounded-2xl border border-border bg-card p-6">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-8">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="grid grid-cols-2 gap-x-8 gap-y-4 sm:flex sm:items-center">
               <div>
                 <p className="text-sm text-muted-foreground">{t('sources.totalSources')}</p>
                 <p className="mt-1 text-2xl font-semibold text-foreground">
                   {sourcesFetch.loading ? '…' : sources.length}
                 </p>
               </div>
-              <div className="h-10 w-px bg-border" />
+              <div className="hidden h-10 w-px bg-border sm:block" />
               <div>
                 <p className="text-sm text-muted-foreground">{t('sources.active')}</p>
                 <p className="mt-1 text-2xl font-semibold text-status-healthy">
                   {activeSources}
                 </p>
               </div>
-              <div className="h-10 w-px bg-border" />
+              <div className="hidden h-10 w-px bg-border sm:block" />
               <div>
                 <p className="text-sm text-muted-foreground">{t('sources.totalNodes')}</p>
                 <p className="mt-1 text-2xl font-semibold text-foreground">
                   {totalNodes}
                 </p>
               </div>
-              <div className="h-10 w-px bg-border" />
+              <div className="hidden h-10 w-px bg-border sm:block" />
               <div>
                 <p className="text-sm text-muted-foreground">{t('sources.errors')}</p>
                 <p className="mt-1 text-2xl font-semibold text-status-unavailable">
@@ -215,17 +239,17 @@ function SourcesPageInner() {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 className="gap-2"
                 onClick={handleRefreshAll}
-                disabled={isRefreshingAll}
+                disabled={!canEdit || isRefreshingAll}
               >
                 <RefreshCw className={cn('h-4 w-4', isRefreshingAll && 'animate-spin')} />
                 {isRefreshingAll ? t('sources.refreshing') : t('sources.refreshAll')}
               </Button>
-              <Button className="gap-2" onClick={openAddDialog}>
+              <Button className="gap-2" onClick={openAddDialog} disabled={!canEdit}>
                 <Plus className="h-4 w-4" />
                 {t('sources.addSource')}
               </Button>
@@ -235,7 +259,7 @@ function SourcesPageInner() {
 
         {/* Tabs */}
         <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList className="grid w-[400px] grid-cols-3">
+          <TabsList className="grid w-full max-w-[400px] grid-cols-3 [&_svg]:hidden sm:[&_svg]:block">
             <TabsTrigger value="subscriptions" className="gap-2">
               <Rss className="h-4 w-4" />
               {t('sources.tabSubscriptions')}
@@ -252,7 +276,12 @@ function SourcesPageInner() {
 
           {/* Subscriptions Tab */}
           <TabsContent value="subscriptions" className="mt-6">
-            {sourcesFetch.loading ? (
+            {sourcesFetch.error ? (
+              <div role="alert" className="rounded-xl border border-destructive/30 p-4 text-sm text-destructive">
+                {t('common.loadFailed')}: {sourcesFetch.error}
+                <Button variant="outline" className="ml-3" onClick={() => sourcesFetch.refresh()}>{t('common.retry')}</Button>
+              </div>
+            ) : sourcesFetch.loading ? (
               <div className="flex items-center justify-center rounded-2xl border border-border bg-card py-16">
                 <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
               </div>
@@ -260,14 +289,15 @@ function SourcesPageInner() {
               <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border py-16 text-center">
                 <p className="text-sm font-medium text-foreground">{t('sources.emptyTitle')}</p>
                 <p className="mt-1 text-sm text-muted-foreground">{t('sources.emptyDesc')}</p>
-                <Button variant="outline" size="sm" className="mt-4" onClick={openAddDialog}>
+                <Button variant="outline" size="sm" className="mt-4" onClick={openAddDialog} disabled={!canEdit}>
                   {t('sources.addSource')}
                 </Button>
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                 {sources.map((source) => (
                   <SourceCard
+                    readOnly={!canEdit}
                     key={source.id}
                     source={source}
                     onEdit={openEditDialog}
@@ -281,19 +311,19 @@ function SourcesPageInner() {
 
           {/* Import Tab */}
           <TabsContent value="import" className="mt-6">
-            <ImportPanel />
+            <ImportPanel readOnly={!canEdit} />
           </TabsContent>
 
           {/* Manual Tab */}
           <TabsContent value="manual" className="mt-6">
-            <ManualNodesPanel />
+            <ManualNodesPanel readOnly={!canEdit} />
           </TabsContent>
         </Tabs>
       </div>
 
       {/* Add/Edit Source Dialog */}
       <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
-        <DialogContent className="sm:max-w-[500px]">
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[500px]">
           <DialogHeader>
             <DialogTitle>{editingSource ? t('sources.editTitle') : t('sources.addNewTitle')}</DialogTitle>
             <DialogDescription>
@@ -338,19 +368,23 @@ function SourcesPageInner() {
                 <p className="text-xs text-destructive">{formErrors.url}</p>
               )}
             </div>
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">
+                <label htmlFor="source-refresh-interval" className="text-sm font-medium text-foreground">
                   {t('sources.refreshInterval')}
                 </label>
                 <Select
                   value={formData.refreshInterval}
                   onValueChange={(v) => setFormData((prev) => ({ ...prev, refreshInterval: v }))}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger id="source-refresh-interval">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
+                    <SelectItem value="global">{t('sources.followGlobal')}</SelectItem>
+                    {formData.refreshInterval !== 'global' && !['1h', '3h', '6h', '12h', '24h'].includes(formData.refreshInterval) && (
+                      <SelectItem value={formData.refreshInterval}>{formData.refreshInterval}</SelectItem>
+                    )}
                     <SelectItem value="1h">{t('sources.everyNHours', { n: 1 })}</SelectItem>
                     <SelectItem value="3h">{t('sources.everyNHours', { n: 3 })}</SelectItem>
                     <SelectItem value="6h">{t('sources.everyNHours', { n: 6 })}</SelectItem>
@@ -373,8 +407,34 @@ function SourcesPageInner() {
                     <SelectItem value="base64">Base64</SelectItem>
                     <SelectItem value="clash">{t('sources.formatClash')}</SelectItem>
                     <SelectItem value="json">JSON</SelectItem>
+                    <SelectItem value="raw">{t('importPanel.formatRaw')}</SelectItem>
+                    {formData.format !== 'raw' && !['auto', 'base64', 'clash', 'json'].includes(formData.format) && (
+                      <SelectItem value={formData.format}>{formData.format}</SelectItem>
+                    )}
                   </SelectContent>
                 </Select>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <label htmlFor="source-scheme" className="text-sm font-medium">{t('sources.defaultScheme')}</label>
+                <Select value={formData.scheme} onValueChange={(scheme) => setFormData((prev) => ({ ...prev, scheme }))}>
+                  <SelectTrigger id="source-scheme"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">{t('sources.schemeDefault')}</SelectItem>
+                    {['http', 'https', 'socks4', 'socks5'].map((scheme) => <SelectItem key={scheme} value={scheme}>{scheme.toUpperCase()}</SelectItem>)}
+                    {!['default', 'http', 'https', 'socks4', 'socks5'].includes(formData.scheme) && <SelectItem value={formData.scheme}>{formData.scheme}</SelectItem>}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">{t('sources.defaultSchemeHint')}</p>
+              </div>
+              <div className="space-y-2">
+                <label htmlFor="source-timeout" className="text-sm font-medium">{t('sources.fetchTimeout')}</label>
+                <Input id="source-timeout" type="number" min="0" step="1" value={formData.timeout}
+                  onChange={(e) => setFormData((prev) => ({ ...prev, timeout: e.target.value }))}
+                  aria-invalid={!!formErrors.timeout} aria-describedby={formErrors.timeout ? 'source-timeout-error' : 'source-timeout-hint'} />
+                {formErrors.timeout && <p id="source-timeout-error" className="text-xs text-destructive">{formErrors.timeout}</p>}
+                <p id="source-timeout-hint" className="text-xs text-muted-foreground">{t('sources.fetchTimeoutHint')}</p>
               </div>
             </div>
             <div className="flex items-center justify-between rounded-lg border border-border p-4">

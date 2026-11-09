@@ -58,8 +58,14 @@ RUN apk add --no-cache ca-certificates wget tzdata && \
 WORKDIR /app
 # The binary (SPA embedded).
 COPY --from=build /out/astroxy /app/astroxy
-# Default config baked in; operators override via volume mount or env.
+# Configs baked in. config.docker.yaml is the container-flavoured config used by
+# docker-compose.yml: it differs from config.yaml only in the entry listener
+# block (bind_address 0.0.0.0 + allow_lan true so Docker's DNAT can reach the
+# published 8081/1080 ports, plus a non-empty placeholder auth_token so that
+# broader bind does not ship an open proxy). Both files land in /app/configs so
+# the astroxy-config named volume seeds them together on first start.
 COPY configs/config.yaml /app/configs/config.yaml
+COPY configs/config.docker.yaml /app/configs/config.docker.yaml
 
 # Data directory for the bbolt store + downloaded MMDBs / IP-quality DBs.
 RUN mkdir -p /app/data && chown -R astroxy:astroxy /app
@@ -81,4 +87,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -qO- --no-check-certificate --spider https://127.0.0.1:8090/api/health 2>/dev/null || wget -qO- --spider http://127.0.0.1:8090/api/health || exit 1
 
 ENTRYPOINT ["/app/astroxy"]
+# Bare-image default (host/dev flavour). docker-compose.yml overrides this with
+# `-config /app/configs/config.docker.yaml`, whose entry listener binds
+# 0.0.0.0 + allow_lan so the published 8081/1080 ports are reachable; keep
+# that flag when running the image directly with a bridge network.
 CMD ["-config", "/app/configs/config.yaml"]

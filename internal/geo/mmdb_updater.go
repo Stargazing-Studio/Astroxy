@@ -36,14 +36,8 @@ type MMDBSource struct {
 	URL string
 }
 
-// MMDBUpdater downloads a set of MMDB files into a local directory on a
-// schedule and hot-swaps them into a multiResolver. It lets the pool run with
-// up-to-date offline GeoIP with no external API rate limits and no restart.
-//
-// Downloads are atomic: each file is written to <name>.tmp and renamed only
-// after geoip2.Open succeeds, so a corrupt or partial download never replaces a
-// working database. A download that fails or yields an unopenable file is
-// skipped; previously downloaded copies are reused on the next refresh.
+// MMDBUpdater refreshes sources in configuration order, retaining valid cached
+// files when downloads fail. Only validated, closed files replace the cache.
 type MMDBUpdater struct {
 	dir       string
 	sources   []string
@@ -52,8 +46,11 @@ type MMDBUpdater struct {
 	target    *multiResolver
 	userAgent string
 
-	stop chan struct{}
-	done chan struct{}
+	lifecycleMu sync.Mutex
+	started     bool
+	stopped     bool
+	cancel      context.CancelFunc
+	done        chan struct{}
 
 	logf func(format string, args ...any)
 }
@@ -79,13 +76,23 @@ func WithMMDBLogger(fn func(format string, args ...any)) MMDBUpdaterOption {
 // resulting resolvers into target. interval is the refresh cadence; an initial
 // download runs immediately when Start is called.
 func NewMMDBUpdater(dir string, sources []string, interval time.Duration, target *multiResolver, opts ...MMDBUpdaterOption) *MMDBUpdater {
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	unique := make([]string, 0, len(sources))
+	seen := make(map[string]bool)
+	for _, source := range sources {
+		if !seen[source] {
+			unique = append(unique, source)
+			seen[source] = true
+		}
+	}
 	u := &MMDBUpdater{
 		dir:      dir,
-		sources:  sources,
+		sources:  unique,
 		interval: interval,
 		client:   &http.Client{Timeout: 90 * time.Second},
 		target:   target,
-		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 		logf:     func(string, ...any) {},
 	}
@@ -98,7 +105,16 @@ func NewMMDBUpdater(dir string, sources []string, interval time.Duration, target
 // Start runs an immediate refresh then ticks on the interval until Stop. It
 // blocks until stopped; callers should run it in its own goroutine.
 func (u *MMDBUpdater) Start(ctx context.Context) {
+	u.lifecycleMu.Lock()
+	if u.started || u.stopped {
+		u.lifecycleMu.Unlock()
+		return
+	}
+	u.started = true
+	ctx, u.cancel = context.WithCancel(ctx)
+	u.lifecycleMu.Unlock()
 	defer close(u.done)
+	defer u.cancel()
 	u.refresh(ctx)
 	t := time.NewTicker(u.interval)
 	defer t.Stop()
@@ -106,22 +122,24 @@ func (u *MMDBUpdater) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-u.stop:
-			return
 		case <-t.C:
 			u.refresh(ctx)
 		}
 	}
 }
 
-// Stop signals the updater's loop to exit and waits for it. It is idempotent.
+// Stop also cancels a refresh currently waiting on the network.
 func (u *MMDBUpdater) Stop() {
-	select {
-	case <-u.stop:
-	default:
-		close(u.stop)
+	u.lifecycleMu.Lock()
+	u.stopped = true
+	started := u.started
+	if u.cancel != nil {
+		u.cancel()
 	}
-	<-u.done
+	u.lifecycleMu.Unlock()
+	if started {
+		<-u.done
+	}
 }
 
 // InitialBuild loads any already-downloaded MMDBs from disk without fetching,
@@ -141,42 +159,20 @@ func (u *MMDBUpdater) refresh(ctx context.Context) {
 		u.logf("geo mmdb: mkdir %s: %v", u.dir, err)
 		return
 	}
-	var (
-		mu      sync.Mutex
-		results []Resolver
-		seen    = make(map[string]bool)
-	)
 	var wg sync.WaitGroup
 	for _, src := range u.sources {
 		wg.Add(1)
 		go func(url string) {
 			defer wg.Done()
-			path, ok := u.download(ctx, url)
-			if !ok {
-				return
-			}
-			sum, err := fileSha256(path)
-			if err != nil {
-				return
-			}
-			r, err := NewMMDBResolver(path)
-			if err != nil {
-				u.logf("geo mmdb: open %s: %v", path, err)
-				return
-			}
-			mu.Lock()
-			if !seen[sum] {
-				seen[sum] = true
-				results = append(results, r)
-			} else {
-				if c, ok := r.(interface{ Close() error }); ok {
-					_ = c.Close()
-				}
-			}
-			mu.Unlock()
+			_, _ = u.download(ctx, url)
 		}(src)
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return
+	}
+	// Failed downloads leave their last validated file available.
+	results := u.loadAllFromDisk()
 	if len(results) == 0 {
 		u.logf("geo mmdb: refresh produced no usable databases")
 		return
@@ -185,43 +181,41 @@ func (u *MMDBUpdater) refresh(ctx context.Context) {
 	u.logf("geo mmdb: federated %d/%d databases", len(results), len(u.sources))
 }
 
-// loadAllFromDisk opens every MMDB already present in dir, de-duplicating by
-// content sha256 so a manually staged copy and the updater's hash-named copy of
-// the same database (identical bytes, different filenames) are opened only
-// once. Stray ".mmdb.tmp" files from a prior interrupted download are removed.
+// Configured sources come first; manually staged databases remain fallbacks.
 func (u *MMDBUpdater) loadAllFromDisk() []Resolver {
-	entries, err := os.ReadDir(u.dir)
-	if err != nil {
-		return nil
+	paths := make([]string, 0, len(u.sources))
+	configured := make(map[string]bool)
+	for _, source := range u.sources {
+		name := sourceFilename(source)
+		configured[name] = true
+		paths = append(paths, filepath.Join(u.dir, name))
 	}
-	seen := make(map[string]bool)
-	var out []Resolver
+	entries, _ := os.ReadDir(u.dir)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		// Clean up leftover partial downloads from a crashed/interrupted run.
 		if strings.HasSuffix(e.Name(), ".mmdb.tmp") {
 			_ = os.Remove(filepath.Join(u.dir, e.Name()))
 			continue
 		}
-		if filepath.Ext(e.Name()) != ".mmdb" {
+		if filepath.Ext(e.Name()) != ".mmdb" || configured[e.Name()] {
 			continue
 		}
-		p := filepath.Join(u.dir, e.Name())
-		sum, err := fileSha256(p)
+		paths = append(paths, filepath.Join(u.dir, e.Name()))
+	}
+	seen := make(map[string]bool)
+	var out []Resolver
+	for _, path := range paths {
+		sum, err := fileSha256(path)
+		if err != nil || seen[sum] {
+			continue
+		}
+		r, err := NewMMDBResolver(path)
 		if err != nil {
-			continue
-		}
-		if seen[sum] {
-			// Identical content already loaded under another name; skip.
 			continue
 		}
 		seen[sum] = true
-		r, err := NewMMDBResolver(p)
-		if err != nil {
-			continue
-		}
 		out = append(out, r)
 	}
 	return out
@@ -250,7 +244,7 @@ func (u *MMDBUpdater) download(ctx context.Context, url string) (string, bool) {
 		return "", false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		u.logf("geo mmdb: %s: status %d", url, resp.StatusCode)
 		return "", false
 	}
@@ -267,20 +261,31 @@ func (u *MMDBUpdater) download(ctx context.Context, url string) (string, bool) {
 		u.logf("geo mmdb: write %s: %v", tmp, err)
 		return "", false
 	}
-	_ = f.Close()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		u.logf("geo mmdb: close %s: %v", tmp, err)
+		return "", false
+	}
+	if ctx.Err() != nil {
+		_ = os.Remove(tmp)
+		return "", false
+	}
 
 	// Content-identical to the existing file? Skip the swap.
 	sum := hex.EncodeToString(h.Sum(nil))
-	if prev, err := os.ReadFile(final); err == nil {
-		psum := sha256.Sum256(prev)
-		if hex.EncodeToString(psum[:]) == sum {
-			_ = os.Remove(tmp)
-			return final, true
-		}
+	if previous, err := fileSha256(final); err == nil && previous == sum {
+		_ = os.Remove(tmp)
+		return final, true
 	}
 
-	// Validate before swapping so a corrupt download never replaces a good DB.
-	if _, err := geoip2.Open(tmp); err != nil {
+	reader, err := geoip2.Open(tmp)
+	if reader != nil {
+		closeErr := reader.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
 		_ = os.Remove(tmp)
 		u.logf("geo mmdb: %s: invalid mmdb (%v)", url, err)
 		return "", false

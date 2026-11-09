@@ -25,6 +25,7 @@ import (
 	"go.etcd.io/bbolt"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
@@ -33,6 +34,8 @@ var ErrNotFound = errors.New("proxy not found")
 
 // ErrSourceNotFound is returned by GetSource when no source has the given ID.
 var ErrSourceNotFound = errors.New("source not found")
+
+var ErrSourceConflict = errors.New("source configuration already exists")
 
 // ErrEmptyProxyID is returned by Save/BulkSave when a proxy has no ID.
 var ErrEmptyProxyID = errors.New("proxy has empty ID")
@@ -61,7 +64,8 @@ type Filter struct {
 	Search string
 	// Source filters by the node's originating source name (model.Proxy.Source).
 	// Empty means any source.
-	Source string
+	Source   string
+	SourceID string
 	// Enabled filters by the node's Enabled flag (model.Proxy.Enabled). nil
 	// means any; a pointer is used so "disabled" (false) is distinct from
 	// "omitted" (nil) — otherwise filtering for disabled nodes would be
@@ -72,22 +76,41 @@ type Filter struct {
 	Anonymity string
 }
 
-// Source is a fetch source record persisted alongside its runtime state so the
-// sources page (API_CONTRACT.md §4) survives restarts. The ID is a stable hash
-// of name+url so re-adding the same source is idempotent.
+// Source persists configuration and runtime state; ID is derived from name and URL.
 type Source struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	URL             string    `json:"url"`
-	Type            string    `json:"type"`   // subscription|manual|list|geonode|clash|base64
-	Format          string    `json:"format"` // auto|base64|clash|json|raw|csv
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	Type   string `json:"type"`   // subscription|manual|list|geonode|clash|base64
+	Format string `json:"format"` // auto|base64|clash|json|raw|csv
+	// Scheme is the default proxy scheme for type-less listparser entries
+	// (e.g. "socks5"). Empty falls back to the adapter default (http). It is
+	// persisted so a socks-only source survives the store→config round trip;
+	// without it every list source is re-labeled http and SOCKS endpoints are
+	// dialed as HTTP proxies.
+	Scheme string `json:"scheme"`
+	// TimeoutS bounds a single fetch of this source in seconds; <=0 means the
+	// Manager applies defaultSourceTimeout. Persisted for the same reason.
+	TimeoutS        int       `json:"timeout_s"`
 	Enabled         bool      `json:"enabled"`
 	RefreshInterval string    `json:"refresh_interval"` // e.g. "6h"
 	LastRefresh     time.Time `json:"last_refresh"`
 	NextRefresh     time.Time `json:"next_refresh"`
 	NodeCount       int       `json:"node_count"`
+	CheckedCount    int       `json:"checked_count"`
+	HealthyCount    int       `json:"healthy_count"`
 	Quality         string    `json:"quality"` // excellent|good|fair|poor
 	LastError       string    `json:"last_error"`
+}
+
+func (s Source) EffectiveRefreshInterval(fallback time.Duration) time.Duration {
+	if d, err := time.ParseDuration(s.RefreshInterval); err == nil && d > 0 {
+		return d
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 6 * time.Hour
 }
 
 // Store is the proxy + source + user persistence interface.
@@ -105,7 +128,9 @@ type Store interface {
 	DeleteStale(ctx context.Context, before time.Time) (int, error)
 
 	// Source CRUD.
+	InitSources(ctx context.Context, sources []Source) error
 	SaveSource(ctx context.Context, s Source) error
+	UpdateSource(ctx context.Context, id string, update func(*Source) error) error
 	GetSource(ctx context.Context, id string) (Source, error)
 	ListSources(ctx context.Context) ([]Source, error)
 	DeleteSource(ctx context.Context, id string) error
@@ -130,6 +155,136 @@ type Store interface {
 	Restore(ctx context.Context, r io.Reader) error
 }
 
+// The JSON snapshot wire format shared by the memory and SQL backends. Backup
+// emits an envelope carrying a format marker and a version, followed by the
+// four ID-keyed collections. Restore checks the marker/version and the required
+// collections BEFORE touching live state, so an unrelated JSON document (or a
+// truncated one) is rejected instead of silently clearing the database.
+const (
+	// snapshotFormat is the fixed marker every Astroxy JSON backup carries.
+	snapshotFormat = "astroxy"
+	// snapshotVersion identifies the current envelope layout. Bump it when the
+	// on-disk shape changes incompatibly; Restore rejects any other value.
+	snapshotVersion = 1
+)
+
+// storeSnapshot is the JSON wire form shared by memStore and sqlStore backups,
+// so a snapshot produced by one backend restores into the other. Proxies,
+// Sources, and Users are required: Backup always emits them (as at least "{}"),
+// so a nil map after decode means the document did not carry that collection.
+// Sessions is optional — the memory backend has no session table and omits it
+// — and is kept as raw JSON keyed by token so the sessionRecord envelope
+// round-trips verbatim.
+type storeSnapshot struct {
+	Format   string                     `json:"format"`
+	Version  int                        `json:"version"`
+	Proxies  map[string]model.Proxy     `json:"proxies"`
+	Sources  map[string]Source          `json:"sources"`
+	Users    map[string]User            `json:"users"`
+	Sessions map[string]json.RawMessage `json:"sessions,omitempty"`
+}
+
+// decodeSnapshot is the single gate every JSON Restore runs before mutating
+// live state. It accepts two document shapes and rejects everything else:
+//
+//   - Envelope (current): carries format:"astroxy" and version:1. The marker
+//     must match exactly and the version must be current, else the document is
+//     rejected — this is the R15 protection against an unrelated JSON body
+//     (e.g. {"description":"..."}) silently wiping the store.
+//   - Legacy (pre-envelope): no format and no version field. Backups written
+//     before the envelope was introduced are structurally identical minus those
+//     two fields, so they are still accepted for upgrade compatibility.
+//
+// The legacy discriminator is that the document must carry ALL THREE required
+// top-level collections (proxies/sources/users) as objects AND every decoded
+// record must be stored under its own ID. A genuine Backup always emits those
+// three maps (even an empty store emits "{}" for each), so every real legacy
+// backup passes while an unrelated document — which has none of them — fails.
+// A document carrying a version stamp but no format marker, or collections of
+// the wrong shape, is likewise rejected. All errors are returned before the
+// caller touches its store, so a rejected document leaves the existing data
+// intact.
+func decodeSnapshot(r io.Reader) (storeSnapshot, error) {
+	var snap storeSnapshot
+	decoder := json.NewDecoder(r)
+	if err := decoder.Decode(&snap); err != nil {
+		return storeSnapshot{}, fmt.Errorf("decode snapshot: %w", err)
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return storeSnapshot{}, fmt.Errorf("invalid snapshot: multiple JSON documents")
+		}
+		return storeSnapshot{}, fmt.Errorf("read snapshot end: %w", err)
+	}
+	switch {
+	case snap.Format != "":
+		// Current envelope: an explicit marker must be ours and current.
+		if snap.Format != snapshotFormat {
+			return storeSnapshot{}, fmt.Errorf("not an Astroxy backup: invalid format marker %q", snap.Format)
+		}
+		if snap.Version != snapshotVersion {
+			return storeSnapshot{}, fmt.Errorf("unsupported Astroxy backup version %d (want %d)", snap.Version, snapshotVersion)
+		}
+	case snap.Version != 0:
+		// A version stamp with no format marker is not a shape Backup ever
+		// produced, so it is not ours.
+		return storeSnapshot{}, fmt.Errorf("not an Astroxy backup: version %d without a format marker", snap.Version)
+	}
+	if snap.Proxies == nil || snap.Sources == nil || snap.Users == nil {
+		return storeSnapshot{}, fmt.Errorf(
+			"not an Astroxy backup: required collections missing (proxies present=%t, sources present=%t, users present=%t)",
+			snap.Proxies != nil, snap.Sources != nil, snap.Users != nil)
+	}
+	if err := validateSnapshotKeys(snap); err != nil {
+		return storeSnapshot{}, err
+	}
+	return snap, nil
+}
+
+// validateSnapshotKeys rejects a snapshot whose map key does not match the
+// decoded record's own ID (or an empty key), and requires every session entry
+// to be a JSON object under a non-empty token. A mismatch means the document
+// was not produced by Backup or is corrupt, so importing it would silently
+// re-key records; rejecting is safer.
+func validateSnapshotKeys(snap storeSnapshot) error {
+	for id, p := range snap.Proxies {
+		if id == "" || p.ID != id {
+			return fmt.Errorf("invalid snapshot: proxy key %q does not match record ID %q", id, p.ID)
+		}
+	}
+	for id, src := range snap.Sources {
+		if id == "" || src.ID != id {
+			return fmt.Errorf("invalid snapshot: source key %q does not match record ID %q", id, src.ID)
+		}
+	}
+	for id, u := range snap.Users {
+		if id == "" || u.ID != id {
+			return fmt.Errorf("invalid snapshot: user key %q does not match record ID %q", id, u.ID)
+		}
+	}
+	for token, raw := range snap.Sessions {
+		if token == "" {
+			return fmt.Errorf("invalid snapshot: session with empty token")
+		}
+		if err := validateSnapshotSession(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSnapshotSession(raw []byte) error {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return fmt.Errorf("invalid snapshot: session is not a JSON object: %w", err)
+	}
+	if record == nil {
+		return errors.New("invalid snapshot: session is null")
+	}
+	return nil
+}
+
 // bboltStore persists proxies and sources to a single BoltDB file.
 type bboltStore struct {
 	db           *bbolt.DB
@@ -147,6 +302,10 @@ var sessionBucket = []byte("sessions")
 // userBucket is the bbolt bucket mapping User.ID → JSON-encoded User (RBAC
 // managed accounts, C9). Created in OpenBoltStore alongside the other buckets.
 var userBucket = []byte("users")
+
+var metadataBucket = []byte("metadata")
+
+const sourcesInitializedKey = "sources_initialized"
 
 // OpenBoltStore opens (or creates) the bbolt database at path and ensures the
 // proxies and sources buckets exist.
@@ -188,6 +347,16 @@ func OpenBoltStore(path string) (Store, error) {
 // packages can attach additional buckets/adapters (e.g. a TokenStore) to the
 // same database file rather than opening a second handle.
 func (s *bboltStore) DB() *bbolt.DB { return s.db }
+
+// ProxyVersion changes on every committed write, including backup restores.
+func (s *bboltStore) ProxyVersion(ctx context.Context) (uint64, error) {
+	var version uint64
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		version = uint64(tx.ID())
+		return ctx.Err()
+	})
+	return version, err
+}
 
 // TokenStore returns an auth.TokenStore backed by the sessions bbolt bucket,
 // sharing this store's *bbolt.DB handle. main.go uses it to persist auth
@@ -311,111 +480,125 @@ func (s *bboltStore) Backup(_ context.Context, w io.Writer) error {
 	})
 }
 
-// Restore replaces the live database contents in place from a bbolt image read
-// from r. It deliberately does NOT close and reopen s.db: the live *bbolt.DB
-// handle is shared with the API server, the token store, and the audit
-// buffer, and closing it would leave every one of those callers holding a dead
-// pointer. Instead, the uploaded image is materialized as a separate
-// read-only bbolt.DB, its bucket contents are read into memory under a single
-// View transaction, and a single Update transaction on the live database
-// clears each known bucket and copies every key+value from the snapshot. This
-// keeps the live handle valid throughout — callers holding the *Store (the
-// API server, the token store) keep working. Buckets present in the live DB
-// but absent from the snapshot are still cleared, so a restore never leaves
-// stale records behind.
-//
-// The snapshot is first written to a temp file because bbolt.Open requires a
-// file path (it mmaps it); streaming straight from r is not supported.
-func (s *bboltStore) Restore(_ context.Context, r io.Reader) error {
-	// Materialize the uploaded image to a temp file so bbolt can mmap it. The
-	// temp file is removed before returning regardless of outcome.
+// Restore validates the uploaded image before replacing the live buckets.
+func (s *bboltStore) Restore(ctx context.Context, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp("", "astroxy-restore-*.db")
 	if err != nil {
 		return fmt.Errorf("create restore temp file: %w", err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if _, err := io.Copy(tmp, r); err != nil {
+	defer func() {
 		_ = tmp.Close()
-		cleanup()
+		_ = os.Remove(tmp.Name())
+	}()
+	if _, err := io.Copy(tmp, r); err != nil {
 		return fmt.Errorf("write restore temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		cleanup()
 		return fmt.Errorf("close restore temp file: %w", err)
 	}
-	// Open the snapshot read-only. A bad image surfaces as a bbolt error here
-	// before we touch the live database.
-	srcDB, err := bbolt.Open(tmpName, 0o400, &bbolt.Options{Timeout: 2 * time.Second, ReadOnly: true})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	srcDB, err := bbolt.Open(tmp.Name(), 0o400, &bbolt.Options{Timeout: 2 * time.Second, ReadOnly: true})
 	if err != nil {
-		cleanup()
-		return fmt.Errorf("open restore snapshot (not a valid bbolt image?): %w", err)
+		return fmt.Errorf("open restore snapshot: %w", err)
 	}
-	defer func() {
-		_ = srcDB.Close()
-		cleanup()
-	}()
-
-	// The four top-level buckets the live store manages. A snapshot produced
-	// by Backup contains exactly these.
+	defer srcDB.Close()
 	buckets := [][]byte{s.bucket, s.sourceBucket, sessionBucket, userBucket}
-
-	// Read every bucket's key+value from the snapshot into memory. We cannot
-	// cross-read from a separate bbolt.DB handle inside the live write
-	// transaction, so snapshot all bytes up front. Values are copied because
-	// bbolt reuses its mmap buffers after the View transaction ends.
-	type kv struct{ k, v []byte }
-	snapshot := make(map[string][]kv, len(buckets))
-	if err := srcDB.View(func(tx *bbolt.Tx) error {
+	return srcDB.View(func(src *bbolt.Tx) error {
+		var validator boltSnapshotValidator
 		for _, name := range buckets {
-			b := tx.Bucket(name)
-			if b == nil {
-				// Bucket absent from snapshot → leave the in-memory slice nil;
-				// the live bucket will still be cleared below.
-				continue
+			bucket := src.Bucket(name)
+			if bucket == nil {
+				return fmt.Errorf("not an Astroxy backup: missing bucket %q", name)
 			}
-			pairs := []kv{}
-			if err := b.ForEach(func(k, v []byte) error {
-				pairs = append(pairs, kv{append([]byte(nil), k...), append([]byte(nil), v...)})
-				return nil
+			if err := bucket.ForEach(func(k, v []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return validator.validateRecord(string(name), k, v)
 			}); err != nil {
-				return err
+				return fmt.Errorf("validate restore snapshot: %w", err)
 			}
-			snapshot[string(name)] = pairs
 		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("read restore snapshot: %w", err)
-	}
-
-	// Replace the live buckets: clear each, then copy the snapshot pairs in.
-	return s.db.Update(func(tx *bbolt.Tx) error {
-		for _, name := range buckets {
-			dst := tx.Bucket(name)
-			if dst == nil {
-				// Should not happen — OpenBoltStore creates all four — but be
-				// defensive: recreate so Restore is idempotent.
-				dst, err = tx.CreateBucketIfNotExists(name)
+		// The separate source transaction keeps mmap values valid through commit.
+		return s.db.Update(func(dst *bbolt.Tx) error {
+			for _, name := range buckets {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if dst.Bucket(name) != nil {
+					if err := dst.DeleteBucket(name); err != nil {
+						return err
+					}
+				}
+				bucket, err := dst.CreateBucket(name)
 				if err != nil {
 					return err
 				}
-			}
-			// Clear existing keys. bbolt has no "truncate"; walk and delete.
-			c := dst.Cursor()
-			for k, _ := c.First(); k != nil; k, _ = c.Next() {
-				if err := c.Delete(); err != nil {
+				// Source keys are sorted; pack the rebuilt tree densely.
+				bucket.FillPercent = 0.9
+				if err := src.Bucket(name).ForEach(func(k, v []byte) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return bucket.Put(k, v)
+				}); err != nil {
 					return err
 				}
 			}
-			// Copy the snapshot bucket's pairs, if any.
-			for _, p := range snapshot[string(name)] {
-				if err := dst.Put(p.k, p.v); err != nil {
-					return err
-				}
+			metadata, err := dst.CreateBucketIfNotExists(metadataBucket)
+			if err != nil {
+				return err
 			}
-		}
-		return nil
+			if err := metadata.Put([]byte(sourcesInitializedKey), []byte("true")); err != nil {
+				return err
+			}
+			return ctx.Err()
+		})
 	})
+}
+
+type boltSnapshotValidator struct {
+	proxy  model.Proxy
+	source Source
+	user   User
+}
+
+func (v *boltSnapshotValidator) validateRecord(bucket string, key, data []byte) error {
+	if len(key) == 0 || len(data) == 0 {
+		return fmt.Errorf("invalid snapshot: %s contains an empty record or nested bucket", bucket)
+	}
+	var id string
+	switch bucket {
+	case "proxies":
+		v.proxy = model.Proxy{}
+		if err := json.Unmarshal(data, &v.proxy); err != nil {
+			return fmt.Errorf("invalid proxy record: %w", err)
+		}
+		id = v.proxy.ID
+	case "sources":
+		v.source = Source{}
+		if err := json.Unmarshal(data, &v.source); err != nil {
+			return fmt.Errorf("invalid source record: %w", err)
+		}
+		id = v.source.ID
+	case "users":
+		v.user = User{}
+		if err := json.Unmarshal(data, &v.user); err != nil {
+			return fmt.Errorf("invalid user record: %w", err)
+		}
+		id = v.user.ID
+	case "sessions":
+		return validateSnapshotSession(data)
+	}
+	if id != string(key) {
+		return fmt.Errorf("invalid snapshot: %s key %q does not match record ID %q", bucket, key, id)
+	}
+	return nil
 }
 
 // putProxy serializes and stores a proxy under its ID.
@@ -432,8 +615,14 @@ func putProxy(b *bbolt.Bucket, p model.Proxy) error {
 
 // matches reports whether p satisfies the filter.
 func matches(p model.Proxy, f Filter) bool {
-	if f.Country != "" && p.Country != f.Country {
-		return false
+	if f.Country != "" {
+		country := p.Country
+		if country == "" {
+			country = "unknown"
+		}
+		if !strings.EqualFold(country, f.Country) {
+			return false
+		}
 	}
 	if f.Scheme != "" && p.Scheme != f.Scheme {
 		return false
@@ -449,16 +638,25 @@ func matches(p model.Proxy, f Filter) bool {
 	if f.Status != "" && string(p.CurrentStatus()) != f.Status {
 		return false
 	}
-	if f.Region != "" && p.Region != f.Region {
-		return false
+	if f.Region != "" {
+		region := p.Region
+		if region == "" {
+			region = geo.RegionOf(p.Country)
+		}
+		if region != f.Region {
+			return false
+		}
 	}
 	if f.Source != "" && p.Source != f.Source {
+		return false
+	}
+	if f.SourceID != "" && p.SourceID != f.SourceID {
 		return false
 	}
 	if f.Enabled != nil && p.Enabled != *f.Enabled {
 		return false
 	}
-	if f.Anonymity != "" && p.Anonymity != f.Anonymity {
+	if f.Anonymity != "" && p.AnonymityOrUnknown() != f.Anonymity {
 		return false
 	}
 	if f.Search != "" {
@@ -475,6 +673,35 @@ func matches(p model.Proxy, f Filter) bool {
 
 // --- Source CRUD (bbolt) ---------------------------------------------------
 
+// InitSources seeds once; an initialized empty list stays empty across restarts.
+func (s *bboltStore) InitSources(_ context.Context, sources []Source) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		metadata, err := tx.CreateBucketIfNotExists(metadataBucket)
+		if err != nil {
+			return err
+		}
+		if metadata.Get([]byte(sourcesInitializedKey)) != nil {
+			return nil
+		}
+		b := tx.Bucket(s.sourceBucket)
+		if b.Stats().KeyN == 0 {
+			for _, src := range sources {
+				if src.ID == "" {
+					return ErrEmptySourceID
+				}
+				data, err := json.Marshal(src)
+				if err != nil {
+					return err
+				}
+				if err := b.Put([]byte(src.ID), data); err != nil {
+					return err
+				}
+			}
+		}
+		return metadata.Put([]byte(sourcesInitializedKey), []byte("true"))
+	})
+}
+
 // SaveSource upserts a source record by ID.
 func (s *bboltStore) SaveSource(_ context.Context, src Source) error {
 	if src.ID == "" {
@@ -486,6 +713,63 @@ func (s *bboltStore) SaveSource(_ context.Context, src Source) error {
 	}
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(s.sourceBucket).Put([]byte(src.ID), data)
+	})
+}
+
+// UpdateSource modifies an existing source atomically, including identity changes.
+func (s *bboltStore) UpdateSource(_ context.Context, id string, update func(*Source) error) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(s.sourceBucket)
+		data := b.Get([]byte(id))
+		if data == nil {
+			return ErrSourceNotFound
+		}
+		var src Source
+		if err := json.Unmarshal(data, &src); err != nil {
+			return err
+		}
+		oldName := src.Name
+		if err := update(&src); err != nil {
+			return err
+		}
+		if src.ID == "" {
+			return ErrEmptySourceID
+		}
+		if src.ID != id && b.Get([]byte(src.ID)) != nil {
+			return ErrSourceConflict
+		}
+		if src.ID != id || src.Name != oldName {
+			var changed []model.Proxy
+			if err := tx.Bucket(s.bucket).ForEach(func(_, raw []byte) error {
+				var proxy model.Proxy
+				if err := json.Unmarshal(raw, &proxy); err != nil {
+					return err
+				}
+				if proxy.SourceID == id {
+					proxy.SourceID, proxy.Source = src.ID, src.Name
+					changed = append(changed, proxy)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, proxy := range changed {
+				if err := putProxy(tx.Bucket(s.bucket), proxy); err != nil {
+					return err
+				}
+			}
+		}
+		data, err := json.Marshal(src)
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte(src.ID), data); err != nil {
+			return err
+		}
+		if src.ID != id {
+			return b.Delete([]byte(id))
+		}
+		return nil
 	})
 }
 

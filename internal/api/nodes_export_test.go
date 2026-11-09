@@ -96,14 +96,10 @@ func TestNodeUpdatePortOutOfRange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 8080, before.Port)
 
-	// PATCH with an out-of-range port; the returned node must keep port 8080.
-	// (The route is wired as PUT /api/nodes/{id}, not PATCH.)
+	// Invalid patches must report failure to the form.
 	patch := `{"port":99999}`
 	w := do(s, "PUT", "/api/nodes/"+id, tok, []byte(patch))
-	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
-	var n nodeDTO
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&n))
-	assert.Equal(t, 8080, n.Port, "out-of-range port must be ignored, not stored")
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
 
 	// And the persisted record still carries 8080.
 	after, err := st.Get(context.Background(), id)

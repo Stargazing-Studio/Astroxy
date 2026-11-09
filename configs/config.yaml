@@ -182,12 +182,10 @@ checker:
     # A proxy is alive if it can reach ANY probe target. cloudflare's
     # generate_204 is the primary (most universally reachable); the fallbacks
     # recover exits that can reach gstatic/baidu/etc but not cloudflare.
-    speedtest_url: http://cp.cloudflare.com/generate_204
+    speedtest_url: https://cp.cloudflare.com/generate_204
     speedtest_fallbacks:
-        - http://www.gstatic.com/generate_204
-        - http://www.baidu.com/
-        - http://1.1.1.1/cdn-cgi/trace
-        - http://detectportal.firefox.com/canonical.html
+        - https://www.gstatic.com/generate_204
+        - https://www.baidu.com/
     # Endpoints that echo the caller's IP, used to capture each alive node's EXIT
     # IP (the IP the wider internet sees — may differ from the node's own host IP
     # for relaying proxies). Tried in order after a node is confirmed alive; the
@@ -210,7 +208,7 @@ scheduler:
     # expiry has passed. 0 (default) disables expiry — nodes live until
     # manually removed or blacklisted. Manual nodes (created via /api/nodes)
     # never expire regardless of this setting.
-    node_ttl_s: 0
+    node_ttl_s: 86400
     # How often the reaper scans the store for expired nodes. Defaults to
     # 3600 (1h) via ApplyDefaults; a misconfigured 0 is clamped to the default
     # so it never spins in a tight loop. Only matters when node_ttl_s > 0.
@@ -318,20 +316,24 @@ ip_quality:
 user_agent: Astroxy/1.0
 auth:
     password: admin
-    # When set, /api/sub requires ?token=<sub_token> (or X-Sub-Token header).
-    # Lets you share a subscription URL without exposing the pool anonymously.
-    # Empty = public subscriptions (default; Clash clients have no session).
+    # Fail-closed subscription gate. /api/sub and /api/sub/merge REQUIRE a
+    # non-empty sub_token; requests must present it via ?token=<sub_token> or
+    # the X-Sub-Token header, else 401. When empty (this default) BOTH endpoints
+    # return 401 and serve no subscriptions at all — you MUST set a token and
+    # distribute a URL embedding ?token=... to clients. The token is never
+    # echoed to anonymous callers of /api/sub/meta.
     sub_token: ""
 entry:
     http_port: 8081
     socks_port: 1080
     bind_address: 127.0.0.1
     allow_lan: false
+    # Inclusive HTTP CONNECT + SOCKS5 range; restart to apply.
     enable_multi_port: false
     port_range_start: 0
     port_range_end: 0
     # Shared secret clients must present to use the entry listener. HTTP CONNECT
-    # clients send `Proxy-Authorization: Basic <auth_token>`; SOCKS5 clients do
+    # clients send `Proxy-Authorization: Basic <base64(username:auth_token)>`; SOCKS5 clients do
     # the RFC 1929 username/password sub-negotiation with password = auth_token.
     # Empty (default) keeps the listener OPEN (backward compatible) — the service
     # logs "open proxy" at startup. Set a strong random token whenever the
@@ -396,12 +398,22 @@ max_retries: 1
 retry_delay_ms: 200
 unhealthy_threshold: 3
 auto_blacklist: true
+# auto_refresh / refresh_interval_h: WIRED. auto_refresh=true starts the
+# periodic fetch loop every refresh_interval_h hours; auto_refresh=false
+# suppresses the periodic fetch entirely (refresh_on_startup still runs once at
+# boot). A refresh_interval_h <= 0 falls back to scheduler.fetch_interval_s.
 auto_refresh: true
-refresh_interval_h: 1
+refresh_interval_h: 0
 refresh_on_startup: true
+# false disables GeoIP resolution and background MMDB updates.
 enable_geoip: true
+# maxmind: configured MMDBs/fallback; ipinfo/ip2location: keyless online lookup.
+# Changing the provider requires a service restart.
 geoip_database: maxmind
+# Preferred region for new entry connections; falls back to other healthy nodes.
 preferred_regions: Any
 system_name: Astroxy
 log_level: info
+# enable_metrics: WIRED. false skips metrics construction and does not register
+# the public /api/metrics route (it returns 404); true (default) keeps both.
 enable_metrics: true

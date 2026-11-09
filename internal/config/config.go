@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 )
 
 // DefaultPassword is the placeholder password used when the configured password
@@ -63,10 +65,7 @@ type Config struct {
 // AuthConfig holds the session password.
 type AuthConfig struct {
 	Password string `yaml:"password"`
-	// SubToken, when non-empty, gates /api/sub behind a ?token= query that must
-	// match. Lets an operator share a subscription URL without exposing the
-	// full pool to anonymous callers. Empty (default) leaves /api/sub public
-	// (Clash clients have no session) — the original behaviour.
+	// Empty disables public subscriptions; configured tokens are required on feed requests.
 	SubToken string `yaml:"sub_token"`
 }
 
@@ -82,7 +81,7 @@ type EntryConfig struct {
 
 	// AuthToken, when non-empty, requires clients to authenticate on the entry
 	// listener. HTTP CONNECT clients must send
-	//   Proxy-Authorization: Basic <auth_token>
+	//   Proxy-Authorization: Basic <base64(username:auth_token)>
 	// and SOCKS5 clients must perform the RFC 1929 username/password
 	// sub-negotiation with password == auth_token. The compare is constant-time.
 	// Empty (default) leaves the listener open for backward compatibility — the
@@ -183,12 +182,13 @@ type RuleConfig struct {
 // SourceConfig describes a single fetch source. The Type selects which source
 // adapter handles it; URL is the address for HTTP-backed sources.
 type SourceConfig struct {
-	Name     string `yaml:"name"`
-	Type     string `yaml:"type"` // listparser | clashyaml | v2base64 | geonode
-	URL      string `yaml:"url"`
-	Enabled  bool   `yaml:"enabled"`
-	Scheme   string `yaml:"scheme"` // default scheme for type-less listparser entries
-	TimeoutS int    `yaml:"timeout_s"`
+	Name            string `yaml:"name"`
+	Type            string `yaml:"type"` // listparser | clashyaml | v2base64 | geonode
+	URL             string `yaml:"url"`
+	Enabled         bool   `yaml:"enabled"`
+	Scheme          string `yaml:"scheme"` // default scheme for type-less listparser entries
+	TimeoutS        int    `yaml:"timeout_s"`
+	RefreshInterval string `yaml:"refresh_interval,omitempty"`
 }
 
 // CheckerConfig controls the verification worker pool.
@@ -300,14 +300,13 @@ type APIConfig struct {
 	EventRingCapacity int `yaml:"event_ring_capacity"`
 }
 
-// GeoConfig configures GeoIP resolution. MMDBPath is optional; when absent the
-// online fallback resolver is used.
+// GeoConfig configures the maxmind provider's local databases and online fallback.
 //
 // MMDBSources enables offline multi-source GeoIP: a list of MMDB download URLs
 // fetched and refreshed on MMDBRefreshInterval (default 24h). All downloaded
 // databases are queried as a federation — the first source returning a valid
 // 2-letter ISO country code wins — so a single source's blind spots are
-// covered by the others. When set, this takes priority over MMDBPath and the
+// covered by the others. For maxmind, this takes priority over MMDBPath and the
 // online resolver.
 type GeoConfig struct {
 	MMDBPath            string   `yaml:"mmdb_path"`
@@ -337,8 +336,8 @@ type IPQualityConfig struct {
 	RefreshInterval string   `yaml:"refresh_interval"`
 }
 
-// UnmarshalYAML seeds the three "default true" boolean fields before decoding
-// the YAML into the config. yaml.v3's node decoding only overwrites fields that
+// UnmarshalYAML seeds the "default true" boolean fields before decoding the
+// YAML into the config. yaml.v3's node decoding only overwrites fields that
 // are present in the document, so an explicit "false" in the YAML survives
 // while an omitted field keeps its seeded default. This is the only way to have
 // a true default for a bool without a *bool pointer (which would ripple through
@@ -349,6 +348,16 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	r := (*raw)(c)
 	// Seed the default-true booleans; absent-in-YAML fields keep these values
 	// while an explicit "false" overwrites them.
+	//
+	// AutoRefresh and EnableGeoIP are seeded here for a migration reason, not
+	// just a UX one: both only became *effective* in this release (previously
+	// they were stored but never consulted — the fetch loop always ran and geo
+	// always resolved). A config.yaml written before that keeps running the old
+	// behaviour only if an omitted key decodes back to true. Without this seed
+	// an upgrade would silently stop periodic fetching and geo resolution,
+	// because the new consumers read the Go zero value.
+	r.AutoRefresh = true
+	r.EnableGeoIP = true
 	r.AutoBlacklist = true
 	r.EnableMetrics = true
 	r.RefreshOnStartup = true
@@ -426,22 +435,12 @@ func (c *Config) ApplyDefaults() {
 		c.Checker.TimeoutS = 8
 	}
 	if c.Checker.SpeedtestURL == "" {
-		// A lightweight 204 reachability endpoint (Google's), used to confirm a
-		// proxy can tunnel an HTTP request. Reliable globally and returns no
-		// body, so every passing proxy is recorded alive regardless of speedtest
-		// download size. Swap for an echo URL (httpbin/...) in config to also
-		// measure download speed.
-		c.Checker.SpeedtestURL = "http://www.gstatic.com/generate_204"
+		c.Checker.SpeedtestURL = "https://cp.cloudflare.com/generate_204"
 	}
 	if len(c.Checker.SpeedtestFallbacks) == 0 {
-		// A proxy is alive if it reaches ANY probe target. These fallbacks catch
-		// exits that can reach Cloudflare/Baidu capture-portal endpoints but not
-		// gstatic (measured at ~11% of otherwise-"dead" free proxies).
 		c.Checker.SpeedtestFallbacks = []string{
-			"http://cp.cloudflare.com/generate_204",
-			"http://www.baidu.com/",
-			"http://1.1.1.1/cdn-cgi/trace",
-			"http://detectportal.firefox.com/canonical.html",
+			"https://www.gstatic.com/generate_204",
+			"https://www.baidu.com/",
 		}
 	}
 	if len(c.Checker.EgressEchoURLs) == 0 {
@@ -576,7 +575,7 @@ func (c *Config) ApplyDefaults() {
 	if c.IPQuality.RefreshInterval == "" {
 		c.IPQuality.RefreshInterval = "24h"
 	}
-	if len(c.IPQuality.ASNSources) == 0 {
+	if c.IPQuality.ASNSources == nil {
 		// MaxMind GeoLite2-ASN (via the P3TERX mirror that bundles all GeoLite2
 		// editions). Gives the AS number + org name; org-name keyword match flags
 		// datacenter ranges.
@@ -584,13 +583,13 @@ func (c *Config) ApplyDefaults() {
 			"https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-ASN.mmdb",
 		}
 	}
-	if len(c.IPQuality.VPNSources) == 0 {
+	if c.IPQuality.VPNSources == nil {
 		// X4BNet lists_vpn: curated VPN CIDR list, MIT-licensed.
 		c.IPQuality.VPNSources = []string{
 			"https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt",
 		}
 	}
-	if len(c.IPQuality.TorSources) == 0 {
+	if c.IPQuality.TorSources == nil {
 		// The Tor Project's bulk exit list — one IP per line, refreshed hourly.
 		c.IPQuality.TorSources = []string{
 			"https://check.torproject.org/torbulkexitlist",
@@ -630,8 +629,8 @@ func (c *Config) ApplyDefaults() {
 	// "false" in the file survives. Do NOT force them here — that would clobber
 	// an operator's explicit false on the ApplySettings-then-ApplyDefaults path
 	// used by PUT /api/config.
-	if c.RefreshIntervalH <= 0 {
-		c.RefreshIntervalH = 6
+	if c.RefreshIntervalH < 0 {
+		c.RefreshIntervalH = 0
 	}
 	if c.SystemName == "" {
 		c.SystemName = "Astroxy"
@@ -642,6 +641,7 @@ func (c *Config) ApplyDefaults() {
 	if c.GeoIPDatabase == "" {
 		c.GeoIPDatabase = "maxmind"
 	}
+	c.PreferredRegions, _ = geo.NormalizeRegionPreference(c.PreferredRegions)
 	if c.Entry.BindAddress == "" {
 		c.Entry.BindAddress = "0.0.0.0"
 	}
@@ -653,6 +653,32 @@ func (c *Config) ApplyDefaults() {
 // Validate checks the config for internal consistency. It is called after
 // applyDefaults, so it can rely on the defaults being present.
 func (c *Config) Validate() error {
+	for _, value := range []struct {
+		name string
+		n    int
+		unit time.Duration
+	}{
+		{"checker.timeout_s", c.Checker.TimeoutS, time.Second},
+		{"scheduler.fetch_interval_s", c.Scheduler.FetchIntervalS, time.Second},
+		{"scheduler.check_interval_s", c.Scheduler.CheckIntervalS, time.Second},
+		{"scheduler.node_ttl_s", c.Scheduler.NodeTTLS, time.Second},
+		{"scheduler.reaper_interval_s", c.Scheduler.ReaperIntervalS, time.Second},
+		{"refresh_interval_h", c.RefreshIntervalH, time.Hour},
+		{"retry_delay_ms", c.RetryDelayMs, time.Millisecond},
+		{"api.read_timeout_s", c.API.ReadTimeoutS, time.Second},
+		{"api.write_timeout_s", c.API.WriteTimeoutS, time.Second},
+		{"api.idle_timeout_s", c.API.IdleTimeoutS, time.Second},
+		{"api.traffic_sample_interval_s", c.API.TrafficSampleIntervalS, time.Second},
+		{"geo.timeout_s", c.Geo.TimeoutS, time.Second},
+		{"entry.sticky.ttl_seconds", c.Entry.Sticky.TTLSeconds, time.Second},
+	} {
+		if int64(value.n) > int64((1<<63-1)/value.unit) {
+			return fmt.Errorf("%s exceeds the supported duration range", value.name)
+		}
+	}
+	if c.Scheduler.NodeTTLS < 0 {
+		return fmt.Errorf("scheduler.node_ttl_s must be >= 0")
+	}
 	if c.Checker.Concurrency <= 0 {
 		return fmt.Errorf("checker.concurrency must be > 0")
 	}
@@ -686,6 +712,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("api.addr must be set")
 	}
 	for i, s := range c.Sources {
+		if int64(s.TimeoutS) > int64((1<<63-1)/time.Second) {
+			return fmt.Errorf("sources[%d].timeout_s exceeds the supported duration range", i)
+		}
 		if !s.Enabled {
 			continue
 		}
@@ -697,6 +726,11 @@ func (c *Config) Validate() error {
 		}
 		if needsURL(s.Type) && s.URL == "" {
 			return fmt.Errorf("sources[%d].url is required for type %q", i, s.Type)
+		}
+		if s.RefreshInterval != "" {
+			if d, err := time.ParseDuration(s.RefreshInterval); err != nil || d <= 0 {
+				return fmt.Errorf("sources[%d].refresh_interval must be a positive duration", i)
+			}
 		}
 	}
 	// v2 validation.
@@ -711,9 +745,18 @@ func (c *Config) Validate() error {
 	if c.Entry.SOCKSPort < 0 || c.Entry.SOCKSPort > 65535 {
 		return fmt.Errorf("entry.socks_port out of range")
 	}
+	if c.Entry.HTTPPort > 0 && c.Entry.HTTPPort == c.Entry.SOCKSPort {
+		return fmt.Errorf("entry.http_port and entry.socks_port must differ")
+	}
 	if c.Entry.EnableMultiPort {
-		if c.Entry.PortRangeStart > c.Entry.PortRangeEnd {
-			return fmt.Errorf("entry.port_range_start > port_range_end")
+		start, end := c.Entry.PortRangeStart, c.Entry.PortRangeEnd
+		if start < 1 || end > 65535 || start > end {
+			return fmt.Errorf("entry multi-port range must satisfy 1 <= start <= end <= 65535")
+		}
+		for _, port := range []int{c.Entry.HTTPPort, c.Entry.SOCKSPort} {
+			if port >= start && port <= end {
+				return fmt.Errorf("entry multi-port range overlaps dedicated port %d", port)
+			}
 		}
 	}
 	// Sticky load-balance strategy: must be one of the supported P2C scoring
@@ -781,6 +824,9 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("geoip_database %q is not supported", c.GeoIPDatabase)
 	}
+	if _, valid := geo.NormalizeRegionPreference(c.PreferredRegions); !valid {
+		return fmt.Errorf("preferred_regions %q is not supported", c.PreferredRegions)
+	}
 	// Auth password: we do NOT hard-reject a short password (that would break
 	// existing deployments and the first-run bootstrap that relies on the
 	// documented "admin" default), but we surface a warning so the operator
@@ -800,7 +846,7 @@ func (c *Config) Validate() error {
 // needsURL reports whether a source type requires a URL.
 func needsURL(t string) bool {
 	switch t {
-	case "listparser", "clashyaml", "v2base64", "geonode":
+	case "listparser", "clashyaml", "v2base64", "geonode", "subscription":
 		return true
 	}
 	return false
@@ -809,6 +855,14 @@ func needsURL(t string) bool {
 // FetchInterval returns the configured fetch interval as a duration.
 func (c *Config) FetchInterval() time.Duration {
 	return time.Duration(c.Scheduler.FetchIntervalS) * time.Second
+}
+
+// EffectiveRefreshInterval is the default for sources without their own interval.
+func (c *Config) EffectiveRefreshInterval() time.Duration {
+	if c.AutoRefresh && c.RefreshIntervalH > 0 {
+		return time.Duration(c.RefreshIntervalH) * time.Hour
+	}
+	return c.FetchInterval()
 }
 
 // CheckInterval returns the configured check interval as a duration.

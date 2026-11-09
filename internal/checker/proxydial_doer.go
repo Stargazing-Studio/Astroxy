@@ -1,176 +1,99 @@
 package checker
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
-// proxyDialDoer is the Prober + Measurer for ss/vmess/trojan (and SOCKS4). It
-// uses proxydial to establish a real protocol handshake to the node and tunnel
-// an HTTP GET to the probe target. A handshake failure (bad cipher, wrong uuid,
-// TLS fail, node not speaking the protocol) surfaces as a Probe error so the
-// node is marked NOT alive rather than falsely alive — bare TCP reachability is
-// not protocol verification.
-//
-// For vmess transports this package does not implement (grpc/h2) proxydial
-// returns proxydial.ErrUnsupported; the node fails the probe (never a full pass).
-type proxyDialDoer struct {
-	// targetHost lets tests pin the probe target (e.g. an in-process server).
-	// When empty the speedtest URL's host:port is used.
-	targetHost string
+type proxyDialDoer struct{ targetHost string }
+
+func (d *proxyDialDoer) client(p model.Proxy, timeout time.Duration) *http.Client {
+	tr := &http.Transport{DisableKeepAlives: true, ForceAttemptHTTP2: false}
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if d.targetHost != "" {
+			address = d.targetHost
+		}
+		return proxydial.DialContext(ctx, p, address)
+	}
+	return &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// Probe opens a real handshake to the node and tunnels a bodyless HTTP GET to
-// targetURL to confirm the node can relay a request. It returns the measured
-// latency and response headers (for anonymity/geo). An error means the node is
-// NOT alive. No body is downloaded here — that is Measure's job, run only on
-// nodes that already passed Probe.
-func (d *proxyDialDoer) Probe(ctx context.Context, p model.Proxy, speedtestURL string, timeout time.Duration) (Result, error) {
-	target := d.targetHost
-	if target == "" {
-		tu, err := httpURLHostPort(speedtestURL)
-		if err != nil {
-			return Result{}, fmt.Errorf("probe: bad target url: %w", err)
-		}
-		target = tu
-	}
-	dialer, err := proxydial.New(p)
-	if err != nil {
-		return Result{}, fmt.Errorf("probe: %w", err)
-	}
-	// Bound the whole handshake. The caller's ctx is the long-lived check-run
-	// context with no deadline, so without this a node that accepts TCP but
-	// never completes its protocol handshake (common for misbehaving SOCKS4/ss/
-	// trojan nodes) blocks io.ReadFull / tls.HandshakeContext forever — hanging
-	// a worker and stalling the check (observed: 24 nodes stuck for 10+ min).
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	start := time.Now()
-	conn, err := dialer.Dial(ctx, p, target)
-	if err != nil {
-		return Result{}, fmt.Errorf("probe: handshake: %w", err)
-	}
-	defer conn.Close()
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedtestURL, nil)
+func (d *proxyDialDoer) Probe(ctx context.Context, p model.Proxy, target string, timeout time.Duration) (Result, error) {
+	client := d.client(p, timeout)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := writeHTTPRequest(conn, req); err != nil {
-		return Result{}, fmt.Errorf("probe: write request: %w", err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
+	start := time.Now()
+	resp, err := client.Do(req)
 	if err != nil {
-		return Result{}, fmt.Errorf("probe: read response: %w", err)
+		return Result{}, err
 	}
 	defer resp.Body.Close()
-	// Discard the body (connectivity only); drain so the conn closes promptly.
-	_, _ = io.Copy(io.Discard, resp.Body)
-	latency := int(time.Since(start).Milliseconds())
-	return Result{
-		LatencyMs: latency,
-		Headers:   resp.Header,
-		EgressIP:  egressIPFromResponse(resp),
-	}, nil
+	if err = probeStatusError(resp); err != nil {
+		return Result{}, err
+	}
+	if err = validateProbeResponse(req, resp); err != nil {
+		return Result{}, err
+	}
+	return Result{LatencyMs: max(1, int(time.Since(start).Milliseconds())), StatusCode: resp.StatusCode, Headers: resp.Header, EgressIP: egressIPFromResponse(resp)}, nil
 }
 
-// Measure re-handshakes to the node and downloads downloadBytes to gauge KBps.
-// It is called ONLY on nodes already confirmed reachable by Probe, so an error
-// here means the speed is unknown (SpeedKBps stays 0) — NOT that the node is
-// dead. A fresh handshake is simplest given the tunnel from Probe is already
-// closed; alive ss/vmess/trojan nodes are rare, so the extra dial is cheap.
-func (d *proxyDialDoer) Measure(ctx context.Context, p model.Proxy, speedtestURL string, downloadBytes int, timeout time.Duration) (int, error) {
-	target := d.targetHost
-	if target == "" {
-		tu, err := httpURLHostPort(speedtestURL)
-		if err != nil {
-			return 0, fmt.Errorf("measure: bad target url: %w", err)
-		}
-		target = tu
-	}
-	dialer, err := proxydial.New(p)
-	if err != nil {
-		return 0, fmt.Errorf("measure: %w", err)
-	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	conn, err := dialer.Dial(ctx, p, target)
-	if err != nil {
-		return 0, fmt.Errorf("measure: handshake: %w", err)
-	}
-	defer conn.Close()
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedtestURL, nil)
+func (d *proxyDialDoer) Measure(ctx context.Context, p model.Proxy, target string, downloadBytes int, timeout time.Duration) (int, error) {
+	client := d.client(p, timeout)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 0, err
 	}
-	if err := writeHTTPRequest(conn, req); err != nil {
-		return 0, fmt.Errorf("measure: write request: %w", err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("measure: read response: %w", err)
+		return 0, err
 	}
 	defer resp.Body.Close()
-	buf := make([]byte, downloadBytes)
-	n, _ := io.ReadFull(resp.Body, buf)
-	return n, nil
+	if err = probeStatusError(resp); err != nil {
+		return 0, err
+	}
+	n, err := io.CopyN(io.Discard, resp.Body, int64(downloadBytes))
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		err = nil
+	}
+	return int(n), err
 }
 
-// httpURLHostPort extracts host:port from an http(s) URL, defaulting to 80/443.
-func httpURLHostPort(rawURL string) (string, error) {
-	u, err := url.Parse(rawURL)
+func httpURLHostPort(raw string) (string, error) {
+	u, err := url.Parse(raw)
 	if err != nil {
 		return "", err
 	}
-	host := u.Hostname()
+	if u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("invalid HTTP URL %q", raw)
+	}
 	port := u.Port()
 	if port == "" {
+		port = "80"
 		if u.Scheme == "https" {
 			port = "443"
-		} else {
-			port = "80"
 		}
 	}
-	if host == "" {
-		return "", fmt.Errorf("no host in %q", rawURL)
-	}
-	return net.JoinHostPort(host, port), nil
+	return net.JoinHostPort(u.Hostname(), port), nil
 }
 
-// writeHTTPRequest writes a minimal HTTP/1.1 GET to w using the request URL.
-func writeHTTPRequest(w io.Writer, req *http.Request) error {
-	path := req.URL.RequestURI()
-	if path == "" {
-		path = "/"
-	}
-	host := req.URL.Host
-	if host == "" {
-		host = req.Host
-	}
-	if _, err := fmt.Fprintf(w, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: astroxy-probe\r\n\r\n", path, host); err != nil {
-		return err
+func writeHTTPRequest(w io.Writer, req *http.Request) error { return req.Write(w) }
+
+func validateProbeResponse(req *http.Request, resp *http.Response) error {
+	if req.URL.Path == "/generate_204" && resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("probe: expected 204, received %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -184,12 +107,10 @@ func egressIPFromResponse(resp *http.Response) string {
 		if v == "" {
 			continue
 		}
-		for i := 0; i < len(v); i++ {
-			if v[i] == ',' {
-				return v[:i]
-			}
+		first, _, _ := strings.Cut(v, ",")
+		if ip := validIP(strings.TrimSpace(first)); ip != "" {
+			return ip
 		}
-		return v
 	}
 	return ""
 }

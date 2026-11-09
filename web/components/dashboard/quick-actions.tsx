@@ -16,6 +16,7 @@ import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
+import { useAuth } from '@/lib/auth-context'
 import {
   Zap,
   RefreshCw,
@@ -68,6 +69,8 @@ const actions = [
 ]
 
 export function QuickActions() {
+  const { role } = useAuth()
+  const canEdit = role === 'admin' || role === 'operator'
   const router = useRouter()
   const { t } = useI18n()
   const [loadingId, setLoadingId] = useState<string | null>(null)
@@ -180,7 +183,7 @@ export function QuickActions() {
                   isError && 'bg-destructive hover:bg-destructive/90'
                 )}
                 onClick={() => handleAction(action.id)}
-                disabled={loadingId !== null && loadingId !== action.id}
+                disabled={loadingId !== null || (!canEdit && action.id !== 'settings')}
               >
                 {isLoading && !result ? (
                   <Loader2 className="h-4 w-4 animate-spin" />

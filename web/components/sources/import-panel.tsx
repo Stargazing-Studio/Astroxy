@@ -1,10 +1,9 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
-import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
@@ -48,13 +47,14 @@ interface ImportResultDisplay {
   imported?: number
 }
 
-export function ImportPanel() {
+export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
   const router = useRouter()
   const { t } = useI18n()
   const [content, setContent] = useState('')
   const [isImporting, setIsImporting] = useState(false)
   const [isParsing, setIsParsing] = useState(false)
-  const [parseProgress, setParseProgress] = useState(0)
+  const parseRequest = useRef<AbortController | null>(null)
+  useEffect(() => () => { parseRequest.current?.abort() }, [])
   const [detectedFormat, setDetectedFormat] = useState<string | null>(null)
   const [parsedResult, setParsedResult] = useState<ParsedResult | null>(null)
   const [importResult, setImportResult] = useState<ImportResultDisplay | null>(null)
@@ -102,19 +102,19 @@ export function ImportPanel() {
   }
 
   const handleParse = async () => {
-    if (!content.trim()) return
+    if (readOnly || !content.trim()) return
 
     setIsParsing(true)
     setParsedResult(null)
     setImportResult(null)
-    setParseProgress(0)
 
-    const interval = setInterval(() => {
-      setParseProgress((prev) => Math.min(prev + 10, 90))
-    }, 100)
+    parseRequest.current?.abort()
+    const controller = new AbortController()
+    parseRequest.current = controller
 
     try {
-      const res: ImportParseResult = await api.importer.parse(content, detectedFormat || undefined)
+      const res: ImportParseResult = await api.importer.parse(content, 'auto', controller.signal)
+      if (controller.signal.aborted) return
       setParsedResult({
         detectedFormat: res.detectedFormat,
         valid: res.valid,
@@ -125,17 +125,19 @@ export function ImportPanel() {
       // Update detected format from the server's detection.
       if (res.detectedFormat) setDetectedFormat(res.detectedFormat)
     } catch (err) {
+      if (controller.signal.aborted) return
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('importPanel.parseFailed')
       toast.error(t('importPanel.parseFailed'), { description: msg })
     } finally {
-      clearInterval(interval)
-      setParseProgress(100)
-      setIsParsing(false)
+      if (parseRequest.current === controller) {
+        parseRequest.current = null
+        setIsParsing(false)
+      }
     }
   }
 
   const handleImport = async () => {
-    if (!parsedResult) return
+    if (readOnly || !parsedResult) return
 
     setIsImporting(true)
 
@@ -183,6 +185,9 @@ export function ImportPanel() {
         <Textarea
           value={content}
           onChange={(e) => {
+            parseRequest.current?.abort()
+            parseRequest.current = null
+            setIsParsing(false)
             setContent(e.target.value)
             detectFormat(e.target.value)
             setParsedResult(null)
@@ -190,7 +195,7 @@ export function ImportPanel() {
           }}
           placeholder={t('importPanel.placeholder')}
           className="mt-4 h-[200px] resize-none font-mono text-xs"
-          disabled={isImporting}
+          disabled={readOnly || isImporting}
         />
 
         <div className="mt-4 flex items-center justify-between">
@@ -218,7 +223,7 @@ export function ImportPanel() {
               <Button
                 size="sm"
                 onClick={handleParse}
-                disabled={!content.trim() || isParsing}
+                disabled={readOnly || !content.trim() || isParsing}
                 className="gap-2"
               >
                 {isParsing ? (
@@ -234,7 +239,7 @@ export function ImportPanel() {
               <Button
                 size="sm"
                 onClick={handleImport}
-                disabled={isImporting || parsedResult.valid === 0}
+                disabled={readOnly || isImporting || parsedResult.valid === 0}
                 className="gap-2"
               >
                 {isImporting ? (
@@ -253,15 +258,7 @@ export function ImportPanel() {
           </div>
         </div>
 
-        {/* Parse progress */}
-        {isParsing && (
-          <div className="mt-4 animate-fade-in">
-            <Progress value={parseProgress} className="h-1" />
-            <p className="mt-1 text-xs text-muted-foreground text-center">
-              {t('importPanel.parsingContent')} {parseProgress}%
-            </p>
-          </div>
-        )}
+        {isParsing && <p role="status" className="mt-4 flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{t('importPanel.parsingContent')}</p>}
 
         {/* Parse results */}
         {parsedResult && !importResult && (
@@ -402,7 +399,7 @@ export function ImportPanel() {
             className="gap-2"
             onClick={async () => {
               try {
-                const text = await api.sub.download({ format: 'plain' })
+                const text = await api.nodes.export({}, 'plain')
                 const blob = new Blob([text], { type: 'text/plain' })
                 const url = URL.createObjectURL(blob)
                 const a = document.createElement('a')

@@ -34,6 +34,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
+	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
@@ -45,11 +46,7 @@ type Scheduler interface {
 	TriggerCheck(ctx context.Context) (string, error)
 	RefreshSource(ctx context.Context, id string) (string, error)
 	RefreshAll(ctx context.Context) (string, error)
-	// TriggerFetch kicks off an immediate aggregate fetch across all enabled
-	// sources (the same path the fetchLoop runs on schedule). It returns once
-	// the fetch is dispatched; per-source completion arrives via /api/events
-	// (fetch.start/fetch.done/fetch.error). Use the per-source
-	// /api/sources/refresh-all for finer control.
+	// TriggerFetch waits for all enabled sources, independently of their deadlines.
 	TriggerFetch(ctx context.Context) error
 	Subscribe() chan scheduler.Event
 	Unsubscribe(ch chan scheduler.Event)
@@ -64,10 +61,7 @@ type Entry interface {
 	Active() (http, socks bool)
 }
 
-// KeyManager is the optional entry-side surface the /api/entry/keys endpoints
-// use to hot-swap per-client API keys + routing rules. The concrete
-// *entry.Service implements it; when the entry service is nil (tests) the
-// endpoints return 503.
+// KeyManager applies live key changes and authenticates distribution clients.
 type KeyManager interface {
 	UpdateAPIKeys(keys []entry.APIKey)
 	UpdateRules(rules []entry.RuleConfig)
@@ -92,44 +86,37 @@ type SourceRebuilder interface {
 
 // Server is the HTTP API server.
 type Server struct {
-	store     store.Store
-	sched     Scheduler
-	clashOpts clash.Options
-	cfg       *config.Config
-	cfgPath   string
-	cfgMu     sync.RWMutex
-	onSave    func(*config.Config) error
+	store          store.Store
+	sched          Scheduler
+	clashOpts      clash.Options
+	cfg            *config.Config
+	cfgPath        string
+	cfgMu          sync.RWMutex
+	onSave         func(*config.Config) error
+	startupConfig  config.Config
+	configApplyMu  sync.Mutex
+	restartPending bool
 
-	auth       *auth.Authenticator
-	subToken   string             // when set, /api/sub requires ?token= matching this
-	ssrfCheck  func(string) error // override for tests; nil → entry.IsBlockedURL
-	bus        *eventbus.Bus
-	logs       *logbuf.Buffer
-	metrics    *metrics.Metrics
-	entry      Entry
-	keyManager KeyManager // optional; when nil, /api/entry/keys returns 503
-	checker    *checker.Checker
-	events     *eventRing
-	clock      func() time.Time
+	auth *auth.Authenticator
+	// subToken gates the public /api/sub endpoints. Guarded by subTokenMu so a
+	// runtime SetSubToken (config hot-reload of auth.sub_token) is race-free
+	// against the sub handlers reading it.
+	subTokenMu     sync.RWMutex
+	subToken       string             // when set, /api/sub requires ?token= matching this
+	ssrfCheck      func(string) error // override for tests; nil → entry.IsBlockedURL
+	bus            *eventbus.Bus
+	logs           *logbuf.Buffer
+	metrics        *metrics.Metrics
+	entry          Entry
+	keyManager     KeyManager // optional; when nil, /api/entry/keys returns 503
+	checker        *checker.Checker
+	events         *eventRing
+	clock          func() time.Time
+	wsAuthInterval time.Duration
 
-	// userManageMu serializes the last-admin-guarded user mutations (PUT/DELETE
-	// /api/users/{id}) against each other. isLastEnabledAdmin does a ListUsers
-	// read and the handler then does a SaveUser/DeleteUser write; without this
-	// lock two concurrent requests could both pass the guard and remove the last
-	// admin. The store is a single-process bbolt file so a process-level mutex
-	// is sufficient. handleUserCreate is NOT covered (creating a user can never
-	// remove an admin).
-	userManageMu sync.Mutex
-
-	// twoFALocks holds a per-username mutex for the 2FA backup-code revoke
-	// step (handleLogin2FA). The backup-code check-then-revoke is a TOCTOU:
-	// without per-user serialization two concurrent requests submitting the
-	// same one-time code could both pass VerifyBackupCode before either
-	// revokes it, spending the same code twice. A sync.Map gives us lock-free
-	// read on the common path and a fresh mutex per username, so contention
-	// only affects two requests for the SAME user. Mutexes are never cleaned
-	// up; the set of usernames is bounded by the user store.
-	twoFALocks sync.Map
+	// Exclusive for membership/role changes and restore; shared for per-user operations.
+	userManageMu sync.RWMutex
+	userLocks    sync.Map
 
 	// sourceMgr live-reloads the in-memory source set after a Sources CRUD
 	// operation so the scheduler's next FetchAll sees the change without a
@@ -141,6 +128,16 @@ type Server struct {
 	// ready=false and an external load balancer can route traffic away
 	// before the process stops. Toggled via SetDraining / POST /api/drain.
 	draining atomic.Bool
+	// nodeWriteGuard serializes this server's node read-modify-write sequences
+	// (persistProbe) against the scheduler's (persistCheckedBatch, saveFetched).
+	// The two live in different packages, so without a shared lock a scheduler
+	// writeback landing between persistProbe's Get and Save (or vice versa) was
+	// clobbered and reverted Raw/Transport/Name/credentials to the reader's
+	// pre-read snapshot. main constructs ONE nodelock.Guard and injects it here
+	// (WithNodeWriteGuard) and into the scheduler; when unwired, New allocates a
+	// private guard so probes still serialize against each other.
+	nodeWriteGuard *nodelock.Guard
+
 	// distributeLimiter rate-limits the /distribute read surface per client
 	// IP (token bucket). nil or rate<=0 disables limiting. Wired in main
 	// from api.distribute_rate / api.distribute_burst; injectable via
@@ -165,6 +162,22 @@ func WithAuth(a *auth.Authenticator) Option { return func(s *Server) { s.auth = 
 // unconfigured deployment from leaking the full node pool to anyone who can
 // reach the API.
 func WithSubToken(t string) Option { return func(s *Server) { s.subToken = t } }
+
+// subTokenValue returns the live subscription token under the read lock.
+func (s *Server) subTokenValue() string {
+	s.subTokenMu.RLock()
+	defer s.subTokenMu.RUnlock()
+	return s.subToken
+}
+
+// SetSubToken updates the live subscription token so a PUT /api/config that
+// changes auth.sub_token takes effect without a process restart. main calls it
+// from the config-save hook. Never logs the value.
+func (s *Server) SetSubToken(t string) {
+	s.subTokenMu.Lock()
+	s.subToken = t
+	s.subTokenMu.Unlock()
+}
 
 // WithSSRFCheck overrides the SSRF guard used by /api/sub/merge. Production
 // callers must NOT set it — the default (entry.IsBlockedURL) is the strict
@@ -195,6 +208,21 @@ func WithKeyManager(km KeyManager) Option { return func(s *Server) { s.keyManage
 // WithChecker sets the proxy checker used by /api/nodes/:id/probe and the bulk
 // probe action to run live single-node / multi-node probes on demand.
 func WithChecker(c *checker.Checker) Option { return func(s *Server) { s.checker = c } }
+
+// WithNodeWriteGuard injects the process-wide node read-modify-write guard that
+// makes persistProbe mutually exclusive with the scheduler's saveFetched and
+// persistCheckedBatch. main constructs one nodelock.Guard and passes the same
+// instance to both, closing the cross-package clobber where a scheduler write
+// landing inside a probe's Get→Save window was reverted. A nil guard is ignored
+// (the private default allocated by New stays in place), so unwired callers and
+// tests are unaffected.
+func WithNodeWriteGuard(g *nodelock.Guard) Option {
+	return func(s *Server) {
+		if g != nil {
+			s.nodeWriteGuard = g
+		}
+	}
+}
 
 // WithSourceManager wires the live source manager the Sources CRUD handlers
 // rebuild after a create/update/delete. When set, an API edit to a source is
@@ -265,15 +293,17 @@ var (
 // New constructs a Server. cfgPath is where PUT /api/config persists.
 func New(st store.Store, sched Scheduler, cfg *config.Config, cfgPath string, opts ...Option) *Server {
 	s := &Server{
-		store:   st,
-		sched:   sched,
-		cfg:     cfg,
-		cfgPath: cfgPath,
-		clock:   time.Now,
+		store:          st,
+		sched:          sched,
+		cfg:            cfg,
+		cfgPath:        cfgPath,
+		clock:          time.Now,
+		nodeWriteGuard: nodelock.New(),
 	}
 	for _, o := range opts {
 		o(s)
 	}
+	s.startupConfig = *s.cfg
 	if s.logs == nil {
 		s.logs = logbuf.New(logbuf.DefaultCapacity)
 	}
@@ -328,8 +358,13 @@ func (s *Server) mountAPI(r chi.Router) {
 		r.Get("/version", s.handleVersion)
 		// /metrics is public (like /health) so Prometheus scrapers with no
 		// session token can poll it. The exposition is read-only and carries
-		// no sensitive data (counts + durations only).
-		r.Get("/metrics", s.handleMetrics)
+		// no sensitive data (counts + durations only). It is registered only
+		// when enable_metrics is true; when disabled the route is absent and
+		// returns 404, matching the fact that main does not construct the
+		// metrics store either (DEEP_REVIEW R19).
+		if s.cfg.EnableMetrics {
+			r.Get("/metrics", s.handleMetrics)
+		}
 		// Subscription endpoints are public (Clash clients have no session).
 		r.Get("/sub", s.handleSub)
 		r.Get("/sub/meta", s.handleSubMeta)
@@ -529,12 +564,9 @@ const (
 	// for API-key and dev-mode (anonymous) callers; used by the RBAC handlers
 	// to attribute user-management mutations.
 	ctxUser ctxKey = "user"
-	// ctxRole is the authenticated role for a session/bearer token, one of
-	// store.RoleAdmin / RoleOperator / RoleViewer (as a string). Empty for
-	// API-key and dev-mode callers; authMiddleware's RBAC check treats an
-	// empty role as admin so the legacy password-only path (which carries no
-	// store.User) stays fully privileged.
-	ctxRole ctxKey = "role"
+	// Session roles are resolved from the current account before dispatch.
+	ctxRole    ctxKey = "role"
+	ctxSession ctxKey = "session"
 )
 
 // actorFromContext returns the principal string stored by authMiddleware,
@@ -611,45 +643,25 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if s.auth == nil {
-			// Dev mode: no authenticator. Attribute as anonymous so audit
-			// entries still record something; the IP stays the raw RemoteAddr.
-			ctx := context.WithValue(r.Context(), ctxActor, "anonymous")
-			ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
-			next.ServeHTTP(w, r.WithContext(ctx))
-			return
-		}
-		tok := bearerToken(r)
-		if tok == "" {
-			if c, err := r.Cookie("session"); err == nil {
-				tok = c.Value
+		info, err := s.resolveSession(r)
+		if err != nil {
+			status := http.StatusUnauthorized
+			if errors.Is(err, errAccountDisabled) || errors.Is(err, errAccountRole) {
+				status = http.StatusForbidden
+			} else if errors.Is(err, errAccountUnavailable) || errors.Is(err, auth.ErrSessionUnavailable) {
+				status = http.StatusServiceUnavailable
 			}
-		}
-		if tok == "" {
-			tok = r.URL.Query().Get("token")
-		}
-		if tok == "" || !s.auth.Validate(tok) {
-			writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))
+			if s.logs != nil && status == http.StatusForbidden {
+				s.logs.AppendWith("audit", fmt.Sprintf("%s %s -> 403 (%s)", r.Method, r.URL.Path, err),
+					info.Username, auth.ClientIPFromRequest(r), s.nowT())
+			}
+			writeError(w, status, err)
 			return
 		}
-		// Resolve the full session (username + role) for RBAC. The legacy
-		// password-only Login path and a re-warmed token after restart both
-		// carry the bootstrap-admin identity (username="admin", role=admin),
-		// so the audit actor stays "admin" and all existing tests keep their
-		// expected actor label. API-key callers are already handled above; dev
-		// mode above. Empty Username/Role (a validity-only token from a plain
-		// TokenStore) is treated as the bootstrap admin for backward
-		// compatibility.
-		info, _ := s.auth.SessionFor(tok)
-		username := info.Username
-		role := info.Role
-		if username == "" {
-			username = "admin"
+		role, actor := info.Role, info.Username
+		if s.auth == nil {
+			actor = "anonymous"
 		}
-		if role == "" {
-			role = string(store.RoleAdmin)
-		}
-		actor := username
 		if !rbacAllowed(role, r.Method, r.URL.Path) {
 			// Keep the audit actor stable ("admin" for the bootstrap path) so
 			// the deny log reads naturally; the username is the principal.
@@ -665,6 +677,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
 		ctx = context.WithValue(ctx, ctxUser, info.Username) // raw username (may be "")
 		ctx = context.WithValue(ctx, ctxRole, role)
+		ctx = context.WithValue(ctx, ctxSession, info)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -676,9 +689,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 //     (POST/PUT/DELETE) is denied.
 //   - operator: everything viewer can do, plus mutations on the operational
 //     surface (nodes, sources, import, check, fetch, drain, distribute,
-//     entry/keys, diagnostics). Denied: user management (/api/users*) and
-//     backup/restore (/api/backup, /api/restore) and config import/export
-//     (/api/config/import, /api/config/export) — those are admin-only.
+//     diagnostics). Denied: user management (/api/users*), backup/restore
+//     (/api/backup, /api/restore), config import/export (/api/config/import,
+//     /api/config/export), and entry key management (/api/entry/keys) — those
+//     are admin-only.
 //   - admin:   everything.
 //
 // API-key callers never reach this function (they are scoped to
@@ -710,8 +724,12 @@ func rbacAllowed(role, method, path string) bool {
 
 	// Mutations from here down.
 	switch {
-	case strings.HasPrefix(path, "/api/users"), strings.HasPrefix(path, "/api/backup"), strings.HasPrefix(path, "/api/restore"):
-		// User management + backup/restore are admin-only.
+	case strings.HasPrefix(path, "/api/users"), strings.HasPrefix(path, "/api/backup"), strings.HasPrefix(path, "/api/restore"), strings.HasPrefix(path, "/api/entry/keys"):
+		// User management + backup/restore + entry key CRUD are admin-only. The
+		// GET branch above already gates reading key material to admin, and the
+		// README documents /api/entry/keys as admin-only; the mutation branch
+		// must match, or an operator could mint/rotate the distribution keys it
+		// is not allowed to read.
 		return role == string(store.RoleAdmin)
 	case strings.HasPrefix(path, "/api/config/export"), strings.HasPrefix(path, "/api/config/import"):
 		// Config import/export is admin-only (export can include_secrets, import
@@ -719,7 +737,7 @@ func rbacAllowed(role, method, path string) bool {
 		return role == string(store.RoleAdmin)
 	}
 	// Everything else (nodes, sources, import, check, fetch, drain, distribute,
-	// entry/keys, diagnostics, PUT /api/config) is an operator mutation.
+	// diagnostics, PUT /api/config) is an operator mutation.
 	return role != string(store.RoleViewer)
 }
 
@@ -793,13 +811,13 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimSpace(h[7:])
 }
 
-// tokenFromRequest extracts the session token from the same locations the
-// authMiddleware consults (Bearer header → session cookie → ?token= query), so
-// handlers that need to re-resolve the session (e.g. /api/auth/session echoing
-// identity back to the SPA) read the same token the middleware validated.
+// WebSocket's explicit token takes precedence over ambient browser cookies.
 func tokenFromRequest(r *http.Request) string {
 	if tok := bearerToken(r); tok != "" {
 		return tok
+	}
+	if r.URL.Path == "/api/ws" && r.URL.Query().Has("token") {
+		return r.URL.Query().Get("token")
 	}
 	if c, err := r.Cookie("session"); err == nil {
 		return c.Value
@@ -884,12 +902,8 @@ func (s *Server) nowT() time.Time {
 	return time.Now()
 }
 
-// userLock returns the per-username mutex used to serialize the 2FA backup-code
-// revoke step (handleLogin2FA). The sync.Map gives a fresh mutex per username
-// on first use; subsequent calls for the same user reuse it. The mutex is never
-// removed from the map, which is bounded by the user store.
 func (s *Server) userLock(username string) *sync.Mutex {
-	v, _ := s.twoFALocks.LoadOrStore(username, &sync.Mutex{})
+	v, _ := s.userLocks.LoadOrStore(username, &sync.Mutex{})
 	return v.(*sync.Mutex)
 }
 
@@ -905,12 +919,9 @@ func (s *Server) listenerActive() bool {
 	return s.cfg.Entry.HTTPPort > 0 || s.cfg.Entry.SOCKSPort > 0
 }
 
-// currentMode returns the configured runtime mode, defaulting to "proxy" when
-// unset so the health/stats responses always carry a stable value.
+// currentMode reflects the running listeners; mode changes take effect on restart.
 func (s *Server) currentMode() string {
-	s.cfgMu.RLock()
-	mode := s.cfg.Mode
-	s.cfgMu.RUnlock()
+	mode := s.startupConfig.Mode
 	if mode == "" {
 		return "proxy"
 	}

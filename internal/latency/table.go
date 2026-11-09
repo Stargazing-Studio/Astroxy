@@ -62,6 +62,20 @@ type entry struct {
 	lastNs int64   // nanosecond timestamp of the most recent Record
 }
 
+// nodeKey identifies a node's egress identity for per-node latency samples.
+// egressIP is included so a node whose exit IP changes (or two nodes sharing a
+// host) do not blend samples; it may be empty when the exit IP is unknown.
+type nodeKey struct {
+	nodeID   string
+	egressIP string
+}
+
+// nodeDomainKey is the storage key for a per-node per-domain sample.
+type nodeDomainKey struct {
+	node   nodeKey
+	domain string
+}
+
 // Table is a single node's per-domain TD-EWMA latency table.
 //
 // Authority domains are resident (never evicted); regular domains are kept in
@@ -71,6 +85,11 @@ type Table struct {
 	regular    map[string]*entry // regular domain → latency entry
 	regularLRU []string          // LRU order, front = least-recently-used
 	authority  map[string]int    // authority domain → ewma ms (resident, public-facing)
+	// byNode holds the per-node per-domain TD-EWMA samples that give routing a
+	// node dimension: two candidates for the same domain have their OWN record
+	// instead of sharing one node-less value. nodeLRU bounds it like regularLRU.
+	byNode  map[nodeDomainKey]*entry
+	nodeLRU []nodeDomainKey
 	// authorityLast tracks the lastNs for each authority domain so the
 	// TD-EWMA decay can be computed. It mirrors the keys of authority and is
 	// not part of the public API; the spec's authority map stores only the
@@ -100,6 +119,8 @@ func NewTable(maxRegular int, decayWindow time.Duration) *Table {
 		authority:     make(map[string]int),
 		authorityLast: make(map[string]int64),
 		authSet:       make(map[string]struct{}, len(DefaultAuthorities)),
+		byNode:        make(map[nodeDomainKey]*entry),
+		nodeLRU:       make([]nodeDomainKey, 0, maxRegular),
 		maxRegular:    maxRegular,
 		decaySecs:     decayWindow.Seconds(),
 	}
@@ -251,6 +272,81 @@ func (t *Table) Lookup(domain string, nowNs int64) (int, bool) {
 		return 0, false
 	}
 	return int(math.Round(e.ewma)), true
+}
+
+// RecordLatency updates the per-node per-domain TD-EWMA for (nodeID, egressIP,
+// domain). This is the node-dimension sample the routing layer scores against:
+// keying by node (and egress IP) lets two candidates for the same domain carry
+// their own measured handshake time, instead of all reading one shared value.
+// nodeID is required; an empty node ID is a no-op.
+func (t *Table) RecordLatency(nodeID, egressIP, domain string, latencyMs int, nowNs int64) {
+	if nodeID == "" || domain == "" {
+		return
+	}
+	key := nodeDomainKey{node: nodeKey{nodeID: nodeID, egressIP: egressIP}, domain: eTLDPlus1(domain)}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if e, ok := t.byNode[key]; ok {
+		t.nodeLRUTouchLocked(key)
+		weight := decayWeight(e.lastNs, nowNs, t.decaySecs)
+		e.ewma = e.ewma*weight + float64(latencyMs)*(1-weight)
+		e.lastNs = nowNs
+		return
+	}
+	if len(t.byNode) >= t.maxRegular {
+		if len(t.nodeLRU) > 0 {
+			head := t.nodeLRU[0]
+			delete(t.byNode, head)
+			t.nodeLRU = t.nodeLRU[1:]
+		}
+	}
+	t.byNode[key] = &entry{ewma: float64(latencyMs), lastNs: nowNs}
+	t.nodeLRU = append(t.nodeLRU, key)
+}
+
+// LookupForNode returns the per-node per-domain TD-EWMA for (nodeID, egressIP,
+// domain). ok is false when no recent record exists (or the record is stale),
+// in which case the caller falls back to the node-less Lookup / AverageAuthority
+// / node global latency chain.
+func (t *Table) LookupForNode(nodeID, egressIP, domain string, nowNs int64) (int, bool) {
+	if nodeID == "" || domain == "" {
+		return 0, false
+	}
+	key := nodeDomainKey{node: nodeKey{nodeID: nodeID, egressIP: egressIP}, domain: eTLDPlus1(domain)}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	e, ok := t.byNode[key]
+	if !ok {
+		// The node's egress IP may have changed since the sample was written;
+		// scan for any sample for this node+domain and keep the freshest one so
+		// an IP rotation does not fragment (or lose) the node's history.
+		for k, cand := range t.byNode {
+			if k.node.nodeID == nodeID && k.domain == key.domain {
+				if !ok || cand.lastNs > e.lastNs {
+					e, ok = cand, true
+				}
+			}
+		}
+	}
+	if !ok || isStaleLocked(e.lastNs, nowNs, t.decaySecs) {
+		return 0, false
+	}
+	return int(math.Round(e.ewma)), true
+}
+
+// nodeLRUTouchLocked moves key to the tail of nodeLRU. Caller must hold t.mu.
+func (t *Table) nodeLRUTouchLocked(key nodeDomainKey) {
+	for i, k := range t.nodeLRU {
+		if k == key {
+			t.nodeLRU = append(t.nodeLRU[:i], t.nodeLRU[i+1:]...)
+			t.nodeLRU = append(t.nodeLRU, key)
+			return
+		}
+	}
 }
 
 // AverageAuthority returns the arithmetic mean of all authority domains'

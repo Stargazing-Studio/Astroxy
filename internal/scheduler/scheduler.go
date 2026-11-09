@@ -26,7 +26,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 	"time"
 
@@ -34,6 +33,8 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -90,13 +91,14 @@ func allFilter() store.Filter { return store.Filter{} }
 
 // Event is a progress / lifecycle message published by the scheduler.
 type Event struct {
-	JobID  string
-	Type   string // "check.progress" | "check.done" | "fetch.start" | "fetch.done" | "fetch.error"
-	Done   int
-	Total  int
-	Alive  int
-	Err    string
-	Source string // source name for fetch events
+	JobID    string
+	Type     string // "check.progress" | "check.done" | "fetch.start" | "fetch.done" | "fetch.error"
+	Done     int
+	Total    int
+	Alive    int
+	Err      string
+	Source   string // source name for fetch events
+	SourceID string
 }
 
 // Config holds the loop intervals.
@@ -123,6 +125,9 @@ type Config struct {
 	// reaper loop (no periodic sweep), even when NodeTTL is set — useful for
 	// tests. The API layer seeds a 1h default.
 	ReaperInterval time.Duration
+
+	// DisableFetch pauses scheduled fetching; startup and manual refresh stay independent.
+	DisableFetch bool
 }
 
 // Scheduler orchestrates the fetch + check loops and publishes progress.
@@ -139,18 +144,32 @@ type Scheduler struct {
 	// NodeTTL snapshot at the top of saveFetched) or a brief write
 	// (UpdateConfig, TriggerCheck/runCheck activeJob). None of these are held
 	// across a blocking operation, so a writer is never starved by a reader.
-	mu        sync.Mutex
-	activeJob string // job id of an in-flight check, "" when idle
+	mu               sync.Mutex
+	activeJob        string // job id of an in-flight check, "" when idle
+	lastCheck        CheckStatus
+	stopping         bool
+	startedAt        time.Time
+	configChanged    chan struct{}
+	sourceMu         sync.Mutex
+	sourceJobs       map[string]*sourceRefreshJob
+	sourceSlots      chan struct{}
+	sourceRetryAfter map[string]time.Time
 
-	// saveMu serializes saveFetched's read-modify-write of the store.
-	// RefreshAll refreshes sources concurrently, and each calls saveFetched
-	// with only its own source's nodes. Without a lock, two concurrent
-	// refreshes for the same host:port under different schemes both read the
-	// store before either writes, so neither sees the other's fresh node and
-	// both persist — leaving a cross-protocol duplicate that never converges.
-	// Holding this mutex for the duration makes the List→dedup→BulkSave→Delete
-	// sequence atomic, so the cross-protocol collision is resolved exactly once.
-	saveMu sync.Mutex
+	// nodeWriteGuard serializes every node read-modify-write in this process:
+	// saveFetched and persistCheckedBatch here, and persistProbe in
+	// internal/api. RefreshAll refreshes sources concurrently, and each calls
+	// saveFetched with only its own source's nodes, so without a lock two
+	// concurrent refreshes for the same host:port under different schemes both
+	// read the store before either writes — neither sees the other's fresh node
+	// and both persist, leaving a cross-protocol duplicate that never converges.
+	// It also closes the cross-package clobber: an api probe's Get→merge→Save and
+	// a check writeback's Get→merge→BulkSave must not interleave, or the later
+	// write reverts the other's Raw/Transport/Name/credentials to its pre-read
+	// snapshot. main constructs ONE nodelock.Guard and injects it here
+	// (WithNodeWriteGuard) and into the api server, so all three paths share it;
+	// when unwired, New allocates a private guard so an isolated scheduler still
+	// serializes its own paths.
+	nodeWriteGuard *nodelock.Guard
 
 	// progress of the in-flight check job; read by check-active. Guarded by
 	// progMu. Reset at the start of each run.
@@ -172,8 +191,7 @@ type Scheduler struct {
 	rootCtx   context.Context
 	rootCtxMu sync.Mutex
 
-	// jobWg tracks TriggerCheck-spawned runCheckWithJob goroutines so Start's
-	// shutdown path waits for any in-flight manual check before returning.
+	// Includes owned source jobs, even when a caller waits synchronously.
 	jobWg sync.WaitGroup
 
 	// rawToProxy converts a RawProxy to an unchecked model.Proxy with a stable
@@ -213,6 +231,7 @@ type Scheduler struct {
 // store.Store but aliased to keep the scheduler's surface minimal.
 type SourceStore interface {
 	SaveSource(ctx context.Context, s store.Source) error
+	UpdateSource(ctx context.Context, id string, update func(*store.Source) error) error
 	GetSource(ctx context.Context, id string) (store.Source, error)
 	ListSources(ctx context.Context) ([]store.Source, error)
 }
@@ -274,16 +293,37 @@ func WithLeaseLookup(fn func(egressIP string) int64) Option {
 	return func(s *Scheduler) { s.leaseLookup = fn }
 }
 
+// WithNodeWriteGuard injects the process-wide node read-modify-write guard that
+// makes this scheduler's saveFetched/persistCheckedBatch mutually exclusive with
+// each other AND with internal/api's persistProbe. main constructs one
+// nodelock.Guard and passes the same instance to both, closing the
+// cross-package clobber where an api probe write landing inside a check
+// writeback's Get→BulkSave window was reverted. A nil guard is ignored (the
+// private default allocated by New stays in place), so unwired callers and
+// tests are unaffected.
+func WithNodeWriteGuard(g *nodelock.Guard) Option {
+	return func(s *Scheduler) {
+		if g != nil {
+			s.nodeWriteGuard = g
+		}
+	}
+}
+
 // New builds a scheduler.
 func New(fetcher Fetcher, chk Checker, store Store, cfg Config, opts ...Option) *Scheduler {
 	s := &Scheduler{
-		fetcher:    fetcher,
-		checker:    chk,
-		store:      store,
-		cfg:        cfg,
-		clock:      realClock{},
-		subs:       make(map[chan Event]struct{}),
-		rawToProxy: DefaultRawToProxy,
+		fetcher:          fetcher,
+		checker:          chk,
+		store:            store,
+		cfg:              cfg,
+		clock:            realClock{},
+		subs:             make(map[chan Event]struct{}),
+		rawToProxy:       DefaultRawToProxy,
+		nodeWriteGuard:   nodelock.New(),
+		configChanged:    make(chan struct{}),
+		sourceJobs:       make(map[string]*sourceRefreshJob),
+		sourceSlots:      make(chan struct{}, 6),
+		sourceRetryAfter: make(map[string]time.Time),
 	}
 	for _, o := range opts {
 		o(s)
@@ -291,22 +331,37 @@ func New(fetcher Fetcher, chk Checker, store Store, cfg Config, opts ...Option) 
 	return s
 }
 
-// UpdateConfig atomically replaces the scheduler's config under s.mu. It is
-// the hot-reload entry point called from the API's config-save hook: changing
-// FetchInterval/CheckInterval/ReaperInterval/NodeTTL/RefreshOnStartup via PUT
-// /api/config lands here without a process restart. The three loops detect the
-// interval change on their next tick and Stop()+rebuild their tickers via
-// s.clock.NewTicker (reaper → 0 exits its loop), so the new cadence takes
-// effect within one tick of the change rather than waiting until a restart.
-//
-// NodeTTL takes effect on the next fetch (saveFetched snapshots it under s.mu
-// at the top of each run). RefreshOnStartup only affects the startup kick in
-// Start, so updating it post-start is a no-op until the next Start; that is
-// fine — RefreshOnStartup is a boot-time policy, not a tunable.
+// UpdateConfig wakes the running loops so shorter intervals apply immediately.
 func (s *Scheduler) UpdateConfig(cfg Config) {
 	s.mu.Lock()
 	s.cfg = cfg
+	close(s.configChanged)
+	s.configChanged = make(chan struct{})
 	s.mu.Unlock()
+}
+
+// NotifySourcesChanged re-evaluates source deadlines after a CRUD operation.
+func (s *Scheduler) NotifySourcesChanged() {
+	s.mu.Lock()
+	close(s.configChanged)
+	s.configChanged = make(chan struct{})
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) configSnapshot() (Config, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg, s.configChanged
+}
+
+func (s *Scheduler) startBackgroundJob() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return false
+	}
+	s.jobWg.Add(1)
+	return true
 }
 
 // currentInterval returns one of the loop intervals (fetch/check/reaper) under
@@ -351,308 +406,176 @@ const (
 // country/latency, with a stable ID and the source name recorded.
 func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 	now := time.Now()
-	return model.Proxy{
-		ID:        model.ProxyID(rp.Host, rp.Port, rp.Scheme),
+	p := model.Proxy{
 		Host:      rp.Host,
 		Port:      rp.Port,
 		Scheme:    rp.Scheme,
 		Username:  rp.Username,
 		Password:  rp.Password,
 		Source:    source,
+		SourceID:  rp.SourceID,
 		Raw:       rp.Raw,
 		Transport: rp.Transport,
 		Alive:     false,
 		Enabled:   true, // newly fetched nodes are enabled; operator can disable later
 		CreatedAt: now,
 	}
+	// The storage key and the dedup key must cover the same config-semantic
+	// fields: ConfigHashOf (dedup) already distinguishes credentials/transport
+	// while ProxyID(host,port,scheme) did not, so two same-host/different-password
+	// nodes survived dedup but then collided on the primary key. ProxyIdentity
+	// closes that gap and, for credential-less nodes, reproduces the legacy
+	// ProxyID so existing records are matched in place.
+	p.ConfigHash = model.ConfigHashOf(p)
+	p.ID = model.ProxyIdentity(p)
+	return p
 }
 
-// saveFetched persists a freshly-fetched batch of proxies WITHOUT clobbering
-// the check/lifecycle state of nodes already in the store. Re-fetching a source
-// (periodic fetch, refresh-on-startup, manual refresh-all) produces a fresh
-// Proxy per ID with Alive=false, SuccessCount=0, LastCheck=zero; a naive
-// BulkSave overwrites the existing record and silently throws away a node's
-// accumulated health, latency, country, success/failure history and traffic
-// counters — so a check run that marked ~200 nodes healthy gets erased the
-// moment the fetch loop ticks again, which is why the pool's usable count
-// always looks tiny relative to the total.
-//
-// For each fetched node we look up the existing record by ID; when present we
-// keep every field the checker/entry layer owns (Alive, Status, LatencyMs,
-// SpeedKBps, Anonymity, LastCheck, LastSeen, CreatedAt, SuccessCount,
-// FailureCount, LastSuccessAt, LastFailureAt, LatestError, Country,
-// CountryName, Region, UploadTotal, DownloadTotal, ActiveConnections, Enabled)
-// and only refresh the source-material fields (Source, Raw, Username, Password,
-// Name, Transport). A node the fetcher no longer returns is left untouched
-// (stale pruning is handled by reaperLoop based on ExpiresAt).
-// schemePriority ranks schemes for host:port dedup — when the same IP:port is
-// offered under several protocols, only the highest-priority one is kept so the
-// pool never tests the same endpoint twice just because it advertised multiple
-// schemes. Encrypted/forwarding protocols beat SOCKS beat plain HTTP: a node
-// speaking ss/trojan/vmess is harder to block and more anonymous than the same
-// address running an open HTTP proxy, and socks5 beats socks4 because SOCKS4
-// can't do DNS or UDP.
-func schemePriority(scheme string) int {
-	switch scheme {
-	case model.SchemeSS, model.SchemeTrojan, model.SchemeVMess, model.SchemeHysteria2, model.SchemeAnyTLS, model.SchemeVLESS, model.SchemeTUIC:
-		return 4
-	case model.SchemeSocks5:
-		return 3
-	case model.SchemeSocks4:
-		return 2
-	case model.SchemeHTTPS:
-		return 1
-	default: // http and anything unknown
-		return 0
-	}
-}
-
-// dedupByHostPort collapses fresh so each distinct node CONFIG appears at most
-// once, keeping the highest-priority scheme per config (see schemePriority). The
-// dedup key is the node's ConfigHash (SHA-256 over Host, Port, Scheme, Username,
-// Password, Transport) rather than the raw host:port, so two nodes that share
-// the same IP:port but differ in credentials or transport options are kept as
-// distinct entries, while two nodes with the same config but different display
-// Name/Raw/Tags/Source collapse to one. When two entries share the same
-// ConfigHash (same scheme by construction), the first one wins so source
-// ordering stays stable. This is the pool's cross-protocol dedup gate: it runs
-// before saveFetched so the store never accumulates redundant records for the
-// same config that would each be re-checked every cycle.
-//
-// As a side effect, each kept node's ConfigHash field is stamped with the
-// computed hash so saveFetched (and any later consumer) can reuse it without
-// recomputing. Dropped nodes are left untouched (their ConfigHash is whatever it
-// was before).
-func dedupByHostPort(fresh []model.Proxy) []model.Proxy {
-	if len(fresh) <= 1 {
-		// Even for the trivial case, fill ConfigHash so downstream code never
-		// sees an empty hash on a node that went through the dedup gate.
-		for i := range fresh {
-			if fresh[i].ConfigHash == "" {
-				fresh[i].ConfigHash = model.ConfigHashOf(fresh[i])
-			}
-		}
-		return fresh
-	}
-	type pick struct {
-		index int
-		prio  int
-	}
-	best := make(map[string]pick, len(fresh))
-	for i := range fresh {
-		p := &fresh[i]
-		h := p.ConfigHash
-		if h == "" {
-			h = model.ConfigHashOf(*p)
-		}
-		pr := schemePriority(p.Scheme)
-		cur, ok := best[h]
-		if !ok || pr > cur.prio {
-			best[h] = pick{index: i, prio: pr}
-		}
-	}
-	out := make([]model.Proxy, 0, len(best))
-	// Preserve original input order for stable source attribution.
-	idxByIDx := make([]int, 0, len(best))
-	for _, pk := range best {
-		idxByIDx = append(idxByIDx, pk.index)
-	}
-	sort.Ints(idxByIDx)
-	for _, i := range idxByIDx {
-		// Stamp the config hash onto the kept node so saveFetched can group by
-		// p.ConfigHash without recomputing the SHA-256 for every fresh node.
-		if fresh[i].ConfigHash == "" {
-			fresh[i].ConfigHash = model.ConfigHashOf(fresh[i])
-		}
-		out = append(out, fresh[i])
-	}
-	return out
-}
+// dedupByHostPort keeps protocol and credential variants as distinct connection configs.
+func dedupByHostPort(fresh []model.Proxy) []model.Proxy { return model.Deduplicate(fresh) }
 
 func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error {
 	if len(fresh) == 0 {
 		return nil
 	}
-	// Snapshot NodeTTL once under s.mu so a concurrent UpdateConfig cannot
-	// stamp half the batch with the old TTL and half with the new. The value
-	// is a Duration (a value type), so reading it here is enough — saveFetched
-	// never re-reads s.cfg.NodeTTL below.
-	nodeTTL := s.snapshotNodeTTL()
-	// Serialize against concurrent refreshes so the cross-protocol collision
-	// on a shared host:port is resolved against a consistent store snapshot,
-	// not one each concurrent caller raced to read.
-	s.saveMu.Lock()
-	defer s.saveMu.Unlock()
-	existing, err := s.store.List(ctx, store.Filter{})
+	ttl := s.snapshotNodeTTL()
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
+	if s.sourceStore != nil {
+		sources := make(map[string]store.Source)
+		out := fresh[:0]
+		for _, p := range fresh {
+			if p.SourceID != "" {
+				src, ok := sources[p.SourceID]
+				if !ok {
+					var err error
+					src, err = s.sourceStore.GetSource(ctx, p.SourceID)
+					if err != nil && !errors.Is(err, store.ErrSourceNotFound) {
+						return err
+					}
+					if errors.Is(err, store.ErrSourceNotFound) {
+						src = store.Source{}
+					}
+					sources[p.SourceID] = src
+				}
+				if !src.Enabled {
+					continue
+				}
+				p.Source = src.Name
+			}
+			out = append(out, p)
+		}
+		fresh = out
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, 2*len(fresh))
+	for i := range fresh {
+		fresh[i].ConfigHash = model.ConfigHashOf(fresh[i])
+		ids = append(ids, fresh[i].ID)
+		if legacyID := model.LegacyProxyID(fresh[i]); legacyID != fresh[i].ID {
+			ids = append(ids, legacyID)
+		}
+	}
+	byID, err := store.GetMany(ctx, s.store, ids)
 	if err != nil {
-		// Fall back to a plain save so a store that can't List still ingests.
-		return s.store.BulkSave(ctx, fresh)
-	}
-	idx := make(map[string]model.Proxy, len(existing))
-	for _, p := range existing {
-		idx[p.ID] = p
-	}
-	// Cross-source dedup against the store. dedupByHostPort collapsed fresh
-	// to one node per distinct CONFIG (ConfigHash), but a source fetched earlier
-	// this cycle (or a previous cycle) may already hold the SAME config under a
-	// different stored record (e.g. the same node re-advertised by a second
-	// source with a different Name). We resolve the cross-source collision here
-	// so each ConfigHash has exactly one stored record:
-	//   - If a fresh node's config already has a HIGHER-priority stored node
-	//     (a sibling not in this fresh batch — only possible when the stored
-	//     record was written by an older code path that did not set ConfigHash,
-	//     so we recompute on read), the fresh node is superseded → skip it
-	//     (don't persist). This is the case the orphan-deletion step can't
-	//     handle: a low-priority fetch must not evict a known-good high-priority
-	//     node, and it must not add a redundant low-priority record next to it
-	//     either, so the only correct action is to drop the fresh low-priority
-	//     node.
-	//   - If the fresh node's scheme is higher-or-equal priority than a stored
-	//     sibling not in this batch, the stored sibling is an orphan → delete
-	//     it, and keep the fresh node.
-	// Note: under ConfigHash dedup, siblings (same hash) share the same scheme
-	// by construction (Scheme is part of the hash), so sprio == fprio is the
-	// common case — the stored node's preserved check/lifecycle state wins on a
-	// tie (skip the fresh duplicate), and orphans arise only from legacy
-	// records whose ConfigHash was not stamped on write.
-	byConfigHash := make(map[string][]model.Proxy, len(existing))
-	for _, p := range existing {
-		h := p.ConfigHash
-		if h == "" {
-			h = model.ConfigHashOf(p)
-		}
-		byConfigHash[h] = append(byConfigHash[h], p)
-	}
-	var orphans []string
-	kept := make(map[string]struct{}, len(fresh))
-	for i := range fresh {
-		kept[fresh[i].ID] = struct{}{}
-	}
-	skip := make(map[string]struct{}, len(fresh))
-	for i := range fresh {
-		f := &fresh[i]
-		h := f.ConfigHash
-		if h == "" {
-			h = model.ConfigHashOf(*f)
-		}
-		fprio := schemePriority(f.Scheme)
-		for _, sib := range byConfigHash[h] {
-			if sib.ID == f.ID {
-				continue
-			}
-			if _, stillKept := kept[sib.ID]; stillKept {
-				continue // same batch, already resolved by dedupByHostPort
-			}
-			sprio := schemePriority(sib.Scheme)
-			if sprio > fprio {
-				// A higher-priority stored node already owns this config;
-				// don't add the lower-priority fresh node alongside it.
-				skip[f.ID] = struct{}{}
-			} else if sprio < fprio {
-				// The fresh node supersedes this strictly-lower-priority stored
-				// sibling → it is an orphan to delete, and the fresh node
-				// takes over the config.
-				orphans = append(orphans, sib.ID)
-			}
-			// On a TIE (sprio == fprio) the stored sibling and the fresh node
-			// are the same scheme by definition of schemePriority; dedupByHostPort
-			// already resolved same-batch ties (first-wins), and a stored sibling
-			// that survived prior cycles is the already-persisted owner. Evicting
-			// it on a tie would discard the stored node's preserved check state
-			// (latency/speed/last-check/counts) every re-fetch, so on a tie we
-			// keep the stored node and skip the fresh duplicate instead.
-			if sprio == fprio {
-				skip[f.ID] = struct{}{}
-			}
-		}
-	}
-	for i := range fresh {
-		f := &fresh[i]
-		old, ok := idx[f.ID]
-		if !ok {
-			// genuinely new node: keep DefaultRawToProxy's defaults, but stamp
-			// an expiry when NodeTTL is configured so the reaper can age it
-			// out later. Manual nodes never expire (DefaultRawToProxy leaves
-			// ExpiresAt zero and we respect that here).
-			if nodeTTL > 0 && f.Source != "manual" {
-				f.ExpiresAt = s.clock.Now().Add(nodeTTL)
-			}
-			continue
-		}
-		// Preserve check/lifecycle/traffic state; refresh source-material only.
-		f.Alive = old.Alive
-		f.Status = old.Status
-		f.LatencyMs = old.LatencyMs
-		f.SpeedKBps = old.SpeedKBps
-		f.Anonymity = old.Anonymity
-		f.LastCheck = old.LastCheck
-		f.LastSeen = old.LastSeen
-		f.CreatedAt = old.CreatedAt
-		f.SuccessCount = old.SuccessCount
-		f.FailureCount = old.FailureCount
-		f.LastSuccessAt = old.LastSuccessAt
-		f.LastFailureAt = old.LastFailureAt
-		f.LatestError = old.LatestError
-		f.Country = old.Country
-		f.CountryName = old.CountryName
-		f.Region = old.Region
-		f.UploadTotal = old.UploadTotal
-		f.DownloadTotal = old.DownloadTotal
-		f.ActiveConnections = old.ActiveConnections
-		f.Enabled = old.Enabled
-		// Offline IP-quality scoring + identity metadata is computed once after
-		// liveness (internal/ipquality) and is expensive to re-derive, and the
-		// node's Name / operator Tags are UI-side edits — none of these come from
-		// the source material a fetch refreshes, so they must survive a re-fetch
-		// the same way check/lifecycle state does.
-		f.IPQualityScore = old.IPQualityScore
-		f.IPQualityType = old.IPQualityType
-		f.ASN = old.ASN
-		f.ASOrg = old.ASOrg
-		f.Name = old.Name
-		f.Tags = old.Tags
-		// If the fetcher brought no transport metadata, keep the previous one so
-		// a Clash/v2 node doesn't lose its ws/grpc/tls options on re-fetch.
-		if f.Transport == nil {
-			f.Transport = old.Transport
-		}
-		// Refresh the expiry deadline so a node the source keeps re-advertising
-		// stays alive. Manual nodes keep a zero ExpiresAt (never expire) and a
-		// zero NodeTTL disables the whole mechanism — in both cases we preserve
-		// whatever ExpiresAt the stored record already had.
-		if nodeTTL > 0 && f.Source != "manual" {
-			f.ExpiresAt = s.clock.Now().Add(nodeTTL)
-		} else {
-			f.ExpiresAt = old.ExpiresAt
-		}
-	}
-	// Drop fresh nodes superseded by a higher-priority stored sibling (see the
-	// skip-set computation above) so we never persist a low-priority record
-	// alongside the high-priority owner of the same endpoint.
-	toSave := fresh[:0:0]
-	if len(skip) == 0 {
-		toSave = fresh
-	} else {
-		toSave = make([]model.Proxy, 0, len(fresh)-len(skip))
-		for i := range fresh {
-			if _, dropped := skip[fresh[i].ID]; dropped {
-				continue
-			}
-			toSave = append(toSave, fresh[i])
-		}
-	}
-	if len(toSave) == 0 {
-		// Everything was superseded; still delete any orphans below.
-	} else if err := s.store.BulkSave(ctx, toSave); err != nil {
 		return err
 	}
-	// Drop the cross-protocol orphans identified above. Failures are
-	// non-fatal: a missed delete just leaves a redundant record to retry next
-	// cycle, and the healthy node we kept is already persisted.
-	for _, id := range orphans {
-		_ = s.store.Delete(ctx, id)
+	legacy := make(map[string]string)
+	for i := range fresh {
+		f := &fresh[i]
+		old, ok := byID[f.ID]
+		if !ok {
+			key := model.LegacyProxyID(*f)
+			old, ok = byID[key]
+			ok = ok && model.ConfigHashOf(old) == f.ConfigHash
+			if ok && key != f.ID {
+				legacy[f.ID] = key
+			}
+		}
+		if ok {
+			preserveStoredState(f, old, ttl, s.clock.Now(), false)
+		} else if ttl > 0 && f.Source != "manual" {
+			f.ExpiresAt = s.clock.Now().Add(ttl)
+		}
+	}
+	if err := s.store.BulkSave(ctx, fresh); err != nil {
+		return err
+	}
+	for _, key := range legacy {
+		if err := s.store.Delete(ctx, key); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 	}
 	return nil
+}
+
+func preserveStoredState(f *model.Proxy, old model.Proxy, nodeTTL time.Duration, now time.Time, noTTL bool) {
+	f.Alive = old.Alive
+	f.HealthExpiresAt = old.HealthExpiresAt
+	f.AutoBlacklisted = old.AutoBlacklisted
+	f.QuarantinedUntil = old.QuarantinedUntil
+	f.ProbeFailureStreak = old.ProbeFailureStreak
+	f.NextCheckAt = old.NextCheckAt
+	f.Name = old.Name
+	f.Tags = old.Tags
+	f.IPQualityScore = old.IPQualityScore
+	f.IPQualityType = old.IPQualityType
+	f.ASN = old.ASN
+	f.ASOrg = old.ASOrg
+	if old.LatencyMs > 0 {
+		f.LatencyMs = old.LatencyMs
+	}
+	if old.SpeedKBps > 0 {
+		f.SpeedKBps = old.SpeedKBps
+	}
+	if !old.LastCheck.IsZero() {
+		f.LastCheck = old.LastCheck
+	}
+	if !old.LastSuccessAt.IsZero() {
+		f.LastSuccessAt = old.LastSuccessAt
+	}
+	if !old.LastFailureAt.IsZero() {
+		f.LastFailureAt = old.LastFailureAt
+	}
+	if old.SuccessCount > 0 {
+		f.SuccessCount = old.SuccessCount
+	}
+	if old.FailureCount > 0 {
+		f.FailureCount = old.FailureCount
+	}
+	if old.UploadTotal > 0 {
+		f.UploadTotal = old.UploadTotal
+	}
+	if old.DownloadTotal > 0 {
+		f.DownloadTotal = old.DownloadTotal
+	}
+	if old.Status != "" {
+		f.Status = old.Status
+	}
+	f.Enabled = old.Enabled
+	if old.Anonymity != "" {
+		f.Anonymity = old.Anonymity
+	}
+	if old.Country != "" {
+		f.Country = old.Country
+	}
+	if old.CountryName != "" {
+		f.CountryName = old.CountryName
+	}
+	if old.Region != "" {
+		f.Region = old.Region
+	}
+	if !old.CreatedAt.IsZero() {
+		f.CreatedAt = old.CreatedAt
+	}
+	if old.EgressIP != "" {
+		f.EgressIP = old.EgressIP
+	}
+	if !noTTL && nodeTTL > 0 && f.Source != "manual" {
+		f.ExpiresAt = now.Add(nodeTTL)
+	}
 }
 
 // Subscribe returns a channel that receives Event messages. The caller must
@@ -678,6 +601,11 @@ func (s *Scheduler) Unsubscribe(ch chan Event) {
 // forwards to the eventbus when configured so the WS layer (which subscribes
 // to the bus) receives the same progress events.
 func (s *Scheduler) publish(ev Event) {
+	if ev.Type == "check.done" {
+		s.mu.Lock()
+		s.lastCheck = CheckStatus{JobID: ev.JobID, Done: ev.Done, Total: ev.Total, Healthy: ev.Alive, Unhealthy: max(0, ev.Done-ev.Alive), Err: ev.Err}
+		s.mu.Unlock()
+	}
 	s.subsMu.RLock()
 	defer s.subsMu.RUnlock()
 	for ch := range s.subs {
@@ -692,18 +620,26 @@ func (s *Scheduler) publish(ev Event) {
 		et := eventbus.EventType(ev.Type)
 		switch ev.Type {
 		case "check.progress":
-			s.bus.Publish(eventbus.CheckProgress(ev.Done, ev.Total, ev.Alive, ev.Total-ev.Alive, ev.JobID))
+			s.bus.Publish(eventbus.CheckProgress(ev.Done, ev.Total, ev.Alive, max(0, ev.Done-ev.Alive), ev.JobID))
 		case "check.done":
-			s.bus.Publish(eventbus.CheckDone(ev.Done, ev.Total, ev.Alive, ev.Total-ev.Alive, ev.JobID, 0))
+			out := eventbus.CheckDone(ev.Done, ev.Total, ev.Alive, max(0, ev.Done-ev.Alive), ev.JobID, 0)
+			out.Err = ev.Err
+			s.bus.Publish(out)
 		case "fetch.done":
-			s.bus.Publish(eventbus.FetchDone(ev.Source, ev.Total, ev.JobID, ev.Err))
+			out := eventbus.FetchDone(ev.Source, ev.Total, ev.JobID, ev.Err)
+			out.SourceID = ev.SourceID
+			s.bus.Publish(out)
 		case "fetch.start":
-			s.bus.Publish(eventbus.FetchStart(ev.Source, ev.JobID, ev.Total))
+			out := eventbus.FetchStart(ev.Source, ev.JobID, ev.Total)
+			out.SourceID = ev.SourceID
+			s.bus.Publish(out)
 		case "fetch.error":
 			// Publish as a fetch.error event (not a log) so the frontend's
 			// source-card onFetch handler can attribute the failure to the
 			// source and show its error toast + stop the refresh animation.
-			s.bus.Publish(eventbus.FetchError(ev.Source, ev.JobID, ev.Err))
+			out := eventbus.FetchError(ev.Source, ev.JobID, ev.Err)
+			out.SourceID = ev.SourceID
+			s.bus.Publish(out)
 		default:
 			s.bus.Publish(eventbus.Event{Type: et, JobID: ev.JobID, Err: ev.Err, Total: ev.Total, Done: ev.Done, Source: ev.Source})
 		}
@@ -746,159 +682,60 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.rootCtxMu.Lock()
 	s.rootCtx = ctx
 	s.rootCtxMu.Unlock()
-	// Snapshot the initial config under s.mu so the tickers Start builds match
-	// the value the loops will read via currentInterval on their first
-	// change-check. A concurrent UpdateConfig at boot is not expected, but
-	// reading under the lock keeps Start race-free under -race.
 	s.mu.Lock()
-	fetchInterval := s.cfg.FetchInterval
-	checkInterval := s.cfg.CheckInterval
-	reaperInterval := s.cfg.ReaperInterval
-	refreshOnStartup := s.cfg.RefreshOnStartup
+	s.startedAt = s.clock.Now()
 	s.mu.Unlock()
-	fetchTick := s.clock.NewTicker(fetchInterval)
-	defer fetchTick.Stop()
-	checkTick := s.clock.NewTicker(checkInterval)
-	defer checkTick.Stop()
-
-	// reaperTick drives reaperLoop. Only allocate when a reaper interval is
-	// configured; a zero ReaperInterval disables the reaper entirely (tests).
-	var reaperTick Ticker
-	if reaperInterval > 0 {
-		reaperTick = s.clock.NewTicker(reaperInterval)
-		defer reaperTick.Stop()
-	}
-
-	// Startup kick. Two modes:
-	//  - RefreshOnStartup: fetch first, THEN check — sequenced so the check
-	//    probes the freshly-fetched nodes rather than stale persisted state.
-	//    Without ordering, the check kicks off against whatever proxies are
-	//    already persisted while the fetch is still saving the freshly-fetched
-	//    set, so the check probes the wrong (stale) nodes and finishes
-	//    suspiciously fast. This is the production default.
-	//  - !RefreshOnStartup (tests): both kick immediately + concurrently, so the
-	//    loops are testable without waiting for a fetch.
-	if refreshOnStartup {
+	cfg, _ := s.configSnapshot()
+	if cfg.RefreshOnStartup {
+		s.jobWg.Add(1)
 		go func() {
+			defer s.jobWg.Done()
 			_ = s.runFetch(ctx)
 			if ps, err := s.store.List(ctx, allFilter()); err == nil && len(ps) > 0 {
 				_ = s.runCheck(ctx)
 			}
 		}()
-	} else {
-		go func() { _ = s.runFetch(ctx) }()
-		go func() { _ = s.runCheck(ctx) }()
 	}
 
 	var wg sync.WaitGroup
-	if reaperTick != nil {
-		wg.Add(1)
-		go func() { defer wg.Done(); s.reaperLoop(ctx, reaperTick) }()
-	}
-	wg.Add(2)
-	go func() { defer wg.Done(); s.fetchLoop(ctx, fetchTick) }()
-	go func() { defer wg.Done(); s.checkLoop(ctx, checkTick) }()
+	wg.Add(3)
+	go func() { defer wg.Done(); s.fetchLoop(ctx) }()
+	go func() { defer wg.Done(); s.checkLoop(ctx) }()
+	go func() { defer wg.Done(); s.reaperLoop(ctx) }()
 	wg.Wait()
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
 	s.jobWg.Wait()
 	return ctx.Err()
 }
 
-// fetchLoop fires a fetch on every tick until ctx is cancelled. It detects a
-// FetchInterval change (hot-reload via UpdateConfig) on each tick: when the
-// current interval differs from the one the ticker was built with, it Stop()s
-// the old ticker and replaces it with one at the new interval, so a settings
-// change takes effect within one tick instead of waiting for a restart.
-func (s *Scheduler) fetchLoop(ctx context.Context, tk Ticker) {
-	cur := s.currentInterval(intervalFetch)
-	for {
-		select {
-		case <-ctx.Done():
-			tk.Stop()
-			return
-		case <-tk.C():
-			_ = s.runFetch(ctx)
-			if next := s.currentInterval(intervalFetch); next != cur && next > 0 {
-				tk.Stop()
-				tk = s.clock.NewTicker(next)
-				cur = next
+func (s *Scheduler) checkLoop(ctx context.Context) {
+	s.intervalLoop(ctx, intervalCheck, func() {
+		if s.IsRunning() {
+			if err := s.refreshServingNodes(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Warnf("check: refresh serving nodes: %v", err)
 			}
+		} else if s.startBackgroundJob() {
+			go func() {
+				defer s.jobWg.Done()
+				_ = s.runCheck(ctx)
+			}()
 		}
-	}
+	})
 }
 
-// checkLoop fires a check on every tick until ctx is cancelled. It hot-swaps
-// its ticker the same way fetchLoop does when CheckInterval changes.
-func (s *Scheduler) checkLoop(ctx context.Context, tk Ticker) {
-	cur := s.currentInterval(intervalCheck)
-	for {
-		select {
-		case <-ctx.Done():
-			tk.Stop()
-			return
-		case <-tk.C():
-			_ = s.runCheck(ctx)
-			if next := s.currentInterval(intervalCheck); next != cur && next > 0 {
-				tk.Stop()
-				tk = s.clock.NewTicker(next)
-				cur = next
-			}
+func (s *Scheduler) reaperLoop(ctx context.Context) {
+	s.intervalLoop(ctx, intervalReaper, func() {
+		removed, err := s.reapExpired(ctx)
+		if err != nil {
+			s.logger.Errorf("reaper: delete stale failed: %v", err)
+			s.publishLog("error", "reaper: delete stale failed: "+err.Error())
+		} else if removed > 0 {
+			s.logger.Infof("reaper: removed %d expired nodes", removed)
+			s.publishLog("info", fmt.Sprintf("reaper: removed %d expired nodes", removed))
 		}
-	}
-}
-
-// reaperLoop periodically drops nodes whose ExpiresAt is in the past. It is
-// the age-based complement to the streak-based auto blacklist: a node that
-// simply stops being re-advertised by its source (so saveFetched never
-// refreshes its ExpiresAt) ages out here instead of lingering as a dead record
-// forever. Manual nodes never get an ExpiresAt, so they are immune. A
-// nil/zero-interval ticker means Start never launched this loop.
-//
-// When s.leaseLookup is nil, the loop delegates to store.DeleteStale — the
-// original blunt expiry sweep — so callers that do not wire a lease lookup see
-// zero behavior change. When s.leaseLookup is set (sticky enabled), the loop
-// instead walks the store via List and reaps expired non-manual nodes one by
-// one, but skips any node whose EgressIP still serves one or more active
-// sticky leases (leaseLookup reports > 0). This keeps a pinned node alive for
-// the remainder of its in-flight sticky session even after its source TTL has
-// lapsed, instead of yanking the egress IP out from under a live client. The
-// per-node expiry test mirrors store.DeleteStale exactly (manual → skip,
-// ExpiresAt.IsZero → skip, !ExpiresAt.Before(now) → skip) so the only
-// behavioral delta is the lease-pinned retention. A node whose EgressIP was
-// never captured ("") reports lease count 0 and is reaped normally.
-//
-// Hot-reload: a ReaperInterval change is detected on each tick. Setting the
-// interval to 0 (disable the reaper) makes the loop exit; a positive change
-// swaps in a fresh ticker at the new interval.
-func (s *Scheduler) reaperLoop(ctx context.Context, tk Ticker) {
-	cur := s.currentInterval(intervalReaper)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tk.C():
-			removed, err := s.reapExpired(ctx)
-			if err != nil {
-				s.logger.Errorf("reaper: delete stale failed: %v", err)
-				s.publishLog("error", "reaper: delete stale failed: "+err.Error())
-			} else if removed > 0 {
-				s.logger.Infof("reaper: removed %d expired nodes", removed)
-				s.publishLog("info", fmt.Sprintf("reaper: removed %d expired nodes", removed))
-			}
-			// Re-read the configured reaper interval. A change to 0 disables
-			// the reaper: exit the loop (the goroutine returns and its ticker
-			// is never read again). A positive change swaps the ticker.
-			next := s.currentInterval(intervalReaper)
-			if next == 0 {
-				tk.Stop()
-				return
-			}
-			if next != cur {
-				tk.Stop()
-				tk = s.clock.NewTicker(next)
-				cur = next
-			}
-		}
-	}
+	})
 }
 
 // reapExpired runs one expiry sweep. When leaseLookup is unset it is a thin
@@ -955,22 +792,25 @@ func (s *Scheduler) TriggerFetch(_ context.Context) error {
 
 // runFetch invokes the fetcher and bulk-saves the raw proxies as unchecked.
 func (s *Scheduler) runFetch(ctx context.Context) error {
+	if s.sourceMgr != nil && s.sourceStore != nil {
+		srcs, err := s.sourceStore.ListSources(ctx)
+		if err != nil {
+			return err
+		}
+		return s.runRefreshAll(newJobID(), srcs)
+	}
 	if s.fetcher == nil {
 		return errors.New("no fetcher")
 	}
 	fetchStart := s.clock.Now()
 	raws, err := s.fetcher.FetchAll(ctx)
+	fetchErr := err
 	if err != nil {
 		s.publish(Event{Type: "fetch.error", Err: err.Error()})
-		s.logger.Errorf("fetch: FetchAll failed: %v", err)
-		s.publishLog("error", "fetch failed: "+err.Error())
-		// Record the fetch duration even on failure so /metrics shows the
-		// wall-clock cost of a failed fetch (the source label is "_aggregate"
-		// because runFetch fetches all sources at once).
-		if pm, ok := s.metrics.(promSchedulerMetrics); ok {
-			pm.RecordFetchResult("_aggregate", s.clock.Now().Sub(fetchStart), err)
+		s.logger.Warnf("fetch: %v", err)
+		if len(raws) == 0 {
+			return err
 		}
-		return err
 	}
 	ps := make([]model.Proxy, 0, len(raws))
 	for _, rp := range raws {
@@ -990,7 +830,7 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 		pm.RecordFetchResult("_aggregate", s.clock.Now().Sub(fetchStart), nil)
 	}
 	s.publish(Event{Type: "fetch.done", Total: len(ps)})
-	return nil
+	return fetchErr
 }
 
 // TriggerCheck starts a check run. If a run is already active it returns the
@@ -1000,21 +840,26 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 func (s *Scheduler) TriggerCheck(_ context.Context) (string, error) {
 	jobID := newJobID()
 	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		return "", context.Canceled
+	}
 	if s.activeJob != "" {
 		id := s.activeJob
 		s.mu.Unlock()
 		return id, ErrAlreadyRunning
 	}
 	s.activeJob = jobID
+	s.resetProgress(0)
+	s.jobWg.Add(1)
 	s.mu.Unlock()
 
 	// Run in the background under the long-lived context. Progress is published
 	// as batches complete (see runCheckWithJob), so the caller never blocks —
 	// and the probes outlive the originating HTTP request.
-	s.jobWg.Add(1)
 	go func() {
 		defer s.jobWg.Done()
-		s.runCheckWithJob(s.backgroundCtx(), jobID)
+		s.runCheckWithJob(s.backgroundCtx(), jobID, true)
 	}()
 	return jobID, nil
 }
@@ -1031,6 +876,7 @@ func (s *Scheduler) runCheck(ctx context.Context) error {
 		return ErrAlreadyRunning
 	}
 	s.activeJob = jobID
+	s.resetProgress(0)
 	s.mu.Unlock()
 	return s.runCheckWithJob(ctx, jobID)
 }
@@ -1041,7 +887,8 @@ func (s *Scheduler) runCheck(ctx context.Context) error {
 // batches as they complete, so healthy nodes surface during the run and the
 // dashboard's progress bar advances in real time instead of jumping from 0%
 // to 100% at the end.
-func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
+func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string, force ...bool) error {
+	defer s.updateSourceQuality(ctx)
 	defer func() {
 		s.mu.Lock()
 		if s.activeJob == jobID {
@@ -1058,35 +905,12 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		s.publishLog("error", "check failed to list proxies: "+err.Error())
 		return err
 	}
+	ps = s.checkCandidates(ps, len(force) > 0 && force[0])
 	total := len(ps)
 	s.resetProgress(total)
 	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: 0, Alive: 0})
 
-	now := s.clock.Now()
-	// finish derives the new lifecycle status from the just-checked Alive flag,
-	// stamps LastCheck and bumps the success/failure counters. It also publishes
-	// a node lifecycle event when the status actually flips (e.g. healthy ->
-	// unavailable, or unavailable -> healthy/recovered) so the WS "node.event"
-	// channel and /api/events surface state transitions to the operator. The
-	// first-ever check (old status empty) is intentionally NOT published — there
-	// is nothing to transition from.
-	finish := func(p *model.Proxy) {
-		oldStatus := string(p.Status)
-		p.Status = deriveStatus(*p)
-		p.LastCheck = now
-		if p.Alive {
-			p.LastSuccessAt = now
-			p.SuccessCount++
-		} else {
-			p.LastFailureAt = now
-			p.FailureCount++
-		}
-		newStatus := string(p.Status)
-		if newStatus != oldStatus && oldStatus != "" {
-			msg := "node " + p.ID + " status " + oldStatus + " -> " + newStatus
-			s.publishNodeEvent(p, newStatus, msg)
-		}
-	}
+	finish := s.finishCheck
 
 	var alive int
 
@@ -1101,13 +925,14 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		// looks successful while only the pre-failure batches were persisted.
 		var streamErr error
 		progress := func(batch []model.Proxy) error {
+			batchAlive := 0
 			for i := range batch {
 				finish(&batch[i])
 				if batch[i].Alive {
-					alive++
+					batchAlive++
 				}
 			}
-			if err := s.store.BulkSave(ctx, batch); err != nil {
+			if err := s.persistCheckedBatch(ctx, batch); err != nil {
 				// Remember the first failure so the terminal check.done
 				// carries it; abort further batch processing by returning the
 				// error to CheckWithProgress.
@@ -1116,6 +941,7 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 				}
 				return err
 			}
+			alive += batchAlive
 			s.addProgress(len(batch), alive)
 			s.publish(Event{
 				JobID: jobID,
@@ -1127,6 +953,9 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 			return nil
 		}
 		_ = pc.CheckWithProgress(ctx, ps, progress, batchSize)
+		if streamErr == nil {
+			streamErr = ctx.Err()
+		}
 		if streamErr != nil {
 			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progressDone(), Err: streamErr.Error()})
 			s.logger.Errorf("check: batch persist failed: %v", streamErr)
@@ -1145,21 +974,25 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 
 	// Fallback: non-streaming checker (tests). Check all, then persist once.
 	checked := s.checker.Check(ctx, ps)
+	if err := ctx.Err(); err != nil {
+		s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Err: err.Error()})
+		return err
+	}
 	for i := range checked {
 		finish(&checked[i])
 		if checked[i].Alive {
 			alive++
 		}
 	}
-	if err := s.store.BulkSave(ctx, checked); err != nil {
-		s.publish(Event{JobID: jobID, Type: "check.done", Err: err.Error()})
+	if err := s.persistCheckedBatch(ctx, checked); err != nil {
+		s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Err: err.Error()})
 		s.logger.Errorf("check: persist failed: %v", err)
 		s.publishLog("error", "check persist failed: "+err.Error())
 		return err
 	}
-	s.setProgress(total, alive)
-	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: total, Alive: alive})
-	s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive})
+	s.setProgress(len(checked), alive)
+	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: len(checked), Alive: alive})
+	s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Done: len(checked), Alive: alive})
 	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
 		pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, total)
 	}
@@ -1167,6 +1000,187 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string) error {
 		s.afterCheck(jobID, alive)
 	}
 	return nil
+}
+
+func (s *Scheduler) finishCheck(p *model.Proxy) {
+	now := s.clock.Now()
+
+	oldStatus := string(p.Status)
+	p.Status = deriveStatus(*p)
+	if p.LastCheck.IsZero() {
+		p.LastCheck = now
+	}
+	if p.Alive {
+		p.ProbeFailureStreak = 0
+		p.LastSuccessAt = now
+		p.SuccessCount++
+	} else {
+		p.LastFailureAt = now
+		p.FailureCount++
+		p.ProbeFailureStreak++
+	}
+	p.ScheduleNextCheck(s.currentInterval(intervalCheck))
+	newStatus := string(p.Status)
+	if newStatus != oldStatus && oldStatus != "" {
+		msg := "node " + p.ID + " status " + oldStatus + " -> " + newStatus
+		s.publishNodeEvent(p, newStatus, msg)
+	}
+}
+
+func (s *Scheduler) refreshServingNodes(ctx context.Context) error {
+	nodes, err := s.store.List(ctx, allFilter())
+	if err != nil {
+		return err
+	}
+	candidates := s.checkCandidates(nodes, false)
+	serving := candidates[:0]
+	for _, p := range candidates {
+		if p.Alive {
+			serving = append(serving, p)
+		}
+	}
+	if len(serving) == 0 {
+		return nil
+	}
+	checked := s.checker.Check(ctx, serving)
+	for i := range checked {
+		s.finishCheck(&checked[i])
+	}
+	return s.persistCheckedBatch(ctx, checked)
+}
+
+// persistCheckedBatch writes a completed check batch back to the store safely.
+//
+// A check run lists a full Proxy snapshot, probes it (which can take minutes on
+// a large pool), then persists the results. Saving that stale snapshot wholesale
+// clobbered any operator edit made during the run — a disable, blacklist, rename,
+// credential change, TTL refresh or delete — and re-upserted deleted IDs, so a
+// node removed mid-check came back. Instead we re-read each node's CURRENT record
+// and copy only the health fields the checker owns onto it, so operator edits
+// win:
+//   - a node deleted during the run (Get → ErrNotFound) is skipped, not
+//     resurrected;
+//   - a node whose config changed during the run (ConfigHash differs from the
+//     probed snapshot) keeps its record untouched — the probe result is stale
+//     and must not overwrite a new credential/transport set;
+//   - otherwise health fields are merged onto the current record, preserving
+//     Enabled / Name / Tags / traffic counters and the operator's blacklist or
+//     disable marker (Status is re-derived from the current record).
+func (s *Scheduler) persistCheckedBatch(ctx context.Context, checked []model.Proxy) error {
+	if len(checked) == 0 {
+		return nil
+	}
+	// Shared with fetch and API edits; hold across the entire read-modify-write.
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
+	ids := make([]string, len(checked))
+	for i := range checked {
+		ids[i] = checked[i].ID
+	}
+	current, err := store.GetMany(ctx, s.store, ids)
+	if err != nil {
+		return err
+	}
+	out := make([]model.Proxy, 0, len(checked))
+	var recovered []string
+	for i := range checked {
+		c := &checked[i]
+		cur, ok := current[c.ID]
+		if !ok {
+			// Operator deleted the node while it was being probed; a check result
+			// must never resurrect it.
+			continue
+		}
+		// The probe ran against the snapshot's config. If the stored config has
+		// changed since, the result describes the old config and is discarded.
+		curHash := model.ConfigHashOf(cur)
+		probedHash := model.ConfigHashOf(*c)
+		if curHash != probedHash {
+			continue
+		}
+		merged := mergeCheckResult(cur, *c)
+		if !cur.LastCheck.After(c.LastCheck) {
+			merged.ScheduleNextCheck(s.currentInterval(intervalCheck))
+		}
+		if cur.AutoBlacklisted && !merged.AutoBlacklisted && merged.Status == model.StatusHealthy {
+			recovered = append(recovered, cur.ID)
+		}
+		out = append(out, merged)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if err := s.store.BulkSave(ctx, out); err != nil {
+		return err
+	}
+	if s.metrics != nil {
+		for _, id := range recovered {
+			s.metrics.ResetFailStreak(id)
+		}
+	}
+	return nil
+}
+
+// mergeCheckResult copies the checker-owned health fields from checked onto the
+// current stored record cur, leaving operator/config-owned fields (Enabled, Name,
+// Tags, credentials, host/port/scheme, transport, traffic counters) untouched.
+// Status is re-derived from the merged record so an operator disable survives
+// while a successful probe of a blacklisted node still auto-recovers.
+func mergeCheckResult(cur, checked model.Proxy) model.Proxy {
+	if cur.LastCheck.After(checked.LastCheck) {
+		return cur
+	}
+	cur.Alive = checked.Alive
+	cur.HealthExpiresAt = checked.HealthExpiresAt
+	cur.NextCheckAt = checked.NextCheckAt
+	cur.LatencyMs = checked.LatencyMs
+	cur.SpeedKBps = checked.SpeedKBps
+	cur.Anonymity = checked.Anonymity
+	cur.LastCheck = checked.LastCheck
+	if checked.LastSeen.After(cur.LastSeen) {
+		cur.LastSeen = checked.LastSeen
+	}
+	if checked.LastSuccessAt.After(cur.LastSuccessAt) {
+		cur.LastSuccessAt = checked.LastSuccessAt
+	}
+	if checked.LastFailureAt.After(cur.LastFailureAt) {
+		cur.LastFailureAt = checked.LastFailureAt
+	}
+	if checked.Alive {
+		cur.SuccessCount++
+		cur.ProbeFailureStreak = 0
+	} else {
+		cur.FailureCount++
+		cur.ProbeFailureStreak++
+	}
+	cur.LatestError = checked.LatestError
+	cur.Country = checked.Country
+	cur.CountryName = checked.CountryName
+	cur.Region = checked.Region
+	cur.EgressIP = checked.EgressIP
+	cur.IPQualityScore = checked.IPQualityScore
+	cur.IPQualityType = checked.IPQualityType
+	cur.ASN = checked.ASN
+	cur.ASOrg = checked.ASOrg
+	// ExpiresAt is list-time state the checker never sets: checked carries the
+	// TTL the node had when the check snapshot was taken. Copying it verbatim
+	// would roll back a TTL extension a concurrent fetch committed in the
+	// meantime, so only ever advance it. A zero cur.ExpiresAt means the node
+	// never expires (manual nodes; NodeTTL unset) — an even stronger guarantee
+	// than any finite expiry, so it is never narrowed either.
+	if !cur.ExpiresAt.IsZero() && checked.ExpiresAt.After(cur.ExpiresAt) {
+		cur.ExpiresAt = checked.ExpiresAt
+	}
+	if !cur.Enabled {
+		cur.Status = model.StatusDisabled
+	} else {
+		cur.Status = deriveStatus(cur)
+		if cur.Status == model.StatusHealthy {
+			cur.AutoBlacklisted = false
+			cur.QuarantinedUntil = time.Time{}
+		}
+	}
+	return cur
 }
 
 // resetProgress zeroes the in-flight counters and records the total.
@@ -1219,26 +1233,13 @@ func (s *Scheduler) Progress() (jobID string, done, total, healthy, unhealthy in
 	return
 }
 
-// deriveStatus returns the lifecycle status for a freshly-checked node.
-// A blacklisted node whose probe now succeeds is auto-recovered: the marker
-// is cleared (Status set to "") so StatusFromChecks re-derives it as healthy
-// on the alive path below. A blacklisted node that is still dead keeps its
-// marker (sticky until a probe or forward succeeds). Disabled is preserved
-// unconditionally — an operator's explicit disable must not auto-recover.
+// deriveStatus preserves operator choices and requires a post-cooldown probe for recovery.
 func deriveStatus(p model.Proxy) model.NodeStatus {
-	switch p.Status {
-	case model.StatusDisabled:
-		return p.Status
-	case model.StatusBlacklisted:
-		if p.Alive {
-			// Probe recovered: drop the marker so the alive path re-derives
-			// healthy (or "" for the caller to re-derive). Returning "" here
-			// would skip the alive/dead re-derivation below, so instead fall
-			// through by clearing the field and continuing.
-			p.Status = ""
-		} else {
-			return model.StatusBlacklisted
-		}
+	if p.Status == model.StatusDisabled || !p.Enabled {
+		return model.StatusDisabled
+	}
+	if p.Status == model.StatusBlacklisted && (!p.AutoBlacklisted || !p.Alive || time.Now().Before(p.QuarantinedUntil) || p.LastCheck.Before(p.QuarantinedUntil)) {
+		return model.StatusBlacklisted
 	}
 	if !p.Alive {
 		return model.StatusUnavailable
@@ -1282,66 +1283,105 @@ func (s *Scheduler) RefreshSource(_ context.Context, id string) (string, error) 
 	if s.sourceMgr == nil {
 		return "", errors.New("no source manager")
 	}
-	jobID := newJobID()
+	job, owner, err := s.beginSourceRefresh(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !owner {
+		select {
+		case <-ctx.Done():
+			return job.id, ctx.Err()
+		case <-job.done:
+			return job.id, job.err
+		}
+	}
+	return job.id, s.runSourceRefresh(ctx, id, job)
+}
+
+func (s *Scheduler) runSourceRefresh(ctx context.Context, id string, job *sourceRefreshJob) error {
+	var err error
+	select {
+	case <-ctx.Done():
+		err = ctx.Err()
+	case s.sourceSlots <- struct{}{}:
+		err = s.refreshSource(ctx, id, job.id)
+		<-s.sourceSlots
+	}
+	s.finishSourceRefresh(id, job, err)
+	return err
+}
+
+func (s *Scheduler) refreshSource(ctx context.Context, id, jobID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var src store.Source
 	if s.sourceStore != nil {
 		got, err := s.sourceStore.GetSource(ctx, id)
 		if err != nil {
-			return jobID, err
+			return err
+		}
+		if !got.Enabled {
+			return ErrSourceDisabled
 		}
 		src = got
 	}
+	s.publish(Event{JobID: jobID, Type: "fetch.start", Source: src.Name, SourceID: id})
 	fetchStart := s.clock.Now()
 	raws, err := s.sourceMgr.FetchSource(ctx, id)
-	fetchDur := s.clock.Now().Sub(fetchStart)
-	now := s.clock.Now()
-	if s.sourceStore != nil {
-		src.ID = id
-		src.LastRefresh = now
-		src.NextRefresh = now.Add(refreshInterval(src.RefreshInterval))
-		if err != nil {
-			src.LastError = err.Error()
-			src.Quality = "poor"
-		} else {
-			src.LastError = ""
-			src.NodeCount = len(raws)
-			src.Quality = qualityFor(len(raws))
-		}
-		_ = s.sourceStore.SaveSource(ctx, src)
-	}
-	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
-		pm.RecordFetchResult(src.Name, fetchDur, err)
-	}
-	if err != nil {
-		s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
-		s.logger.Errorf("refresh source %s: fetch failed: %v", src.Name, err)
-		s.publishLog("error", "source "+src.Name+" fetch failed: "+err.Error())
-		return jobID, err
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	ps := make([]model.Proxy, 0, len(raws))
-	for _, rp := range raws {
-		ps = append(ps, s.rawToProxy(rp, src.Name))
-	}
-	ps = dedupByHostPort(ps)
-	if len(ps) > 0 {
-		if err := s.saveFetched(ctx, ps); err != nil {
-			s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name})
-			s.logger.Errorf("refresh source %s: save failed: %v", src.Name, err)
-			s.publishLog("error", "source "+src.Name+" save failed: "+err.Error())
-			return jobID, err
+	if err == nil {
+		for _, rp := range raws {
+			if s.sourceStore != nil {
+				rp.SourceID = id
+			}
+			ps = append(ps, s.rawToProxy(rp, src.Name))
+		}
+		ps = dedupByHostPort(ps)
+		if len(ps) > 0 {
+			err = s.saveFetched(ctx, ps)
 		}
 	}
-	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: len(ps), Source: src.Name})
-	return jobID, nil
+	now := s.clock.Now()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.sourceStore != nil {
+		fallback := s.currentInterval(intervalFetch)
+		saveErr := s.sourceStore.UpdateSource(ctx, id, func(current *store.Source) error {
+			current.LastRefresh = now
+			current.NextRefresh = now.Add(current.EffectiveRefreshInterval(fallback))
+			if err != nil {
+				current.LastError = err.Error()
+				current.Quality = "poor"
+			} else {
+				current.LastError = ""
+				current.NodeCount = len(ps)
+				current.Quality = sourceQuality(current.HealthyCount, current.CheckedCount)
+			}
+			src = *current
+			return nil
+		})
+		err = errors.Join(err, saveErr)
+	}
+	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+		pm.RecordFetchResult(src.Name, now.Sub(fetchStart), err)
+	}
+	if err != nil {
+		s.publish(Event{JobID: jobID, Type: "fetch.error", Err: err.Error(), Source: src.Name, SourceID: id})
+		s.logger.Errorf("refresh source %s: %v", src.Name, err)
+		s.publishLog("error", "source "+src.Name+" refresh failed: "+err.Error())
+		return err
+	}
+	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: len(ps), Source: src.Name, SourceID: id})
+	return nil
 }
 
-// RefreshAll refreshes every source in the source store, returning a single
-// job id that aggregates the run. The run is asynchronous: the call returns
-// immediately with the job id so the HTTP handler can respond and the UI's
-// "refresh all" button gives instant feedback. Sources are refreshed in a
-// bounded-concurrency worker pool rather than sequentially, so a slow source
-// can't stall the whole run. The provided ctx is ignored in favor of the
-// scheduler's long-lived context (see TriggerFetch).
+// RefreshAll starts an asynchronous batch and returns its aggregate job ID.
+// Each source shares the global concurrency limit and any already-running job.
 func (s *Scheduler) RefreshAll(_ context.Context) (string, error) {
 	if s.sourceStore == nil {
 		return "", errors.New("no source store")
@@ -1351,7 +1391,13 @@ func (s *Scheduler) RefreshAll(_ context.Context) (string, error) {
 	if err != nil {
 		return jobID, err
 	}
-	go s.runRefreshAll(jobID, srcs)
+	if !s.startBackgroundJob() {
+		return "", context.Canceled
+	}
+	go func() {
+		defer s.jobWg.Done()
+		_ = s.runRefreshAll(jobID, srcs)
+	}()
 	return jobID, nil
 }
 
@@ -1359,47 +1405,32 @@ func (s *Scheduler) RefreshAll(_ context.Context) (string, error) {
 // background context. Each per-source refresh publishes its own fetch.done /
 // fetch.error event; this goroutine emits a final aggregate fetch.done when all
 // complete.
-func (s *Scheduler) runRefreshAll(jobID string, srcs []store.Source) {
+func (s *Scheduler) runRefreshAll(jobID string, srcs []store.Source) error {
 	ctx := s.backgroundCtx()
+	started := s.clock.Now()
 	var enabled []store.Source
 	for _, src := range srcs {
-		if src.Enabled {
+		if src.Enabled && src.Type != "manual" {
 			enabled = append(enabled, src)
 		}
 	}
-	const concurrency = 6
-	sem := make(chan struct{}, concurrency)
+	errs := make([]error, len(enabled))
 	var wg sync.WaitGroup
-	// total counts the sources we actually attempt (enabled ones); the UI uses
-	// it to render "x of N sources refreshed" progress per-card.
-	total := len(enabled)
-	s.publish(Event{JobID: jobID, Type: "fetch.start", Total: total})
-	for _, src := range enabled {
-		// Per-source "fetch.start" so each card can flip to its refreshing state
-		// immediately, mirroring the single-source refresh button.
-		s.publish(Event{JobID: jobID, Type: "fetch.start", Source: src.Name})
+	s.publish(Event{JobID: jobID, Type: "fetch.start", Total: len(enabled)})
+	for i, src := range enabled {
 		wg.Add(1)
-		go func(src store.Source) {
+		go func(i int, src store.Source) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			_, _ = s.RefreshSource(ctx, src.ID)
-		}(src)
+			_, errs[i] = s.RefreshSource(ctx, src.ID)
+		}(i, src)
 	}
 	wg.Wait()
-	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: total})
-}
-
-// refreshInterval parses a "6h"-style duration; defaults to 6h.
-func refreshInterval(s string) time.Duration {
-	if s == "" {
-		return 6 * time.Hour
+	err := errors.Join(errs...)
+	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
+		pm.RecordFetchResult("_aggregate", s.clock.Now().Sub(started), err)
 	}
-	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 6 * time.Hour
-	}
-	return d
+	s.publish(Event{JobID: jobID, Type: "fetch.done", Total: len(enabled)})
+	return err
 }
 
 // qualityFor maps a node count to a coarse quality label.
@@ -1428,3 +1459,100 @@ var (
 	_ Checker         = (*checker.Checker)(nil)
 	_ progressChecker = (*checker.Checker)(nil)
 )
+
+func (s *Scheduler) checkCandidates(nodes []model.Proxy, force bool) []model.Proxy {
+	now := s.clock.Now()
+	var healthy, pending, retry []model.Proxy
+	for _, p := range nodes {
+		if !p.Enabled || p.Status == model.StatusDisabled || (p.Status == model.StatusBlacklisted && !p.AutoBlacklisted) {
+			continue
+		}
+		if !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(now) {
+			continue
+		}
+		if now.Before(p.QuarantinedUntil) {
+			continue
+		}
+		if !force && now.Before(p.NextCheckAt) {
+			continue
+		}
+		if !proxydial.Probeable(p) {
+			continue
+		}
+		switch {
+		case p.Alive:
+			healthy = append(healthy, p)
+		case p.LastCheck.IsZero():
+			pending = append(pending, p)
+		default:
+			retry = append(retry, p)
+		}
+	}
+	return append(append(healthy, pending...), retry...)
+}
+
+func sourceQuality(healthy, checked int) string {
+	if checked == 0 {
+		return "unknown"
+	}
+	ratio := float64(healthy) / float64(checked)
+	switch {
+	case ratio >= 0.8:
+		return "excellent"
+	case ratio >= 0.5:
+		return "good"
+	case ratio >= 0.1:
+		return "fair"
+	default:
+		return "poor"
+	}
+}
+
+func (s *Scheduler) updateSourceQuality(ctx context.Context) {
+	if s.sourceStore == nil {
+		return
+	}
+	nodes, err := s.store.List(ctx, allFilter())
+	if err != nil {
+		return
+	}
+	type counts struct{ checked, healthy int }
+	srcs, err := s.sourceStore.ListSources(ctx)
+	if err != nil {
+		return
+	}
+	byName := make(map[string][]string)
+	for _, src := range srcs {
+		byName[src.Name] = append(byName[src.Name], src.ID)
+	}
+	bySource := make(map[string]counts)
+	for _, p := range nodes {
+		if p.LastCheck.IsZero() {
+			continue
+		}
+		id := p.SourceID
+		if id == "" && len(byName[p.Source]) == 1 {
+			id = byName[p.Source][0]
+		}
+		if id == "" {
+			continue
+		}
+		c := bySource[id]
+		c.checked++
+		if p.Enabled && p.HealthFresh(s.clock.Now()) && p.CurrentStatus() == model.StatusHealthy {
+			c.healthy++
+		}
+		bySource[id] = c
+	}
+	for _, src := range srcs {
+		c := bySource[src.ID]
+		if err := s.sourceStore.UpdateSource(ctx, src.ID, func(current *store.Source) error {
+			current.CheckedCount = c.checked
+			current.HealthyCount = c.healthy
+			current.Quality = sourceQuality(c.healthy, c.checked)
+			return nil
+		}); err != nil && !errors.Is(err, store.ErrSourceNotFound) {
+			s.logger.Warnf("source quality %s: %v", src.Name, err)
+		}
+	}
+}

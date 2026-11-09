@@ -15,10 +15,11 @@ import (
 // memStore is an in-memory Store used by tests and benchmarks. It is fully
 // concurrent-safe and implements the same interface as bboltStore.
 type memStore struct {
-	mu      sync.RWMutex
-	proxies map[string]model.Proxy
-	sources map[string]Source
-	users   map[string]User
+	mu                 sync.RWMutex
+	proxies            map[string]model.Proxy
+	sources            map[string]Source
+	users              map[string]User
+	sourcesInitialized bool
 }
 
 var _ Store = (*memStore)(nil)
@@ -45,12 +46,13 @@ func (s *memStore) Save(_ context.Context, p model.Proxy) error {
 
 // BulkSave upserts many proxies.
 func (s *memStore) BulkSave(_ context.Context, ps []model.Proxy) error {
-	s.mu.Lock()
 	for _, p := range ps {
 		if p.ID == "" {
-			s.mu.Unlock()
 			return ErrEmptyProxyID
 		}
+	}
+	s.mu.Lock()
+	for _, p := range ps {
 		s.proxies[p.ID] = p
 	}
 	s.mu.Unlock()
@@ -110,21 +112,16 @@ func (s *memStore) DeleteStale(_ context.Context, before time.Time) (int, error)
 // Close is a no-op for the memory store.
 func (s *memStore) Close() error { return nil }
 
-// memSnapshot is the JSON-serializable shape of a memStore backup: the three
-// maps (proxies/sources/users) keyed by ID. sessions are not held in memStore,
-// so they are absent. Encoding through an exported-shaped anonymous struct
-// keeps the on-disk format stable across internal field renames.
-type memSnapshot struct {
-	Proxies map[string]model.Proxy `json:"proxies"`
-	Sources map[string]Source      `json:"sources"`
-	Users   map[string]User        `json:"users"`
-}
-
 // Backup writes a JSON snapshot of the in-memory state to w. It is the memStore
-// counterpart to bboltStore.Backup and round-trips through memStore.Restore.
+// counterpart to sqlStore.Backup and round-trips through memStore.Restore; both
+// emit the shared storeSnapshot envelope so snapshots are portable across the
+// mem and SQL backends. memStore holds no sessions, so the sessions field is
+// omitted.
 func (s *memStore) Backup(_ context.Context, w io.Writer) error {
 	s.mu.RLock()
-	snap := memSnapshot{
+	snap := storeSnapshot{
+		Format:  snapshotFormat,
+		Version: snapshotVersion,
 		Proxies: make(map[string]model.Proxy, len(s.proxies)),
 		Sources: make(map[string]Source, len(s.sources)),
 		Users:   make(map[string]User, len(s.users)),
@@ -145,33 +142,53 @@ func (s *memStore) Backup(_ context.Context, w io.Writer) error {
 }
 
 // Restore replaces the in-memory state from a JSON snapshot produced by
-// Backup. The swap happens under the write lock so concurrent readers observe
-// the new state atomically. A malformed body returns an error before any
-// mutation, so a failed restore leaves the existing state intact.
-func (s *memStore) Restore(_ context.Context, r io.Reader) error {
-	var snap memSnapshot
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&snap); err != nil {
+// Backup. The snapshot envelope and key/record consistency are validated by
+// decodeSnapshot BEFORE the write lock is taken, so an unrelated or corrupt
+// document returns an error and leaves the existing state intact. A valid swap
+// happens under the write lock so concurrent readers observe the new state
+// atomically. Sessions carried by an SQL snapshot are ignored — memStore has no
+// session storage.
+func (s *memStore) Restore(ctx context.Context, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	snap, err := decodeSnapshot(r)
+	if err != nil {
 		return fmt.Errorf("decode memStore snapshot: %w", err)
 	}
-	if snap.Proxies == nil {
-		snap.Proxies = make(map[string]model.Proxy)
-	}
-	if snap.Sources == nil {
-		snap.Sources = make(map[string]Source)
-	}
-	if snap.Users == nil {
-		snap.Users = make(map[string]User)
-	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.proxies = snap.Proxies
 	s.sources = snap.Sources
+	s.sourcesInitialized = true
 	s.users = snap.Users
-	s.mu.Unlock()
 	return nil
 }
 
 // --- Source CRUD (mem) -----------------------------------------------------
+
+func (s *memStore) InitSources(_ context.Context, sources []Source) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sourcesInitialized {
+		return nil
+	}
+	if len(s.sources) == 0 {
+		for _, src := range sources {
+			if src.ID == "" {
+				return ErrEmptySourceID
+			}
+		}
+		for _, src := range sources {
+			s.sources[src.ID] = src
+		}
+	}
+	s.sourcesInitialized = true
+	return nil
+}
 
 // SaveSource upserts a source record.
 func (s *memStore) SaveSource(_ context.Context, src Source) error {
@@ -181,6 +198,38 @@ func (s *memStore) SaveSource(_ context.Context, src Source) error {
 	s.mu.Lock()
 	s.sources[src.ID] = src
 	s.mu.Unlock()
+	return nil
+}
+
+func (s *memStore) UpdateSource(_ context.Context, id string, update func(*Source) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src, ok := s.sources[id]
+	if !ok {
+		return ErrSourceNotFound
+	}
+	oldName := src.Name
+	if err := update(&src); err != nil {
+		return err
+	}
+	if src.ID == "" {
+		return ErrEmptySourceID
+	}
+	if _, exists := s.sources[src.ID]; src.ID != id && exists {
+		return ErrSourceConflict
+	}
+	if src.ID != id || src.Name != oldName {
+		for key, proxy := range s.proxies {
+			if proxy.SourceID == id {
+				proxy.SourceID, proxy.Source = src.ID, src.Name
+				s.proxies[key] = proxy
+			}
+		}
+	}
+	s.sources[src.ID] = src
+	if src.ID != id {
+		delete(s.sources, id)
+	}
 	return nil
 }
 
@@ -234,7 +283,7 @@ func (s *memStore) SaveUser(_ context.Context, u User) error {
 			return ErrUsernameTaken
 		}
 	}
-	s.users[u.ID] = u
+	s.users[u.ID] = cloneUser(u)
 	return nil
 }
 
@@ -246,7 +295,7 @@ func (s *memStore) GetUser(_ context.Context, id string) (User, error) {
 	if !ok {
 		return User{}, ErrUserNotFound
 	}
-	return u, nil
+	return cloneUser(u), nil
 }
 
 // GetUserByUsername scans for the user with the given username.
@@ -255,7 +304,7 @@ func (s *memStore) GetUserByUsername(_ context.Context, username string) (User, 
 	defer s.mu.RUnlock()
 	for _, u := range s.users {
 		if u.Username == username {
-			return u, nil
+			return cloneUser(u), nil
 		}
 	}
 	return User{}, ErrUserNotFound
@@ -266,7 +315,7 @@ func (s *memStore) ListUsers(_ context.Context) ([]User, error) {
 	s.mu.RLock()
 	out := make([]User, 0, len(s.users))
 	for _, u := range s.users {
-		out = append(out, u)
+		out = append(out, cloneUser(u))
 	}
 	s.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })

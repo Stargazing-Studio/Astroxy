@@ -41,36 +41,32 @@ func TestParseEgressIP(t *testing.T) {
 	}
 }
 
-// TestRealDoerEgressFromEchoServer spins a loopback HTTP server whose body is a
-// Cloudflare-style trace, and verifies (*realDoer).Egress tunnels through an
-// http proxy and returns the echoed exit IP. The "proxy" is the loopback server
-// itself (http scheme, no proxyURL needed — proxyTransport with an http-scheme
-// proxy still sends the request via the configured Proxy). To avoid a real
-// proxy, we instead verify the header-path and the body parser directly by
-// pointing the echo URL at our test server and using an http scheme node whose
-// host is unreachable is not needed: realDoer.Egress uses proxyTransport(p),
-// which for http/https/socks5 sets tr.Proxy. With p.Scheme=http and p.Host
-// pointing at our test server, net/http connects directly (no upstream proxy)
-// when Proxy is set to a URL it can dial. Simplest: use a scheme where
-// proxyTransport sets NO proxy so the echo request goes straight to our server.
 func TestRealDoerEgressFromEchoServer(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "ip=203.0.113.42\n")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		conn, reader, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprint(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		req, err := http.ReadRequest(reader.Reader)
+		if err != nil {
+			return
+		}
+		defer req.Body.Close()
+		assert.Equal(t, http.MethodGet, req.Method)
+		assert.Equal(t, "echo.invalid", req.Host)
+		body := "ip=203.0.113.42\n"
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
 	}))
-	defer srv.Close()
-
-	// A scheme proxyTransport does NOT configure as an upstream proxy (ss, or
-	// any scheme outside http/https/socks5) means net/http dials the echo server
-	// directly — so the request reaches srv and the body parser sees ip=... .
-	// We use ss so proxyTransport returns a transport with no Proxy set.
-	p := model.Proxy{Host: srv.Listener.Addr().String(), Port: 0, Scheme: model.SchemeSS}
-	// realDoer.Egress never touches proxydial; it only uses proxyTransport,
-	// which for SchemeSS leaves tr.Proxy nil → direct dial. Set Host:port to the
-	// server address so the dial lands on our test server.
-	p.Host, p.Port = hostPortOf(srv.URL)
-
-	d := &realDoer{}
-	ip, err := d.Egress(context.Background(), p, srv.URL, 2*time.Second)
+	defer proxy.Close()
+	host, port := hostPortOf(proxy.URL)
+	p := model.Proxy{Host: host, Port: port, Scheme: model.SchemeHTTP}
+	ip, err := (&realDoer{}).Egress(context.Background(), p, "http://echo.invalid/", 2*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, "203.0.113.42", ip)
 }
@@ -155,7 +151,7 @@ var _ EgressProber = (*fakeEgressProber)(nil)
 // wrapper as c.prober (via WithDoer) routes both Probe/Measure to the stub doer
 // and Egress to the stub echo prober.
 type egressProberDoer struct {
-	doer  *stubDoer
+	doer   *stubDoer
 	egress EgressProber
 }
 
@@ -243,5 +239,3 @@ func TestCheckerPersistsEgressIP_EmptyWhenNoEchoURLs(t *testing.T) {
 	assert.Equal(t, "", out[0].EgressIP,
 		"checker must leave p.EgressIP empty when no echo endpoints are configured")
 }
-
-

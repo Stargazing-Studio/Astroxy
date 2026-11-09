@@ -34,11 +34,11 @@ func (d *trojanDialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		skipCert = t.SkipCert
 	}
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	dialer := net.Dialer{}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, finish, err := dialTCP(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("trojan: dial %s: %w", addr, err)
 	}
+	defer finish()
 	tlsCfg := &tls.Config{ServerName: sni, InsecureSkipVerify: skipCert, MinVersion: tls.VersionTLS12}
 	tlsConn := tls.Client(raw, tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {

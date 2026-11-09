@@ -17,7 +17,9 @@ build:
 # mirrors web/out into internal/web/dist so the embed directive picks it up.
 web:
 	cd web && npm ci && npm run build
+	@test -f web/out/index.html
 	@mkdir -p internal/web/dist
+	@find internal/web/dist -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf -- {} +
 	@cp -r web/out/. internal/web/dist/
 
 # run builds and runs the server with the default config.

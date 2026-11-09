@@ -1,5 +1,7 @@
 'use client'
 
+import { useTrafficSpeed } from '@/hooks/use-traffic-speed'
+
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { cn } from '@/lib/utils'
@@ -17,6 +19,7 @@ import {
 import { api, getWSClient } from '@/lib/api'
 import {
   ProxyNode,
+  DashboardStats,
   HealthEvent,
   TrafficData,
   ErrorDistribution,
@@ -69,29 +72,9 @@ import {
   AlertTriangle,
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
-
-// Real-time traffic values, driven by /api/ws "traffic" events (falls back to
-// 0 while the entry listener is disabled).
-function useRealtimeTraffic() {
-  const [traffic, setTraffic] = useState({ upload: 0, download: 0 })
-
-  useEffect(() => {
-    let unsub: (() => void) | undefined
-    try {
-      const ws = getWSClient()
-      unsub = ws.onTraffic((p) => {
-        setTraffic({ upload: p.upload ?? 0, download: p.download ?? 0 })
-      })
-    } catch {
-      // WS not available (e.g. static export without backend) — stay at 0.
-    }
-    return () => {
-      if (unsub) unsub()
-    }
-  }, [])
-
-  return traffic
-}
+import { useHealthStatus } from '@/hooks/use-health'
+import { useCheckJob } from '@/hooks/use-check-job'
+import { useAuth } from '@/lib/auth-context'
 
 // Event log types
 interface LogEvent {
@@ -115,32 +98,44 @@ const levelBadgeStyles = {
 }
 
 export default function DiagnosticsPage() {
+  const { role } = useAuth()
+  const canEdit = role === 'admin' || role === 'operator'
   const { t, locale } = useI18n()
-  const traffic = useRealtimeTraffic()
-  const [isConnected, setIsConnected] = useState(true)
+  const traffic = useTrafficSpeed()
+  // Connectivity comes from the shared app-wide health store (the top bar and
+  // sidebar subscribe to the same poll), so this page adds no extra request.
+  // 'connecting' is treated as still-connected to avoid a banner flash before
+  // the first response lands.
+  const health = useHealthStatus()
+  const isConnected = health !== 'offline'
   const [isReconnecting, setIsReconnecting] = useState(false)
 
-  // Health check state
-  const [isRunningHealthCheck, setIsRunningHealthCheck] = useState(false)
-  const [healthCheckProgress, setHealthCheckProgress] = useState(0)
   const [showHealthCheckDialog, setShowHealthCheckDialog] = useState(false)
-  const [healthCheckResults, setHealthCheckResults] = useState<{
-    total: number
-    healthy: number
-    unhealthy: number
-    checked: number
-  } | null>(null)
-  // Cleanup handles for the active health-check job (WS unsubs + poll). Held in a
-  // ref so the dialog close handler and unmount effect can tear them down without
-  // relying on a window-global.
-  const checkCleanup = useRef<(() => void) | null>(null)
+  const checkJob = useCheckJob({
+    onDone: (result) => {
+      toast.success(t('diagnostics.checkComplete'), {
+        description: t('diagnostics.checkCompleteDesc', { healthy: result.healthy, total: result.total }),
+      })
+      void loadAll()
+    },
+    onError: (message) => toast.error(t('diagnostics.checkFailed'), { description: message }),
+  })
+  const isRunningHealthCheck = checkJob.running
+  const healthCheckResults = checkJob.progress ? { ...checkJob.progress, checked: checkJob.progress.done } : null
+  const healthCheckProgress = healthCheckResults?.total
+    ? Math.min(100, healthCheckResults.done / healthCheckResults.total * 100)
+    : healthCheckResults && !checkJob.running && !checkJob.error ? 100 : 0
 
   // Data from the backend.
-  const [nodes, setNodes] = useState<ProxyNode[]>([])
+  const [stats, setStats] = useState<DashboardStats | null>(null)
+  const [problemNodes, setProblemNodes] = useState<ProxyNode[] | null>(null)
+  const [topTrafficNodes, setTopTrafficNodes] = useState<ProxyNode[]>([])
   const [events, setEvents] = useState<HealthEvent[]>([])
   const [trafficData, setTrafficData] = useState<TrafficData[]>([])
   const [errorDist, setErrorDist] = useState<ErrorDistribution[]>([])
   const [latencyDist, setLatencyDist] = useState<LatencyDistribution[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const loadGeneration = useRef(0)
 
   // Event log state
   const [eventLog, setEventLog] = useState<LogEvent[]>([])
@@ -152,23 +147,30 @@ export default function DiagnosticsPage() {
 
   // Load diagnostics data once on mount.
   const loadAll = useCallback(async () => {
+    const generation = ++loadGeneration.current
     const results = await Promise.allSettled([
-      api.diagnostics.problematic(100),
+      api.stats.get(),
+      api.diagnostics.problematic(5),
+      api.diagnostics.topTraffic(5),
       api.events.list(20),
       api.traffic.list(24),
       api.diagnostics.errorDistribution(),
       api.diagnostics.latencyDistribution(),
       api.logs.list({ limit: 100 }),
     ])
-    const [n, ev, tr, ed, ld, lg] = results.map((r) =>
-      r.status === 'fulfilled' ? r.value : undefined,
-    )
-    setNodes(n || [])
-    setEvents(ev || [])
-    setTrafficData(tr || [])
-    setErrorDist(ed || [])
-    setLatencyDist(ld || [])
-    const logItems: LogEntry[] = (lg && 'items' in lg ? lg.items : []) || []
+    if (generation !== loadGeneration.current) return
+    const failures = results.filter((result) => result.status === 'rejected')
+    setLoadError(failures.map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason)).join('; ') || null)
+    const [summary, problems, topTraffic, ev, tr, ed, ld, lg] = results
+    setStats(summary.status === 'fulfilled' ? summary.value : null)
+    setProblemNodes(problems.status === 'fulfilled' ? problems.value : null)
+    setTopTrafficNodes(topTraffic.status === 'fulfilled' ? topTraffic.value : [])
+    setEvents(ev.status === 'fulfilled' ? ev.value : [])
+    setTrafficData(tr.status === 'fulfilled' ? tr.value : [])
+    setErrorDist(ed.status === 'fulfilled' ? ed.value : [])
+    setLatencyDist(ld.status === 'fulfilled' ? ld.value : [])
+    const logItems: LogEntry[] =
+      lg.status === 'fulfilled' && 'items' in lg.value ? lg.value.items : []
     setEventLog(
       logItems.map((l, i) => ({
         id: i + 1,
@@ -182,7 +184,8 @@ export default function DiagnosticsPage() {
   }, [])
 
   useEffect(() => {
-    loadAll()
+    void loadAll()
+    return () => { loadGeneration.current += 1 }
   }, [loadAll])
 
   // Subscribe to live log events over WS and prepend them. Refs keep the
@@ -218,47 +221,14 @@ export default function DiagnosticsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [locale])
 
-  // Tear down any in-flight health-check poll / WS subscriptions on unmount.
-  useEffect(() => {
-    return () => {
-      if (checkCleanup.current) {
-        checkCleanup.current()
-        checkCleanup.current = null
-      }
-    }
-  }, [])
-
-  const totalRequests = nodes.reduce((acc, n) => acc + n.successCount + n.failureCount, 0)
-  const successfulRequests = nodes.reduce((acc, n) => acc + n.successCount, 0)
-  const successRate = totalRequests > 0 ? Math.round((successfulRequests / totalRequests) * 100) : 0
-  const totalForward = nodes.reduce(
-    (acc, n) => acc + (n.forwardSuccessCount ?? 0) + (n.forwardFailureCount ?? 0),
-    0,
-  )
-  const successfulForward = nodes.reduce((acc, n) => acc + (n.forwardSuccessCount ?? 0), 0)
-  const forwardRate = totalForward > 0 ? Math.round((successfulForward / totalForward) * 100) : null
-
-  // Problematic nodes (highest failure rate) from backend-ranked list.
-  const problematicNodes = useMemo(
-    () =>
-      nodes
-        .map((n) => ({
-          ...n,
-          failureRate:
-            n.successCount + n.failureCount > 0
-              ? n.failureCount / (n.successCount + n.failureCount)
-              : 0,
-        }))
-        .sort((a, b) => b.failureRate - a.failureRate)
-        .slice(0, 5),
-    [nodes],
-  )
-
-  // Top traffic nodes by download volume.
-  const topTrafficNodes = useMemo(
-    () => [...nodes].sort((a, b) => (b.downloadTotal ?? 0) - (a.downloadTotal ?? 0)).slice(0, 5),
-    [nodes],
-  )
+  const totalRequests = (stats?.probeSuccessCount ?? 0) + (stats?.probeFailureCount ?? 0)
+  const successRate = totalRequests > 0 ? Math.round((stats!.probeSuccessCount! / totalRequests) * 100) : null
+  const totalForward = (stats?.forwardSuccessCount ?? 0) + (stats?.forwardFailureCount ?? 0)
+  const forwardRate = totalForward > 0 ? Math.round((stats!.forwardSuccessCount! / totalForward) * 100) : null
+  const problematicNodes = (problemNodes ?? []).map((node) => ({
+    ...node,
+    failureRate: node.successCount + node.failureCount > 0 ? node.failureCount / (node.successCount + node.failureCount) : 0,
+  }))
 
   // Filtered event log
   const filteredEventLog = useMemo(() => {
@@ -269,12 +239,12 @@ export default function DiagnosticsPage() {
     })
   }, [eventLog, logFilter, logSearch])
 
-  // Handle reconnection (polls the backend health endpoint).
+  // Handle reconnection (probes the backend health endpoint directly; the
+  // shared poll picks up the resulting state on its next tick).
   const handleReconnect = async () => {
     setIsReconnecting(true)
     try {
       await api.system.health()
-      setIsConnected(true)
       toast.success(t('diagnostics.connRestored'), {
         description: t('diagnostics.connRestoredDesc'),
       })
@@ -287,113 +257,9 @@ export default function DiagnosticsPage() {
     }
   }
 
-  // Handle health check: start a backend job and stream progress over WS.
-  const handleHealthCheck = async () => {
+  const handleHealthCheck = () => {
     setShowHealthCheckDialog(true)
-    setIsRunningHealthCheck(true)
-    setHealthCheckProgress(0)
-    setHealthCheckResults({ total: 0, healthy: 0, unhealthy: 0, checked: 0 })
-
-    let unsubDone: (() => void) | undefined
-    let unsubProg: (() => void) | undefined
-    let poll: ReturnType<typeof setInterval> | undefined
-    const stopWS = () => {
-      if (unsubProg) unsubProg()
-      if (unsubDone) unsubDone()
-      unsubProg = undefined
-      unsubDone = undefined
-    }
-    try {
-      const ws = getWSClient()
-      unsubProg = ws.onCheckProgress((e) => {
-        const total = e.total || 0
-        const done = e.done || 0
-        setHealthCheckProgress(total > 0 ? (done / total) * 100 : 0)
-        setHealthCheckResults({
-          total,
-          healthy: e.healthy || 0,
-          unhealthy: e.unhealthy || 0,
-          checked: done,
-        })
-      })
-      unsubDone = ws.onCheckDone((e) => {
-        const total = e.total || 0
-        setHealthCheckProgress(total > 0 ? (e.done / total) * 100 : 100)
-        setHealthCheckResults({
-          total,
-          healthy: e.healthy || 0,
-          unhealthy: e.unhealthy || 0,
-          checked: e.done || total,
-        })
-        setIsRunningHealthCheck(false)
-        if (poll) {
-          clearInterval(poll)
-          poll = undefined
-        }
-        stopWS()
-        toast.success(t('diagnostics.checkComplete'), {
-          description: t('diagnostics.checkCompleteDesc', { healthy: e.healthy || 0, total }),
-        })
-        loadAll()
-      })
-    } catch {
-      // WS unavailable; rely on polling below.
-    }
-
-    try {
-      await api.check.start()
-    } catch (err) {
-      setIsRunningHealthCheck(false)
-      toast.error(t('diagnostics.checkFailed'), {
-        description: err instanceof Error ? err.message : t('common.unknown'),
-      })
-      stopWS()
-      return
-    }
-
-    // Fallback poll for active job in case WS events never arrive.
-    poll = setInterval(async () => {
-      try {
-        const active = await api.check.active()
-        if (active && 'job_id' in active && active.job_id) {
-          const total = active.total || 0
-          const done = active.done || 0
-          setHealthCheckProgress(total > 0 ? (done / total) * 100 : 0)
-          setHealthCheckResults({
-            total,
-            healthy: active.healthy || 0,
-            unhealthy: active.unhealthy || 0,
-            checked: done,
-          })
-          if (done >= total && total > 0) {
-            clearInterval(poll)
-            poll = undefined
-            stopWS()
-            setIsRunningHealthCheck(false)
-          }
-        } else {
-          clearInterval(poll)
-          poll = undefined
-          stopWS()
-          setIsRunningHealthCheck(false)
-        }
-      } catch {
-        clearInterval(poll)
-        poll = undefined
-        stopWS()
-        setIsRunningHealthCheck(false)
-      }
-    }, 2000)
-
-    // Register cleanup so the dialog close handler and unmount effect can tear
-    // down the poll + WS subscriptions without a window-global.
-    checkCleanup.current = () => {
-      if (poll) {
-        clearInterval(poll)
-        poll = undefined
-      }
-      stopWS()
-    }
+    void checkJob.start()
   }
 
   // Export logs
@@ -421,43 +287,17 @@ export default function DiagnosticsPage() {
     toast.success(t('diagnostics.logsCleared'))
   }
 
-  // Real backend connectivity: poll /api/health so the connection banner and
-  // status card reflect the live backend instead of a fake toggle.
-  useEffect(() => {
-    let active = true
-    const check = async () => {
-      // Skip polling when the tab is hidden — the TopBar already polls
-      // /api/health every 15s, so we only need our own poll when the user
-      // is actually looking at this page.
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      try {
-        await api.system.health()
-        if (active) setIsConnected(true)
-      } catch {
-        if (active) setIsConnected(false)
-      }
-    }
-    check()
-    const id = setInterval(check, 15000)
-    // Resume immediately when the tab becomes visible again.
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') check()
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisible)
-    }
-    return () => {
-      active = false
-      clearInterval(id)
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisible)
-      }
-    }
-  }, [])
+  // Real backend connectivity comes from the shared useHealthStatus store (see
+  // the top of this component) — the connection banner and status card reflect
+  // the live backend without this page polling /api/health on its own.
 
   return (
     <AppShell title={t('nav.diagnostics')} subtitle={t('diagnostics.subtitle')}>
       <div className="space-y-6 animate-fade-in">
+        {loadError && <div role="alert" className="rounded-xl border border-destructive/30 p-4 text-sm text-destructive">
+          {t('common.loadFailed')}: {loadError}
+          <Button variant="outline" className="ml-3" onClick={() => loadAll()}>{t('common.retry')}</Button>
+        </div>}
         {/* Connection warning banner */}
         {!isConnected && (
           <div className="flex items-center justify-between rounded-2xl border border-status-unavailable/30 bg-status-unavailable/5 px-5 py-4 animate-slide-up">
@@ -488,7 +328,7 @@ export default function DiagnosticsPage() {
         )}
 
         {/* Real-time traffic panel */}
-        <div className="grid grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-5">
           {/* Upload */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="flex items-center justify-between">
@@ -499,7 +339,7 @@ export default function DiagnosticsPage() {
               <span className="h-2 w-2 rounded-full bg-primary animate-pulse" />
             </div>
             <p className="mt-3 text-3xl font-bold tabular-nums text-foreground">
-              {formatSpeedI18n(traffic.upload, locale)}
+              {formatSpeedI18n(traffic.upload ?? stats?.currentUploadSpeed ?? 0, locale)}
             </p>
           </div>
 
@@ -513,7 +353,7 @@ export default function DiagnosticsPage() {
               <span className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
             </div>
             <p className="mt-3 text-3xl font-bold tabular-nums text-foreground">
-              {formatSpeedI18n(traffic.download, locale)}
+              {formatSpeedI18n(traffic.download ?? stats?.currentDownloadSpeed ?? 0, locale)}
             </p>
           </div>
 
@@ -526,14 +366,14 @@ export default function DiagnosticsPage() {
             <p
               className={cn(
                 'mt-3 text-3xl font-bold tabular-nums',
-                successRate >= 90
+                successRate === null ? 'text-muted-foreground' : successRate >= 90
                   ? 'text-status-healthy'
                   : successRate >= 70
                     ? 'text-status-pending'
                     : 'text-status-unavailable'
               )}
             >
-              {successRate}%
+              {successRate === null ? '-' : `${successRate}%`}
             </p>
           </div>
 
@@ -601,7 +441,7 @@ export default function DiagnosticsPage() {
         <div className="flex items-center gap-3">
           <Button
             onClick={handleHealthCheck}
-            disabled={isRunningHealthCheck}
+            disabled={!canEdit || isRunningHealthCheck}
             className="gap-2"
           >
             {isRunningHealthCheck ? (
@@ -618,7 +458,7 @@ export default function DiagnosticsPage() {
         </div>
 
         {/* Charts row */}
-        <div className="grid grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
           {/* Traffic trend */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4">
@@ -748,7 +588,7 @@ export default function DiagnosticsPage() {
         </div>
 
         {/* Rankings and logs */}
-        <div className="grid grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
           {/* Problematic nodes */}
           <div className="rounded-2xl border border-border bg-card p-5">
             <div className="mb-4">
@@ -756,6 +596,9 @@ export default function DiagnosticsPage() {
               <p className="text-xs text-muted-foreground">{t('diagnostics.problematicDesc')}</p>
             </div>
             <div className="space-y-2">
+              {problemNodes !== null && problematicNodes.length === 0 && (
+                <p className="py-3 text-sm text-muted-foreground">{t('diagnostics.noProbeFailures')}</p>
+              )}
               {problematicNodes.map((node, i) => (
                 <div
                   key={node.id}
@@ -891,7 +734,7 @@ export default function DiagnosticsPage() {
                       key={event.id}
                       className="flex gap-2 rounded px-1.5 py-1 hover:bg-muted/30 transition-colors"
                     >
-                      <span className="text-muted-foreground shrink-0">{event.time}</span>
+                      <time className="text-muted-foreground shrink-0" dateTime={event.timestamp.toISOString()} title={event.timestamp.toLocaleString(locale)}>{event.timestamp.toLocaleTimeString(locale, { hour12: false })}</time>
                       <span
                         className={cn(
                           'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase',
@@ -968,10 +811,7 @@ export default function DiagnosticsPage() {
         open={showHealthCheckDialog}
         onOpenChange={(open) => {
           setShowHealthCheckDialog(open)
-          if (!open && checkCleanup.current) {
-            checkCleanup.current()
-            checkCleanup.current = null
-          }
+          if (!open) checkJob.stop()
         }}
       >
         <DialogContent>
@@ -988,7 +828,8 @@ export default function DiagnosticsPage() {
               {t('diagnostics.nodesChecked', { checked: healthCheckResults?.checked || 0, total: healthCheckResults?.total || 0 })}
             </p>
 
-            {healthCheckResults && !isRunningHealthCheck && (
+            {checkJob.error && <p role="alert" className="mt-4 text-sm text-destructive">{checkJob.error}</p>}
+            {healthCheckResults && !isRunningHealthCheck && !checkJob.error && (
               <div className="mt-4 grid grid-cols-2 gap-4">
                 <div className="rounded-lg bg-status-healthy/10 p-4 text-center">
                   <CheckCircle className="h-6 w-6 text-status-healthy mx-auto" />

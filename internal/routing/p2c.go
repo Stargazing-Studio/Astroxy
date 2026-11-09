@@ -50,6 +50,13 @@ type LatencyLookup interface {
 	// recent record exists. nowNs is a monotonic-clock nanosecond (matching
 	// the integration-side TD-EWMA decay window).
 	Lookup(domain string, nowNs int64) (int, bool)
+	// LookupForNode returns the per-node, per-domain latency in ms. This is the
+	// node dimension that makes latency-aware routing meaningful: without it
+	// every candidate for a domain reads the same node-less value and
+	// prefer-low-latency degenerates to random. ok=false means no recent
+	// per-node sample, and the caller falls back through Lookup /
+	// AverageAuthority / the node's global latency.
+	LookupForNode(nodeID, egressIP, domain string, nowNs int64) (int, bool)
 	// AverageAuthority returns the average latency over authority domains
 	// (gstatic/google/cloudflare/github) — a stable baseline used when a
 	// specific target domain is unknown.
@@ -186,8 +193,10 @@ func calculateScore(n Node, targetDomain string, lat LatencyLookup, load LoadSta
 	}
 }
 
-// resolveLatency resolves a node's latency for scoring through a three-level
-// fallback chain, mirroring Resin's compareLatencies:
+// resolveLatency resolves a node's latency for scoring through a fallback
+// chain, mirroring Resin's compareLatencies:
+//  0. targetDomain != "" and lat.LookupForNode(node, ip, domain) has a record
+//     → use it. This per-node sample is what distinguishes candidates.
 //  1. targetDomain != "" and lat.Lookup(targetDomain, nowNs) has a record →
 //     use it.
 //  2. Otherwise use lat.AverageAuthority() if > 0.
@@ -195,10 +204,15 @@ func calculateScore(n Node, targetDomain string, lat LatencyLookup, load LoadSta
 //  4. Still 0 → fallbackPenalty (so an unknown-latency node does not always
 //     win).
 //
-// When lat is nil, steps 1-2 are skipped and we go straight to n.LatencyMs →
+// When lat is nil, steps 0-2 are skipped and we go straight to n.LatencyMs →
 // fallbackPenalty.
 func resolveLatency(n Node, targetDomain string, lat LatencyLookup, nowNs int64) int {
 	if lat != nil && targetDomain != "" {
+		if n.ID != "" {
+			if v, ok := lat.LookupForNode(n.ID, n.EgressIP, targetDomain, nowNs); ok && v > 0 {
+				return v
+			}
+		}
 		if v, ok := lat.Lookup(targetDomain, nowNs); ok && v > 0 {
 			return v
 		}
@@ -228,10 +242,17 @@ func resolveLatency(n Node, targetDomain string, lat LatencyLookup, nowNs int64)
 //     with 0 treated as fallbackPenalty to avoid an unknown-latency node
 //     beating a known one.
 func compareLatencies(a, b Node, targetDomain string, lat LatencyLookup, nowNs int64) int {
-	// Level 1: both have a per-target-domain record.
+	// Level 1: both have a per-node per-target-domain record.
 	if lat != nil && targetDomain != "" {
-		va, oka := lat.Lookup(targetDomain, nowNs)
-		vb, okb := lat.Lookup(targetDomain, nowNs)
+		va, oka := lat.LookupForNode(a.ID, a.EgressIP, targetDomain, nowNs)
+		vb, okb := lat.LookupForNode(b.ID, b.EgressIP, targetDomain, nowNs)
+		if oka && okb {
+			return cmpInt(va, vb)
+		}
+		// Fall back to the node-less domain record (both nodes read the same
+		// value, so this level only produces a tie).
+		va, oka = lat.Lookup(targetDomain, nowNs)
+		vb, okb = lat.Lookup(targetDomain, nowNs)
 		if oka && okb {
 			return cmpInt(va, vb)
 		}

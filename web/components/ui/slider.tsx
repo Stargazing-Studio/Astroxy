@@ -23,6 +23,22 @@ function Slider({
     [value, defaultValue, min, max],
   )
 
+  // Radix renders role="slider" on each Thumb, not on Root, so labelling props
+  // placed on the Slider must be forwarded to the thumbs to actually name the
+  // slider controls (a <label htmlFor> pointing at the Root span would not).
+  const {
+    id,
+    'aria-label': ariaLabel,
+    'aria-labelledby': ariaLabelledby,
+    'aria-describedby': ariaDescribedby,
+    ...rootProps
+  } = props
+  const thumbA11y = {
+    'aria-label': ariaLabel,
+    'aria-labelledby': ariaLabelledby,
+    'aria-describedby': ariaDescribedby,
+  }
+
   return (
     <SliderPrimitive.Root
       data-slot="slider"
@@ -34,7 +50,7 @@ function Slider({
         'relative flex w-full touch-none items-center select-none data-[disabled]:opacity-50 data-[orientation=vertical]:h-full data-[orientation=vertical]:min-h-44 data-[orientation=vertical]:w-auto data-[orientation=vertical]:flex-col',
         className,
       )}
-      {...props}
+      {...rootProps}
     >
       <SliderPrimitive.Track
         data-slot="slider-track"
@@ -53,6 +69,8 @@ function Slider({
         <SliderPrimitive.Thumb
           data-slot="slider-thumb"
           key={index}
+          id={index === 0 ? id : undefined}
+          {...thumbA11y}
           className="border-primary ring-ring/50 block size-4 shrink-0 rounded-full border bg-white shadow-sm transition-[color,box-shadow] hover:ring-4 focus-visible:ring-4 focus-visible:outline-hidden disabled:pointer-events-none disabled:opacity-50"
         />
       ))}

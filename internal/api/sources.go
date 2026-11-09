@@ -3,12 +3,18 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -16,12 +22,45 @@ var errSourceURLNotAbsolute = errors.New("source URL must be an absolute http(s)
 
 // sourceCreateBody is the POST /api/sources body.
 type sourceCreateBody struct {
-	Name           string `json:"name"`
-	URL            string `json:"url"`
-	Format         string `json:"format"`
-	Type           string `json:"type"`
-	RefreshInterval string `json:"refreshInterval"`
-	Enabled        *bool  `json:"enabled"`
+	Name            string  `json:"name"`
+	URL             string  `json:"url"`
+	Format          string  `json:"format"`
+	Type            string  `json:"type"`
+	Scheme          string  `json:"scheme"`
+	TimeoutS        int     `json:"timeout_s"`
+	RefreshInterval *string `json:"refreshInterval"`
+	Enabled         *bool   `json:"enabled"`
+}
+
+// knownSourceSchemes is the set of proxy schemes an operator may pin as a
+// source's default for type-less entries (e.g. a bare host:port list). An empty
+// scheme is valid and means "adapter default" (http).
+var knownSourceSchemes = map[string]bool{
+	model.SchemeHTTP:      true,
+	model.SchemeHTTPS:     true,
+	model.SchemeSocks5:    true,
+	model.SchemeSocks4:    true,
+	model.SchemeSS:        true,
+	model.SchemeVMess:     true,
+	model.SchemeTrojan:    true,
+	model.SchemeVLESS:     true,
+	model.SchemeTUIC:      true,
+	model.SchemeHysteria2: true,
+	model.SchemeAnyTLS:    true,
+}
+
+// normalizeSourceScheme lower-cases a source scheme and rejects unknown ones.
+// Empty is allowed (adapter default); without this a typo like "sock5" would be
+// persisted and every type-less node from the source silently mislabeled.
+func normalizeSourceScheme(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", nil
+	}
+	if !knownSourceSchemes[s] {
+		return "", fmt.Errorf("unknown scheme %q", raw)
+	}
+	return s, nil
 }
 
 // handleSourcesList returns all sources.
@@ -32,28 +71,54 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]sourceDTO, 0, len(srcs))
+	s.cfgMu.RLock()
+	interval, autoRefresh := s.cfg.EffectiveRefreshInterval(), s.cfg.AutoRefresh
+	s.cfgMu.RUnlock()
 	for _, src := range srcs {
+		if sched, ok := s.sched.(interface{ NextSourceRefresh(store.Source) time.Time }); ok {
+			src.NextRefresh = sched.NextSourceRefresh(src)
+		} else if !src.Enabled || !autoRefresh || src.Type == "manual" {
+			src.NextRefresh = time.Time{}
+		} else if !src.LastRefresh.IsZero() {
+			src.NextRefresh = src.LastRefresh.Add(src.EffectiveRefreshInterval(interval))
+		}
 		out = append(out, toSourceDTO(src))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-// rebuildSources live-reloads the in-memory source set after a Sources CRUD
-// operation so the scheduler's next FetchAll reflects the change without a
-// process restart. It is a no-op when no source manager / fetcher is wired
-// (tests, or a config-only deployment). A Rebuild failure is recorded in the
-// audit log buffer (so it surfaces in /api/logs) but does not roll back the
-// already-persisted record — the source is stored, the live set simply keeps
-// serving the old set until the operator fixes the bad entry and retries
-// (Rebuild itself is atomic: a single bad source cannot wipe the
-// currently-serving set).
-func (s *Server) rebuildSources() {
+// rebuildSources live-reloads the in-memory source set from the store after a
+// Sources CRUD operation so the scheduler's next FetchAll and manual
+// RefreshSource see the change without a process restart. The store is the
+// single source of truth: the manager is rebuilt from the persisted records
+// (not from the unchanged cfg.Sources slice, which is only the startup seed), so
+// create / disable / delete / url-change all take effect. It is a no-op when no
+// source manager / fetcher is wired (tests, or a config-only deployment). A
+// Rebuild failure is recorded in the audit log buffer (so it surfaces in
+// /api/logs) but does not roll back the already-persisted record — the source is
+// stored, the live set simply keeps serving the old set until the operator fixes
+// the bad entry and retries (Rebuild itself is atomic: a single bad source
+// cannot wipe the currently-serving set).
+func (s *Server) rebuildSources(ctx context.Context) {
+	defer func() {
+		if sched, ok := s.sched.(interface{ NotifySourcesChanged() }); ok {
+			sched.NotifySourcesChanged()
+		}
+	}()
 	if s.sourceMgr == nil || s.sourceFetch == nil {
+		return
+	}
+	srcs, err := s.store.ListSources(ctx)
+	if err != nil {
+		if s.logs != nil {
+			s.logs.Append("error", "source rebuild: list sources failed: "+err.Error())
+		}
 		return
 	}
 	s.cfgMu.RLock()
 	cfg := *s.cfg
 	s.cfgMu.RUnlock()
+	cfg.Sources = source.ConfigFromStoreSources(srcs)
 	if err := s.sourceMgr.Rebuild(&cfg, s.sourceFetch); err != nil {
 		// Non-fatal: the record is already persisted. Surface the failure in
 		// the /api/logs ring when available so the operator can see why the
@@ -67,6 +132,10 @@ func (s *Server) rebuildSources() {
 
 // handleSourceCreate creates a source record (201).
 func (s *Server) handleSourceCreate(w http.ResponseWriter, r *http.Request) {
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
 	var body sourceCreateBody
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -85,48 +154,60 @@ func (s *Server) handleSourceCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errSourceURLNotAbsolute)
 		return
 	}
+	scheme, err := normalizeSourceScheme(body.Scheme)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.TimeoutS < 0 {
+		writeError(w, http.StatusBadRequest, errors.New("timeout_s must be >= 0"))
+		return
+	}
 	src := store.Source{
 		ID:              store.SourceID(body.Name, body.URL),
 		Name:            body.Name,
 		URL:             body.URL,
 		Type:            orDefault(body.Type, "subscription"),
 		Format:          orDefault(body.Format, "auto"),
+		Scheme:          scheme,
+		TimeoutS:        body.TimeoutS,
 		Enabled:         true,
-		RefreshInterval: orDefault(body.RefreshInterval, "6h"),
+		RefreshInterval: "6h",
+	}
+	if body.RefreshInterval != nil {
+		src.RefreshInterval = *body.RefreshInterval
 	}
 	if body.Enabled != nil {
 		src.Enabled = *body.Enabled
+	}
+	if err := validateSource(src); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if _, err := s.store.GetSource(r.Context(), src.ID); err == nil {
+		writeError(w, http.StatusConflict, store.ErrSourceConflict)
+		return
+	} else if !errors.Is(err, store.ErrSourceNotFound) {
+		writeError(w, http.StatusInternalServerError, err)
+		return
 	}
 	if err := s.store.SaveSource(r.Context(), src); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	// Sync the in-memory source set so the next FetchAll picks up the new
-	// source without a restart. The persisted record is the source of truth;
-	// Rebuild just re-reads cfg.Sources. The config-side slice, however, is
-	// NOT mutated here (sources created via the API are stored-only until the
-	// next config save) — so only rebuild if the manager can resolve it.
-	// NOTE: source records created via the API live only in the store; the
-	// config.Sources slice is what Rebuild reads. We therefore skip Rebuild
-	// when the new source is store-only (not in cfg.Sources). See the note in
-	// handleSourceUpdate for how config-driven edits flow through PUT /api/config.
-	s.maybeRebuildFromConfig(r.Context())
+	// Sync the in-memory source set so the next FetchAll and manual refresh pick
+	// up the new source without a restart. The store is the source of truth, so
+	// rebuildSources re-reads it and hot-swaps the manager's source set.
+	s.rebuildSources(r.Context())
 	writeJSON(w, http.StatusCreated, toSourceDTO(src))
-}
-
-// maybeRebuildFromConfig rebuilds the in-memory source set from the *config*
-// sources when a CRUD op touches a source that also exists in cfg.Sources
-// (i.e. a seeded/source-of-truth source). Store-only sources created via the
-// API are fetched via the scheduler's RefreshSource path, not via the manager's
-// enabled set, so they do not need a Rebuild here. This keeps the manager in
-// sync with config edits that flow through the API (e.g. a PUT /api/config that
-// toggles a source's Enabled flag) without surprising store-only sources.
-func (s *Server) maybeRebuildFromConfig(ctx context.Context) {
-	s.rebuildSources()
 }
 
 // handleSourceUpdate updates a source (partial).
 func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
 	id := chi.URLParam(r, "id")
 	src, err := s.store.GetSource(r.Context(), id)
 	if err != nil {
@@ -138,25 +219,50 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	for _, key := range []string{"name", "url", "format", "scheme", "refreshInterval"} {
+		if value, present := body[key]; present {
+			if _, ok := value.(string); !ok {
+				writeError(w, http.StatusBadRequest, fmt.Errorf("%s must be a string", key))
+				return
+			}
+		}
+	}
+	if value, present := body["enabled"]; present {
+		if _, ok := value.(bool); !ok {
+			writeError(w, http.StatusBadRequest, errors.New("enabled must be a boolean"))
+			return
+		}
+	}
+	if value, present := body["timeout_s"]; present {
+		n, ok := value.(float64)
+		if !ok || n < 0 || n != math.Trunc(n) || n > float64(math.MaxInt64/int64(time.Second)) {
+			writeError(w, http.StatusBadRequest, errors.New("timeout_s must be a non-negative integer number of seconds within the duration range"))
+			return
+		}
+	}
 	if v, ok := body["name"].(string); ok {
 		src.Name = v
 	}
 	if v, ok := body["url"].(string); ok {
-		// Validate only when a non-empty URL is supplied; an update may omit
-		// the field to leave it unchanged (an empty string would fail the
-		// scheme/host check below, so guard against that and let an explicit
-		// empty string no-op rather than 400 on an unchanged-field patch).
-		if v != "" {
-			u, err := url.Parse(v)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				writeError(w, http.StatusBadRequest, errSourceURLNotAbsolute)
-				return
-			}
-		}
 		src.URL = v
 	}
 	if v, ok := body["format"].(string); ok {
 		src.Format = v
+	}
+	if v, ok := body["scheme"].(string); ok {
+		scheme, err := normalizeSourceScheme(v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		src.Scheme = scheme
+	}
+	if v, ok := body["timeout_s"].(float64); ok {
+		if v < 0 {
+			writeError(w, http.StatusBadRequest, errors.New("timeout_s must be >= 0"))
+			return
+		}
+		src.TimeoutS = int(v)
 	}
 	if v, ok := body["refreshInterval"].(string); ok {
 		src.RefreshInterval = v
@@ -164,38 +270,57 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 	if v, ok := body["enabled"].(bool); ok {
 		src.Enabled = v
 	}
-	if err := s.store.SaveSource(r.Context(), src); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	if err := validateSource(src); err != nil {
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	// A store-side update does not change the config.Sources slice (the
-	// manager's source of truth). Live-reload of the manager happens when the
-	// operator edits sources through PUT /api/config (which persists the YAML
-	// and triggers onSave → Rebuild). Rebuild here is a cheap no-op when the
-	// manager is config-driven and the config did not change.
-	s.rebuildSources()
+	src.ID = store.SourceID(src.Name, src.URL)
+	s.cfgMu.RLock()
+	fallback := s.cfg.EffectiveRefreshInterval()
+	s.cfgMu.RUnlock()
+	if err := s.store.UpdateSource(r.Context(), id, func(current *store.Source) error {
+		if current.RefreshInterval != src.RefreshInterval && !current.LastRefresh.IsZero() {
+			current.NextRefresh = current.LastRefresh.Add(src.EffectiveRefreshInterval(fallback))
+		}
+		current.ID, current.Name, current.URL = src.ID, src.Name, src.URL
+		current.Format, current.Scheme, current.TimeoutS = src.Format, src.Scheme, src.TimeoutS
+		current.Enabled, current.RefreshInterval = src.Enabled, src.RefreshInterval
+		src = *current
+		return nil
+	}); err != nil {
+		writeError(w, statusForSourceErr(err), err)
+		return
+	}
+	// The store is the source of truth for the live set: rebuild the manager
+	// from it so the edit (enable/disable/url-change/delete) takes effect on the
+	// next periodic fetch and on manual refresh.
+	s.rebuildSources(r.Context())
 	writeJSON(w, http.StatusOK, toSourceDTO(src))
 }
 
 // handleSourceDelete removes a source (204).
 func (s *Server) handleSourceDelete(w http.ResponseWriter, r *http.Request) {
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
 	id := chi.URLParam(r, "id")
 	if err := s.store.DeleteSource(r.Context(), id); err != nil {
 		writeError(w, statusForSourceErr(err), err)
 		return
 	}
-	// Like Update: a store-side delete does not remove the entry from
-	// cfg.Sources. The manager rebuild path that drops it is PUT /api/config.
-	s.rebuildSources()
+	// The store is the source of truth: the rebuild drops the deleted source
+	// from the live set so it is no longer fetched.
+	s.rebuildSources(r.Context())
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleSourceRefresh triggers an async refresh of one source.
+// handleSourceRefresh waits for the shared source job to finish.
 func (s *Server) handleSourceRefresh(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	jobID, err := s.sched.RefreshSource(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeError(w, statusForSourceErr(err), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job_id": jobID})
@@ -213,8 +338,43 @@ func (s *Server) handleSourceRefreshAll(w http.ResponseWriter, r *http.Request) 
 
 // statusForSourceErr maps a store source error to an HTTP status.
 func statusForSourceErr(err error) int {
+	if errors.Is(err, store.ErrSourceConflict) || errors.Is(err, scheduler.ErrSourceDisabled) {
+		return http.StatusConflict
+	}
 	if errors.Is(err, store.ErrSourceNotFound) {
 		return http.StatusNotFound
 	}
 	return http.StatusInternalServerError
+}
+
+func validateSource(src store.Source) error {
+	switch src.Format {
+	case "", "auto", "raw", "base64", "clash", "json":
+	default:
+		return errors.New("format must be auto, raw, base64, clash or json")
+	}
+	switch src.Type {
+	case "", "subscription", "manual", "list", "geonode", "clash", "base64", "listparser", "clashyaml", "v2base64":
+	default:
+		return errors.New("unknown source type")
+	}
+	if src.TimeoutS < 0 || int64(src.TimeoutS) > math.MaxInt64/int64(time.Second) {
+		return errors.New("timeout_s is outside the duration range")
+	}
+	if strings.TrimSpace(src.Name) == "" {
+		return errors.New("name required")
+	}
+	if src.Type != "manual" {
+		u, err := url.Parse(src.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return errSourceURLNotAbsolute
+		}
+	}
+	if src.RefreshInterval != "" {
+		d, err := time.ParseDuration(src.RefreshInterval)
+		if err != nil || d <= 0 {
+			return errors.New("refreshInterval must be a positive duration, such as 1h")
+		}
+	}
+	return nil
 }

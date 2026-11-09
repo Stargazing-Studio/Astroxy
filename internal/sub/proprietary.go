@@ -38,6 +38,26 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
+// Renderable reports whether the requested subscription can represent a node.
+func Renderable(p model.Proxy, format string) bool {
+	switch format {
+	case "surge":
+		_, ok := surgeNode(p)
+		return ok
+	case "quantumult":
+		_, ok := quanxNode(p)
+		return ok
+	case "loon":
+		_, ok := loonNode(p)
+		return ok
+	case "plain", "v2ray":
+		_, ok := URI(p)
+		return ok
+	default:
+		return false
+	}
+}
+
 // --- Surge -------------------------------------------------------------------
 //
 // Surge proxy section header. Surge 3+ supports ss; Surge 4+ adds vmess/trojan.

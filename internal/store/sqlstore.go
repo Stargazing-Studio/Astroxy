@@ -6,9 +6,8 @@
 // marshaled into the data column; List reads all rows, unmarshals, and
 // reuses the Go-side matches() filter from store.go so filter semantics are
 // byte-identical to bbolt/mem. BulkSave is a dialect-specific upsert wrapped
-// in a transaction. Backup/Restore use a JSON snapshot isomorphic to
-// memStore's memSnapshot (plus a sessions field), so snapshots are portable
-// across the mem and SQL backends.
+// in a transaction. Backup/Restore use the shared JSON storeSnapshot envelope
+// (see store.go), so snapshots are portable across the mem and SQL backends.
 package store
 
 import (
@@ -53,13 +52,6 @@ type sqlStore struct {
 	upsertSource  string
 	upsertUser    string
 	upsertSession string
-	// JSON column type name used in DDL: "JSON" (sqlite/mysql) or "JSONB"
-	// (postgres).
-	jsonType string
-	// expiresAtType is the DDL type for the proxies.expires_at column:
-	// "TIMESTAMPTZ" for sqlite/postgres, "DATETIME NULL" for mysql (mysql has no
-	// TIMESTAMPTZ; DATETIME avoids TIMESTAMP's Y2038 saturation).
-	expiresAtType string
 }
 
 // Compile-time interface check.
@@ -82,8 +74,8 @@ func Open(sc config.StoreConfig) (Store, error) {
 }
 
 // OpenSQLStore opens (or creates) a SQL database for driver named by driver at
-// the connection string dsn, ensures the four tables (proxies/sources/users/
-// sessions) exist, and returns a Store. driver must be one of sqlite, mysql,
+// the connection string dsn, ensures the data and metadata tables exist,
+// and returns a Store. driver must be one of sqlite, mysql,
 // postgres; dsn is passed verbatim to database/sql except that mysql DSNs are
 // normalized to carry parseTime=true (see ensureMySQLParseTime) and sqlite
 // DSNs get the WAL + busy_timeout PRAGMAs injected in modernc's _pragma= DSN
@@ -107,6 +99,7 @@ func OpenSQLStore(driver, dsn string) (Store, error) {
 			return nil, fmt.Errorf("prepare sqlite path: %w", err)
 		}
 		dsn = ensureSQLitePragmas(dsn)
+		dsn = ensureSQLiteTxLock(dsn)
 	}
 	dsn = ensureMySQLParseTime(driver, dsn)
 
@@ -137,10 +130,8 @@ func OpenSQLStore(driver, dsn string) (Store, error) {
 	}
 
 	s := &sqlStore{
-		db:            db,
-		driver:        driver,
-		jsonType:      jsonColumnType(driver),
-		expiresAtType: expiresAtColumnType(driver),
+		db:     db,
+		driver: driver,
 	}
 	s.upsertProxy = sqlUpsert(driver, "proxies", true)
 	s.upsertSource = sqlUpsert(driver, "sources", false)
@@ -321,18 +312,75 @@ func ensureSQLitePragmas(dsn string) string {
 	return dsn + sep + strings.Join(missing, "&")
 }
 
-// createSchema runs the idempotent CREATE TABLE / CREATE INDEX statements for
-// the four tables. It is safe to call on an already-initialized database.
-func (s *sqlStore) createSchema() error {
-	// The JSON-column tables. expires_at is only on proxies (for DeleteStale
-	// pushdown). The id column is TEXT PRIMARY KEY for all tables.
-	stmts := []string{
-		fmt.Sprintf("CREATE TABLE IF NOT EXISTS proxies (id TEXT PRIMARY KEY, data %s NOT NULL, expires_at %s)", s.jsonType, s.expiresAtType),
-		fmt.Sprintf("CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, data %s NOT NULL)", s.jsonType),
-		fmt.Sprintf("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, data %s NOT NULL)", s.jsonType),
-		fmt.Sprintf("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data %s NOT NULL)", s.jsonType),
+func ensureSQLiteTxLock(dsn string) string {
+	_, query, _ := strings.Cut(dsn, "?")
+	for _, pair := range strings.Split(query, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if key == "_txlock" {
+			return dsn
+		}
 	}
-	for _, q := range stmts {
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+		if strings.HasSuffix(dsn, "?") {
+			sep = ""
+		}
+	}
+	// Acquire the writer before reading; WAL snapshots cannot upgrade safely.
+	return dsn + sep + "_txlock=immediate"
+}
+
+// sqlPrimaryKeyType returns the DDL for an id primary-key column in the dialect
+// of driver. MySQL/InnoDB rejects an unbounded TEXT (or BLOB) primary key with
+// error 1170 ("BLOB/TEXT column 'id' used in key specification without a key
+// length"), so MySQL gets a bounded VARCHAR. 255 comfortably exceeds any
+// proxy/source/user id or session token this schema stores while staying inside
+// InnoDB's index-length limit. sqlite and postgres accept TEXT PRIMARY KEY
+// directly (and TEXT keeps parity with their unbounded string columns).
+func sqlPrimaryKeyType(driver string) string {
+	if driver == driverMySQL {
+		return "VARCHAR(255) NOT NULL PRIMARY KEY"
+	}
+	return "TEXT PRIMARY KEY"
+}
+
+// sqlCreateTable returns the idempotent CREATE TABLE statement for one
+// JSON-document-column table in the dialect of driver. withExpiry selects the
+// proxies shape (which additionally carries expires_at for DeleteStale
+// pushdown) from the plain (id, data) shape used by sources/users/sessions.
+// Package-level so SQLTokenStore reuses the exact same rendering — and its
+// per-driver primary-key handling — for the sessions table instead of
+// duplicating it (a hand-written TEXT PRIMARY KEY there is rejected by
+// MySQL/InnoDB with error 1170).
+func sqlCreateTable(driver, table string, withExpiry bool) string {
+	idPK := sqlPrimaryKeyType(driver)
+	jsonType := jsonColumnType(driver)
+	if withExpiry {
+		return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id %s, data %s NOT NULL, expires_at %s)", table, idPK, jsonType, expiresAtColumnType(driver))
+	}
+	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id %s, data %s NOT NULL)", table, idPK, jsonType)
+}
+
+// sqlCreateTableStatements returns the idempotent CREATE TABLE statements
+// for the JSON-document-column schema in the dialect of driver. It is a pure
+// function so the generated DDL can be unit-tested for every driver without a
+// live database (in particular MySQL, which has no runtime instance here).
+// expires_at is only on proxies (for DeleteStale pushdown).
+func sqlCreateTableStatements(driver string) []string {
+	return []string{
+		sqlCreateTable(driver, "proxies", true),
+		sqlCreateTable(driver, "sources", false),
+		sqlCreateTable(driver, "users", false),
+		sqlCreateTable(driver, "sessions", false),
+		sqlCreateTable(driver, "metadata", false),
+	}
+}
+
+// createSchema runs the idempotent CREATE TABLE / CREATE INDEX statements for
+// the data and metadata tables. It is safe to call on an existing database.
+func (s *sqlStore) createSchema() error {
+	for _, q := range sqlCreateTableStatements(s.driver) {
 		if _, err := s.db.ExecContext(context.Background(), q); err != nil {
 			return fmt.Errorf("exec %q: %w", q, err)
 		}
@@ -385,44 +433,6 @@ func sqlPlaceholder(driver string, pos int) string {
 		return "?"
 	}
 	return fmt.Sprintf("$%d", pos)
-}
-
-// sqlSetSerializable returns the dialect-specific statement that moves the
-// current transaction into SERIALIZABLE isolation. It is run inside the tx
-// (not on the pool) so it scopes only to the transaction.
-//
-// WHY a per-tx SET instead of opening the connection with a fixed isolation:
-// sql.IsolationLevel SERIALIZABLE in BeginTx's TxOptions sets the isolation
-// for the tx on all three drivers via database/sql, but go-sql-driver/mysql
-// historically maps TxOptions.Isolation only loosely (it ignores
-// sql.LevelRepeatableRead vs Snapshot distinctions and sends the default
-// REPEATABLE READ). Issuing the explicit SET TRANSACTION ISOLATION LEVEL
-// inside the tx after BeginTx makes the level authoritative and observable
-// regardless of driver quirk, and is a no-op on sqlite (single-writer is
-// already SERIALIZABLE for the write; modernc accepts the statement and
-// ignores the level).
-//
-// WHY not "SET SESSION" or "SET GLOBAL": SESSION would leak the level to every
-// subsequent statement on the pooled connection for its lifetime (poisoning
-// the pool), and GLOBAL would affect every connection on the server. The
-// transaction-scoped form — "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
-// (mysql/postgres) — applies only to the current transaction. sqlite has no
-// such statement; we issue a no-op "SELECT 1" so the call site stays
-// dialect-neutral without a driver switch.
-func sqlSetSerializable(driver string) string {
-	switch driver {
-	case driverMySQL, driverPostgres:
-		// Must be the first statement of the transaction per the SQL standard;
-		// BeginTx returns a tx with no work yet, so this qualifies.
-		return "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
-	case driverSQLite:
-		// modernc.org/sqlite ignores isolation-level statements; a no-op keeps
-		// the call site dialect-neutral. We do not use a PRAGMA here because
-		// running a PRAGMA inside a tx is rejected on some drivers and is
-		// unnecessary — sqlite is already single-writer SERIALIZABLE.
-		return "SELECT 1"
-	}
-	return "SELECT 1"
 }
 
 // sqlUpsert renders the dialect-specific upsert statement for the given table
@@ -503,48 +513,33 @@ func (s *sqlStore) Save(ctx context.Context, p model.Proxy) error {
 	return err
 }
 
-// BulkSave upserts many proxies in a single transaction so a partial batch
-// never half-applies. If the transaction cannot be started it falls back to
-// per-row execs so a driver/DSN that rejects explicit transactions still makes
-// progress. That fallback trades away atomicity: rows written before a failure
-// stay applied (no rollback is possible outside a transaction). The fallback
-// is therefore loud rather than silent — a per-row failure surfaces wrapped
-// with the underlying BeginTx error, and a fully-successful fallback run still
-// reports success.
+// BulkSave prepares one upsert per transaction; errors roll back the entire batch.
 func (s *sqlStore) BulkSave(ctx context.Context, ps []model.Proxy) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		// Fall back to per-row execs. Atomicity is degraded (see above); any
-		// failure here is reported with the BeginTx cause attached so the
-		// degraded mode is observable instead of silently swallowed.
-		begin := fmt.Errorf("BeginTx failed: %w", err)
-		for _, p := range ps {
-			if p.ID == "" {
-				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: proxy has empty ID", begin)
-			}
-			data, mErr := json.Marshal(p)
-			if mErr != nil {
-				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: %w", begin, mErr)
-			}
-			if _, eErr := s.db.ExecContext(ctx, s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
-				return fmt.Errorf("bulk save non-atomic per-row fallback, earlier batch rows may be applied: %w: %w", begin, eErr)
-			}
-		}
+	if len(ps) == 0 {
 		return nil
 	}
 	for _, p := range ps {
 		if p.ID == "" {
-			_ = tx.Rollback()
 			return ErrEmptyProxyID
 		}
-		data, mErr := json.Marshal(p)
-		if mErr != nil {
-			_ = tx.Rollback()
-			return mErr
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, s.upsertProxy)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, p := range ps {
+		data, err := json.Marshal(p)
+		if err != nil {
+			return err
 		}
-		if _, eErr := tx.ExecContext(ctx, s.upsertProxy, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); eErr != nil {
-			_ = tx.Rollback()
-			return eErr
+		if _, err := stmt.ExecContext(ctx, p.ID, data, sql.NullTime{Time: utcExpiresAt(p.ExpiresAt), Valid: !p.ExpiresAt.IsZero()}); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -684,6 +679,44 @@ func (s *sqlStore) Close() error { return s.db.Close() }
 
 // --- Source CRUD ----------------------------------------------------------
 
+func (s *sqlStore) InitSources(ctx context.Context, sources []Source) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var initialized string
+	err = tx.QueryRowContext(ctx, "SELECT id FROM metadata WHERE id = "+sqlPlaceholder(s.driver, 1), sourcesInitializedKey).Scan(&initialized)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sources").Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		for _, src := range sources {
+			if src.ID == "" {
+				return ErrEmptySourceID
+			}
+			data, err := json.Marshal(src)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, s.upsertSource, src.ID, data); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, sqlUpsert(s.driver, "metadata", false), sourcesInitializedKey, []byte("true")); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // SaveSource upserts a source record by ID.
 func (s *sqlStore) SaveSource(ctx context.Context, src Source) error {
 	if src.ID == "" {
@@ -695,6 +728,106 @@ func (s *sqlStore) SaveSource(ctx context.Context, src Source) error {
 	}
 	_, err = s.db.ExecContext(ctx, s.upsertSource, src.ID, data)
 	return err
+}
+
+func (s *sqlStore) UpdateSource(ctx context.Context, id string, update func(*Source) error) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var data []byte
+	err = tx.QueryRowContext(ctx, "SELECT data FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSourceNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var src Source
+	if err := json.Unmarshal(data, &src); err != nil {
+		return err
+	}
+	oldName := src.Name
+	if err := update(&src); err != nil {
+		return err
+	}
+	if src.ID == "" {
+		return ErrEmptySourceID
+	}
+	if src.ID != id {
+		var exists string
+		err = tx.QueryRowContext(ctx, "SELECT id FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), src.ID).Scan(&exists)
+		if err == nil {
+			return ErrSourceConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	if src.ID != id || src.Name != oldName {
+		rows, err := tx.QueryContext(ctx, "SELECT data FROM proxies")
+		if err != nil {
+			return err
+		}
+		var changed []model.Proxy
+		for rows.Next() {
+			var raw []byte
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return err
+			}
+			var proxy model.Proxy
+			if err := json.Unmarshal(raw, &proxy); err != nil {
+				rows.Close()
+				return err
+			}
+			if proxy.SourceID == id {
+				proxy.SourceID, proxy.Source = src.ID, src.Name
+				changed = append(changed, proxy)
+			}
+		}
+		readErr := rows.Err()
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if readErr != nil {
+			return readErr
+		}
+		if len(changed) > 0 {
+			stmt, err := tx.PrepareContext(ctx, "UPDATE proxies SET data = "+sqlPlaceholder(s.driver, 1)+" WHERE id = "+sqlPlaceholder(s.driver, 2))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, proxy := range changed {
+				raw, err := json.Marshal(proxy)
+				if err != nil {
+					return err
+				}
+				if _, err := stmt.ExecContext(ctx, raw, proxy.ID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	data, err = json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	if src.ID != id {
+		_, err = tx.ExecContext(ctx, "INSERT INTO sources (id, data) VALUES ("+sqlPlaceholder(s.driver, 1)+", "+sqlPlaceholder(s.driver, 2)+")", src.ID, data)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM sources WHERE id = "+sqlPlaceholder(s.driver, 1), id)
+	} else {
+		_, err = tx.ExecContext(ctx, "UPDATE sources SET data = "+sqlPlaceholder(s.driver, 1)+" WHERE id = "+sqlPlaceholder(s.driver, 2), data, id)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetSource reads a single source by ID. On a missing row it returns
@@ -761,15 +894,15 @@ func (s *sqlStore) DeleteSource(ctx context.Context, id string) error {
 // both scan before either writes and both succeed, pointing two IDs at one
 // username. SERIALIZABLE makes the scan-then-upsert sequence act as a single
 // atomic operation across all three supported drivers: sqlite is already a
-// single-writer (its default DEFERRED tx is SERIALIZABLE for the write), mysql
-// supports SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, and postgres does
-// too. On mysql/postgres SERIALIZABLE may escalate to row/page locks or a
-// serialization failure (SQLSTATE 40001); the latter surfaces as a retryable
-// error from SaveUser, which is the correct behavior for a lost race rather
-// than a silent duplicate-username commit. DELIBERATE LIMITATION: this still
-// does not add a DB-level UNIQUE index on a generated column extracted from
-// the JSON data, which is deliberately avoided to keep the schema portable
-// across sqlite/mysql/postgres.
+// single-writer (its default DEFERRED tx is SERIALIZABLE for the write, and
+// modernc.org/sqlite ignores the isolation hint), while mysql and postgres
+// honor sql.LevelSerializable. On mysql/postgres SERIALIZABLE may escalate to
+// row/page locks or a serialization failure (SQLSTATE 40001); the latter
+// surfaces as a retryable error from SaveUser, which is the correct behavior
+// for a lost race rather than a silent duplicate-username commit. DELIBERATE
+// LIMITATION: this still does not add a DB-level UNIQUE index on a generated
+// column extracted from the JSON data, which is deliberately avoided to keep
+// the schema portable across sqlite/mysql/postgres.
 func (s *sqlStore) SaveUser(ctx context.Context, u User) error {
 	if u.ID == "" {
 		return ErrEmptyUserID
@@ -781,21 +914,19 @@ func (s *sqlStore) SaveUser(ctx context.Context, u User) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Open the transaction at SERIALIZABLE via TxOptions.Isolation. This closes
+	// the scan-then-upsert race across processes (not just pooled writers
+	// sharing this *sql.DB): two concurrent SaveUser tx in separate processes
+	// both scanning "no conflict" then both upserting the same username cannot
+	// both commit under SERIALIZABLE. database/sql forwards the level to the
+	// driver's ConnBeginTx: go-sql-driver/mysql issues the required
+	// "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE" BEFORE START TRANSACTION
+	// (doing it after BeginTx is what MySQL rejects with error 1568),
+	// pgx/postgres renders it into BEGIN, and modernc.org/sqlite ignores the
+	// hint (its single-writer model is already SERIALIZABLE for the write).
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return fmt.Errorf("begin user-save tx: %w", err)
-	}
-	// SERIALIZABLE isolation closes the scan-then-upsert race across
-	// processes (not just pooled writers sharing this *sql.DB): two concurrent
-	// SaveUser tx in separate processes both scanning "no conflict" then both
-	// upserting the same username cannot both commit under SERIALIZABLE. The
-	// SET is idempotent and portable: sqlite ignores isolation-level hints
-	// (its single-writer model is already SERIALIZABLE for the write), mysql
-	// and postgres honor it. We run it inside the tx (not on the pool) so it
-	// applies only to this transaction and does not poison the pool.
-	if _, err := tx.ExecContext(ctx, sqlSetSerializable(s.driver)); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("set user-save tx serializable: %w", err)
 	}
 	// Enforce username uniqueness across all records except the one we are
 	// about to overwrite (same ID). The scan runs inside the same transaction
@@ -923,142 +1054,100 @@ func (s *sqlStore) DeleteUser(ctx context.Context, id string) error {
 
 // --- Backup / Restore ------------------------------------------------------
 
-// sqlSnapshot is the JSON-serializable shape of a sqlStore backup. It is
-// isomorphic to memStore's memSnapshot (proxies/sources/users keyed by ID)
-// with an extra sessions field carrying the raw sessionRecord JSON keyed by
-// token, so snapshots are portable across the mem and SQL backends: a backup
-// produced by one backend can be restored by the other.
-type sqlSnapshot struct {
-	Proxies  map[string]model.Proxy     `json:"proxies"`
-	Sources  map[string]Source          `json:"sources"`
-	Users    map[string]User            `json:"users"`
-	Sessions map[string]json.RawMessage `json:"sessions,omitempty"`
-}
-
-// Backup writes a JSON snapshot of the four tables to w. proxies/sources/
-// users are unmarshaled into their typed values so the snapshot shape matches
-// memStore's memSnapshot (and a memStore can restore it); sessions are kept
-// as raw JSON keyed by token so the sessionRecord envelope survives verbatim.
-// The four reads run inside a single read transaction so a concurrent writer
-// (proxy save, session issue, user update) cannot interpose a partial mutation
-// between the table scans and produce a torn snapshot (e.g. a session whose
-// user has already been deleted, or a proxy saved after the proxies scan but
-// before the users scan). On sqlite/postgres the read transaction is a
-// consistent point-in-time snapshot; on mysql it is a REPEATABLE READ snapshot.
+// Backup reads all collections from one database snapshot.
 func (s *sqlStore) Backup(ctx context.Context, w io.Writer) error {
-	snap := sqlSnapshot{
+	snap := storeSnapshot{
+		Format:   snapshotFormat,
+		Version:  snapshotVersion,
 		Proxies:  make(map[string]model.Proxy),
 		Sources:  make(map[string]Source),
 		Users:    make(map[string]User),
 		Sessions: make(map[string]json.RawMessage),
 	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return fmt.Errorf("begin backup tx: %w", err)
 	}
-	// A read-only tx would be ideal, but we only ever Query inside it; keep the
-	// default isolation and Rollback at the end (no writes to commit).
 	defer func() { _ = tx.Rollback() }()
 
-	// proxies
-	pRows, err := tx.QueryContext(ctx, "SELECT id, data FROM proxies")
-	if err != nil {
-		return err
-	}
-	for pRows.Next() {
-		var id string
-		var raw []byte
-		if err := pRows.Scan(&id, &raw); err != nil {
-			_ = pRows.Close()
-			return err
-		}
+	if err := backupTableTx(ctx, tx, "proxies", func(id string, raw []byte) error {
 		var p model.Proxy
 		if err := json.Unmarshal(raw, &p); err != nil {
-			continue
+			return err
 		}
 		snap.Proxies[id] = p
-	}
-	if err := pRows.Err(); err != nil {
-		_ = pRows.Close()
+		return nil
+	}); err != nil {
 		return err
 	}
-	_ = pRows.Close()
-
-	// sources
-	if err := backupTableTx(ctx, tx, "sources", func(id string, raw []byte) {
+	if err := backupTableTx(ctx, tx, "sources", func(id string, raw []byte) error {
 		var src Source
-		if json.Unmarshal(raw, &src) == nil {
-			snap.Sources[id] = src
+		if err := json.Unmarshal(raw, &src); err != nil {
+			return err
 		}
+		snap.Sources[id] = src
+		return nil
 	}); err != nil {
 		return err
 	}
-
-	// users
-	if err := backupTableTx(ctx, tx, "users", func(id string, raw []byte) {
+	if err := backupTableTx(ctx, tx, "users", func(id string, raw []byte) error {
 		var u User
-		if json.Unmarshal(raw, &u) == nil {
-			snap.Users[id] = u
+		if err := json.Unmarshal(raw, &u); err != nil {
+			return err
 		}
+		snap.Users[id] = u
+		return nil
 	}); err != nil {
 		return err
 	}
-
-	// sessions — keep raw JSON so the sessionRecord envelope round-trips.
-	if err := backupTableTx(ctx, tx, "sessions", func(id string, raw []byte) {
-		// Copy raw so the map does not alias the driver's scan buffer.
+	if err := backupTableTx(ctx, tx, "sessions", func(id string, raw []byte) error {
 		snap.Sessions[id] = append(json.RawMessage(nil), raw...)
+		return nil
 	}); err != nil {
 		return err
 	}
-
-	enc := json.NewEncoder(w)
-	return enc.Encode(snap)
+	if err := validateSnapshotKeys(snap); err != nil {
+		return err
+	}
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(snap)
 }
 
-// backupTableTx scans (id, data) rows from table within tx and calls fn for
-// each. It closes the rows and surfaces any row/iteration error.
-func backupTableTx(ctx context.Context, tx *sql.Tx, table string, fn func(id string, raw []byte)) error {
+func backupTableTx(ctx context.Context, tx *sql.Tx, table string, fn func(id string, raw []byte) error) error {
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT id, data FROM %s", table))
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var id string
 		var raw []byte
 		if err := rows.Scan(&id, &raw); err != nil {
-			_ = rows.Close()
 			return err
 		}
-		fn(id, raw)
+		if err := fn(id, raw); err != nil {
+			return fmt.Errorf("backup %s record %q: %w", table, id, err)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return err
 	}
 	return rows.Close()
 }
 
 // Restore replaces the live database contents from a JSON snapshot produced
-// by Backup. The snapshot is decoded fully BEFORE any mutation so a malformed
-// body returns an error without leaving the database half-replaced. The
-// replacement runs inside a single transaction: all four tables are cleared
-// then repopulated, so concurrent readers observe the swap atomically.
+// by Backup. The snapshot envelope, required collections, and key/record
+// consistency are validated by decodeSnapshot BEFORE any mutation, so an
+// unrelated or malformed body returns an error without leaving the database
+// half-replaced (or wiped). The replacement runs inside a single transaction:
+// all four tables are cleared then repopulated, so concurrent readers observe
+// the swap atomically.
 func (s *sqlStore) Restore(ctx context.Context, r io.Reader) error {
-	var snap sqlSnapshot
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&snap); err != nil {
+	snap, err := decodeSnapshot(r)
+	if err != nil {
 		return fmt.Errorf("decode sqlStore snapshot: %w", err)
-	}
-	if snap.Proxies == nil {
-		snap.Proxies = make(map[string]model.Proxy)
-	}
-	if snap.Sources == nil {
-		snap.Sources = make(map[string]Source)
-	}
-	if snap.Users == nil {
-		snap.Users = make(map[string]User)
 	}
 	if snap.Sessions == nil {
 		snap.Sessions = make(map[string]json.RawMessage)
@@ -1119,6 +1208,10 @@ func (s *sqlStore) Restore(ctx context.Context, r io.Reader) error {
 			_ = tx.Rollback()
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, sqlUpsert(s.driver, "metadata", false), sourcesInitializedKey, []byte("true")); err != nil {
+		_ = tx.Rollback()
+		return err
 	}
 	return tx.Commit()
 }

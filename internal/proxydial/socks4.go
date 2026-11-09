@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"strconv"
-	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
@@ -30,15 +29,12 @@ func (d *socks4Dialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		return nil, fmt.Errorf("socks4: bad port %q", portStr)
 	}
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	dialer := net.Dialer{}
-	if dl, ok := ctx.Deadline(); ok {
-		dialer.Timeout = time.Until(dl)
-	}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, finish, err := dialTCP(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("socks4: dial %s: %w", addr, err)
 	}
 
+	defer finish()
 	// Build the CONNECT request: VN CD DSTPORT DSTIP USERID\0 [HOST\0 for 4a].
 	var req []byte
 	req = append(req, 0x04, 0x01) // SOCKS version, CONNECT
@@ -67,27 +63,12 @@ func (d *socks4Dialer) Dial(ctx context.Context, p model.Proxy, target string) (
 		_ = raw.Close()
 		return nil, fmt.Errorf("socks4: write request: %w", err)
 	}
-	// Bound the reply read. io.ReadFull does not honor ctx, so a node that
-	// accepts the request but never replies would hang a worker forever. If the
-	// caller set a deadline, use it; otherwise apply a 30s fallback so a silent
-	// non-responsive server is reaped rather than holding a worker indefinitely
-	// (mirrors anytls's 15s fallback; socks4 has no TLS layer so 30s is ample).
-	if dl, ok := ctx.Deadline(); ok {
-		_ = raw.SetReadDeadline(dl)
-	} else {
-		_ = raw.SetReadDeadline(time.Now().Add(30 * time.Second))
-	}
 	// Reply: VN CD DSTPORT(2) DSTIP(4).
 	rep := make([]byte, 8)
 	if _, err := io.ReadFull(raw, rep); err != nil {
 		_ = raw.Close()
 		return nil, fmt.Errorf("socks4: read reply: %w", err)
 	}
-	// The deadline above was only meant to bound the handshake reply read. Clear
-	// it before returning the tunnel so a long-lived forward relay (entry layer's
-	// pipe) is not killed 30s (or at the ctx deadline) into the relay. anytls
-	// does the same with defer SetReadDeadline(time.Time{}).
-	_ = raw.SetReadDeadline(time.Time{})
 	if rep[1] != 0x5a {
 		_ = raw.Close()
 		return nil, fmt.Errorf("socks4: connect rejected 0x%02x", rep[1])

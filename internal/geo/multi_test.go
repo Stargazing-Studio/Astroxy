@@ -97,13 +97,7 @@ func TestMultiResolverRejectsASNLabels(t *testing.T) {
 	assert.Equal(t, "US", code)
 }
 
-// TestMultiResolverReplaceHotSwaps confirms Replace swaps the source set and
-// closes the old resolvers after the grace period (hot reload of refreshed
-// MMDBs). The old resolvers are closed asynchronously after deferredCloseDelay,
-// not synchronously, so the test shortens the delay and waits for the close.
 func TestMultiResolverReplaceHotSwaps(t *testing.T) {
-	deferredCloseDelay = 50 * time.Millisecond
-	defer func() { deferredCloseDelay = 30 * time.Second }()
 
 	old := &stubResolver{code: "US"}
 	m := NewMultiResolver(old)
@@ -118,12 +112,9 @@ func TestMultiResolverReplaceHotSwaps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "GB", code)
 
-	// The old resolver is closed after the grace period; wait for it.
-	require.Eventually(t, func() bool {
-		old.closeMu.Lock()
-		defer old.closeMu.Unlock()
-		return old.closed
-	}, 2*time.Second, 10*time.Millisecond, "old resolver should be closed after grace period")
+	old.closeMu.Lock()
+	assert.True(t, old.closed, "unused reader must close before Replace returns")
+	old.closeMu.Unlock()
 }
 
 // TestMultiResolverSourceCount reports the active federated source count.

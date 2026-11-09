@@ -1,0 +1,120 @@
+# Astroxy CI — the quality gate for every push to main and every PR.
+#
+# Three jobs run in parallel:
+#   go        — build + vet + full test suite (the `make build`/`make vet`/`make test` path)
+#   race      — `-race` on the concurrency-heavy packages. This is the ONLY place
+#               `-race` ever runs: the maintainer's Windows box has no C compiler,
+#               so a local `go test -race` cannot even link. It must never be
+#               made continue-on-error.
+#   frontend  — the `make web` path: tsc --noEmit (web/package.json "lint")
+#               followed by `vitest run` (web/package.json "test").
+#
+# The dist build tag is deliberately NOT used in CI: `make build` with `-tags dist`
+# needs a populated internal/web/dist/, and the frontend job has no use for the
+# binary. `go build ./...` compiles the web_nodist.go fallback, which is exactly
+# what the README documents as the pre-frontend-build behaviour.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: this workflow only reads the repo.
+permissions:
+  contents: read
+
+# A newer push to the same ref cancels the in-flight run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: go build / vet / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Go version comes from go.mod (currently 1.26.5) so CI cannot drift from
+      # the toolchain the module declares. caching ships with setup-go when a
+      # go.sum is present.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      # -count=1 defeats the test result cache so a re-run of the same commit
+      # actually re-executes the tests instead of replaying cached results.
+      - name: go test
+        run: go test ./... -count=1
+
+  race:
+    name: go test -race
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # gcc is preinstalled on ubuntu-latest, so cgo/tsan link fine here.
+      # Scope: the packages that own goroutines/locks — auth (session store),
+      # scheduler (fetch/check loops), entry (per-connection proxy handlers),
+      # api (websocket hub + handlers). A full-repo -race run would spend most
+      # of its time in packages that have no shared mutable state.
+      - name: go test -race
+        run: >-
+          go test -race -count=1
+          ./internal/auth/...
+          ./internal/checker/...
+          ./internal/geo/...
+          ./internal/metrics/...
+          ./internal/source/...
+          ./internal/store/...
+          ./internal/scheduler/...
+          ./internal/entry/...
+          ./internal/api/...
+          ./cmd/astroxy/...
+
+  frontend:
+    name: frontend tsc + vitest
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      # No engines field in web/package.json and no .nvmrc, so the Node major is
+      # pinned here explicitly. Node 22 matches the Dockerfile's node:22-alpine
+      # build stage, which keeps CI and the image on one toolchain.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # `npm ci` requires the committed lockfile — web/package-lock.json exists.
+      - name: npm ci
+        run: npm ci
+
+      # Same command as the "lint" script, invoked directly so the job does not
+      # depend on script names drifting. next.config.mjs sets
+      # typescript.ignoreBuildErrors=false, so this is redundant with the build
+      # but fails faster and without the network the next/font fetch needs.
+      - name: tsc --noEmit
+        run: npx tsc --noEmit
+
+      # vitest run with the config's include glob
+      # ({app,components,lib,hooks}/**/*.spec.{ts,tsx}) — jsdom env, no network.
+      - name: vitest run
+        run: npx vitest run

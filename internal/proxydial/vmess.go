@@ -28,8 +28,8 @@
 //	[16] requestBodyIV   (random)
 //	[16] requestBodyKey  (random)
 //	[1]  responseAuth    (random)
-//	[1]  options          = ChunkStream(0x01) | GlobalPadding(0x04) = 0x05
-//	[1]  security|padding = paddingLen<<4 | securityType   (securityType: 0x03=AES-128-GCM, 0x05=ChaCha20-Poly1305, 0x00=none)
+//	[1]  options          = ChunkStream(0x01)
+//	[1]  security|padding = paddingLen<<4 | securityType   (securityType: 0x03=AES-128-GCM, 0x04=ChaCha20-Poly1305, 0x05=none)
 //	[1]  reserved = 0
 //	[1]  command = 0x01 (TCP)
 //	[2]  port (big-endian)
@@ -46,7 +46,7 @@
 // Where responseBodyKey = sha256(requestBodyKey)[:16], responseBodyIV = sha256(requestBodyIV)[:16].
 //
 // Body (after the response header): chunk-stream. Each chunk is
-// [length 2BE + 16B tag][payload N + 16B tag] with a per-chunk AES-GCM
+// [length 2BE][payload N + 16B tag] with a per-chunk AES-GCM
 // authenticator keyed by requestBodyKey (request) / responseBodyKey (response),
 // nonce = requestBodyIV / responseBodyIV with the first 2 bytes used as a
 // big-endian counter. (See GenerateChunkNonce in encoding/client.go.)
@@ -65,6 +65,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"hash"
@@ -74,6 +75,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -137,12 +139,24 @@ func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 
 	// Dial the node.
 	addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	dialer := net.Dialer{}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, finish, err := dialTCP(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("vmess: dial %s: %w", addr, err)
 	}
 
+	defer finish()
+	if t := p.Transport; t != nil && t.TLS {
+		serverName := p.Host
+		if t.SNI != "" {
+			serverName = t.SNI
+		}
+		tlsConn := tls.Client(raw, &tls.Config{ServerName: serverName, InsecureSkipVerify: t.SkipCert, MinVersion: tls.VersionTLS12, NextProtos: t.ALPN})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, fmt.Errorf("vmess: TLS handshake: %w", err)
+		}
+		raw = tlsConn
+	}
 	// Write the sealed header.
 	if _, err := raw.Write(sealedHeader); err != nil {
 		_ = raw.Close()
@@ -150,17 +164,13 @@ func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 	}
 
 	// Read + verify the AEAD response header.
-	if err := readVMessAEADResponse(raw, requestBodyKey, requestBodyIV, responseAuth); err != nil {
-		_ = raw.Close()
-		return nil, fmt.Errorf("vmess: response header: %w", err)
-	}
-
 	// Derive response body key/IV.
 	responseBodyKey := sha256.Sum256(requestBodyKey[:])
 	responseBodyIV := sha256.Sum256(requestBodyIV[:])
 
 	// Wrap the raw conn with the chunk-stream body cipher.
-	body := newVMessBodyConn(raw, requestBodyKey[:], requestBodyIV[:], responseBodyKey[:16], responseBodyIV[:16], security)
+	response := &vmessResponseConn{Conn: raw, key: requestBodyKey, iv: requestBodyIV, auth: responseAuth}
+	body := newVMessBodyConn(response, requestBodyKey[:], requestBodyIV[:], responseBodyKey[:16], responseBodyIV[:16], security)
 	return body, nil
 }
 
@@ -168,9 +178,9 @@ func (d *vmessDialer) Dial(ctx context.Context, p model.Proxy, target string) (n
 
 // Security type codes (v2fly SecurityType).
 const (
-	securityNone             = 0x00
+	securityNone             = 0x05
 	securityAES128GCM        = 0x03
-	securityChaCha20Poly1305 = 0x05
+	securityChaCha20Poly1305 = 0x04
 )
 
 // KDF salt constants (v2fly proxy/vmess/aead/consts.go).
@@ -187,17 +197,10 @@ const (
 	kdfSaltConstAEADRespHeaderPayloadIV         = "AEAD Resp Header IV"
 )
 
-// vmessCmdKey returns the 16-byte command key = MD5(UUID).
-// (v2fly MemoryAccount.ID.CmdKey() = md5(id.Bytes()).)
 func vmessCmdKey(uuid [16]byte) [16]byte {
-	sum := md5Sum(uuid[:])
-	var k [16]byte
-	copy(k[:], sum[:])
-	return k
+	return md5.Sum(append(uuid[:], []byte("c48619fe-8f02-49e0-b9e9-edf763e17e21")...))
 }
 
-// vmessHMacCreator mirrors v2fly's nested HMAC chain. Each path component
-// becomes the key of a new HMAC whose hash function is the parent's Create().
 type vmessHMacCreator struct {
 	parent *vmessHMacCreator
 	value  []byte
@@ -289,7 +292,7 @@ func sealVMessAEADHeader(cmdKey [16]byte, header []byte) []byte {
 // Layout (verified against v2ray-core encoding/client.go EncodeRequestHeader):
 //
 //	version(1)=0x01 + requestBodyIV(16) + requestBodyKey(16) + responseAuth(1) +
-//	options(1)=0x05 (ChunkStream|GlobalPadding) +
+//	options(1)=0x01 (ChunkStream) +
 //	security|padding(1) + reserved(1)=0 + command(1)=0x01 +
 //	port(2 BE) + addr + padding(paddingLen) + fnv1a(4)
 //
@@ -313,7 +316,7 @@ func buildVMessAEADHeaderBody(host string, port int, security byte) (hdr []byte,
 	b = append(b, requestBodyIV[:]...)
 	b = append(b, requestBodyKey[:]...)
 	b = append(b, responseAuth)
-	b = append(b, 0x05) // options: ChunkStream | GlobalPadding
+	b = append(b, 0x01) // unmasked chunk stream
 	b = append(b, (byte(paddingLen)<<4)|security)
 	b = append(b, 0x00) // reserved
 	b = append(b, 0x01) // command: TCP
@@ -432,14 +435,7 @@ func readVMessAEADResponse(r io.Reader, requestBodyKey, requestBodyIV [16]byte, 
 
 // --- Body chunk-stream -------------------------------------------------------
 
-// vmessBodyConn wraps a net.Conn with the VMess AEAD chunk-stream body cipher
-// on both directions. Each chunk:
-//
-//	[length 2BE + 16B tag][payload N + 16B tag]
-//
-// Length and payload are each sealed by an AEAD keyed with the body key, using
-// a per-chunk nonce that is the body IV with the first 2 bytes used as a
-// big-endian counter (see GenerateChunkNonce in encoding/client.go).
+// vmessBodyConn frames each payload as a plain two-byte size followed by AEAD ciphertext.
 type vmessBodyConn struct {
 	net.Conn
 	security int
@@ -447,29 +443,23 @@ type vmessBodyConn struct {
 	wIV      []byte
 	wAEAD    cipher.AEAD
 	wCount   uint16
+	wMu      sync.Mutex
 	rKey     []byte
 	rIV      []byte
 	rAEAD    cipher.AEAD
 	rCount   uint16
+	rMu      sync.Mutex
 	// Pending decrypted response bytes not yet read by the caller.
 	rBuf []byte
 }
 
-// generateChacha20Poly1305Key derives the 32-byte key used by the
-// chacha20-poly1305 body AEAD, matching v2fly's GenerateChacha20Poly1305Key:
-// md5(key) concatenated with the raw key. Despite its 32-byte width, this is NOT
-// sha256(key) — the v2ray MD5+key construction is the wire-correct one.
+// generateChacha20Poly1305Key concatenates MD5(key) and MD5(MD5(key)).
 func generateChacha20Poly1305Key(key []byte) []byte {
-	md5sum := md5.Sum(key)
-	return append(md5sum[:], key...)
+	first := md5.Sum(key)
+	second := md5.Sum(first[:])
+	return append(first[:], second[:]...)
 }
 
-// newVMessBodyConn wraps c with the VMess AEAD chunk-stream body cipher keyed by
-// reqKey/reqIV (request direction) and respKey/respIV (response direction). The
-// security selects the AEAD construction (AES-128-GCM, ChaCha20-Poly1305, or
-// none). For chacha20-poly1305 the key is first transformed via
-// GenerateChacha20Poly1305Key, which is md5(key) concatenated with the raw key
-// (the v2fly convention — NOT sha256).
 func newVMessBodyConn(c net.Conn, reqKey, reqIV, respKey, respIV []byte, security int) *vmessBodyConn {
 	bc := &vmessBodyConn{
 		Conn:     c,
@@ -479,8 +469,6 @@ func newVMessBodyConn(c net.Conn, reqKey, reqIV, respKey, respIV []byte, securit
 		rKey:     append([]byte(nil), respKey...),
 		rIV:      append([]byte(nil), respIV...),
 	}
-	// Build the body AEADs once. For chacha20-poly1305, the key must be
-	// transformed via GenerateChacha20Poly1305Key: md5(key) + key (32 bytes).
 	switch security {
 	case securityAES128GCM:
 		wb, _ := aes.NewCipher(bc.wKey)
@@ -514,11 +502,9 @@ const (
 	tagSize         = 16
 )
 
-// Write splits p into AEAD chunks of at most maxChunkPayload bytes and writes
-// each [sealed length 18B][sealed payload N+16B] frame to the underlying conn.
-// The chunk counter is incremented per frame. The total number of plaintext
-// bytes accepted is returned; a mid-frame error returns the partial count.
 func (c *vmessBodyConn) Write(p []byte) (int, error) {
+	c.wMu.Lock()
+	defer c.wMu.Unlock()
 	total := 0
 	for len(p) > 0 {
 		n := len(p)
@@ -535,43 +521,26 @@ func (c *vmessBodyConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
-// writeChunk seals a single payload frame and writes it to the conn. The length
-// block (2-byte BE) and the payload are each sealed with the write-direction
-// AEAD under the same per-chunk nonce (chunkNonce(wIV, wCount)). After writing,
-// wCount is advanced. When security is "none" the frame is plain
-// length-prefixed bytes with no tag.
 func (c *vmessBodyConn) writeChunk(payload []byte) error {
-	var sealedLen []byte
-	var sealedPayload []byte
-	if c.security == securityNone {
-		// Plain length framing, no AEAD.
-		var lb [2]byte
-		binary.BigEndian.PutUint16(lb[:], uint16(len(payload)))
-		if _, err := c.Conn.Write(lb[:]); err != nil {
-			return err
-		}
-		_, err := c.Conn.Write(payload)
-		return err
+	data := payload
+	if c.security != securityNone {
+		data = c.wAEAD.Seal(nil, chunkNonce(c.wIV, c.wCount), payload, nil)
+		c.wCount++
 	}
-	// Length block: 2-byte BE length, sealed with the body AEAD, nonce =
-	// chunkNonce(wIV, wCount), AAD = nil.
-	var lb [2]byte
-	binary.BigEndian.PutUint16(lb[:], uint16(len(payload)))
-	sealedLen = c.wAEAD.Seal(nil, chunkNonce(c.wIV, c.wCount), lb[:], nil)
-	// Payload block: payload sealed with the same AEAD and same nonce.
-	sealedPayload = c.wAEAD.Seal(nil, chunkNonce(c.wIV, c.wCount), payload, nil)
-	c.wCount++
-
-	// Write length + payload together.
-	out := make([]byte, 0, len(sealedLen)+len(sealedPayload))
-	out = append(out, sealedLen...)
-	out = append(out, sealedPayload...)
-	_, err := c.Conn.Write(out)
+	var length [2]byte
+	binary.BigEndian.PutUint16(length[:], uint16(len(data)))
+	packet := append(length[:], data...)
+	_, err := c.Conn.Write(packet)
 	return err
 }
 
 // Read implements io.Reader. We decrypt response chunks lazily.
 func (c *vmessBodyConn) Read(p []byte) (int, error) {
+	c.rMu.Lock()
+	defer c.rMu.Unlock()
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if len(c.rBuf) == 0 {
 		if err := c.fillReadBuffer(); err != nil {
 			return 0, err
@@ -582,59 +551,51 @@ func (c *vmessBodyConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// fillReadBuffer decrypts the next response chunk into c.rBuf. The length and
-// payload blocks are each opened with the read-direction AEAD under the same
-// per-chunk nonce (chunkNonce(rIV, rCount)); rCount is advanced after the chunk.
-// An empty payload (length 0) is the server's end-of-stream marker: the counter
-// is advanced and io.EOF is returned so io.Copy drains cleanly.
 func (c *vmessBodyConn) fillReadBuffer() error {
-	if c.security == securityNone {
-		var lb [2]byte
-		if _, err := io.ReadFull(c.Conn, lb[:]); err != nil {
-			return err
-		}
-		l := int(binary.BigEndian.Uint16(lb[:]))
-		if l == 0 {
-			// Empty chunk: the server's end-of-stream marker.
-			return io.EOF
-		}
-		buf := make([]byte, l)
-		if _, err := io.ReadFull(c.Conn, buf); err != nil {
-			return err
-		}
-		c.rBuf = buf
-		return nil
-	}
-	// Length block: 18 bytes.
-	var sealedLen [18]byte
-	if _, err := io.ReadFull(c.Conn, sealedLen[:]); err != nil {
+	var length [2]byte
+	if _, err := io.ReadFull(c.Conn, length[:]); err != nil {
 		return err
 	}
-	plainLen, err := c.rAEAD.Open(nil, chunkNonce(c.rIV, c.rCount), sealedLen[:], nil)
-	if err != nil {
-		return fmt.Errorf("vmess body: open len: %w", err)
-	}
-	if len(plainLen) != 2 {
-		return fmt.Errorf("vmess body: bad len plaintext: %d", len(plainLen))
-	}
-	l := int(binary.BigEndian.Uint16(plainLen))
-	if l == 0 {
-		// Empty chunk: just advance the counter and signal EOF.
-		c.rCount++
+	size := int(binary.BigEndian.Uint16(length[:]))
+	if size == 0 {
 		return io.EOF
 	}
-	// Payload block: l + 16 bytes.
-	sealedPayload := make([]byte, l+tagSize)
-	if _, err := io.ReadFull(c.Conn, sealedPayload); err != nil {
+	data := make([]byte, size)
+	if _, err := io.ReadFull(c.Conn, data); err != nil {
 		return err
 	}
-	plainPayload, err := c.rAEAD.Open(nil, chunkNonce(c.rIV, c.rCount), sealedPayload, nil)
-	if err != nil {
-		return fmt.Errorf("vmess body: open payload: %w", err)
+	if c.security != securityNone {
+		var err error
+		data, err = c.rAEAD.Open(nil, chunkNonce(c.rIV, c.rCount), data, nil)
+		if err != nil {
+			return fmt.Errorf("vmess: invalid body: %w", err)
+		}
+		c.rCount++
 	}
-	c.rCount++
-	c.rBuf = plainPayload
+	if len(data) == 0 {
+		return io.EOF
+	}
+	c.rBuf = data
 	return nil
+}
+
+type vmessResponseConn struct {
+	net.Conn
+	once    sync.Once
+	key, iv [16]byte
+	auth    byte
+	err     error
+}
+
+func (c *vmessResponseConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.once.Do(func() { c.err = readVMessAEADResponse(c.Conn, c.key, c.iv, c.auth) })
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.Conn.Read(p)
 }
 
 // --- Helpers (UUID, MD5) -----------------------------------------------------

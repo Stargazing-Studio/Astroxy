@@ -143,6 +143,13 @@ func TestRunCheckStreamingBulkSaveFails(t *testing.T) {
 	require.NotNil(t, doneEv, "check.done must be published")
 	assert.NotEmpty(t, doneEv.Err, "check.done must carry the BulkSave error")
 	assert.Contains(t, doneEv.Err, "disk full")
+	assert.Equal(t, 5, doneEv.Done)
+	assert.Equal(t, 5, doneEv.Alive)
+	result, found := s.CheckJob(id)
+	require.True(t, found)
+	assert.Equal(t, 5, result.Healthy)
+	assert.Zero(t, result.Unhealthy)
+	assert.Contains(t, result.Err, "disk full")
 
 	// Exactly 2 BulkSave calls: the first batch (5 nodes) succeeded and was
 	// persisted alive; the second failed and its 5 nodes were NOT updated —
@@ -430,20 +437,29 @@ func TestRunRefreshAllConcurrency(t *testing.T) {
 	}
 	s := New(&fakeFetcher{}, &fakeChecker{}, st, Config{FetchInterval: time.Hour, CheckInterval: time.Hour},
 		WithClock(newFakeClock()), WithSourceStore(srcStore), WithSourceManager(mgr))
-
-	_, err := s.RefreshAll(context.Background())
+	sub := s.Subscribe()
+	defer s.Unsubscribe(sub)
+	jobID, err := s.RefreshAll(context.Background())
 	require.NoError(t, err)
 
-	// Wait for all 10 to complete.
 	require.Eventually(t, func() bool {
-		ps, _ := st.List(context.Background(), store.Filter{})
-		return len(ps) >= 0 // just wait for the run to finish
+		for {
+			select {
+			case event := <-sub:
+				if event.JobID == jobID && event.Type == "fetch.done" && event.Source == "" {
+					return true
+				}
+			default:
+				return false
+			}
+		}
 	}, time.Second, 5*time.Millisecond)
 
 	mu.Lock()
 	got := *mgr.maxActive
 	mu.Unlock()
 	assert.LessOrEqual(t, got, int32(6), "concurrency capped at 6")
+	assert.Greater(t, got, int32(1), "independent sources run concurrently")
 }
 
 type concurrencySourceManager struct {

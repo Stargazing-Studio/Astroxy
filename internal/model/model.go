@@ -4,14 +4,21 @@
 package model
 
 import (
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// ErrNotFound mirrors store.ErrNotFound. It is declared here so the
+// store-agnostic migration helper below can classify a missing row without
+// importing internal/store (store imports model).
+var ErrNotFound = errors.New("not found")
 
 // --- Schemes ---------------------------------------------------------------
 
@@ -108,6 +115,7 @@ type RawProxy struct {
 	Password string
 	Raw      string // original line / URI, kept for debugging and Clash output
 	Source   string // name of the source that produced this raw proxy
+	SourceID string
 
 	// Transport carries parsed vmess/ss transport options (ws/grpc/tls/sni,
 	// cipher, plugin-opts) so a node fetched from a Clash or v2base64 source
@@ -171,24 +179,32 @@ type Transport struct {
 // unavailable / pending come from the check history (Alive, LastCheck). The
 // traffic and connection counters are maintained by the entry listener and
 // metrics packages.
+const HealthMaxAge = 15 * time.Minute
+
 type Proxy struct {
-	ID          string // stable hash of host:port:scheme
-	Host        string
-	Port        int
-	Scheme      string
-	Username    string
-	Password    string
-	Source      string // name of the source that produced this proxy
-	Country     string // ISO-3166 alpha-2 code, e.g. "US"
-	CountryName string // human-readable country name
-	Region      string // derived region (Asia Pacific / Europe / ...)
-	Alive       bool
-	LatencyMs   int
-	SpeedKBps   float64
-	Anonymity   string
-	LastCheck   time.Time
-	LastSeen    time.Time
-	CreatedAt   time.Time
+	ID                 string // stable hash of host:port:scheme
+	Host               string
+	Port               int
+	Scheme             string
+	Username           string
+	Password           string
+	Source             string    // name of the source that produced this proxy
+	SourceID           string    `json:"source_id,omitempty"`
+	Country            string    // ISO-3166 alpha-2 code, e.g. "US"
+	CountryName        string    // human-readable country name
+	Region             string    // derived region (Asia Pacific / Europe / ...)
+	HealthExpiresAt    time.Time `json:"health_expires_at,omitempty"`
+	AutoBlacklisted    bool      `json:"auto_blacklisted,omitempty"`
+	QuarantinedUntil   time.Time `json:"quarantined_until,omitempty"`
+	ProbeFailureStreak int       `json:"probe_failure_streak,omitempty"`
+	NextCheckAt        time.Time `json:"next_check_at,omitempty"`
+	Alive              bool
+	LatencyMs          int
+	SpeedKBps          float64
+	Anonymity          string
+	LastCheck          time.Time
+	LastSeen           time.Time
+	CreatedAt          time.Time
 	// ExpiresAt is the absolute expiry timestamp managed by the node TTL reaper
 	// (scheduler reaperLoop). A zero value means "never expires" — this is the
 	// default for manually-added nodes and when scheduler.NodeTTL is 0. When
@@ -212,7 +228,7 @@ type Proxy struct {
 	// entry listener. Disabled nodes never serve traffic.
 	Enabled bool
 
-	// SuccessCount / FailureCount are cumulative check + forward outcomes.
+	// Probe outcomes persist here; forwarding counters live in metrics.
 	SuccessCount int
 	FailureCount int
 
@@ -262,16 +278,8 @@ type Proxy struct {
 	// survives a restart without re-probing every node.
 	EgressIP string `json:"egress_ip,omitempty"`
 
-	// ConfigHash is the canonical SHA-256 hash of the node's CONFIG-semantic
-	// fields (Host, Port, Username, Password, Transport), computed by
-	// ConfigHashOf. Scheme is intentionally EXCLUDED so the scheduler's
-	// schemePriority tie-break can collapse cross-protocol siblings on the same
-	// endpoint (socks5 vs http on the same IP:port share a ConfigHash, and the
-	// higher-priority scheme wins). It is used as the dedup key in the scheduler
-	// so that two nodes sharing the same host:port but different credentials (or
-	// different transport options) are treated as distinct nodes, while two
-	// nodes with the same config but different display Name/Raw/Tags collapse
-	// to one. Persisted so the scheduler does not recompute it on every cycle.
+	// ConfigHash fingerprints scheme, endpoint, credentials and transport.
+	// Display names, origins and health do not affect connection identity.
 	ConfigHash string `json:"config_hash,omitempty"`
 }
 
@@ -316,44 +324,110 @@ func ProxyID(host string, port int, scheme string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ConfigHashOf returns the canonical SHA-256 hash of a proxy's CONFIG-semantic
-// fields, hex-encoded. The hash is computed over a fixed-shape anonymous struct
-// containing exactly the fields that define WHAT the node is — Host, Port,
-// Username, Password, and Transport — so it is stable across restarts and
-// independent of display/runtime state (Name, Raw, Tags, Source, check results,
-// traffic counters, IP-quality, lifecycle status, etc.).
+// ProxyIdentity includes credentials and transport; plain endpoints keep their legacy IDs.
+func ProxyIdentity(p Proxy) string {
+	if p.Username == "" && p.Password == "" && p.Transport == nil {
+		return ProxyID(p.Host, p.Port, p.Scheme)
+	}
+	type identityView struct {
+		Host      string
+		Port      int
+		Scheme    string
+		Username  string
+		Password  string
+		Transport *Transport
+	}
+	iv := identityView{
+		Host:      strings.ToLower(strings.TrimSpace(p.Host)),
+		Port:      p.Port,
+		Scheme:    strings.ToLower(strings.TrimSpace(p.Scheme)),
+		Username:  p.Username,
+		Password:  p.Password,
+		Transport: p.Transport,
+	}
+	data, err := json.Marshal(iv)
+	if err != nil {
+		data = []byte(iv.Host + ":" + strconv.Itoa(iv.Port) + ":" + iv.Scheme + ":" + iv.Username + ":" + iv.Password)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// LegacyProxyID returns the pre-ProxyIdentity storage key of p: the hash of
+// host:port:scheme that ProxyID has always produced. ProxyIdentity reproduces
+// this value for a credential-less, transport-less node, so LegacyProxyID !=
+// p.ID means the record was written by the older identification rule and may
+// still live in the store under this key.
 //
-// Scheme is INTENTIONALLY EXCLUDED from the hash so that the scheduler's
-// schemePriority tie-break still works: two nodes on the same host:port with
-// the same credentials but different schemes (e.g. socks5 vs http on the same
-// endpoint) share a ConfigHash and are collapsed to the higher-priority scheme
-// by dedupByHostPort, preserving the pool's cross-protocol dedup guarantee
-// (same IP:port tested once). If Scheme were in the hash, socks5 and http on
-// the same port would never collide and both would be persisted and re-checked
-// every cycle, which is the redundancy the dedup gate exists to prevent.
+// It exists so the fetch/import write paths can adopt those legacy rows — a
+// credentialed node stored under the collapsed host:port:scheme key is
+// re-keyed to its ProxyIdentity instead of being duplicated on the next fetch.
+func LegacyProxyID(p Proxy) string {
+	return ProxyID(p.Host, p.Port, p.Scheme)
+}
+
+// MigrateLegacyIdentity re-keys p from its legacy host:port:scheme ID to its
+// ProxyIdentity. It is a no-op unless the store actually holds a row under the
+// legacy key AND that row describes the SAME node (identical ConfigHash), so a
+// legacy record belonging to a different config is never hijacked.
 //
-// Invariants:
-//   - Same host:port:creds:transport → same hash (deterministic), regardless of
-//     scheme (cross-protocol siblings collapse via schemePriority).
-//   - Same config but different Name/Raw/Tags/Source → same hash (display fields
-//     are excluded), so cross-source duplicates of the same node collapse.
-//   - Same host:port:transport but different password → different hash, so the
-//     two are kept as distinct nodes (the core dedup correctness fix: the old
-//     host:port key collapsed them, losing one credential set).
-//   - Transport participates (ws-path, cipher, sni, reality, …), so nodes that
-//     differ only in transport options are distinct.
-//   - A nil Transport marshals to `null` while a non-nil (even zero-value)
-//     Transport marshals to `{"…":…}` — the two are distinct, which matches the
-//     intent: "no transport metadata" and "empty transport metadata" are not the
-//     same thing.
+// The migration is non-destructive: the caller has already persisted p under
+// the new key, so a failed delete merely leaves a redundant legacy row to be
+// retried on the next fetch rather than losing the node — the same
+// save-new-then-delete-old order internal/api/nodes.go uses for renames. A
+// missing legacy row is not an error (ErrNotFound is swallowed; the store is
+// implementation-agnostic via errors.Is).
 //
-// json.Marshal of a struct with fixed field order is deterministic (the Go
-// encoding/json package emits struct fields in declaration order), so there is
-// no need to sort keys. The hash is independent of ProxyID (which covers
-// host:port:scheme) and the two functions are kept separate for backward
-// compatibility with the existing store's primary keys.
+// Sticky leases, latency samples and in-flight connection counters keyed by the
+// old ID are orphaned by the re-key; they are intentionally not migrated here.
+func MigrateLegacyIdentity(ctx context.Context, st legacyStore, p Proxy) (bool, error) {
+	legacyID := LegacyProxyID(p)
+	if legacyID == p.ID {
+		return false, nil
+	}
+	old, err := st.Get(ctx, legacyID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || isNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if ConfigHashOf(old) != ConfigHashOf(p) {
+		// The legacy row is a different node (different credentials/transport):
+		// leave it alone rather than adopting a stranger's record and its
+		// accumulated check state.
+		return false, nil
+	}
+	if err := st.Delete(ctx, legacyID); err != nil && !errors.Is(err, ErrNotFound) {
+		return false, err
+	}
+	return true, nil
+}
+
+// isNotFound reports whether err carries a not-found error. Store
+// implementations may return their own sentinel (store.ErrNotFound) rather than
+// this package's; anything whose string ends with "not found" is treated the
+// same way, since a legacy row that does not exist is simply "nothing to
+// migrate".
+func isNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(err.Error()), "not found")
+}
+
+// legacyStore is the minimal store surface MigrateLegacyIdentity needs. The
+// concrete store.Store satisfies it; keeping it unexported and local to model
+// avoids an import cycle (store imports model).
+type legacyStore interface {
+	Get(ctx context.Context, id string) (Proxy, error)
+	Delete(ctx context.Context, id string) error
+}
+
+// ConfigHashOf covers scheme, endpoint, credentials and transport, excluding display and health fields.
 func ConfigHashOf(p Proxy) string {
 	type configView struct {
+		Scheme    string
 		Host      string
 		Port      int
 		Username  string
@@ -361,7 +435,8 @@ func ConfigHashOf(p Proxy) string {
 		Transport *Transport
 	}
 	cv := configView{
-		Host:      p.Host,
+		Scheme:    strings.ToLower(strings.TrimSpace(p.Scheme)),
+		Host:      strings.ToLower(strings.TrimSpace(p.Host)),
 		Port:      p.Port,
 		Username:  p.Username,
 		Password:  p.Password,
@@ -398,7 +473,7 @@ func (p Proxy) StatusFromChecks() NodeStatus {
 	if p.LastCheck.IsZero() {
 		return StatusPending
 	}
-	if p.Alive {
+	if p.HealthFresh(time.Now()) {
 		return StatusHealthy
 	}
 	return StatusUnavailable
@@ -446,4 +521,44 @@ func (p Proxy) AnonymityOrUnknown() string {
 		return AnonymityUnknown
 	}
 	return p.Anonymity
+}
+
+func (p Proxy) HealthFresh(now time.Time) bool {
+	if !p.Alive || p.LastCheck.IsZero() {
+		return false
+	}
+	until := p.HealthExpiresAt
+	if until.IsZero() {
+		until = p.LastCheck.Add(HealthMaxAge)
+	}
+	return now.Before(until) && (p.ExpiresAt.IsZero() || now.Before(p.ExpiresAt))
+}
+
+func (p *Proxy) ScheduleNextCheck(interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	p.HealthExpiresAt = p.LastCheck.Add(max(HealthMaxAge, 2*interval))
+	delay := interval
+	if !p.Alive {
+		delay = min(time.Hour, interval*time.Duration(1<<min(max(p.ProbeFailureStreak, 1), 6)))
+	}
+	p.NextCheckAt = p.LastCheck.Add(delay)
+}
+
+func Deduplicate(nodes []Proxy) []Proxy {
+	positions := make(map[string]int, len(nodes))
+	out := make([]Proxy, 0, len(nodes))
+	for _, p := range nodes {
+		p.ConfigHash = ConfigHashOf(p)
+		if i, ok := positions[p.ConfigHash]; ok {
+			if p.LastCheck.After(out[i].LastCheck) {
+				out[i] = p
+			}
+			continue
+		}
+		positions[p.ConfigHash] = len(out)
+		out = append(out, p)
+	}
+	return out
 }

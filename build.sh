@@ -23,11 +23,15 @@ elif [ ! -d web/out ]; then
   echo "--skip-web set but web/out is missing. Run the full build first." >&2
   exit 1
 fi
+if [ ! -f web/out/index.html ]; then
+  echo "web/out/index.html is missing. Run a successful frontend build first." >&2
+  exit 1
+fi
 
 # --- 2. Mirror web/out -> internal/web/dist ------------------------------
 echo "==> Mirroring web/out -> internal/web/dist"
-rm -rf internal/web/dist
 mkdir -p internal/web/dist
+find internal/web/dist -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf -- {} +
 cp -r web/out/. internal/web/dist/
 
 # --- 3. Go build with the dist tag ---------------------------------------

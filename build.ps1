@@ -20,18 +20,30 @@ if (-not $SkipWeb) {
     try {
         if (-not (Test-Path node_modules)) {
             npm ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed (exit $LASTEXITCODE)" }
         }
         npm run build | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "frontend build failed (exit $LASTEXITCODE)" }
     } finally { Pop-Location }
 } elseif (-not (Test-Path "$root\web\out")) {
     throw '-SkipWeb set but web\out is missing. Run the full build first.'
 }
+if (-not (Test-Path -LiteralPath "$root\web\out\index.html" -PathType Leaf)) {
+    throw 'web\out\index.html is missing. Run a successful frontend build first.'
+}
 
 # --- 2. Mirror web/out -> internal/web/dist --------------------------------
 Step 'Mirroring web\out -> internal\web\dist'
-$dist = "$root\internal\web\dist"
-if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
-Copy-Item "$root\web\out" $dist -Recurse
+$dist = [System.IO.Path]::GetFullPath((Join-Path $root 'internal\web\dist'))
+$workspacePrefix = [System.IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+if (-not $dist.StartsWith($workspacePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Frontend destination is outside the project.'
+}
+New-Item -ItemType Directory -Path $dist -Force | Out-Null
+Get-ChildItem -LiteralPath $dist -Force | Where-Object Name -ne '.gitkeep' | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Recurse -Force
+}
+Copy-Item "$root\web\out\*" -Destination $dist -Recurse -Force
 
 # --- 3. Go build with the dist tag -----------------------------------------
 Step 'Building Go binary (tags: dist)'

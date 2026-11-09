@@ -127,9 +127,9 @@ func TestBuildVMessAEADHeaderBody(t *testing.T) {
 	if hdr[33] != responseAuth {
 		t.Fatalf("responseAuth = %#x, want %#x", hdr[33], responseAuth)
 	}
-	// options = 0x05 (ChunkStream | GlobalPadding).
-	if hdr[34] != 0x05 {
-		t.Fatalf("options = %#x, want 0x05", hdr[34])
+	// options = ChunkStream.
+	if hdr[34] != 0x01 {
+		t.Fatalf("options = %#x, want 0x01", hdr[34])
 	}
 	// security must be aes-128-gcm (0x03) in the low nibble.
 	if hdr[35]&0x0f != 0x03 {
@@ -236,10 +236,9 @@ func TestVMessDialUnsupported(t *testing.T) {
 			Transport: &model.Transport{Network: netw},
 		}
 		d, err := New(p)
-		if err != nil {
-			t.Fatalf("network %q: New: %v", netw, err)
+		if err == nil {
+			_, err = d.Dial(context.Background(), p, "example.com:80")
 		}
-		_, err = d.Dial(context.Background(), p, "example.com:80")
 		if !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("network %q: expected ErrUnsupported, got %v", netw, err)
 		}
@@ -257,10 +256,9 @@ func TestSSDialCipherError(t *testing.T) {
 		Transport: &model.Transport{Cipher: "not-a-cipher"},
 	}
 	d, err := New(p)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		_, err = d.Dial(context.Background(), p, "example.com:80")
 	}
-	_, err = d.Dial(context.Background(), p, "example.com:80")
 	if err == nil {
 		t.Fatal("expected error for unsupported cipher")
 	}

@@ -42,9 +42,11 @@ type Event struct {
 	Message string `json:"message,omitempty"`
 
 	// Traffic fields.
-	Upload   uint64    `json:"upload,omitempty"`
-	Download uint64    `json:"download,omitempty"`
-	TS       time.Time `json:"ts,omitempty"`
+	Upload               uint64    `json:"upload,omitempty"`
+	Download             uint64    `json:"download,omitempty"`
+	TS                   time.Time `json:"ts,omitempty"`
+	CurrentUploadSpeed   *float64  `json:"currentUploadSpeed,omitempty"`
+	CurrentDownloadSpeed *float64  `json:"currentDownloadSpeed,omitempty"`
 
 	// Node event fields.
 	NodeID   string `json:"nodeId,omitempty"`
@@ -59,6 +61,7 @@ type Event struct {
 	JobID      string `json:"job_id,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	Source     string `json:"source,omitempty"`
+	SourceID   string `json:"sourceId,omitempty"`
 	Count      int    `json:"count,omitempty"`
 	Err        string `json:"err,omitempty"`
 }
@@ -115,7 +118,11 @@ func (b *Bus) Subscribe(bufferSize ...int) (<-chan Event, func()) {
 	}
 	ch := make(chan Event, size)
 	b.mu.Lock()
-	b.subs[ch] = struct{}{}
+	if b.closed.Load() {
+		close(ch)
+	} else {
+		b.subs[ch] = struct{}{}
+	}
 	b.mu.Unlock()
 	return ch, func() { b.unsubscribe(ch) }
 }

@@ -53,7 +53,7 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 				region = geo.RegionOf(p.Country)
 			}
 			counts[region]++
-			if p.Alive {
+			if p.CurrentStatus() == model.StatusHealthy {
 				healthy[region]++
 			}
 		}
@@ -103,12 +103,28 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 // the iOS/macOS-native formats (surge / quantumult / loon). Query params:
 //
 //	format=clash|v2ray|plain|surge|quantumult|loon  (default clash)
-//	alive=true|false          (default true; set false to include dead nodes)
+//	alive=true|false          (default true; false = don't filter, include dead)
+//	enabled=true|false        (default true; false = don't filter, include disabled)
+//	include_inactive=true     (opt-in; default excludes disabled/blacklisted)
 //	country=US                (filter by country code)
 //	tier=fast                 (filter by speed tier)
 //	group=country-US|tier-fast (filter by generated group label)
 //	limit=100                 (cap the node count; lowest-latency first)
 //	sort=latency|quality|country  (ordering before the limit is applied)
+//
+// alive= and enabled= are "false means don't filter" toggles, not
+// "select the false-valued nodes" filters: alive=false includes dead nodes,
+// enabled=false includes disabled nodes (and implies include_inactive, since
+// the default lifecycle exclusion would otherwise drop exactly those nodes).
+// The Clash renderer's OnlyAlive/OnlyActive options are tied to the same flags,
+// so the emitted body and the subscription-userinfo totals always describe the
+// same node set.
+//
+// Disabled and blacklisted nodes are excluded by default, matching the
+// /api/distribute product semantics: a lifecycle-excluded node must not leak
+// into any subscription format just because it is still Alive. Pass
+// include_inactive=true to opt back in (e.g. an operator exporting the full
+// pool for inspection).
 func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	// Token gate (fail-closed). When subToken is configured, the request must
 	// carry ?token=<subToken> (or the X-Sub-Token header). When subToken is
@@ -117,16 +133,22 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	// API. Operators who want the public behavior must explicitly set a token
 	// and distribute it (or a subscription URL embedding it). This matches the
 	// /api/sub/merge gate below.
-	if s.subToken == "" {
+	token := s.subTokenValue()
+	if token == "" {
 		writeError(w, http.StatusUnauthorized, errSubTokenNotConfigured)
 		return
 	}
-	if !subTokenMatches(r, s.subToken) {
+	if !subTokenMatches(r, token) {
 		writeError(w, http.StatusUnauthorized, errSubTokenRequired)
 		return
 	}
+	aliveOnly := true
 	f := store.Filter{Alive: boolPtr(true)}
 	if a := r.URL.Query().Get("alive"); a == "false" {
+		// alive=false means "do not filter on liveness" (include dead nodes).
+		// The Clash renderer option below is tied to this flag too, so the body
+		// and subscription-userinfo never disagree.
+		aliveOnly = false
 		f.Alive = nil
 	}
 	country := r.URL.Query().Get("country")
@@ -148,9 +170,21 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	if src := r.URL.Query().Get("source"); src != "" {
 		f.Source = src
 	}
+	// enabled mirrors alive: enabled=true (the default) serves enabled nodes,
+	// enabled=false DROPS the enabled filter so disabled nodes are included.
+	// The store filter alone would be contradictory — Enabled=false selects
+	// only disabled nodes, which the default lifecycle exclusion then removes,
+	// yielding an empty subscription. enabled=false therefore also implies
+	// include_inactive so the renderer keeps what the filter selected.
+	includeDisabled := false
 	if e := r.URL.Query().Get("enabled"); e != "" {
 		if b, err := parseBool(e); err == nil {
-			f.Enabled = &b
+			if b {
+				f.Enabled = boolPtr(true)
+			} else {
+				f.Enabled = nil
+				includeDisabled = true
+			}
 		}
 	}
 	if anon := r.URL.Query().Get("anonymity"); anon != "" {
@@ -166,6 +200,20 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	// include_inactive uses the same loose parser as enabled/alive, so 1/TRUE/on
+	// all opt in; an unparseable value keeps the default (excluded).
+	includeInactive := includeDisabled
+	if e := r.URL.Query().Get("include_inactive"); e != "" {
+		if b, err := parseBool(e); err == nil && b {
+			includeInactive = true
+		}
+	}
+	if !includeInactive {
+		ps = excludeInactive(ps)
+	}
+	if aliveOnly {
+		ps = freshNodes(ps, s.nowT())
+	}
 	if group != "" {
 		ps = filterByGroup(ps, group)
 	}
@@ -173,6 +221,7 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		ps = filterByTier(ps, tier)
 	}
 
+	ps = renderableNodes(ps, format)
 	// Order the node set before applying the limit so the subscription keeps the
 	// best nodes when a client caps the count. Default: lowest latency first.
 	sortProxies(ps, r.URL.Query().Get("sort"))
@@ -184,6 +233,10 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	case "clash":
 		opts := s.clashOpts
 		opts.Name = "Astroxy"
+		opts.OnlyAlive = boolPtr(aliveOnly)
+		if includeInactive {
+			opts.OnlyActive = boolPtr(false)
+		}
 		out, err := clash.Generate(ps, opts)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
@@ -264,7 +317,16 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 // the UI can show live node distribution instead of placeholder zeros.
 func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 	base := basePath(r)
-	ps, _ := s.store.List(r.Context(), store.Filter{Alive: boolPtr(true)})
+	ps, err := s.store.List(r.Context(), store.Filter{Alive: boolPtr(true)})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	// The metadata must describe the same servable pool /api/sub serves by
+	// default, so apply the same lifecycle exclusion (disabled/blacklisted)
+	// before counting; otherwise the Subscriptions page advertises nodes the
+	// subscription itself drops.
+	ps = excludeInactive(ps)
 	total := len(ps)
 
 	// Country groups (sorted by count desc, then name) with live counts.
@@ -323,18 +385,8 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 		"surgeUrl":      base + "/api/sub?format=surge",
 		"quantumultUrl": base + "/api/sub?format=quantumult",
 		"loonUrl":       base + "/api/sub?format=loon",
-		// subToken is echoed back so the logged-in Subscriptions page can build
-		// copy-ready URLs that already carry ?token=... without the operator having
-		// to type it. The route /api/sub/meta is PUBLIC (registered before the auth
-		// group, like /api/sub), so authMiddleware has NOT populated the context and
-		// reaching this handler proves nothing about the caller. Re-resolve the
-		// session here: only echo subToken when the caller presents a valid admin
-		// session (bearer token → session cookie → ?token= query). Anonymous
-		// callers get an empty subToken and must already know it to reach /api/sub.
-		// Dev mode (s.auth == nil) echoes s.subToken for local operator
-		// convenience since there is no auth surface to protect.
-		"subToken": s.echoSubToken(r),
-		"groups":   groups,
+		"subToken":      s.echoSubToken(r),
+		"groups":        groups,
 		"stats": map[string]any{
 			"total":     total,
 			"byCountry": byCountry,
@@ -344,42 +396,14 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// echoSubToken returns s.subToken only when the caller of the public
-// /api/sub/meta route presents a valid admin session. The route is public
-// (registered before the auth group), so the context does not carry a role and
-// we must re-resolve the session here. A viewer/operator session yields "" so a
-// lesser-privileged caller cannot harvest the sub token via /api/sub/meta. In
-// dev mode (s.auth == nil) the full s.subToken is returned because there is no
-// auth surface to protect.
+// Public metadata exposes the shared token only to a current administrator.
 func (s *Server) echoSubToken(r *http.Request) string {
-	if s.auth == nil {
-		return s.subToken
-	}
-	tok := bearerToken(r)
-	if tok == "" {
-		if c, err := r.Cookie("session"); err == nil {
-			tok = c.Value
-		}
-	}
-	if tok == "" {
-		tok = r.URL.Query().Get("token")
-	}
-	if tok == "" || !s.auth.Validate(tok) {
-		return ""
-	}
-	info, ok := s.auth.SessionFor(tok)
-	if !ok {
-		return ""
-	}
-	// info.Role == "" is the legacy password-only bootstrap-admin token (no
-	// identity carried), which roleFromContext treats as admin elsewhere —
-	// echo the subToken for it too.
-	if info.Role == "" || info.Role == string(store.RoleAdmin) {
-		return s.subToken
+	info, err := s.resolveSession(r)
+	if err == nil && info.Role == string(store.RoleAdmin) {
+		return s.subTokenValue()
 	}
 	return ""
 }
-
 
 // "latency" = lowest-latency first (best subscription quality); "quality" =
 // highest IP-quality score first; "country" = alphabetical by country then
@@ -488,16 +512,45 @@ func filterByTier(ps []model.Proxy, tier string) []model.Proxy {
 	return out
 }
 
+// excludeInactive drops nodes excluded from distribution: explicitly disabled
+// nodes (Enabled=false) and nodes whose lifecycle status is disabled or
+// blacklisted. Subscriptions apply this by default so every output format
+// shares the /api/distribute product semantics; callers opt back in with
+// include_inactive=true. Modifies ps in place and returns the filtered slice.
+func excludeInactive(ps []model.Proxy) []model.Proxy {
+	if len(ps) == 0 {
+		return ps
+	}
+	out := ps[:0]
+	for _, p := range ps {
+		if !p.Enabled || p.Status == model.StatusDisabled || p.Status == model.StatusBlacklisted {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func renderableNodes(ps []model.Proxy, format string) []model.Proxy {
+	out := make([]model.Proxy, 0, len(ps))
+	for _, p := range ps {
+		if (format == "clash" && clash.Renderable(p)) || sub.Renderable(p, format) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // knownFormats is the allowlist of subscription formats every sub/distribute
 // endpoint accepts. It is the single source of truth so /api/sub,
 // /api/sub/merge, and /api/distribute never disagree on what is renderable.
 var knownFormats = map[string]bool{
-	"clash":     true,
-	"v2ray":     true,
-	"plain":     true,
-	"surge":     true,
+	"clash":      true,
+	"v2ray":      true,
+	"plain":      true,
+	"surge":      true,
 	"quantumult": true,
-	"loon":      true,
+	"loon":       true,
 }
 
 // isKnownFormat reports whether f is a renderable subscription format. Empty
@@ -545,11 +598,12 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// unconditionally: it fetches attacker-supplied URLs, so it must never
 	// be reachable without an authenticated subscription token. When subToken
 	// is unset, refuse rather than serving anonymously.
-	if s.subToken == "" {
+	token := s.subTokenValue()
+	if token == "" {
 		writeError(w, http.StatusUnauthorized, errSubTokenNotConfigured)
 		return
 	}
-	if !subTokenMatches(r, s.subToken) {
+	if !subTokenMatches(r, token) {
 		writeError(w, http.StatusUnauthorized, errSubTokenRequired)
 		return
 	}
@@ -623,8 +677,10 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Local pool's alive nodes (honoring the same filters as /api/sub).
+	aliveOnly := true
 	f := store.Filter{Alive: boolPtr(true)}
 	if a := r.URL.Query().Get("alive"); a == "false" {
+		aliveOnly = false
 		f.Alive = nil
 	}
 	country := r.URL.Query().Get("country")
@@ -638,11 +694,28 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	// Same lifecycle exclusion as /api/sub: the local pool must not contribute
+	// disabled/blacklisted nodes to a merged subscription unless the caller
+	// explicitly opted in. External subscriptions are passed through as-is.
+	// Same loose parser as /api/sub, so 1/TRUE/on opt in; absent/unparseable
+	// keeps the default (excluded).
+	includeInactive := false
+	if e := r.URL.Query().Get("include_inactive"); e != "" {
+		if b, err := parseBool(e); err == nil {
+			includeInactive = b
+		}
+	}
+	if !includeInactive {
+		local = excludeInactive(local)
+	}
 	if group != "" {
 		local = filterByGroup(local, group)
 	}
 	if tier != "" {
 		local = filterByTier(local, tier)
+	}
+	if aliveOnly {
+		local = freshNodes(local, s.nowT())
 	}
 	merged = append(merged, local...)
 
@@ -652,6 +725,7 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// contains two entries for the same IP:port.
 	merged = dedupByHostPort(merged)
 
+	merged = renderableNodes(merged, format)
 	// Sort before the limit so the best nodes survive the cap.
 	sortProxies(merged, r.URL.Query().Get("sort"))
 	if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 && limit < len(merged) {
@@ -668,6 +742,10 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	case "clash":
 		opts := s.clashOpts
 		opts.Name = "Astroxy-Merged"
+		opts.OnlyAlive = boolPtr(aliveOnly)
+		if includeInactive {
+			opts.OnlyActive = boolPtr(false)
+		}
 		out, err := clash.Generate(merged, opts)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
@@ -777,38 +855,8 @@ func schemePriority(scheme string) int {
 // keeping the highest-priority scheme per endpoint. It mirrors
 // scheduler.dedupByHostPort — the api package has its own copy because the
 // scheduler's is unexported.
-func dedupByHostPort(merged []model.Proxy) []model.Proxy {
-	if len(merged) <= 1 {
-		return merged
-	}
-	type pick struct {
-		index int
-		prio  int
-	}
-	best := make(map[string]pick, len(merged))
-	for i, p := range merged {
-		key := strings.ToLower(p.Host) + ":" + strconv.Itoa(p.Port)
-		pr := schemePriority(p.Scheme)
-		cur, ok := best[key]
-		if !ok || pr > cur.prio {
-			best[key] = pick{index: i, prio: pr}
-		}
-	}
-	idxByIDx := make([]int, 0, len(best))
-	for _, pk := range best {
-		idxByIDx = append(idxByIDx, pk.index)
-	}
-	sort.Ints(idxByIDx)
-	out := make([]model.Proxy, 0, len(best))
-	for _, i := range idxByIDx {
-		out = append(out, merged[i])
-	}
-	return out
-}
+func dedupByHostPort(nodes []model.Proxy) []model.Proxy { return model.Deduplicate(nodes) }
 
-// subTokenMatches reports whether the request carries the configured subscription
-// token via the ?token= query parameter or the X-Sub-Token header. The comparison
-// is constant-time to avoid leaking the token through timing side-channels.
 func subTokenMatches(r *http.Request, expected string) bool {
 	got := r.URL.Query().Get("token")
 	if got == "" {
@@ -818,4 +866,14 @@ func subTokenMatches(r *http.Request, expected string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+func freshNodes(ps []model.Proxy, now time.Time) []model.Proxy {
+	out := ps[:0]
+	for _, p := range ps {
+		if p.HealthFresh(now) {
+			out = append(out, p)
+		}
+	}
+	return out
 }

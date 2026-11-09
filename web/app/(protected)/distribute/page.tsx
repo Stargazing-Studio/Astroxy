@@ -39,9 +39,9 @@ import {
   ProxyNode,
   Source,
 } from '@/lib/types'
-import { getSession } from '@/lib/session'
 import { toast } from 'sonner'
 import { useI18n } from '@/lib/i18n'
+import { useAuth } from '@/lib/auth-context'
 import {
   Download,
   RefreshCw,
@@ -91,6 +91,8 @@ const FORMAT_EXT: Record<FormatKey, string> = {
 }
 
 export default function DistributePage() {
+  const { role } = useAuth()
+  const canEdit = role === 'admin' || role === 'operator'
   const { t } = useI18n()
 
   // Form state. "any" sentinel values are omitted from the query so the
@@ -102,6 +104,7 @@ export default function DistributePage() {
   const [anonymity, setAnonymity] = useState<string>('any')
   const [source, setSource] = useState<string>('any')
   const [format, setFormat] = useState<FormatKey>('json')
+  const countValid = /^\d+$/.test(count) && Number(count) >= 1 && Number(count) <= 500
 
   // Fetch result (the in-browser inspected set) + selection. A fresh fetch
   // clears the selection since the node set changed.
@@ -109,13 +112,14 @@ export default function DistributePage() {
   const [selectedNodes, setSelectedNodes] = useState<string[]>([])
   const [fetching, setFetching] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [downloading, setDownloading] = useState(false)
 
   // Stats + sources are auto-polled so the filter dropdowns and the overview
   // panel stay current as the pool changes.
-  const statsFetch = useFetch<DistributeStats>(() => api.distribute.stats(), [], {
+  const statsFetch = useFetch<DistributeStats>((signal) => api.distribute.stats(signal), [], {
     pollMs: 30000,
   })
-  const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [], {
+  const sourcesFetch = useFetch<Source[]>((signal) => api.sources.list(signal), [], {
     pollMs: 30000,
   })
 
@@ -161,39 +165,18 @@ export default function DistributePage() {
   // default request stays clean.
   const buildParams = useCallback(
     () => ({
-      count: count && /^\d+$/.test(count) ? Number(count) : undefined,
-      strategy: strategy && strategy !== 'round-robin' ? strategy : undefined,
+      count: Number(count),
+      strategy,
       country: country !== 'any' ? country : undefined,
       tier: tier !== 'any' ? tier : undefined,
       anonymity: anonymity !== 'any' ? anonymity : undefined,
-      source: source !== 'any' ? source : undefined,
+      sourceId: source !== 'any' ? source : undefined,
     }),
     [count, strategy, country, tier, anonymity, source],
   )
 
-  // Build a /api/distribute download URL for the given format, applying the
-  // current form filters. The session token is appended via ?token= so the
-  // download authenticates even if the SameSite=Strict session cookie is not
-  // sent on a top-level navigation; same-origin nav also carries the cookie,
-  // so this is belt-and-suspenders.
-  const buildDownloadUrl = useCallback(
-    (fmt: FormatKey) => {
-      const params = new URLSearchParams()
-      params.set('format', fmt)
-      if (count && /^\d+$/.test(count)) params.set('count', count)
-      if (strategy && strategy !== 'round-robin') params.set('strategy', strategy)
-      if (country !== 'any') params.set('country', country)
-      if (tier !== 'any') params.set('tier', tier)
-      if (anonymity !== 'any') params.set('anonymity', anonymity)
-      if (source !== 'any') params.set('source', source)
-      const tok = getSession()?.token
-      if (tok) params.set('token', tok)
-      return `/api/distribute?${params.toString()}`
-    },
-    [count, strategy, country, tier, anonymity, source],
-  )
-
   const handleFetch = useCallback(async () => {
+    if (!countValid || fetching || refreshing || downloading) return
     setFetching(true)
     try {
       const res = await api.distribute.get(buildParams())
@@ -205,20 +188,27 @@ export default function DistributePage() {
     } finally {
       setFetching(false)
     }
-  }, [buildParams, t])
+  }, [buildParams, countValid, fetching, refreshing, downloading, t])
 
-  const handleDownload = useCallback(
-    (fmt: FormatKey) => {
+  const handleDownload = useCallback(async (fmt: FormatKey) => {
+    if (!countValid || downloading || fetching || refreshing) return
+    setDownloading(true)
+    try {
+      const text = await api.distribute.download({ ...buildParams(), format: fmt })
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' }))
       const a = document.createElement('a')
-      a.href = buildDownloadUrl(fmt)
+      a.href = url
       a.download = `astroxy-distributed.${FORMAT_EXT[fmt]}`
-      a.rel = 'noopener'
       document.body.appendChild(a)
       a.click()
-      document.body.removeChild(a)
-    },
-    [buildDownloadUrl],
-  )
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      toast.error(t('distribute.downloadFailed'), { description: err instanceof Error ? err.message : undefined })
+    } finally {
+      setDownloading(false)
+    }
+  }, [buildParams, countValid, downloading, fetching, refreshing, t])
 
   const handleSelectNode = (id: string) => {
     setSelectedNodes((prev) =>
@@ -227,7 +217,7 @@ export default function DistributePage() {
   }
 
   const handleSelectAll = () => {
-    if (selectedNodes.length === nodes_.length) {
+    if (nodes_.every((node) => selectedNodes.includes(node.id))) {
       setSelectedNodes([])
     } else {
       setSelectedNodes(nodes_.map((n) => n.id))
@@ -235,6 +225,7 @@ export default function DistributePage() {
   }
 
   const handleRefreshSelected = useCallback(async () => {
+    if (!canEdit || refreshing || fetching || downloading) return
     if (selectedNodes.length === 0) {
       toast.error(t('distribute.refreshError'))
       return
@@ -245,16 +236,20 @@ export default function DistributePage() {
       // Merge refreshed nodes back into the result set by id, preserving
       // order. Nodes that vanished from the store are dropped.
       const byId = new Map(res.nodes.map((n) => [n.id, n]))
+      const failed = new Set(res.errors?.map((e) => e.id))
       const merged = nodes_
         .map((n) => byId.get(n.id) ?? n)
-        .filter((n) => byId.has(n.id) || !selectedNodes.includes(n.id))
+        .filter((n) => byId.has(n.id) || failed.has(n.id) || !selectedNodes.includes(n.id))
       setResult((prev) => (prev ? { ...prev, nodes: merged } : prev))
-      toast.success(t('distribute.refreshSelected'), {
-        description: t('distribute.resultsDesc', {
-          count: res.refreshed,
-          total: res.nodes.length,
-        }),
-      })
+      const visibleIds = new Set(merged.map((node) => node.id))
+      setSelectedNodes((prev) => prev.filter((id) => visibleIds.has(id)))
+      if (res.errors?.length) {
+        toast.error(t('distribute.refreshFailed'), { description: res.errors.map((e) => `${e.id}: ${e.error}`).join('; ') })
+      } else {
+        toast.success(t('distribute.refreshSelected'), {
+          description: t('distribute.resultsDesc', { count: res.refreshed, total: res.nodes.length }),
+        })
+      }
       statsFetch.refresh()
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('distribute.refreshFailed')
@@ -262,9 +257,9 @@ export default function DistributePage() {
     } finally {
       setRefreshing(false)
     }
-  }, [selectedNodes, nodes_, t, statsFetch])
+  }, [canEdit, refreshing, fetching, downloading, selectedNodes, nodes_, t, statsFetch])
 
-  const allSelected = nodes_.length > 0 && selectedNodes.length === nodes_.length
+  const allSelected = nodes_.length > 0 && nodes_.every((node) => selectedNodes.includes(node.id))
 
   return (
     <AppShell title={t('nav.distribute')} subtitle={t('distribute.subtitle')}>
@@ -288,29 +283,33 @@ export default function DistributePage() {
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               {/* Count */}
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-count" className="text-xs text-muted-foreground">
                   {t('distribute.count')}
                 </Label>
                 <Input
+                  id="distribute-count"
                   type="number"
                   min={1}
                   max={500}
+                  step={1}
+                  aria-invalid={!countValid}
+                  aria-describedby="distribute-count-hint"
                   value={count}
                   onChange={(e) => setCount(e.target.value)}
                   className="h-9"
                 />
-                <p className="text-[10px] text-muted-foreground">
+                <p id="distribute-count-hint" className={countValid ? 'text-sm text-muted-foreground' : 'text-sm text-destructive'}>
                   {t('distribute.countHint')}
                 </p>
               </div>
 
               {/* Strategy */}
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-strategy" className="text-xs text-muted-foreground">
                   {t('distribute.strategy')}
                 </Label>
                 <Select value={strategy} onValueChange={setStrategy}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="distribute-strategy" className="h-9 w-full">
                     <SelectValue placeholder={t('distribute.strategy')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -325,11 +324,11 @@ export default function DistributePage() {
 
               {/* Format */}
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-format" className="text-xs text-muted-foreground">
                   {t('distribute.format')}
                 </Label>
                 <Select value={format} onValueChange={(v) => setFormat(v as FormatKey)}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="distribute-format" className="h-9 w-full">
                     <SelectValue placeholder={t('distribute.format')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -344,11 +343,11 @@ export default function DistributePage() {
 
               {/* Country */}
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-country" className="text-xs text-muted-foreground">
                   {t('distribute.country')}
                 </Label>
                 <Select value={country} onValueChange={setCountry}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="distribute-country" className="h-9 w-full">
                     <SelectValue placeholder={t('distribute.country')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -364,11 +363,11 @@ export default function DistributePage() {
 
               {/* Tier */}
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-tier" className="text-xs text-muted-foreground">
                   {t('distribute.tier')}
                 </Label>
                 <Select value={tier} onValueChange={setTier}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="distribute-tier" className="h-9 w-full">
                     <SelectValue placeholder={t('distribute.tier')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -384,11 +383,11 @@ export default function DistributePage() {
 
               {/* Anonymity */}
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-anonymity" className="text-xs text-muted-foreground">
                   {t('distribute.anonymity')}
                 </Label>
                 <Select value={anonymity} onValueChange={setAnonymity}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="distribute-anonymity" className="h-9 w-full">
                     <SelectValue placeholder={t('distribute.anonymity')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -403,22 +402,28 @@ export default function DistributePage() {
 
               {/* Source */}
               <div className="space-y-1.5 sm:col-span-2">
-                <Label className="text-xs text-muted-foreground">
+                <Label htmlFor="distribute-source" className="text-xs text-muted-foreground">
                   {t('distribute.source')}
                 </Label>
                 <Select value={source} onValueChange={setSource}>
-                  <SelectTrigger className="h-9 w-full">
+                  <SelectTrigger id="distribute-source" className="h-9 w-full">
                     <SelectValue placeholder={t('distribute.source')} />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="any">{t('distribute.anySource')}</SelectItem>
                     {sourcesFetch.data?.map((s) => (
-                      <SelectItem key={s.id} value={s.name}>
+                      <SelectItem key={s.id} value={s.id}>
                         {s.name}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+                {sourcesFetch.error && (
+                  <div role="alert" className="text-sm text-destructive">
+                    <p>{t('common.loadFailed')}: {sourcesFetch.error}</p>
+                    <Button variant="outline" size="sm" className="mt-2" onClick={() => sourcesFetch.refresh()}>{t('common.retry')}</Button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -427,7 +432,7 @@ export default function DistributePage() {
               <Button
                 className="gap-2"
                 onClick={handleFetch}
-                disabled={fetching}
+                disabled={!countValid || fetching || refreshing || downloading}
               >
                 {fetching ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -439,7 +444,7 @@ export default function DistributePage() {
               <Button
                 variant="outline"
                 className="gap-2"
-                onClick={() => handleDownload(format)}
+                disabled={!countValid || downloading || fetching || refreshing} onClick={() => handleDownload(format)}
               >
                 <Download className="h-4 w-4" />
                 {t('distribute.download')}
@@ -587,8 +592,8 @@ export default function DistributePage() {
 
         {/* Selected nodes table */}
         <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-row items-center justify-between border-b border-border pb-4">
-            <div className="flex items-center gap-3">
+          <CardHeader className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+            <div className="flex min-w-0 items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
                 <Share2 className="h-5 w-5 text-primary" />
               </div>
@@ -616,7 +621,7 @@ export default function DistributePage() {
                 size="sm"
                 className="h-8 gap-2"
                 onClick={handleRefreshSelected}
-                disabled={refreshing || selectedNodes.length === 0}
+                disabled={!canEdit || refreshing || fetching || downloading || selectedNodes.length === 0}
               >
                 {refreshing ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -636,7 +641,7 @@ export default function DistributePage() {
               <div className="flex flex-col items-center justify-center px-5 py-10 text-center">
                 <Share2 className="h-8 w-8 text-muted-foreground" />
                 <p className="mt-3 text-sm font-medium text-foreground">
-                  {t('distribute.noResults')}
+                  {t(result ? 'distribute.noMatches' : 'distribute.noResults')}
                 </p>
               </div>
             ) : (

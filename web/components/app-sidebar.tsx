@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { useAuth } from '@/lib/auth-context'
+import { useHealthStatus } from '@/hooks/use-health'
 import { Sheet, SheetContent } from '@/components/ui/sheet'
 
 // Distribute is intentionally NOT mode-gated: in distributor mode it is the
@@ -52,6 +53,7 @@ function SidebarNav({
 }) {
   const { t } = useI18n()
   const { isAdmin } = useAuth()
+  const health = useHealthStatus()
   const items = isAdmin ? [...baseNavigation, ...adminOnlyNavigation] : baseNavigation
   return (
     <>
@@ -93,11 +95,24 @@ function SidebarNav({
         })}
       </nav>
 
-      {/* Footer */}
+      {/* Footer — backend connectivity derived from the live /api/health poll */}
       <div className="border-t border-border p-4">
         <div className="flex items-center gap-3 rounded-xl bg-sidebar-accent/50 px-3 py-2">
-          <div className="h-2 w-2 rounded-full bg-status-healthy animate-pulse" />
-          <span className="text-xs text-muted-foreground">{t('sidebar.systemOnline')}</span>
+          <div
+            className={cn(
+              'h-2 w-2 rounded-full',
+              health === 'online' && 'bg-status-healthy animate-pulse',
+              health === 'connecting' && 'bg-status-pending animate-pulse',
+              health === 'offline' && 'bg-status-unavailable',
+            )}
+          />
+          <span className="text-xs text-muted-foreground">
+            {health === 'online'
+              ? t('sidebar.systemOnline')
+              : health === 'connecting'
+                ? t('sidebar.systemConnecting')
+                : t('sidebar.systemOffline')}
+          </span>
         </div>
       </div>
     </>

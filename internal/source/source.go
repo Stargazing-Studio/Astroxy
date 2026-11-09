@@ -24,7 +24,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
@@ -34,6 +36,43 @@ import (
 
 // ErrNoFetcher is returned by a source adapter when its Fetcher dependency is nil.
 var ErrNoFetcher = errors.New("no fetcher configured")
+
+// defaultSourceTimeout bounds a single source fetch when its configured
+// TimeoutS is unset. config.ApplyDefaults seeds 30s for configured sources; a
+// zero-valued config (tests) or a store-only source falls back to this value.
+const defaultSourceTimeout = 30 * time.Second
+
+// roundBudgetOverhead is added to the sum of per-source timeouts to form the
+// whole-round deadline, absorbing scheduling jitter between per-source deadlines.
+const roundBudgetOverhead = 5 * time.Second
+
+// timeoutFetcher wraps a Fetcher with a per-source deadline so a source that
+// accepts a connection and then stalls forever cannot block the whole fetch
+// round. The derived context bounds connect, response-header and body-read time:
+// the shared *http.Client has no Timeout of its own, and the adapter's body read
+// runs under this context, so a stalled body is aborted as well.
+type timeoutFetcher struct {
+	inner   Fetcher
+	timeout time.Duration
+}
+
+func (t timeoutFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
+	if t.timeout <= 0 {
+		return t.inner.Fetch(ctx, url)
+	}
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	return t.inner.Fetch(ctx, url)
+}
+
+// sourceTimeout converts a configured TimeoutS (seconds) to a duration, falling
+// back to defaultSourceTimeout when unset or non-positive.
+func sourceTimeout(timeoutS int) time.Duration {
+	if timeoutS <= 0 {
+		return defaultSourceTimeout
+	}
+	return time.Duration(timeoutS) * time.Second
+}
 
 // errTooManyRedirects is returned by the safe HTTP fetchers' CheckRedirect
 // hook when a redirect chain exceeds 10 hops.
@@ -146,9 +185,16 @@ type Source interface {
 // source added/edited/removed via the API is visible to the next FetchAll
 // without a process restart.
 type Manager struct {
-	mu      sync.RWMutex
-	sources []Source
-	byID    map[string]Source
+	mu          sync.RWMutex
+	sources     []Source
+	registered  []RegisteredSource
+	byID        map[string]Source
+	roundBudget time.Duration
+}
+
+type RegisteredSource struct {
+	ID string
+	Source
 }
 
 // NewManager constructs enabled sources from cfg using fetch as the HTTP
@@ -182,7 +228,9 @@ func (m *Manager) Rebuild(cfg *config.Config, fetch Fetcher) error {
 // hold m.mu (write). On error the live sources/byID are left untouched.
 func (m *Manager) rebuildLocked(cfg *config.Config, fetch Fetcher) error {
 	sources := make([]Source, 0, len(cfg.Sources))
+	registered := make([]RegisteredSource, 0, len(cfg.Sources))
 	byID := make(map[string]Source, len(cfg.Sources))
+	var budget time.Duration
 	for _, sc := range cfg.Sources {
 		if !sc.Enabled {
 			continue
@@ -192,20 +240,37 @@ func (m *Manager) rebuildLocked(cfg *config.Config, fetch Fetcher) error {
 			return fmt.Errorf("source %q: %w", sc.Name, err)
 		}
 		sources = append(sources, s)
-		byID[store.SourceID(sc.Name, sc.URL)] = s
+		id := store.SourceID(sc.Name, sc.URL)
+		if _, exists := byID[id]; exists {
+			return fmt.Errorf("duplicate source identity %q", id)
+		}
+		byID[id] = s
+		registered = append(registered, RegisteredSource{ID: id, Source: s})
+		budget += sourceTimeout(sc.TimeoutS)
+	}
+	if budget > 0 {
+		budget += roundBudgetOverhead
 	}
 	m.sources = sources
+	m.registered = registered
 	m.byID = byID
+	m.roundBudget = budget
 	return nil
 }
 
-// build constructs a single source from its config entry.
+// build constructs a single source from its config entry. The Fetcher is wrapped
+// with the source's configured timeout so a stalled source cannot hang the round.
 func build(sc config.SourceConfig, fetch Fetcher, userAgent string) (Source, error) {
+	if fetch != nil {
+		fetch = timeoutFetcher{inner: fetch, timeout: sourceTimeout(sc.TimeoutS)}
+	}
 	defaultScheme := sc.Scheme
 	if defaultScheme == "" {
 		defaultScheme = model.SchemeHTTP
 	}
 	switch sc.Type {
+	case "subscription":
+		return &Subscription{Name_: sc.Name, URL: sc.URL, Scheme: defaultScheme, Fetcher: fetch}, nil
 	case "listparser":
 		return &ListParser{Name_: sc.Name, URL: sc.URL, Scheme: defaultScheme, Fetcher: fetch}, nil
 	case "clashyaml":
@@ -231,6 +296,12 @@ func (m *Manager) Sources() []Source {
 	return out
 }
 
+func (m *Manager) RegisteredSources() []RegisteredSource {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]RegisteredSource(nil), m.registered...)
+}
+
 // FetchSource fetches a single source by its stable id (store.SourceID). It
 // returns an error matching store.ErrSourceNotFound semantics when no enabled
 // source matches, so the scheduler's RefreshSource can attribute failures.
@@ -242,7 +313,12 @@ func (m *Manager) FetchSource(ctx context.Context, id string) ([]model.RawProxy,
 	if !ok {
 		return nil, fmt.Errorf("source %s: %w", id, store.ErrSourceNotFound)
 	}
-	return s.Fetch(ctx)
+	raws, err := s.Fetch(ctx)
+	for i := range raws {
+		raws[i].SourceID = id
+		raws[i].Source = s.Name()
+	}
+	return raws, err
 }
 
 // SourceName returns the name of the source with the given id, or "" when not
@@ -256,4 +332,90 @@ func (m *Manager) SourceName(id string) string {
 		return ""
 	}
 	return s.Name()
+}
+
+// GetRoundBudget returns the aggregate deadline for one FetchAll round: the sum
+// of every enabled source's timeout (defaultSourceTimeout when unset) plus a
+// small overhead, so a round in which every source times out still terminates.
+// Zero when no source is enabled. The manager fetches sources sequentially, so
+// this is the outer bound complementing each source's own timeout.
+func (m *Manager) GetRoundBudget() time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.roundBudget
+}
+
+// ConfigFromStoreSources maps persisted source records to the config form the
+// Manager builds adapters from. It carries Scheme and TimeoutS through (the
+// store persists them per source), so a socks-only list source is not silently
+// re-labeled http and its fetch timeout is honored. Non-fetchable records
+// (manual/empty-URL pseudo-sources) are dropped — see isFetchableSource. The
+// store is the single source of truth for the
+// live source set (Sources CRUD writes it; the Manager reads it), while
+// config.SourceConfig is only the startup seed — so this converter is what keeps
+// CRUD, periodic fetch and manual refresh reading the same set.
+//
+// The two vocabularies differ: store.Source.Type is
+// subscription|manual|list|geonode|clash|base64 and its Format is
+// auto|base64|clash|json|raw|csv, while the Manager's adapter types are
+// listparser|clashyaml|v2base64|geonode|subscription. An explicit format takes
+// precedence over the stored adapter; auto uses content detection.
+func ConfigFromStoreSources(srcs []store.Source) []config.SourceConfig {
+	out := make([]config.SourceConfig, 0, len(srcs))
+	for _, s := range srcs {
+		if !isFetchableSource(s) {
+			continue
+		}
+		out = append(out, config.SourceConfig{
+			Name:            s.Name,
+			Type:            adapterType(s.Type, s.Format),
+			URL:             s.URL,
+			Enabled:         s.Enabled,
+			Scheme:          s.Scheme,
+			TimeoutS:        s.TimeoutS,
+			RefreshInterval: s.RefreshInterval,
+		})
+	}
+	return out
+}
+
+// isFetchableSource reports whether a persisted source can be fetched at all.
+// A "manual" source is a pseudo-record the importer persists to represent
+// "nodes imported by hand": it has an empty URL and exists only so the origin
+// shows in the sources listing. Feeding it to the Manager would make it a live
+// source that fails every round on an empty URL and inflates GetRoundBudget by
+// a full per-source timeout. Any other record with a blank URL is equally
+// unfetchable, so it is dropped too.
+func isFetchableSource(s store.Source) bool {
+	return s.Type != "manual" && strings.TrimSpace(s.URL) != ""
+}
+
+// adapterType resolves a persisted source's (type, format) pair to a Manager
+// adapter type.
+func adapterType(storeType, format string) string {
+	switch format {
+	case "auto":
+		return "subscription"
+	case "clash":
+		return "clashyaml"
+	case "base64":
+		return "v2base64"
+	case "json":
+		return "geonode"
+	case "raw":
+		return "listparser"
+	}
+	switch storeType {
+	case "listparser", "clashyaml", "v2base64", "geonode":
+		return storeType
+	case "clash":
+		return "clashyaml"
+	case "base64":
+		return "v2base64"
+	case "list":
+		return "listparser"
+	case "manual":
+		return "listparser"
+	}
+	return "subscription"
 }
