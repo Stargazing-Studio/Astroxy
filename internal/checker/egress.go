@@ -53,10 +53,15 @@ func captureEgressIP(ctx context.Context, prober Prober, p model.Proxy, echoURLs
 		return ""
 	}
 	for _, u := range echoURLs {
+		if ctx.Err() != nil {
+			return ""
+		}
 		if u == "" {
 			continue
 		}
-		ip, err := ep.Egress(ctx, p, u, timeout)
+		attempt, cancel := context.WithTimeout(ctx, timeout)
+		ip, err := ep.Egress(attempt, p, u, timeout)
+		cancel()
 		if err == nil && ip != "" {
 			return ip
 		}

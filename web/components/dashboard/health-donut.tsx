@@ -19,10 +19,10 @@ export function HealthDonut({ stats, loading }: HealthDonutProps) {
   const totalNodes = stats?.totalNodes ?? 0
 
   const data = [
-    { nameKey: 'status.healthy', value: healthyNodes, color: 'oklch(0.7 0.18 145)' },
-    { nameKey: 'status.pending', value: pendingNodes, color: 'oklch(0.8 0.15 85)' },
-    { nameKey: 'status.unavailable', value: unavailableNodes, color: 'oklch(0.6 0.22 25)' },
-    { nameKey: 'status.blacklisted', value: blacklistedNodes, color: 'oklch(0.65 0.2 300)' },
+    { nameKey: 'status.healthy', value: healthyNodes, color: 'var(--status-healthy)' },
+    { nameKey: 'status.pending', value: pendingNodes, color: 'var(--status-pending)' },
+    { nameKey: 'status.unavailable', value: unavailableNodes, color: 'var(--status-unavailable)' },
+    { nameKey: 'status.blacklisted', value: blacklistedNodes, color: 'var(--status-blacklisted)' },
   ]
 
   const healthyPercentage = totalNodes > 0 ? Math.round((healthyNodes / totalNodes) * 100) : 0
@@ -36,7 +36,7 @@ export function HealthDonut({ stats, loading }: HealthDonutProps) {
       {loading ? (
         <Skeleton className="flex-1 w-full" />
       ) : (
-        <div className="flex flex-1 items-center justify-center gap-4">
+        <div className="flex flex-1 flex-wrap items-center justify-center gap-3">
           <div className="relative h-[130px] w-[130px] shrink-0">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
@@ -58,7 +58,7 @@ export function HealthDonut({ stats, loading }: HealthDonutProps) {
             </ResponsiveContainer>
             <div className="absolute inset-0 flex flex-col items-center justify-center">
               <span className="text-xl font-bold text-foreground">{healthyPercentage}%</span>
-              <span className="text-[10px] text-muted-foreground">{t('status.healthy')}</span>
+              <span className="text-xs text-muted-foreground">{t('status.healthy')}</span>
             </div>
           </div>
           <div className="flex flex-col gap-2">

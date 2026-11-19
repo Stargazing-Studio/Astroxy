@@ -21,14 +21,15 @@ import (
 //     timing; we keep them in seconds here matching the contract.
 //   - refreshInterval is in hours (Config.RefreshIntervalH).
 type Settings struct {
-	SystemName    string `json:"systemName"`
-	LogLevel      string `json:"logLevel"`
-	EnableMetrics bool   `json:"enableMetrics"`
-	Mode          string `json:"mode"`
-	HTTPPort      int    `json:"httpPort"`
-	SOCKSPort     int    `json:"socksPort"`
-	BindAddress   string `json:"bindAddress"`
-	AllowLan      bool   `json:"allowLan"`
+	Cleanup       *CleanupConfig `json:"cleanup,omitempty"`
+	SystemName    string         `json:"systemName"`
+	LogLevel      string         `json:"logLevel"`
+	EnableMetrics bool           `json:"enableMetrics"`
+	Mode          string         `json:"mode"`
+	HTTPPort      int            `json:"httpPort"`
+	SOCKSPort     int            `json:"socksPort"`
+	BindAddress   string         `json:"bindAddress"`
+	AllowLan      bool           `json:"allowLan"`
 	// Inclusive mixed-protocol range; takes effect on restart.
 	EnableMultiPort     bool   `json:"enableMultiPort"`
 	PortRangeStart      int    `json:"portRangeStart"`
@@ -130,6 +131,10 @@ func ToSettings(c *Config) Settings {
 	s.HealthCheckInterval = c.Scheduler.CheckIntervalS
 	// Node TTL is surfaced so the UI can show/change it. 0 means disabled.
 	s.NodeTTL = c.Scheduler.NodeTTLS
+	if c.Scheduler.Cleanup != nil {
+		policy := *c.Scheduler.Cleanup
+		s.Cleanup = &policy
+	}
 	// Reaper interval is surfaced alongside NodeTTL so the UI can tune how
 	// often expired nodes are swept.
 	s.ReaperInterval = c.Scheduler.ReaperIntervalS
@@ -183,6 +188,10 @@ func ApplySettings(c *Config, s Settings) bool {
 	}
 	if s.HealthCheckInterval > 0 {
 		c.Scheduler.CheckIntervalS = s.HealthCheckInterval
+	}
+	if s.Cleanup != nil {
+		policy := *s.Cleanup
+		c.Scheduler.Cleanup = &policy
 	}
 	if s.NodeTTL > 0 {
 		c.Scheduler.NodeTTLS = s.NodeTTL

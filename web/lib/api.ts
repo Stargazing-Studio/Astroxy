@@ -5,6 +5,13 @@
 // On 401 the session is cleared and the user is redirected to `/session-expired`.
 
 import {
+	ProbeAgent,
+	ProbeResult,
+	ProbeRun,
+	ProbeMatrix,
+	ProbeCoverage,
+  ProbeSettings,
+  ProbeDeployment,
   ActiveCheck,
   CheckJobStatus,
   APIKeyConfig,
@@ -263,6 +270,7 @@ export const stats = {
 // 3. Nodes
 // ---------------------------------------------------------------------------
 export interface NodeListParams {
+	batch?: string
   search?: string
   protocol?: string
   region?: string
@@ -282,6 +290,7 @@ export interface NodeListParams {
 export type NodeInput = Partial<ProxyNode> & { username?: string; password?: string; enabled?: boolean }
 
 export const nodes = {
+  cleanupStatus: (signal?: AbortSignal) => request<{ lastRun: string; removed: number; protected: number; error?: string }>('nodes/cleanup-status', { signal }),
   list: (params: NodeListParams = {}, signal?: AbortSignal) =>
     request<Paginated<ProxyNode>>('nodes', { query: params as RequestOptions['query'], signal }),
   get: (id: string, signal?: AbortSignal) =>
@@ -378,9 +387,9 @@ export const importer = {
 // 6. Health Check / Diagnostics jobs
 // ---------------------------------------------------------------------------
 export const check = {
-  start: () => request<{ job_id: string }>('check', { method: 'POST' }),
-  active: () =>
-    request<ActiveCheck | Record<string, never>>('check/active'),
+  start: (batch?: string) => request<{ job_id: string }>('check', { method: 'POST', query: batch ? { batch } : undefined }),
+  active: (signal?: AbortSignal, latest = false) =>
+    request<ActiveCheck | Record<string, never>>('check/active', { signal, query: latest ? { latest: true } : undefined }),
   status: (jobId: string, signal?: AbortSignal) =>
     request<CheckJobStatus>('check/active', { query: { job_id: jobId }, signal }),
 }
@@ -472,8 +481,8 @@ export const entryKeys = {
 export const distribute = {
   get: (params: DistributeParams = {}, signal?: AbortSignal) =>
     request<DistributeResult>('distribute', { query: params as RequestOptions['query'], signal }),
-  download: (params: DistributeParams) =>
-    request<string>('distribute', { query: params as RequestOptions['query'], raw: true }),
+  download: (params: DistributeParams, signal?: AbortSignal) =>
+    request<string>('distribute', { query: params as RequestOptions['query'], raw: true, signal }),
   refresh: (ids: string[]) =>
     request<DistributeRefreshResult>('distribute/refresh', {
       method: 'POST',
@@ -837,7 +846,23 @@ export function getWSClient(): WSClient {
 }
 
 // Aggregated API surface.
+export interface ProbeMatrixQuery { search?: string; page?: number; size?: number; node_id?: string; agent_a?: string; state_a?: string; source_ip_a?: string; agent_b?: string; state_b?: string; source_ip_b?: string; comparable?: boolean; summary?: boolean }
+export const probes = {
+  matrix: (query: ProbeMatrixQuery, signal?: AbortSignal) => request<ProbeMatrix>('probes/matrix', { query: { ...query }, signal }),
+  list: (signal?: AbortSignal) => request<ProbeAgent[]>('probes', { signal }),
+  create: (body: ProbeSettings) => request<{ agent: ProbeAgent; token: string; config: ProbeDeployment }>('probes', { method: 'POST', body }),
+  update: (agent: ProbeSettings & { id: string }) => request<void>(`probes/${encodeURIComponent(agent.id)}`, { method: 'PUT', body: agent }),
+  remove: (id: string) => request<void>(`probes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  rotate: (id: string) => request<{ token: string; config: ProbeDeployment }>(`probes/${encodeURIComponent(id)}/token`, { method: 'POST' }),
+  start: (id: string, node_ids?: string[]) => request<ProbeRun>(`probes/${encodeURIComponent(id)}/check`, { method: 'POST', body: { node_ids } }),
+  cancel: (id: string) => request<void>(`probes/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  results: (id: string, query: { source_ip?: string; state?: string; page?: number; size?: number; search?: string; node_id?: string; summary?: boolean }, signal?: AbortSignal) => request<Paginated<ProbeResult> & { coverage?: ProbeCoverage }>(`probes/${encodeURIComponent(id)}/results`, { query, signal }),
+  exportUsable: (id: string, source_ip: string, filters: { search?: string; state?: string } = {}) => request<string>(`probes/${encodeURIComponent(id)}/results`, { query: { format: 'plain', source_ip, ...filters }, raw: true }),
+  exportMatrix: (query: ProbeMatrixQuery, export_agent: string) => request<string>('probes/matrix', { query: { ...query, export_agent, format: 'plain' }, raw: true }),
+}
+
 export const api = {
+  probes,
   auth,
   stats,
   nodes,

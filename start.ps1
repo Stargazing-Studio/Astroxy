@@ -17,8 +17,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
 $exe = "$root\bin\astroxy.exe"
-$cfgPath = (Resolve-Path -LiteralPath $Config -ErrorAction SilentlyContinue)
-if (-not $cfgPath) { throw "Config not found: $Config" }
+$cfgPath = [System.IO.Path]::GetFullPath($Config)
 
 # Build when the binary is missing, or when not explicitly skipped.
 $needBuild = -not $NoBuild -and -not (Test-Path $exe)

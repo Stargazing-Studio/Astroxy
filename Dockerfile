@@ -43,9 +43,13 @@ COPY --from=web /src/internal/web/dist ./internal/web/dist
 # Pure static binary: CGO off, no OS-specific linkage. -trimpath strips local
 # paths from the binary for reproducibility.
 ENV CGO_ENABLED=0 GOOS=linux GOFLAGS=-trimpath
+ARG VERSION=0.2.0-dev
+ARG REVISION=unknown
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go build -tags dist -o /out/astroxy ./cmd/astroxy
+    go build -tags dist \
+    -ldflags "-s -w -X main.version=${VERSION} -X github.com/Stargazing-Studio/Astroxy/internal/api.version=${VERSION} -X github.com/Stargazing-Studio/Astroxy/internal/api.build=${REVISION}" \
+    -o /out/astroxy ./cmd/astroxy
 
 # --- Stage 3: runtime --------------------------------------------------------
 FROM alpine:3.20 AS runtime
@@ -64,8 +68,8 @@ COPY --from=build /out/astroxy /app/astroxy
 # published 8081/1080 ports, plus a non-empty placeholder auth_token so that
 # broader bind does not ship an open proxy). Both files land in /app/configs so
 # the astroxy-config named volume seeds them together on first start.
-COPY configs/config.yaml /app/configs/config.yaml
-COPY configs/config.docker.yaml /app/configs/config.docker.yaml
+COPY internal/config/templates/config.yaml /app/configs/config.yaml
+COPY internal/config/templates/config.docker.yaml /app/configs/config.docker.yaml
 
 # Data directory for the bbolt store + downloaded MMDBs / IP-quality DBs.
 RUN mkdir -p /app/data && chown -R astroxy:astroxy /app

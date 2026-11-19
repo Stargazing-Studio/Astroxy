@@ -92,12 +92,7 @@ type Config struct {
 	// zero. See pipe().
 	IdleTimeout time.Duration
 
-	// HandshakeTimeout caps how long the client-side upstream handshake
-	// (HTTP CONNECT reply, SOCKS5 method/rep reads) may take. A non-responsive
-	// upstream that accepts the TCP dial but never speaks the proxy protocol
-	// would otherwise hang the handshake until the dialer's context deadline.
-	// Defaults applied in New/UpdateConfig via defaultHandshakeTimeout when
-	// zero. See readHTTPConnectReply / socks5ClientHandshake.
+	// HandshakeTimeout bounds upstream setup across retries, excluding established tunnels.
 	HandshakeTimeout time.Duration
 
 	// Sticky configures per-account egress-IP affinity. When Enabled, each
@@ -201,13 +196,15 @@ type Recorder interface {
 // Service is the entry listener service. It is safe to construct even when
 // disabled (ports == 0); Start then does nothing.
 type Service struct {
-	cfg       Config
-	source    NodeSource
-	selector  Selector
-	forwarder Forwarder
-	recorder  Recorder
-	blacklist Blacklister
-	filter    targetFilterConfig
+	activeNodesMu sync.Mutex
+	activeNodes   map[string]int
+	cfg           Config
+	source        NodeSource
+	selector      Selector
+	forwarder     Forwarder
+	recorder      Recorder
+	blacklist     Blacklister
+	filter        targetFilterConfig
 
 	// sticky is the per-account lease table. It is long-lived across config
 	// reloads (a reload only updates stickyCfg, not this table) so existing
@@ -581,6 +578,13 @@ func (c *connWrapper) Close() error {
 	return c.Conn.Close()
 }
 
+func (c *connWrapper) CloseWrite() error {
+	if writer, ok := c.Conn.(closeWriter); ok {
+		return writer.CloseWrite()
+	}
+	return nil
+}
+
 func (s *Service) checkAuth(presented string) (string, bool) {
 	return s.snapshotConfig().checkAuth(presented)
 }
@@ -690,7 +694,10 @@ func (s *Service) forwardConnection(ctx context.Context, client net.Conn, node m
 	// the same idle / handshake deadlines the direct path uses. This keeps the
 	// forwarder interface free of Service-specific parameters.
 	ctx = context.WithValue(ctx, idleTimeoutKey{}, s.idleTimeout())
-	ctx = context.WithValue(ctx, handshakeTimeoutKey{}, s.handshakeTimeout())
+	handshakeTimeout := s.handshakeTimeout()
+	ctx = context.WithValue(ctx, handshakeTimeoutKey{}, handshakeTimeout)
+	connectDeadline := time.Now().Add(handshakeTimeout)
+	ctx = context.WithValue(ctx, connectDeadlineKey{}, connectDeadline)
 	// Per-attempt connect-time sample the forwarder fills in; the success path
 	// records it as this node's latency for the target domain.
 	sample := &forwardSample{}
@@ -708,9 +715,10 @@ func (s *Service) forwardConnection(ctx context.Context, client net.Conn, node m
 	// exact marker. Reading the marker (rather than a captured node.ID) in the
 	// deferred dec keeps Inc/Dec balanced even when a retry rotates A→B.
 	activeID := ""
-	inc := func(id string) { s.recorder.IncActive(id); activeID = id }
+	inc := func(id string) { s.changeActiveNode(id, 1); s.recorder.IncActive(id); activeID = id }
 	dec := func() {
 		if activeID != "" {
+			s.changeActiveNode(activeID, -1)
 			s.recorder.DecActive(activeID)
 			activeID = ""
 		}
@@ -725,9 +733,26 @@ func (s *Service) forwardConnection(ctx context.Context, client net.Conn, node m
 	// could rotate back onto a node that just failed, and a single-node pool
 	// broke immediately because next.ID == node.ID was always true (M2).
 	failed := make(map[string]struct{})
+	var recorded bool
 	var start time.Time
+	recordEstablished := func() {
+		if recorded {
+			return
+		}
+		recorded = true
+		s.recorder.RecordSuccess(node.ID)
+		if s.latency != nil {
+			if dom := targetDomainForLatency(target); dom != "" {
+				s.latency.RecordLatency(node.ID, node.EgressIP, dom, forwardLatencySample(ctx, int(time.Since(start).Milliseconds())), time.Now().UnixNano())
+			}
+		}
+	}
+	sample.onEstablished = recordEstablished
 retry:
 	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil || !time.Now().Before(connectDeadline) {
+			return
+		}
 		sample.connectMs = 0
 		sample.established = false
 		sample.trafficReported = false
@@ -743,7 +768,8 @@ retry:
 		if ctx.Err() != nil {
 			return
 		}
-		if sample.established || up > 0 || down > 0 {
+		tunnel, acknowledged := client.(*tunnelReplyConn)
+		if sample.established || up > 0 || down > 0 || acknowledged && tunnel.started.Load() {
 			return
 		}
 		s.recordNodeFailure(node, ferr)
@@ -755,7 +781,9 @@ retry:
 		// so a failure rotates to another node sharing the account's egress IP
 		// and updates the lease, instead of silently moving to a different IP
 		// while the lease still names the failed node.
-		next, ok := s.selectRetryNode(ctx, target, account, failed, node)
+		selectionCtx, cancelSelection := context.WithDeadline(ctx, connectDeadline)
+		next, ok := s.selectRetryNode(selectionCtx, target, account, failed, node)
+		cancelSelection()
 		if !ok {
 			break
 		}
@@ -766,7 +794,7 @@ retry:
 		}
 		if retryDelay > 0 {
 			select {
-			case <-time.After(retryDelay):
+			case <-time.After(min(retryDelay, max(0, time.Until(connectDeadline)))):
 			case <-ctx.Done():
 				ferr = ctx.Err()
 				break retry
@@ -779,19 +807,12 @@ retry:
 	if ferr != nil {
 		return
 	}
-	s.recorder.RecordSuccess(node.ID)
-	// Passive latency writeback: a successful forward is a free sample of
-	// how long this node takes for this target domain. We record it
-	// unconditionally (whenever a latency table is present) rather than only
-	// under Sticky because the P2C scorer benefits from latency data even
-	// when sticky is disabled — and the table is cheap (eTLD+1 aggregation
-	// + LRU). The domain is the eTLD+1-normalized host so subdomains share
-	// one record; an IP-literal target has no domain and is skipped.
-	if s.latency != nil {
-		if dom := targetDomainForLatency(target); dom != "" {
-			s.latency.RecordLatency(node.ID, node.EgressIP, dom, forwardLatencySample(ctx, int(time.Since(start).Milliseconds())), time.Now().UnixNano())
+	if tunnel, ok := client.(*tunnelReplyConn); ok {
+		if err := tunnel.establish(); err != nil {
+			return
 		}
 	}
+	recordEstablished()
 
 }
 
@@ -884,15 +905,17 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 	if splitErr != nil {
 		host = target
 	}
-	if blocked, berr := s.snapshotFilter().isBlockedTarget(ctx, host); blocked {
+	if blocked, berr := s.checkTarget(ctx, host); blocked {
 		if berr != nil {
-			s.logger.Warnf("entry: direct-rule SSRF block %q: %v", target, berr)
+			s.logger.Warnf("entry: direct-rule target resolution failed for %q: %v", target, berr)
 		} else {
 			s.logger.Warnf("entry: direct-rule SSRF block %q (private/reserved target)", target)
 		}
 		return
 	}
-	upstream, err := s.directDialer.DialContext(ctx, "tcp", target)
+	dialCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout())
+	upstream, err := s.directDialer.DialContext(dialCtx, "tcp", target)
+	cancel()
 	if err != nil {
 		s.logger.Warnf("entry: direct-rule dial %q failed: %v", target, err)
 		return
@@ -902,9 +925,7 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 }
 
 // serveHTTPConn reads the CONNECT request line and bridges to the target via
-// a selected node. Only the CONNECT method is supported (the entry proxy is a
-// tunnel, not a forwarding HTTP proxy). It writes the standard 200 reply to
-// the client before bridging so the client knows the tunnel is up.
+// a selected node. The 200 reply follows successful upstream setup.
 //
 // Security: when AuthToken or APIKeys is configured the client must present a
 // matching Proxy-Authorization: Basic <base64(username:token)> header (constant-time compare
@@ -961,13 +982,19 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		// guessing; a CONNECT with no host:port is not an SSRF vector.
 		host = target
 	}
-	if blocked, berr := s.snapshotFilter().isBlockedTarget(ctx, host); blocked {
+	if blocked, berr := s.checkTarget(ctx, host); blocked {
+		status := "403 Forbidden"
 		if berr != nil {
-			s.logger.Warnf("entry: SSRF block %q: %v", target, berr)
+			s.logger.Warnf("entry: target resolution failed for %q: %v", target, berr)
+			status = "502 Bad Gateway"
+			var netErr net.Error
+			if errors.Is(berr, context.DeadlineExceeded) || (errors.As(berr, &netErr) && netErr.Timeout()) {
+				status = "504 Gateway Timeout"
+			}
 		} else {
 			s.logger.Warnf("entry: SSRF block %q (private/reserved target)", target)
 		}
-		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+		_, _ = fmt.Fprintf(client, "HTTP/1.1 %s\r\nContent-Length: 0\r\n\r\n", status)
 		_ = client.Close()
 		return
 	}
@@ -982,13 +1009,7 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	case RuleActionDirect:
-		// Acknowledge the tunnel, then bridge client <-> local dial. The
-		// direct path re-runs the SSRF filter defensively (see handleConnectionDirect).
-		if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-			_ = client.Close()
-			return
-		}
-		s.handleConnectionDirect(ctx, &drainConn{r: br, Conn: client}, target)
+		s.handleConnectionDirect(ctx, httpTunnel(&drainConn{r: br, Conn: client}), target)
 		return
 	}
 	// Select once before acknowledging; exhaustion cannot append a 503 to a 200.
@@ -998,16 +1019,9 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	// Acknowledge the tunnel to the client before bridging. The client then
-	// sends its TLS / plaintext bytes through the tunnel.
-	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-		_ = client.Close()
-		return
-	}
-	// The bufConn yields any bytes the handshake buffered beyond the request
-	// before reading the socket again.
-	defer client.Close()
-	s.forwardConnection(ctx, &drainConn{r: br, Conn: client}, node, target, account)
+	tunnel := httpTunnel(&drainConn{r: br, Conn: client})
+	defer tunnel.Close()
+	s.forwardConnection(ctx, tunnel, node, target, account)
 }
 
 // serveSOCKSConn performs the SOCKS5 handshake then bridges to the target via
@@ -1044,28 +1058,26 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		return
 	}
 	_ = client.SetReadDeadline(time.Time{})
-	// SSRF check: same policy as the HTTP path. A blocked target gets a SOCKS5
-	// 0x02 (connection not allowed by ruleset) reply before the connection is
-	// dropped, so a well-behaved SOCKS client surfaces the refusal rather than
-	// hanging on a bare close.
 	host, _, splitErr := net.SplitHostPort(target)
 	if splitErr != nil {
 		host = target
 	}
-	if blocked, berr := s.snapshotFilter().isBlockedTarget(ctx, host); blocked {
+	if blocked, berr := s.checkTarget(ctx, host); blocked {
+		code := byte(0x02)
 		if berr != nil {
-			s.logger.Warnf("entry: SSRF block %q: %v", target, berr)
+			s.logger.Warnf("entry: target resolution failed for %q: %v", target, berr)
+			code = 0x04
 		} else {
 			s.logger.Warnf("entry: SSRF block %q (private/reserved target)", target)
 		}
-		_ = writeSocksReply(client, 0x02) // connection not allowed
+		_ = writeSocksReply(client, code)
 		_ = client.Close()
 		return
 	}
 	// Domain-routing rule: same actions as the HTTP path. SOCKS5 reply codes:
 	//   reject -> 0x02 (connection not allowed by ruleset)
-	//   direct -> 0x00 success then local dial
-	//   proxy  -> 0x00 success then pool forward
+	//   direct -> local dial, then 0x00 success
+	//   proxy  -> upstream setup, then 0x00 success
 	action, _ := s.resolveRule(host)
 	switch action {
 	case RuleActionReject:
@@ -1073,13 +1085,7 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	case RuleActionDirect:
-		// Acknowledge the tunnel, then bridge client <-> local dial. The direct
-		// path re-runs the SSRF filter defensively (see handleConnectionDirect).
-		if _, err := client.Write(successReply); err != nil {
-			_ = client.Close()
-			return
-		}
-		s.handleConnectionDirect(ctx, client, target)
+		s.handleConnectionDirect(ctx, socksTunnel(client, successReply), target)
 		return
 	}
 	node, ok := s.selectConnectionNode(ctx, target, account)
@@ -1088,13 +1094,9 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	// Acknowledge the tunnel to the client before bridging.
-	if _, err := client.Write(successReply); err != nil {
-		_ = client.Close()
-		return
-	}
-	defer client.Close()
-	s.forwardConnection(ctx, client, node, target, account)
+	tunnel := socksTunnel(client, successReply)
+	defer tunnel.Close()
+	s.forwardConnection(ctx, tunnel, node, target, account)
 }
 
 func (s *Service) authForSocks() string {
@@ -1222,6 +1224,19 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 	var upN, downN uint64
 	var firstErr error
 	var once sync.Once
+	stop := func(err error) {
+		once.Do(func() {
+			firstErr = err
+			_ = a.Close()
+			_ = b.Close()
+		})
+	}
+	refreshIdle := func() {
+		deadline := time.Now().Add(idleTimeout)
+		_ = a.SetReadDeadline(deadline)
+		_ = b.SetReadDeadline(deadline)
+	}
+	refreshIdle()
 	doneCh := make(chan struct{})
 	monitorDone := make(chan struct{})
 	var cancelled <-chan struct{}
@@ -1248,8 +1263,7 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 		for {
 			select {
 			case <-cancelled:
-				_ = a.Close()
-				_ = b.Close()
+				stop(nil)
 				cancelled = nil
 			case <-ticks:
 				report()
@@ -1260,19 +1274,14 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 		}
 	}()
 
-	// copyTo bridges src -> dst with a refreshable read deadline. Each Read
-	// resets the deadline to now+idle; if no data arrives within that window
-	// the read returns a timeout error and we tear the tunnel down. We can't
-	// use io.Copy here because it doesn't let us refresh the deadline between
-	// reads, so a stuck peer would block forever.
+	// Either direction keeps the tunnel active; a clean EOF only closes its write half.
 	copyTo := func(dst net.Conn, src net.Conn, counter *uint64) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
-		_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {
-				_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+				refreshIdle()
 				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
 				written, werr := dst.Write(buf[:n])
 				if written != n && werr == nil {
@@ -1280,28 +1289,25 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 				}
 				atomic.AddUint64(counter, uint64(written))
 				if werr != nil {
-					once.Do(func() { firstErr = werr })
-					break
+					stop(werr)
+					return
 				}
+				refreshIdle()
 			}
 			if rerr != nil {
-				// A clean close (io.EOF) is the normal end of a tunnel and must
-				// NOT surface as an error — io.Copy treats EOF as success, and
-				// handleConnection uses a non-nil err to record a failure +
-				// auto-blacklist, so surfacing EOF would blacklist every node
-				// on every normal client disconnect. A read deadline timeout is
-				// likewise a normal idle tear-down, not a node failure. Other
-				// read errors (reset, refused) are surfaced so the failure path
-				// can attribute them.
-				if !errors.Is(rerr, os.ErrDeadlineExceeded) && !errors.Is(rerr, io.EOF) {
-					once.Do(func() { firstErr = rerr })
+				if errors.Is(rerr, io.EOF) {
+					if writer, ok := dst.(closeWriter); ok {
+						if err := writer.CloseWrite(); err != nil {
+							stop(err)
+						}
+					}
+				} else if errors.Is(rerr, os.ErrDeadlineExceeded) {
+					stop(nil)
+				} else {
+					stop(rerr)
 				}
-				break
+				return
 			}
-		}
-		// Closing the dst signals EOF to the other direction.
-		if c, ok := dst.(closeWriter); ok {
-			_ = c.CloseWrite()
 		}
 	}
 	go copyTo(b, a, &upN)
@@ -1376,5 +1382,22 @@ func (s *Service) recordNodeFailure(node model.Proxy, err error) {
 		if s.bus != nil {
 			s.bus.Publish(eventbus.NodeEvent(node.ID, node.Name, string(model.StatusBlacklisted), msg))
 		}
+	}
+}
+
+func (s *Service) ActiveNodeConnections(id string) int {
+	s.activeNodesMu.Lock()
+	defer s.activeNodesMu.Unlock()
+	return s.activeNodes[id]
+}
+func (s *Service) changeActiveNode(id string, delta int) {
+	s.activeNodesMu.Lock()
+	defer s.activeNodesMu.Unlock()
+	if s.activeNodes == nil {
+		s.activeNodes = map[string]int{}
+	}
+	s.activeNodes[id] += delta
+	if s.activeNodes[id] <= 0 {
+		delete(s.activeNodes, id)
 	}
 }

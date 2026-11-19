@@ -46,6 +46,7 @@ func TestDefaultForwarderReportsTrafficBeforeTunnelCloses(t *testing.T) {
 	_, err := client.Write([]byte("live tunnel data"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return m.Snapshot("node").Upload == 16 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, m.Snapshot("node").SuccessCount, "establishment is reported while the tunnel remains open")
 	_, err = client.Write([]byte("tail"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return m.Snapshot("node").Upload == 20 }, time.Second, time.Millisecond)
@@ -61,6 +62,7 @@ func TestDefaultForwarderReportsTrafficBeforeTunnelCloses(t *testing.T) {
 		t.Fatal("tunnel failed to stop")
 	}
 	assert.EqualValues(t, 20, m.Snapshot("node").Upload)
+	assert.EqualValues(t, 1, m.Snapshot("node").SuccessCount)
 }
 
 type trafficTestDialer struct{ conn net.Conn }

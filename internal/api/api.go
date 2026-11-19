@@ -96,6 +96,7 @@ type Server struct {
 	startupConfig  config.Config
 	configApplyMu  sync.Mutex
 	restartPending bool
+	importBatches  importBatchCache
 
 	auth *auth.Authenticator
 	// subToken gates the public /api/sub endpoints. Guarded by subTokenMu so a
@@ -356,6 +357,10 @@ func (s *Server) mountAPI(r chi.Router) {
 		r.Post("/auth/login/2fa", s.handleLogin2FA)
 		r.Get("/health", s.handleHealth)
 		r.Get("/version", s.handleVersion)
+		r.Post("/probe-worker/{id}/heartbeat", s.handleProbeHeartbeat)
+		r.Post("/probe-worker/{id}/settings", s.handleProbeSettings)
+		r.Post("/probe-worker/{id}/claim", s.handleProbeClaim)
+		r.Post("/probe-worker/{id}/report", s.handleProbeReport)
 		// /metrics is public (like /health) so Prometheus scrapers with no
 		// session token can poll it. The exposition is read-only and carries
 		// no sensitive data (counts + durations only). It is registered only
@@ -378,7 +383,17 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/auth/session", s.handleSession)
 
 			r.Get("/stats", s.handleStats)
+			r.Get("/probes", s.handleProbes)
+			r.Get("/probes/matrix", s.handleProbeMatrix)
+			r.Post("/probes", s.handleProbeCreate)
+			r.Put("/probes/{id}", s.handleProbeUpdate)
+			r.Delete("/probes/{id}", s.handleProbeDelete)
+			r.Post("/probes/{id}/token", s.handleProbeRotate)
+			r.Post("/probes/{id}/check", s.handleProbeStart)
+			r.Post("/probes/{id}/cancel", s.handleProbeCancel)
+			r.Get("/probes/{id}/results", s.handleProbeResults)
 
+			r.Get("/nodes/cleanup-status", s.handleCleanupStatus)
 			r.Get("/nodes", s.handleNodesList)
 			r.Post("/nodes", s.handleNodeCreate)
 			r.Get("/nodes/regions", s.handleNodesRegions)
@@ -723,6 +738,9 @@ func rbacAllowed(role, method, path string) bool {
 	}
 
 	// Mutations from here down.
+	if strings.HasPrefix(path, "/api/probes") && !strings.HasSuffix(path, "/check") && !strings.HasSuffix(path, "/cancel") {
+		return role == string(store.RoleAdmin)
+	}
 	switch {
 	case strings.HasPrefix(path, "/api/users"), strings.HasPrefix(path, "/api/backup"), strings.HasPrefix(path, "/api/restore"), strings.HasPrefix(path, "/api/entry/keys"):
 		// User management + backup/restore + entry key CRUD are admin-only. The

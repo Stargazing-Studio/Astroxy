@@ -61,11 +61,16 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var explicit struct {
-		SubToken *string `json:"subToken"`
-		NodeTTL  *int    `json:"nodeTTL"`
+		Cleanup  json.RawMessage `json:"cleanup"`
+		SubToken *string         `json:"subToken"`
+		NodeTTL  *int            `json:"nodeTTL"`
 	}
 	if err := json.Unmarshal(body, &explicit); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if string(explicit.Cleanup) == "null" {
+		writeError(w, http.StatusBadRequest, errors.New("cleanup must be an object; use enabled=false to disable it"))
 		return
 	}
 	s.configApplyMu.Lock()

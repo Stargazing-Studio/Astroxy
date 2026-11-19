@@ -11,7 +11,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
@@ -80,7 +79,6 @@ export function QuickActions() {
     title: string
     description: string
   }>({ open: false, actionId: null, title: '', description: '' })
-  const [progress, setProgress] = useState(0)
   const [result, setResult] = useState<ActionResult | null>(null)
 
   const handleAction = (id: string) => {
@@ -113,7 +111,6 @@ export function QuickActions() {
 
     setConfirmDialog((prev) => ({ ...prev, open: false }))
     setLoadingId(id)
-    setProgress(0)
     setResult(null)
 
     // The backend job runs asynchronously (progress streams over WS to the
@@ -122,7 +119,8 @@ export function QuickActions() {
     let actionResult: ActionResult
     try {
       if (id === 'probe') {
-        await api.check.start()
+        const job = await api.check.start()
+        window.dispatchEvent(new CustomEvent('check:started', { detail: job.job_id }))
         actionResult = {
           success: true,
           message: t('quickActions.probeStartedTitle'),
@@ -143,7 +141,6 @@ export function QuickActions() {
       actionResult = { success: false, message: msg, details: t('quickActions.actionFailedDesc') }
     }
 
-    setProgress(100)
     setResult(actionResult)
 
     if (actionResult.success) {
@@ -155,7 +152,6 @@ export function QuickActions() {
     // Hold the success/error state briefly so the user sees the outcome, then reset.
     await new Promise((resolve) => setTimeout(resolve, 1200))
     setLoadingId(null)
-    setProgress(0)
     setResult(null)
   }
 
@@ -177,7 +173,7 @@ export function QuickActions() {
                 key={action.id}
                 variant={action.variant}
                 className={cn(
-                  'h-auto flex-col items-start gap-0.5 p-3 transition-all duration-200',
+                  'h-auto flex-col items-start gap-2 whitespace-normal p-4 text-left transition-colors',
                   action.id === 'probe' && 'bg-primary hover:bg-primary/90',
                   isSuccess && 'bg-status-healthy hover:bg-status-healthy/90',
                   isError && 'bg-destructive hover:bg-destructive/90'
@@ -197,14 +193,14 @@ export function QuickActions() {
                 <span className="text-xs font-medium">{t(action.labelKey)}</span>
                 <span
                   className={cn(
-                    'text-[10px] leading-tight',
+                    'text-xs leading-relaxed',
                     action.id === 'probe' || isSuccess || isError
-                      ? 'text-primary-foreground/70'
+                      ? 'text-primary-foreground/85'
                       : 'text-muted-foreground'
                   )}
                 >
                   {isLoading && !result
-                    ? `${Math.round(progress)}%`
+                    ? t('quickActions.processing')
                     : t(action.descriptionKey)}
                 </span>
               </Button>
@@ -212,14 +208,7 @@ export function QuickActions() {
           })}
         </div>
 
-        {loadingId && !result && (
-          <div className="mt-3 animate-fade-in">
-            <Progress value={progress} className="h-1" />
-            <p className="mt-1 text-xs text-muted-foreground text-center">
-              {t('quickActions.processing')} {Math.round(progress)}%
-            </p>
-          </div>
-        )}
+
       </div>
 
       <Dialog open={confirmDialog.open} onOpenChange={(open) => setConfirmDialog((prev) => ({ ...prev, open }))}>

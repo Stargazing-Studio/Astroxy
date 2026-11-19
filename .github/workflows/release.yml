@@ -4,10 +4,7 @@
 # The frontend is built ONCE (job `web`), uploaded as an artifact, and unpacked by
 # every matrix leg — building the Next.js export five times would dominate the run.
 #
-# `-ldflags -X main.version=<tag>` stamps cmd/astroxy/main.go's `var version`
-# (declared as `var version = "0.2.0-dev"` at cmd/astroxy/main.go:50) with the
-# released tag, so `astroxy -version` and the startup banner report the real
-# version instead of the dev placeholder.
+# CLI and API report the same release tag and source revision.
 name: Release
 
 on:
@@ -100,10 +97,14 @@ jobs:
       # Resolve the version once so every leg names its file identically.
       - name: resolve version
         id: v
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          tag="$RELEASE_TAG"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || exit 1
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       # CGO_ENABLED=0 to match the Dockerfile: modernc.org/sqlite is the pure-Go
       # SQLite driver and go-sqlite3 is not in go.mod, so no target needs a C
@@ -115,7 +116,7 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go build -tags dist -trimpath \
-            -ldflags "-s -w -X main.version=${{ steps.v.outputs.tag }}" \
+            -ldflags "-s -w -X main.version=${{ steps.v.outputs.tag }} -X github.com/Stargazing-Studio/Astroxy/internal/api.version=${{ steps.v.outputs.tag }} -X github.com/Stargazing-Studio/Astroxy/internal/api.build=${{ steps.v.outputs.revision }}" \
             -o "astroxy_${{ steps.v.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}${{ matrix.ext }}" \
             ./cmd/astroxy
 

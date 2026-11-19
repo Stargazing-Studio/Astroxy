@@ -54,6 +54,8 @@ type Event struct {
 	Status   string `json:"status,omitempty"`
 
 	// Check / fetch fields.
+	Skipped    int    `json:"skipped,omitempty"`
+	Persisted  int    `json:"persisted,omitempty"`
 	Done       int    `json:"done,omitempty"`
 	Total      int    `json:"total,omitempty"`
 	Healthy    int    `json:"healthy,omitempty"`

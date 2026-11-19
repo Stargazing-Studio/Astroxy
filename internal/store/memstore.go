@@ -20,6 +20,8 @@ type memStore struct {
 	sources            map[string]Source
 	users              map[string]User
 	sourcesInitialized bool
+	probes             map[string]json.RawMessage
+	retired            map[string]Retirement
 }
 
 var _ Store = (*memStore)(nil)
@@ -135,6 +137,14 @@ func (s *memStore) Backup(_ context.Context, w io.Writer) error {
 	for k, v := range s.users {
 		snap.Users[k] = v
 	}
+	snap.Retired = map[string]Retirement{}
+	for k, v := range s.retired {
+		snap.Retired[k] = v
+	}
+	snap.Probes = map[string]json.RawMessage{}
+	for k, v := range s.probes {
+		snap.Probes[k] = append(json.RawMessage(nil), v...)
+	}
 	s.mu.RUnlock()
 
 	enc := json.NewEncoder(w)
@@ -165,6 +175,8 @@ func (s *memStore) Restore(ctx context.Context, r io.Reader) error {
 	s.sources = snap.Sources
 	s.sourcesInitialized = true
 	s.users = snap.Users
+	s.probes = snap.Probes
+	s.retired = snap.Retired
 	return nil
 }
 

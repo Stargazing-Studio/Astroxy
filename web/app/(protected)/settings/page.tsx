@@ -30,6 +30,7 @@ import { toast } from 'sonner'
 import { api, ApiError } from '@/lib/api'
 import { Settings as SettingsType, LogLevelSetting, Strategy, GeoIPDatabase } from '@/lib/types'
 import { useI18n } from '@/lib/i18n'
+import { useUnsavedChanges } from '@/lib/navigation-guard'
 import { useAuth } from '@/lib/auth-context'
 import {
   Settings,
@@ -60,6 +61,7 @@ import {
 } from 'lucide-react'
 
 interface SettingsSectionProps {
+  id?: string
   icon: React.ElementType
   title: string
   description: string
@@ -74,6 +76,7 @@ interface ValidationError {
 }
 
 function SettingsSection({
+  id,
   icon: Icon,
   title,
   description,
@@ -83,7 +86,7 @@ function SettingsSection({
 }: SettingsSectionProps) {
   const { t } = useI18n()
   return (
-    <div className="rounded-2xl border border-border bg-card">
+    <section id={id} className="scroll-mt-44 rounded-xl border border-border bg-card">
       <div className="flex items-start justify-between border-b border-border p-5">
         <div className="flex items-start gap-4">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted">
@@ -110,7 +113,7 @@ function SettingsSection({
         </div>
       </div>
       <div className="p-5">{children}</div>
-    </div>
+    </section>
   )
 }
 
@@ -138,21 +141,22 @@ function assignControlA11y(
   id: string,
   labelId: string,
   describedBy: string | undefined,
+  invalid: boolean,
 ): React.ReactNode {
   if (!isValidElement(node)) return node
   const el = node as React.ReactElement<Record<string, unknown>>
   if (el.type === Slider) {
-    return cloneElement(el, { 'aria-labelledby': labelId, 'aria-describedby': describedBy })
+    return cloneElement(el, { 'aria-labelledby': labelId, 'aria-describedby': describedBy, 'aria-invalid': invalid || undefined })
   }
   if (LABELABLE_CONTROLS.has(el.type)) {
-    return cloneElement(el, { id, 'aria-describedby': describedBy })
+    return cloneElement(el, { id, 'aria-describedby': describedBy, 'aria-invalid': invalid || undefined })
   }
   const children = el.props.children as React.ReactNode
   if (children === undefined) return node
   return cloneElement(
     el,
     undefined,
-    Children.map(children, (child) => assignControlA11y(child, id, labelId, describedBy)),
+    Children.map(children, (child) => assignControlA11y(child, id, labelId, describedBy, invalid)),
   )
 }
 
@@ -207,7 +211,7 @@ export function SettingRow({ label, description, recommended, error, children }:
           </p>
         )}
       </div>
-      <div className="w-full min-w-0 lg:w-auto lg:shrink-0">{assignControlA11y(children, controlId, labelId, describedBy)}</div>
+      <div className="w-full min-w-0 lg:w-auto lg:shrink-0">{assignControlA11y(children, controlId, labelId, describedBy, Boolean(error))}</div>
     </div>
   )
 }
@@ -232,6 +236,10 @@ const initialSettings = {
   healthCheckTimeout: '10',
   unhealthyThreshold: [3],
   autoBlacklist: true,
+  cleanupEnabled: true,
+  cleanupFailures: '3',
+  cleanupAfter: '1800',
+  cleanupCooldown: '86400',
   autoRefresh: true,
   refreshInterval: '6',
   refreshOnStartup: true,
@@ -265,6 +273,10 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
     healthCheckTimeout: String(num(cfg.healthCheckTimeout, 10)),
     unhealthyThreshold: [num(cfg.unhealthyThreshold, 3)],
     autoBlacklist: cfg.autoBlacklist ?? initialSettings.autoBlacklist,
+    cleanupEnabled: cfg.cleanup?.enabled ?? true,
+    cleanupFailures: String(cfg.cleanup?.failures ?? 3),
+    cleanupAfter: String(cfg.cleanup?.afterSeconds ?? 1800),
+    cleanupCooldown: String(cfg.cleanup?.cooldownSeconds ?? 86400),
     autoRefresh: cfg.autoRefresh ?? initialSettings.autoRefresh,
     refreshInterval: String(num(cfg.refreshInterval, 6)),
     refreshOnStartup: cfg.refreshOnStartup ?? initialSettings.refreshOnStartup,
@@ -296,6 +308,7 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     healthCheckTimeout: Number(s.healthCheckTimeout) || 0,
     unhealthyThreshold: s.unhealthyThreshold[0] ?? 1,
     autoBlacklist: s.autoBlacklist,
+    cleanup: { enabled: s.cleanupEnabled, failures: Number(s.cleanupFailures), afterSeconds: Number(s.cleanupAfter), cooldownSeconds: Number(s.cleanupCooldown) },
     autoRefresh: s.autoRefresh,
     refreshInterval: parseInt(s.refreshInterval) || 0,
     refreshOnStartup: s.refreshOnStartup,
@@ -308,13 +321,12 @@ function mapFormToConfig(s: FormSettings): SettingsType {
 
 export default function SettingsPage() {
   const { t } = useI18n()
+  const cleanupStatus = useFetch((signal) => api.nodes.cleanupStatus(signal), [], { pollMs: 15000 })
   const listenerStatus = useFetch(() => api.system.health(), [])
   const mixedPorts = listenerStatus.data?.listener?.mixed_ports
   const [isSaving, setIsSaving] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [saveSuccess, setSaveSuccess] = useState(false)
-  const [showUnsavedDialog, setShowUnsavedDialog] = useState(false)
-  const [pendingNavigation, setPendingNavigation] = useState<string | null>(null)
   const [validationErrors, setValidationErrors] = useState<ValidationError[]>([])
   const [requiresReload, setRequiresReload] = useState(false)
   const [isReloading, setIsReloading] = useState(false)
@@ -376,6 +388,7 @@ export default function SettingsPage() {
     (key) => JSON.stringify(settings[key]) !== JSON.stringify((baseline || initialSettings)[key]),
   ))
   const hasChanges = changedFields.size > 0
+  useUnsavedChanges(hasChanges)
 
   // Load through a stable ref for `t` so the initial fetch does not re-run when
   // the locale hydrates on mount (which would double-fetch the config).
@@ -586,17 +599,6 @@ export default function SettingsPage() {
   }, [updateSetting])
 
   // Warn before leaving with unsaved changes
-  useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasChanges) {
-        e.preventDefault()
-        e.returnValue = ''
-      }
-    }
-    
-    window.addEventListener('beforeunload', handleBeforeUnload)
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
-  }, [hasChanges])
 
   const validateSettings = (): boolean => {
     const errors: ValidationError[] = []
@@ -646,6 +648,10 @@ export default function SettingsPage() {
       errors.push({ field: 'healthCheckTimeout', message: t('settings.errTimeoutRange') })
     }
 
+    for (const [field, min, max] of [['cleanupFailures', 2, 100], ['cleanupAfter', 60, 2592000], ['cleanupCooldown', 60, 2592000]] as const) {
+      const value = Number(settings[field])
+      if (!Number.isSafeInteger(value) || value < min || value > max) errors.push({ field, message: t('settings.cleanupRange', { min, max }) })
+    }
     setValidationErrors(errors)
     return errors.length === 0
   }
@@ -740,7 +746,7 @@ export default function SettingsPage() {
       <div className="space-y-6 animate-fade-in">
         {/* Save bar */}
         <div className={cn(
-          "relative z-20 -mt-4 mb-6 flex flex-wrap items-center justify-between gap-3 sm:sticky sm:top-16 md:-mt-6 border-b bg-background/95 px-0 py-4 backdrop-blur-sm transition-colors",
+          "relative z-20 mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3 transition-colors lg:sticky lg:top-[76px]",
           hasChanges ? "border-primary/30 bg-primary/5" : "border-border"
         )}>
           <div className="flex flex-wrap items-center gap-3">
@@ -883,10 +889,14 @@ export default function SettingsPage() {
                 </div>
               </div>
             )}
+            <nav aria-label={t('nav.settings')} className="flex flex-wrap gap-2">
+              {['Mode', 'General', 'Subscription', 'Entry', 'MultiPort', 'Strategy', 'Health', 'Refresh', 'Geoip', 'ConfigIo', 'Backup'].map(section => <a key={section} href={`#settings-${section.toLowerCase()}`} className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary">{t(`settings.sec${section}Title`)}</a>)}
+            </nav>
             <fieldset disabled={!canEdit} className="m-0 min-w-0 space-y-6 border-0 p-0">
         {/* Run Mode */}
         <SettingsSection
           icon={Send}
+          id="settings-mode"
           title={t('settings.secModeTitle')}
           description={t('settings.secModeDesc')}
           onReset={() => resetSection(['mode'])}
@@ -945,6 +955,7 @@ export default function SettingsPage() {
         {/* General */}
         <SettingsSection
           icon={Settings}
+          id="settings-general"
           title={t('settings.secGeneralTitle')}
           description={t('settings.secGeneralDesc')}
           onReset={() => resetSection(['systemName', 'logLevel', 'enableMetrics'])}
@@ -984,6 +995,7 @@ export default function SettingsPage() {
         {/* Subscription token */}
         <SettingsSection
           icon={Link2}
+          id="settings-subscription"
           title={t('settings.secSubscriptionTitle')}
           description={t('settings.secSubscriptionDesc')}
           onReset={isAdmin ? () => resetSection(['subToken']) : undefined}
@@ -1034,6 +1046,7 @@ export default function SettingsPage() {
         {/* Entry / Listener */}
         <SettingsSection
           icon={Server}
+          id="settings-entry"
           title={t('settings.secEntryTitle')}
           description={t('settings.secEntryDesc')}
           needsReload
@@ -1095,6 +1108,7 @@ export default function SettingsPage() {
         {/* Multi-port Mode */}
         <SettingsSection
           icon={Network}
+          id="settings-multiport"
           title={t('settings.secMultiPortTitle')}
           description={t('settings.secMultiPortDesc')}
           needsReload
@@ -1167,6 +1181,7 @@ export default function SettingsPage() {
         {/* Pool Strategy */}
         <SettingsSection
           icon={Layers}
+          id="settings-strategy"
           title={t('settings.secStrategyTitle')}
           description={t('settings.secStrategyDesc')}
           onReset={() => resetSection(['strategy', 'preferredRegions', 'maxRetries', 'retryDelay'])}
@@ -1238,6 +1253,7 @@ export default function SettingsPage() {
         {/* Health Checking */}
         <SettingsSection
           icon={Shield}
+          id="settings-health"
           title={t('settings.secHealthTitle')}
           description={t('settings.secHealthDesc')}
           onReset={() => resetSection(['healthCheckInterval', 'healthCheckTimeout', 'unhealthyThreshold', 'autoBlacklist'])}
@@ -1312,9 +1328,33 @@ export default function SettingsPage() {
           </SettingRow>
         </SettingsSection>
 
+        <SettingsSection icon={Database} title={t('settings.cleanupTitle')} description={t('settings.cleanupDescription')}>
+          <SettingRow label={t('settings.cleanupEnabled')} description={t('settings.cleanupProtection')}>
+            <Switch checked={settings.cleanupEnabled} onCheckedChange={(v) => updateSetting('cleanupEnabled', v)} />
+          </SettingRow>
+          {([
+            ['cleanupFailures', 'settings.cleanupFailures', 2, 100],
+            ['cleanupAfter', 'settings.cleanupAfter', 60, 2592000],
+            ['cleanupCooldown', 'settings.cleanupCooldown', 60, 2592000],
+          ] as const).map(([field, label, min, max]) => <SettingRow key={field} label={t(label)} error={getFieldError(field)}>
+            <Input type="number" min={min} max={max} step={1} required disabled={!settings.cleanupEnabled}
+              value={settings[field]} onChange={(e) => updateSetting(field, e.target.value)}
+              className={cn('w-[160px]', changedFields.has(field) && 'border-primary', getFieldError(field) && 'border-destructive')} />
+          </SettingRow>)}
+          <div className="mt-4 space-y-2 text-sm text-muted-foreground" aria-live="polite">
+            {cleanupStatus.error ? <p className="text-destructive">{t('settings.cleanupLoadError')} <Button type="button" variant="link" onClick={() => void cleanupStatus.refresh()}>{t('settings.cleanupRetry')}</Button></p>
+              : cleanupStatus.loading && !cleanupStatus.data ? <p>{t('settings.cleanupLoading')}</p>
+              : cleanupStatus.data?.lastRun && !cleanupStatus.data.lastRun.startsWith('0001') ? <>
+                <p>{t('settings.cleanupLast', { time: new Date(cleanupStatus.data.lastRun).toLocaleString(), removed: cleanupStatus.data.removed, protected: cleanupStatus.data.protected })}</p>
+                {cleanupStatus.data.error && <p className="text-destructive">{t('settings.cleanupFailed')}: {cleanupStatus.data.error}</p>}
+              </> : <p>{t('settings.cleanupNotRun')}</p>}
+          </div>
+        </SettingsSection>
+
         {/* Source Refresh */}
         <SettingsSection
           icon={RefreshCw}
+          id="settings-refresh"
           title={t('settings.secRefreshTitle')}
           description={t('settings.secRefreshDesc')}
           onReset={() => resetSection(['autoRefresh', 'refreshInterval', 'refreshOnStartup'])}
@@ -1359,6 +1399,7 @@ export default function SettingsPage() {
         {/* GeoIP */}
         <SettingsSection
           icon={Globe}
+          id="settings-geoip"
           title={t('settings.secGeoipTitle')}
           description={t('settings.secGeoipDesc')}
           onReset={() => resetSection(['enableGeoIP', 'geoIPDatabase'])}
@@ -1441,6 +1482,7 @@ export default function SettingsPage() {
         {/* Config Import/Export (G3) */}
         <SettingsSection
           icon={FileWarning}
+          id="settings-configio"
           title={t('settings.secConfigIoTitle')}
           description={t('settings.secConfigIoDesc')}
         >
@@ -1499,6 +1541,7 @@ export default function SettingsPage() {
         {/* Backup / Restore (G4) */}
         <SettingsSection
           icon={Database}
+          id="settings-backup"
           title={t('settings.secBackupTitle')}
           description={t('settings.secBackupDesc')}
         >
@@ -1641,36 +1684,7 @@ export default function SettingsPage() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Unsaved changes dialog.
-          NOTE: the in-app navigation-block path that would drive this dialog
-          (setPendingNavigation) was never wired, so showUnsavedDialog is never
-          set true. The beforeunload listener above still guards a real tab
-          close / external nav with unsaved changes. The AlertDialog markup is
-          kept as a placeholder for a future route-interception guard; if that
-          is not planned, this block and the showUnsavedDialog/pendingNavigation
-          state can be removed. */}
-      <AlertDialog open={showUnsavedDialog} onOpenChange={setShowUnsavedDialog}>
-        <AlertDialogContent className="hidden">
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('settings.unsavedDialogTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('settings.unsavedDialogDesc')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setPendingNavigation(null)}>
-              {t('settings.stay')}
-            </AlertDialogCancel>
-            <AlertDialogAction onClick={() => {
-              if (pendingNavigation) {
-                window.location.href = pendingNavigation
-              }
-            }}>
-              {t('settings.leave')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+
     </AppShell>
   )
 }

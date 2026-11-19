@@ -60,7 +60,8 @@ Astroxy/
     api/           # REST + WS(chi),DTO 转换,handlers
     web/           # //go:embed all:dist(前端构建产物)
   web/             # 前端工程(Next.js App Router)
-  configs/config.yaml
+  internal/config/templates/  # 嵌入二进制的默认配置模板
+  configs/config.yaml         # 启动时生成的运行配置
   docs/            # 本文件 + API_CONTRACT.md
   build.{ps1,sh} / start.{ps1,sh} / Makefile
 ```
@@ -235,15 +236,17 @@ Worker 直接领取输入索引，结果通道最多缓冲并发数的 4 倍；�
 1. **ASN MMDB**(MaxMind GeoLite2-ASN)— AS 号 + 组织名;组织名命中 `datacenterKeywords`(`hosting`/`datacenter`/`cloud`/`ovh`/`hetzner`/`digitalocean`/`amazon`/`aws`/`google`/`azure`/`vultr`/`linode`...) → `datacenter` 60 分。
 2. **VPN CIDR**(X4BNet `lists_vpn`)— IP 在列 → `vpn` 30 分(覆盖 datacenter)。
 3. **Tor exit**(check.torproject.org 批量 exit list)— IP 在列 → `tor` 15 分(最严重)。
-4. **IP2Location/IP2Proxy BIN(PX11 LITE,可选)** — `is_proxy` + `proxy_type`:Tor=15、proxy/SOCKS/HTTPS=50、hosting=60;`proxy_type` 字符串 `VPN`→30、`TOR`→15。用条件地板(`if q.Score > X`)只降不升。
+4. **IP2Proxy BIN（可选）**：用官方 `ip2proxy-go/v4` 读取 PX1～PX12 的 IPv4/IPv6 数据。TOR 为 15 分，VPN 为 30 分，DCH/SES/AIC 为 60 分，其他代理类型（含 RES）为 50 分；更低分的已有信号优先。普通地理库不能提供此分类。
 
-类型常量:`residential` / `datacenter` / `vpn` / `tor` / `proxy` / `unknown`。
+类型常量：`residential`、`datacenter`、`vpn`、`tor`、`proxy`、`unknown`。住宅分类仍是基于 ASN 组织名的启发式判断。只有风险名单且未命中时，不推断为住宅 IP。
 
-**评分时机**:`checkOne` Step 5,仅当 `c.quality != nil && egressIP != ""` 且节点已确认存活;死节点提前返回不会到这一步。无 DB 加载时返回 `{Score:0, Type:"unknown"}`,UI 显示"未评估"。`internal/ipquality/updater.go` 24h 刷新,下载经 sha256 跳过 + 预校验(BIN 用 `Open(tmp)` 验证后才 rename),坏下载永不替换工作 DB。
+**评分时机**：节点测活成功后，对实际出口 IP 评分；出口查询的各个备用接口有独立超时。数据库未就绪、出口 IP 缺失和数据未覆盖通过 `ipQualityStatus` 分别呈现。质量库每次刷新后，按 128 条一批补评存活且启用的节点。回填持共享节点写锁并重读当前记录，避免覆盖人工修改或复活已删除节点；在途探测回写时也使用最新数据库评分。
+
+质量库下载先验证临时文件，成功后才替换磁盘副本。ASN 库检查数据库类型，并用内存读取避免 Windows 文件映射阻止替换。IP2Proxy 支持原始 BIN 和包含单个 BIN 的 ZIP。SDK 打开数据库时会写全局常量，因此打开操作与所有查表操作通过读写锁隔离；不同查表仍可并行。
 
 ## 10. 调度器(`internal/scheduler`)
 
-- 启动刷新开启时，先抓取再检查；关闭时等待定时器，不立即刷新。
+- 启动刷新开启时，先强制复测已有的可检查节点，再抓取来源并检查新增或到期节点；关闭时等待定时器。人工禁用和黑名单仍受保护。
 - `refresh_interval_h > 0` 使用小时配置；`0` 使用 `scheduler.fetch_interval_s`，默认 600 秒。默认检查周期为 300 秒。
 - 各来源的 `refreshInterval` 优先于全局默认周期；空值继承全局设置。配置种子的 YAML 字段为 `refresh_interval`。定时任务只抓取到期来源，手动任务强制刷新全部或指定来源。
 - 自动刷新可动态开关。配置变更唤醒调度器并重建发生变化的定时器；不用等待旧周期。关闭启动刷新时，首轮周期从进程启动时刻计算，后续从上次刷新完成时刻计算。来源列表使用同一规则显示下次刷新时间。
@@ -254,11 +257,17 @@ Worker 直接领取输入索引，结果通道最多缓冲并发数的 4 倍；�
 - 健康结果有效期为 `max(15 分钟, 2 × 检查周期)`。入口、默认订阅和分发都拒绝过期健康结果。源节点 TTL 独立控制删除时间。
 - 调度器、API 和入口隔离操作共享 `nodelock.Guard`。回写重读当前记录，只合并健康字段；删除或配置变更后的旧探测结果丢弃。
 
+每轮本地检查结束及清理周期都会检查连续失败节点。达到失败次数及观察时长后，仍需排除人工节点、活跃连接、租约及多地区保护。`RetireNodes` 在同一事务核对快照、删除并保存配置冷却记录；人工接管和隔离状态变化会使旧快照失效。远程结果保护与 SQL 删除不是同一跨实例事务。
+
+手动导入返回精确节点 ID 及有界的进程内批次引用。列表和导出按批次使用 `GetMany`；`TriggerCheckNodes` 共用调度器进度、回写及清理逻辑，只接受指定节点。相同范围共享任务，不同范围冲突返回 409。
+
 抓取入库只读取本批节点及可能存在的旧身份。同一批次每个来源只查询一次；来源检查和节点合并仍处于共享写锁内。探测回写也按 ID 批量读取，避免逐节点建立读事务。
 - 自动隔离冷却 5 分钟后，必须由新探测恢复。恢复同时清除转发连续失败计数；人工黑名单只有显式启用才解除。
 - 源质量按已检查节点的存活比例计算。未检查的源为 `unknown`，抓取数量不代表健康数量。
 - 手动批量任务使用应用根 context，进度经事件总线上报。服务退出会等待任务结束。
 - 来源事件携带 `sourceId`。前端按 ID 区分同名来源，按事件类型判断完成；节点数为零时也能结束刷新状态。
+
+入口 HTTP CONNECT 和 SOCKS5 等待上游建立再回复成功；失败不重放已建立隧道。默认 forwarder 的全部拨号与重试等待共享 `HandshakeTimeout` 预算，成功后的传输继续使用独立空闲超时。上游建立即时记录成功；近期尝试计数使用 15 个分钟桶，详情携带实际窗口和样本数。
 
 ## 11. 订阅生成(`internal/clash` + `internal/sub` + `internal/api/sub.go`)
 
@@ -388,13 +397,14 @@ bbolt 恢复先在独立读事务中校验所有记录，再用单个活跃数�
 - **选节点**(`Selector`):`round-robin`(默认)/ `random` / `least-latency` / `least-connections` / `weighted`(反延迟权重 `1000/LatencyMs`)。仅从 healthy + enabled + 可转发节点选。
 - `preferred_regions` 在健康池内先筛选首选地区；没有匹配时保留完整健康池。地区筛选先于粘性租约和普通选择器，失败重试先排除已失败节点，再使用相同偏好。显式指定节点的规则优先。启动和配置保存 hook 共用 `entryRuntimeConfig`，偏好变更对新连接即时生效。
 - HTTP 和 SOCKS5 在回复成功前只选择一次节点；指定节点失效时回退到健康池。只有最少连接策略逐节点读取实时连接数。
+- 目标 DNS 校验使用独立的 `HandshakeTimeout` 上限，空地址结果也视为解析失败；代理转发的重试仍共用原有建连预算。HTTP 解析失败返回 502，超时返回 504；SOCKS5 返回 0x04。私网及混合公私网结果仍返回 403 / 0x02。解析失败发生在选点前，不计为代理失败。
 - 主程序的 bbolt 候选快照按数据库已提交事务版本失效，删除、禁用、隔离和备份恢复均会使后续查询重建快照。每次查询仍检查健康期限与节点 TTL，返回的切片和嵌套配置归调用方所有。SQL 后端继续实时读取，兼容其他实例写入。
 - 转发调用 `proxydial.DialWith`，与测活共享握手路径。入口只选 `Forwardable` 为真的节点。
 - 每次拨号失败记录一次失败，可在未建立连接、未传输数据时重试。已经建立的隧道出错直接结束，避免重放业务请求。
 - 默认转发器在隧道期间按方向合并字节，每 250 ms 最多上报一次，结束时提交余量。已实时上报的隧道不再累计终止总量；自定义 Forwarder 仍按返回总量计数。速度采用最近 5 秒平均值，空闲后归零。
-- `pipeContext` 双向转发，读写均有空闲超时，context 取消会关闭连接。客户端断开不触发自动隔离。
+- `pipeContext` 双向转发，任一方向的数据活动刷新两端读取的空闲期限；写阻塞仍有独立期限。干净 EOF 传递 `CloseWrite`，保留反向传输。入口和应答包装层向底层传递半关闭。读写错误、空闲到期或 context 取消关闭两端，释放另一个阻塞方向；已建立连接不重试、不触发自动隔离。
 - 连续拨号失败达到 `UnhealthyThreshold` 时，`storeBlacklister` 保存自动隔离标记及 5 分钟冷却时间。
-- **入口 listener 从不触碰 `model.SuccessCount`**:真实转发成败只进 `metrics` store,经 `nodeDTOWithMetrics` overlay 到 DTO 的 `forwardSuccessCount`/`forwardFailureCount`;`model.SuccessCount`/`FailureCount` 仅由 checker/scheduler 探测路径递增(probe 存活)。
+- **入口 listener 从不触碰 `model.SuccessCount`**:上游建连尝试成败只进 `metrics` store,经 `nodeDTOWithMetrics` overlay 到 DTO 的 `forwardSuccessCount`/`forwardFailureCount`;`model.SuccessCount`/`FailureCount` 仅由 checker/scheduler 探测路径递增(probe 存活)。
 
 ### 客户端密钥（`internal/entry/service.go`、`internal/api/entry_keys.go`）
 
@@ -408,7 +418,7 @@ bbolt 恢复先在独立读事务中校验所有记录，再用单个活跃数�
 
 - 配置:`entry.rules: [{match, action, target}]`。action 取值:
   - `proxy`(默认)— 经池转发;`target` 非空时 pin 到指定节点名(命中失败按池重选)。
-  - `direct` — 本地直连;target 仍过 `IsBlockedURL` SSRF 过滤二次防御。
+  - `direct` — 本地直连；target 仍过 `checkTarget` 二次校验和解析超时限制。
   - `reject` — 直接拒绝(HTTP 403 / SOCKS5 0x02)。
 - 匹配语义(`matchDomain`,大小写不敏感):
   - 精确:`google.com` 只匹配 `google.com`。
@@ -421,7 +431,7 @@ bbolt 恢复先在独立读事务中校验所有记录，再用单个活跃数�
 
 - **CORS 白名单**(`api.cors_origins`):非空(默认 `127.0.0.1:8090` / `localhost:8090`)→ 只回放这些 origin + `AllowCredentials: true`(cookie 可携带,安全的有限集合形式);空 → `*` + `AllowCredentials: false`(可跨源但不带 cookie,杜绝 `*` + credentials 的 CSRF 组合)。
 - **WS Origin 校验**:`handleWS` 用 `OriginPatterns` 从 `cfg.API.CORSOrigins` 派生,同源 Origin 与缺失 Origin 放行;**已移除** `InsecureSkipVerify: true`。
-- **入口 SSRF 过滤**(`internal/entry/targetfilter.go`):`IsBlockedURL` 只允许 http/https,解析主机 IP 后拒绝所有私有段(loopback/RFC1918/CGNAT 100.64/10/link-local 169.254/16/cloud-metadata/ULA fc00::/7/multicast ff00::/8/reserved 224/4 240/4 等);`IsPrivateIP` 导出供其他路径复用。HTTP CONNECT 与 SOCKS5 均先过此过滤再走路由解析,direct 分支二次过滤。
+- **入口 SSRF 过滤**(`internal/entry/targetfilter.go`)：HTTP CONNECT 与 SOCKS5 通过 `checkTarget` 校验目标，再匹配路由；direct 分支二次校验。解析结果包含私网、保留地址或无法解析时拒绝转发。`IsBlockedURL` 为订阅合并的 URL 校验入口，另限制 http/https；`IsPrivateIP` 导出供其他路径复用。
 - **登录限流**(`internal/auth/auth.go` + `internal/api/handlers.go`):`CheckLoginLocked(clientIP)` per-IP 锁定,预检失败直接返回 `429` + `Retry-After`;`auth.Login` 返回 `ErrLoginLocked` 时同样 `429` + `Retry-After`。Cookie `SameSite=Strict; HttpOnly; Secure(若 TLS)`。
 - **默认密码警告**(`config.warnInsecureDefaults`):密码为默认 `admin`、短密码(<4)、短 key(<12)启动时告警。
 
@@ -448,8 +458,8 @@ SQLTokenStore 实现 `auth.SharedSessionStore`，每次鉴权按令牌主键读�
 
 | 事件类型 | 发布? | Payload | 来源 |
 |---|:---:|---|---|
-| `check.progress` | ✅ | `{done,total,healthy,unhealthy,job_id}` | scheduler `runCheckWithJob` |
-| `check.done` | ✅ | `{done,total,healthy,unhealthy,job_id,duration_ms,err?}` | scheduler check 终止 |
+| `check.progress` | ✅ | `{done,total,healthy,unhealthy,persisted,skipped,job_id}` | scheduler `runCheckWithJob` |
+| `check.done` | ✅ | `{done,total,healthy,unhealthy,persisted,skipped,job_id,err?}` | scheduler check 终止 |
 | `fetch.start` | ✅ | `{source?,count?,job_id?,total}` | scheduler `runRefreshAll`(聚合 + per-source) |
 | `fetch.done` | ✅ | `{source,count,job_id,err?}` | scheduler per-source + 聚合 + bulk |
 | `fetch.error` | ✅ | `{source,job_id,err}` | scheduler per-source + bulk 失败 |
@@ -457,7 +467,7 @@ SQLTokenStore 实现 `auth.SharedSessionStore`，每次鉴权按令牌主键读�
 | `traffic` | ✅ | `{upload,download,ts,currentUploadSpeed,currentDownloadSpeed}` | 累计字节与最近 5 秒平均速率分别发送；两处页面共用 `useTrafficSpeed` |
 | `node.event` | ✅ | `{nodeId,nodeName,status,message,timestamp}` | scheduler 状态变更、entry 隔离 |
 
-`handleWS` 统一处理事件总线和旧调度通道。前者发送原始 `eventbus.Event`，后者发送 `{type,done,total,healthy,unhealthy,[job_id],[err]}`，其中 `unhealthy = max(0, done - healthy)`。旧通道额外保留来源 `source`、`sourceId` 与完成数量 `count`。每次推送前和空闲每 15 秒复核会话，到期单独关闭；校验与写入各限 5 秒。关闭码 `4001` 表示会话失效，`4003` 表示权限变化，`1013` 表示存储暂时不可用。AuthProvider 接管 WS 身份刷新，复用现有请求去重与过时响应保护。客户端用 socket 对象和 token 区分旧回调，账号切换会重建连接；自动重连耗尽后提供手动重试。WS Origin 校验保持 CORS 白名单、同源及缺失 Origin 规则。
+`handleWS` 统一处理事件总线和旧调度通道。前者发送原始 `eventbus.Event`，后者发送 `{type,done,total,healthy,unhealthy,persisted,skipped,[job_id],[err]}`，其中 `unhealthy = max(0, done - healthy - skipped)`。旧通道额外保留来源 `source`、`sourceId` 与完成数量 `count`。每次推送前和空闲每 15 秒复核会话，到期单独关闭；校验与写入各限 5 秒。关闭码 `4001` 表示会话失效，`4003` 表示权限变化，`1013` 表示存储暂时不可用。AuthProvider 接管 WS 身份刷新，复用现有请求去重与过时响应保护。客户端用 socket 对象和 token 区分旧回调，账号切换会重建连接；自动重连耗尽后提供手动重试。WS Origin 校验保持 CORS 白名单、同源及缺失 Origin 规则。
 
 ## 14. 前端(`web/`,Next.js App Router)
 
@@ -468,10 +478,37 @@ SQLTokenStore 实现 `auth.SharedSessionStore`，每次鉴权按令牌主键读�
 - **节点 IP 质量列** — `web/components/quality-badge.tsx`(`QualityBadge`,带点 + 类型标签 + 可选分数;未评估显示 `—`),在 `nodes-table.tsx` 节点表使用。
 - **订阅页** — `web/app/subscriptions/page.tsx`:Clash/V2ray/Plain/Surge/Quantumult/Loon 六格式 + URL 构造器(country/tier/limit/sort/token)+ 订阅概览(总数/by-protocol/Top-5 国家/by-tier)+ 生成分组预览(读 `/api/sub/meta`)。
 - **来源刷新**：卡片按 `sourceId` 归属事件；旧事件缺少 ID 时才使用名称。单来源请求等待结束，全部刷新异步启动。
+- **页面状态**：`useFetch` 记录最后成功更新时间，刷新失败保留同一查询的旧数据；全局刷新等待真实请求结果。隐藏标签页暂停轮询，重新可见时刷新；因连续失败暂停的资源仍需显式重试。首页未知值不显示为 0。节点列表把筛选、排序和分页同步到 URL。
+- **代理交付**：分发页区分按条件重新选取与使用当前勾选快照；后者直接消费后端生成的完整分享链接，复测失败项不再进入健康链接。分发读取与下载在离页时取消，迟到下载不生成文件。订阅和勾选链接复制失败时选择原文并提供手动复制提示。
+- **设置草稿**：`NavigationGuard` 统一保护站内链接、程序导航、已标记的浏览器历史及离站操作；草稿只保留在内存。尚未标记的外部历史条目不保证拦截。
 - **检查进度**：`useCheckJob` 先订阅事件，再启动任务；按任务 ID 过滤事件，串行轮询该任务的状态以恢复丢失的结束事件。后端保留最近一次结束结果。
 - **权限**：查看者的变更操作禁用；管理员和操作员可执行运行操作，配置导入导出、用户和入口密钥管理保留管理员限制。
 - **设置能力**：地区偏好热应用于代理入口，GeoIP 查询来源在重启后生效；多端口范围在重启后建立混合协议监听，设置页区分保存值和实际运行端口。
 - **诊断**：全局成功率读全池汇总，问题节点与流量排行分别查询；连接数和流量读运行指标，未探测节点不进入延迟分布。
+
+## 多地区拨测
+
+`internal/probe` 实现中心协调和主动拉取的探测端。`astroxy probe -config probe.yaml` 在加载主程序配置、存储和入口之前进入独立探测模式。中心管理 API 复用会话权限；探测端 API 使用独立凭据，只能访问自己的工作。
+
+`Store.ProbeTransaction` 在 bbolt 写事务、内存写锁或 SQL SERIALIZABLE 事务内更新 `probe_data`。SQL 写事务先取得共享元数据锁，避免两个中心实例同时分配同一任务。记录键为 `agent/<id>`、`run/<id>`、`task/<id>/<序号>` 和 `result/<探测机 id>/<代理 id>`；备份恢复包含这些记录。
+
+Worker 有待处理批次时连续领取，只有空闲或失败时退避。矩阵支持服务端双点差异筛选及同条件比较，分页与导出共用谓词；单节点详情按精确 ID 读取。分阶段观测随远程上报保存，失效原因由当前配置与时间派生。
+
+任务创建在拨测事务中读取历史观测摘要，优先未测和条件变化的节点，再按最旧观测排序。排序只解码身份、条件和时间，跳过体积较大的阶段详情。取消再启动会优先尚未覆盖的节点，避免反复检测固定前缀。资格判断和结果时效统一使用服务时钟。
+
+排序和结果查询通过 `store.WalkProbes` 逐条消费记录。内置存储直接遍历，不先复制全量原始 JSON；只读内存事务使用读锁。回调只能在调用期间读取借用的字节，不能修改记录或操作事务。不支持遍历的旧 `ProbeTx` 仍可通过原有 `List` 契约工作。
+
+每个探测机同时运行一轮。任务固定代理配置摘要、目标、出口查询、基础超时和并发；每批节点数不超过并发数。工作批次租约至少 3 分钟，随检测预算增长并预留 1 分钟，超时后重新领取。上报验证凭据、租约、来源 IP、节点集合和配置摘要；重复确认不重复计数。节点或检测条件改变后，旧结果不作为可用结果展示。结果存在独立集合，远程探测不会改变中心端本地健康状态和入口调度。
+
+租约保存中心分配时间，结果有效期从该时间计算，防止慢上报延长观测寿命；旧在途租约缺少该字段时回退到接收时间。上报读取和 JSON 校验在节点写锁之外完成，单体上限 8 MiB；只有实际合并结果时取得写锁。
+
+单点和矩阵共用结果状态派生，按当前节点池补齐未测项。API 在筛选后、分页前统计各状态覆盖量；本轮完成数与当前有效结果数分别展示。吞吐和预计耗时从本轮进度派生，不写入数据库，也不改变结果有效期。
+
+页面 `/probes` 可配置每台探测机的部署地址、地区、来源 IP 查询接口和检测参数，创建或重置凭据后下载部署文件。Worker 每批前读取 settings；停用时继续轮询设置，重新启用后恢复。页面每 5 秒刷新探测机状态；有在线且启用的探测机运行时每 5 秒刷新结果，其他时间每 30 秒刷新。隐藏页暂停轮询，恢复可见或手动刷新时立即读取。使用和部署边界见 [多地区拨测指南](REGIONAL_PROBES.md)。
+
+结果列表请求摘要，点击详情后按探测机和节点精确读取完整观测。关闭或切换详情会取消旧请求，失败提供重试。轮询间隔变化只调整定时器，不清空已有数据或取消在途读取。JSON 导出和原接口默认仍包含完整详情。
+
+拨测表单接入共享未保存保护，一次性凭据在关闭前确认。筛选支持输入法组合输入，探测机删除后清除失效选项，页码按已完成的当前查询回收。侧边栏按总览、代理与拨测、获取与分发、运行管理分组，路由与角色权限沿用原有规则。
 
 ## 15. 构建与嵌入
 

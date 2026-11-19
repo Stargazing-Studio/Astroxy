@@ -6,12 +6,20 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
+	"time"
 )
 
 // nodeDTO is the JSON shape for a proxy node (API_CONTRACT.md §3). Field names
 // are camelCase and match the contract exactly. Nullable timestamps use
 // omitempty + pointer helpers.
 type nodeDTO struct {
+	StatusReason    string                  `json:"statusReason"`
+	RecentForward   *metrics.RecentOutcomes `json:"recentForward,omitempty"`
+	Observation     *model.ProbeObservation `json:"observation,omitempty"`
+	LastCheck       *string                 `json:"lastCheck"`
+	HealthExpiresAt *string                 `json:"healthExpiresAt"`
+	EgressIP        string                  `json:"egressIP"`
+
 	Enabled             bool    `json:"enabled"`
 	ID                  string  `json:"id"`
 	Name                string  `json:"name"`
@@ -40,6 +48,7 @@ type nodeDTO struct {
 	Anonymity           string  `json:"anonymity"`
 	IPQualityScore      int     `json:"ipQualityScore"`
 	IPQualityType       string  `json:"ipQualityType"`
+	IPQualityStatus     string  `json:"ipQualityStatus"`
 	ASN                 int     `json:"asn"`
 	ASOrg               string  `json:"asOrg"`
 	Raw                 string  `json:"raw"`
@@ -58,36 +67,39 @@ type nodeDTO struct {
 func toNodeDTO(p model.Proxy) nodeDTO {
 	uri, _ := sub.URI(p)
 	return nodeDTO{
-		Enabled:        p.Enabled,
-		ID:             p.ID,
-		Name:           p.DisplayName(),
-		Protocol:       protocolLabel(p.Scheme),
-		Host:           p.Host,
-		Port:           p.Port,
-		Region:         regionOr(p),
-		Country:        p.CountryName,
-		CountryCode:    p.Country,
-		Status:         string(p.CurrentStatus()),
-		Latency:        p.LatencyMs,
-		ActiveConns:    p.ActiveConnections,
-		SuccessCount:   p.SuccessCount,
-		FailureCount:   p.FailureCount,
-		Source:         p.Source,
-		SourceID:       p.SourceID,
-		LatestError:    strPtrOrEmpty(p.LatestError),
-		UploadTotal:    p.UploadTotal,
-		DownloadTotal:  p.DownloadTotal,
-		LastSuccessAt:  ptrTime(p.LastSuccessAt),
-		LastFailureAt:  ptrTime(p.LastFailureAt),
-		CreatedAt:      formatTime(p.CreatedAt),
-		SpeedTier:      model.SpeedTier(p.LatencyMs),
-		Anonymity:      p.AnonymityOrUnknown(),
-		IPQualityScore: p.IPQualityScore,
-		IPQualityType:  p.IPQualityType,
-		ASN:            p.ASN,
-		ASOrg:          p.ASOrg,
-		Raw:            p.Raw,
-		URI:            uri,
+		LastCheck: ptrTime(p.LastCheck), HealthExpiresAt: ptrTime(p.HealthExpiresAt), EgressIP: p.EgressIP,
+		Enabled:         p.Enabled,
+		StatusReason:    nodeStatusReason(p),
+		ID:              p.ID,
+		Name:            p.DisplayName(),
+		Protocol:        protocolLabel(p.Scheme),
+		Host:            p.Host,
+		Port:            p.Port,
+		Region:          regionOr(p),
+		Country:         p.CountryName,
+		CountryCode:     p.Country,
+		Status:          string(p.CurrentStatus()),
+		Latency:         p.LatencyMs,
+		ActiveConns:     p.ActiveConnections,
+		SuccessCount:    p.SuccessCount,
+		FailureCount:    p.FailureCount,
+		Source:          p.Source,
+		SourceID:        p.SourceID,
+		LatestError:     strPtrOrEmpty(p.LatestError),
+		UploadTotal:     p.UploadTotal,
+		DownloadTotal:   p.DownloadTotal,
+		LastSuccessAt:   ptrTime(p.LastSuccessAt),
+		LastFailureAt:   ptrTime(p.LastFailureAt),
+		CreatedAt:       formatTime(p.CreatedAt),
+		SpeedTier:       model.SpeedTier(p.LatencyMs),
+		Anonymity:       p.AnonymityOrUnknown(),
+		IPQualityScore:  p.IPQualityScore,
+		IPQualityType:   p.IPQualityType,
+		IPQualityStatus: p.IPQualityStatus,
+		ASN:             p.ASN,
+		ASOrg:           p.ASOrg,
+		Raw:             p.Raw,
+		URI:             uri,
 	}
 }
 
@@ -212,4 +224,23 @@ func sourceStatus(s store.Source) string {
 		return "error"
 	}
 	return "active"
+}
+
+func nodeStatusReason(p model.Proxy) string {
+	switch {
+	case !p.Enabled || p.Status == model.StatusDisabled:
+		return "disabled"
+	case p.Status == model.StatusBlacklisted && p.AutoBlacklisted:
+		return "quarantined"
+	case p.Status == model.StatusBlacklisted:
+		return "blacklisted"
+	case p.LastCheck.IsZero():
+		return "not_tested"
+	case !p.Alive:
+		return "check_failed"
+	case !p.HealthFresh(time.Now()):
+		return "expired"
+	default:
+		return "healthy"
+	}
 }

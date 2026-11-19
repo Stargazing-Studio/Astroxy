@@ -34,7 +34,6 @@ export function ThemeToggle() {
           size="icon"
           className="h-9 w-9"
           aria-label={label}
-          tabIndex={-1}
         >
           {/* Render a neutral Sun until mounted so the server and first client
               paint agree; the actual icon resolves once next-themes hydrates. */}

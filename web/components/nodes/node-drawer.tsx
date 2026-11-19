@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
+import { ProbeObservationDetails } from '@/components/probe-observation'
 import { QualityBadge } from '@/components/quality-badge'
 import { ProxyNode, HealthEvent } from '@/lib/types'
 import { formatBytesI18n } from '@/lib/format-i18n'
@@ -80,6 +81,12 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
   const eventsFetch = useFetch<HealthEvent[]>(
     (signal) => activeTab === 'timeline' ? api.events.list(100, signal) : Promise.resolve([]),
     [node.id, activeTab === 'timeline'],
+  )
+
+  const regional = useFetch(
+    (signal) => api.probes.matrix({ node_id: node.id }, signal),
+    [node.id, activeTab === 'regions'],
+    { skipInitial: activeTab !== 'regions' },
   )
 
   const actionsDisabled = readOnly || loadingAction !== null || detail.loading || !!detail.error
@@ -209,13 +216,14 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
           {/* Tabs */}
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1">
             <div className="sticky top-0 z-10 border-b border-border bg-card/95 px-6 backdrop-blur-sm">
-              <TabsList className="h-10 w-full justify-start gap-4 rounded-none bg-transparent p-0">
+              <TabsList className="h-10 w-full justify-start gap-4 overflow-x-auto rounded-none bg-transparent p-0">
                 <TabsTrigger
                   value="overview"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
                 >
                   {t('nodeDrawer.tabOverview')}
                 </TabsTrigger>
+                <TabsTrigger value="regions" className="h-10 shrink-0 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent">{t('probes.compare')}</TabsTrigger>
                 <TabsTrigger
                   value="metrics"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
@@ -240,6 +248,20 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
             {/* Overview Tab */}
             <TabsContent value="overview" className="mt-0 p-6">
               <div className="space-y-6">
+                <div className="space-y-2 text-sm">
+                  <p>{t('observation.localLocation')}</p>
+                  {node.statusReason && <p>{t(`observation.reasons.${node.statusReason}`)}</p>}
+                  <p className="text-muted-foreground">{t('observation.lastCheck')}: {node.lastCheck ? new Date(node.lastCheck).toLocaleString(locale) : '—'}</p>
+                  <p className="text-muted-foreground">{t('observation.validUntil')}: {node.healthExpiresAt ? new Date(node.healthExpiresAt).toLocaleString(locale) : '—'}</p>
+                  <p className="break-all text-muted-foreground">{t('probes.exitIP')}: {node.egressIP || '—'}</p>
+                </div>
+                {node.recentForward && <section className="space-y-2 rounded-lg border p-4 text-sm">
+                  <h3 className="font-semibold">{t('observation.recentForward')}</h3>
+                  <p>{t('observation.recentCounts', { success: node.recentForward.success, failure: node.recentForward.failure, samples: node.recentForward.success + node.recentForward.failure })}</p>
+                  <p className="text-muted-foreground">{new Date(node.recentForward.since).toLocaleTimeString(locale)} – {new Date(node.recentForward.until).toLocaleTimeString(locale)}</p>
+                  <p className="text-muted-foreground">{t('observation.recentHint')}</p>
+                </section>}
+                {node.observation && <ProbeObservationDetails observation={node.observation} />}
                 {/* Stats grid */}
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
                   <div className="rounded-lg bg-muted/50 p-4">
@@ -330,7 +352,7 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                         {t('quality.label')}
                       </span>
                     </div>
-                    <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} showScore={false} size="md" />
+                    <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} status={node.ipQualityStatus} showScore={false} size="md" />
                   </div>
                   <div className="mt-3 flex items-end gap-2">
                     <p
@@ -410,6 +432,25 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
             </TabsContent>
 
             {/* Metrics Tab */}
+            <TabsContent value="regions" className="mt-0 space-y-4 p-6">
+              <p className="text-sm text-muted-foreground">{t('probes.freshness')}</p>
+              {regional.error ? <div role="alert" className="text-sm text-destructive">{regional.error}<Button variant="link" onClick={() => void regional.refresh()}>{t('common.retry')}</Button></div>
+                : regional.loading ? <p role="status">{t('common.loading')}</p>
+                : !regional.data?.agents.length ? <p className="text-sm">{t('probes.empty')}</p>
+                : regional.data.agents.map(agent => {
+                  const result = regional.data?.items[0]?.results[agent.id]
+                  return <section key={agent.id} className="space-y-2 rounded-lg border p-4 text-sm">
+                    <h3 className="font-semibold">{agent.name} · {agent.region || t('probes.noRegion')}</h3>
+                    <p>{t(`probes.states.${result?.state ?? 'pending'}`)}</p>
+                    <p className="break-all text-muted-foreground">{t('probes.sourceIP')}: {result?.source_ip || agent.source_ip || '—'}</p>
+                    <p className="break-all text-muted-foreground">{t('probes.exitIP')}: {result?.egress_ip || '—'}</p>
+                    {result?.stale_reason && <p>{t(`probes.staleReasons.${result.stale_reason}`)}</p>}
+                    {result?.error && <p className="break-words text-destructive">{result.error}</p>}
+                    {result?.observation && <details><summary className="cursor-pointer py-2">{t('probes.measurementDetails')}</summary><ProbeObservationDetails observation={result.observation} /></details>}
+                  </section>
+                })}
+            </TabsContent>
+
             <TabsContent value="metrics" className="mt-0 p-6">
               <div className="space-y-6">
                 {/* Traffic stats */}

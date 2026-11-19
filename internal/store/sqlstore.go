@@ -374,6 +374,8 @@ func sqlCreateTableStatements(driver string) []string {
 		sqlCreateTable(driver, "users", false),
 		sqlCreateTable(driver, "sessions", false),
 		sqlCreateTable(driver, "metadata", false),
+		sqlCreateTable(driver, "probe_data", false),
+		sqlCreateTable(driver, "retired_nodes", false),
 	}
 }
 
@@ -1109,6 +1111,21 @@ func (s *sqlStore) Backup(ctx context.Context, w io.Writer) error {
 	if err := validateSnapshotKeys(snap); err != nil {
 		return err
 	}
+	snap.Retired = map[string]Retirement{}
+	if err := backupTableTx(ctx, tx, "retired_nodes", func(id string, raw []byte) error {
+		var r Retirement
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return err
+		}
+		snap.Retired[id] = r
+		return nil
+	}); err != nil {
+		return err
+	}
+	snap.Probes = map[string]json.RawMessage{}
+	if err := backupTableTx(ctx, tx, "probe_data", func(id string, raw []byte) error { snap.Probes[id] = append(json.RawMessage(nil), raw...); return nil }); err != nil {
+		return err
+	}
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
@@ -1159,7 +1176,7 @@ func (s *sqlStore) Restore(ctx context.Context, r io.Reader) error {
 	}
 	// Clear all four tables, then repopulate. Order does not matter since the
 	// tables have no foreign keys.
-	for _, t := range []string{"proxies", "sources", "users", "sessions"} {
+	for _, t := range []string{"proxies", "sources", "users", "sessions", "probe_data", "retired_nodes"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+t); err != nil {
 			_ = tx.Rollback()
 			return err
@@ -1212,6 +1229,21 @@ func (s *sqlStore) Restore(ctx context.Context, r io.Reader) error {
 	if _, err := tx.ExecContext(ctx, sqlUpsert(s.driver, "metadata", false), sourcesInitializedKey, []byte("true")); err != nil {
 		_ = tx.Rollback()
 		return err
+	}
+	for id, r := range snap.Retired {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, sqlUpsert(s.driver, "retired_nodes", false), id, raw); err != nil {
+			return err
+		}
+	}
+	for id, raw := range snap.Probes {
+		if _, err := tx.ExecContext(ctx, sqlUpsert(s.driver, "probe_data", false), id, []byte(raw)); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	return tx.Commit()
 }

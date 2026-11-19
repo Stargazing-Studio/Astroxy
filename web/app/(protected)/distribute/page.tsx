@@ -1,10 +1,11 @@
 'use client'
 
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import {
   Card,
@@ -50,6 +51,7 @@ import {
   Gauge,
   Loader2,
   Share2,
+  Copy,
 } from 'lucide-react'
 
 // The seven output formats /api/distribute accepts. json is the in-browser
@@ -90,6 +92,15 @@ const FORMAT_EXT: Record<FormatKey, string> = {
   loon: 'conf',
 }
 
+function downloadFile(text: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export default function DistributePage() {
   const { role } = useAuth()
   const canEdit = role === 'admin' || role === 'operator'
@@ -113,6 +124,16 @@ export default function DistributePage() {
   const [fetching, setFetching] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  const requestController = useRef<AbortController | null>(null)
+  const mounted = useRef(true)
+  const refreshPending = useRef(false)
+  const [showLinks, setShowLinks] = useState(false)
+  const [manualCopy, setManualCopy] = useState<string | null>(null)
+  const linksInput = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false; requestController.current?.abort() }
+  }, [])
 
   // Stats + sources are auto-polled so the filter dropdowns and the overview
   // panel stay current as the pool changes.
@@ -125,6 +146,23 @@ export default function DistributePage() {
 
   const stats = statsFetch.data
   const nodes_ = result?.nodes ?? []
+  const selected = nodes_.filter(node => selectedNodes.includes(node.id))
+  const unavailableSelected = selected.filter(node => node.status !== 'healthy').length
+  const missingLinks = selected.filter(node => node.status === 'healthy' && !node.uri).length
+  const selectedLinks = selected.filter(node => node.status === 'healthy' && node.uri).map(node => node.uri!).join('\n')
+  const copySelected = async () => {
+    try {
+      await navigator.clipboard.writeText(selectedLinks)
+      if (!mounted.current || linksInput.current?.value !== selectedLinks) return
+      setManualCopy(null)
+      toast.success(t('subscriptions.copied'))
+    } catch {
+      if (!mounted.current || linksInput.current?.value !== selectedLinks) return
+      setManualCopy(selectedLinks)
+      linksInput.current?.focus()
+      linksInput.current?.select()
+    }
+  }
 
   // Country options from stats.byCountry, sorted by count desc.
   const countryOptions = useMemo(() => {
@@ -176,37 +214,43 @@ export default function DistributePage() {
   )
 
   const handleFetch = useCallback(async () => {
-    if (!countValid || fetching || refreshing || downloading) return
+    if (!countValid || fetching || refreshing || downloading || requestController.current || refreshPending.current) return
+    const controller = new AbortController()
+    requestController.current = controller
     setFetching(true)
     try {
-      const res = await api.distribute.get(buildParams())
+      const res = await api.distribute.get(buildParams(), controller.signal)
+      if (controller.signal.aborted) return
       setResult(res)
       setSelectedNodes([])
+      setShowLinks(false)
+      setManualCopy(null)
     } catch (err) {
+      if (controller.signal.aborted) return
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('distribute.fetchFailed')
       toast.error(t('distribute.fetchFailed'), { description: msg })
     } finally {
-      setFetching(false)
+      requestController.current = null
+      if (!controller.signal.aborted) setFetching(false)
     }
   }, [buildParams, countValid, fetching, refreshing, downloading, t])
 
   const handleDownload = useCallback(async (fmt: FormatKey) => {
-    if (!countValid || downloading || fetching || refreshing) return
+    if (!countValid || downloading || fetching || refreshing || requestController.current || refreshPending.current) return
+    const controller = new AbortController()
+    requestController.current = controller
     setDownloading(true)
     try {
-      const text = await api.distribute.download({ ...buildParams(), format: fmt })
-      const url = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' }))
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `astroxy-distributed.${FORMAT_EXT[fmt]}`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
+      const text = await api.distribute.download({ ...buildParams(), format: fmt }, controller.signal)
+      if (controller.signal.aborted) return
+      if (!text.trim()) throw new Error(t('distribute.noMatches'))
+      downloadFile(text, `astroxy-distributed.${FORMAT_EXT[fmt]}`)
     } catch (err) {
+      if (controller.signal.aborted) return
       toast.error(t('distribute.downloadFailed'), { description: err instanceof Error ? err.message : undefined })
     } finally {
-      setDownloading(false)
+      requestController.current = null
+      if (!controller.signal.aborted) setDownloading(false)
     }
   }, [buildParams, countValid, downloading, fetching, refreshing, t])
 
@@ -225,14 +269,16 @@ export default function DistributePage() {
   }
 
   const handleRefreshSelected = useCallback(async () => {
-    if (!canEdit || refreshing || fetching || downloading) return
+    if (!canEdit || refreshing || fetching || downloading || refreshPending.current || requestController.current) return
     if (selectedNodes.length === 0) {
       toast.error(t('distribute.refreshError'))
       return
     }
     setRefreshing(true)
+    refreshPending.current = true
     try {
       const res = await api.distribute.refresh(selectedNodes)
+      if (!mounted.current) return
       // Merge refreshed nodes back into the result set by id, preserving
       // order. Nodes that vanished from the store are dropped.
       const byId = new Map(res.nodes.map((n) => [n.id, n]))
@@ -246,16 +292,18 @@ export default function DistributePage() {
       if (res.errors?.length) {
         toast.error(t('distribute.refreshFailed'), { description: res.errors.map((e) => `${e.id}: ${e.error}`).join('; ') })
       } else {
-        toast.success(t('distribute.refreshSelected'), {
-          description: t('distribute.resultsDesc', { count: res.refreshed, total: res.nodes.length }),
+        toast.success(t('distribute.refreshComplete'), {
+          description: t('distribute.refreshSummary', { count: res.refreshed, healthy: res.nodes.filter(node => node.status === 'healthy').length }),
         })
       }
       statsFetch.refresh()
     } catch (err) {
+      if (!mounted.current) return
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('distribute.refreshFailed')
       toast.error(t('distribute.refreshFailed'), { description: msg })
     } finally {
-      setRefreshing(false)
+      refreshPending.current = false
+      if (mounted.current) setRefreshing(false)
     }
   }, [canEdit, refreshing, fetching, downloading, selectedNodes, nodes_, t, statsFetch])
 
@@ -279,7 +327,7 @@ export default function DistributePage() {
               </p>
             </div>
           </CardHeader>
-          <CardContent className="p-5 space-y-4">
+          <CardContent className="space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               {/* Count */}
               <div className="space-y-1.5">
@@ -464,9 +512,130 @@ export default function DistributePage() {
                 {t('common.refresh')}
               </Button>
             </div>
+            <p className="text-sm text-muted-foreground">{t('distribute.downloadScope')}</p>
           </CardContent>
         </Card>
 
+        {/* Selected nodes table */}
+        <Card className="rounded-2xl border-border bg-card">
+          <CardHeader className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
+                <Share2 className="h-5 w-5 text-primary" />
+              </div>
+              <div>
+                <CardTitle className="text-sm font-semibold text-foreground">
+                  {t('distribute.resultsTitle')}
+                </CardTitle>
+                <p className="text-xs text-muted-foreground">
+                  {result
+                    ? t('distribute.resultsDesc', {
+                        count: nodes_.length,
+                        healthy: nodes_.filter(node => node.status === 'healthy').length,
+                        selected: selected.length,
+                      })
+                    : t('distribute.statsDesc')}
+                </p>
+              </div>
+            </div>
+            <CardAction className="flex max-w-full flex-wrap gap-2">
+              <Button variant="outline" size="sm" disabled={selectedNodes.length === 0 || fetching || refreshing || downloading} onClick={() => { setShowLinks(value => !value); setManualCopy(null) }} aria-expanded={showLinks} aria-controls="distributed-links">
+                <Share2 className="mr-2 h-4 w-4" />{t('distribute.useSelected')}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 gap-2"
+                onClick={handleRefreshSelected}
+                disabled={!canEdit || refreshing || fetching || downloading || selectedNodes.length === 0}
+              >
+                {refreshing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-4 w-4" />
+                )}
+                {refreshing ? t('distribute.refreshing') : t('distribute.refreshSelected')}
+              </Button>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="p-0">
+            {showLinks && <section id="distributed-links" className="space-y-3 border-b p-5">
+              <Label htmlFor="distributed-link-text">{t('distribute.selectedLinks')}</Label>
+              <p className="text-sm text-muted-foreground">{t('distribute.linkCounts', { count: selected.length - unavailableSelected - missingLinks, unavailable: unavailableSelected, unsupported: missingLinks })}</p>
+              <Textarea id="distributed-link-text" ref={linksInput} readOnly value={selectedLinks} onFocus={event => event.target.select()} className="min-h-28 font-mono text-sm" />
+              <p className="text-sm text-muted-foreground">{t('distribute.useHint')}</p>
+              {manualCopy === selectedLinks && !!selectedLinks && <p role="status" className="text-sm">{t('subscriptions.manualCopy')}</p>}
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" disabled={!selectedLinks || refreshing || fetching} onClick={copySelected}><Copy className="mr-2 h-4 w-4" />{t('common.copy')}</Button>
+                <Button variant="outline" disabled={!selectedLinks || refreshing || fetching} onClick={() => downloadFile(selectedLinks, 'astroxy-selected-proxies.txt')}><Download className="mr-2 h-4 w-4" />{t('distribute.downloadSelected')}</Button>
+              </div>
+            </section>}
+            {fetching && !result ? (
+              <div className="p-5">
+                <Skeleton className="h-24 w-full" />
+              </div>
+            ) : nodes_.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-5 py-10 text-center">
+                <Share2 className="h-8 w-8 text-muted-foreground" />
+                <p className="mt-3 text-sm font-medium text-foreground">
+                  {t(result ? 'distribute.noMatches' : 'distribute.noResults')}
+                </p>
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-[40px] pl-5">
+                      <Checkbox
+                        checked={allSelected ? true : selectedNodes.length > 0 ? 'indeterminate' : false}
+                        disabled={fetching || refreshing || downloading}
+                        onCheckedChange={() => handleSelectAll()}
+                        aria-label={t('common.all')}
+                      />
+                    </TableHead>
+                    <TableHead>{t('distribute.nodeSelected')}</TableHead>
+                    <TableHead>{t('common.protocol')}</TableHead>
+                    <TableHead>{t('common.country')}</TableHead>
+                    <TableHead>{t('common.status')}</TableHead>
+                    <TableHead className="pr-5 text-right">{t('common.latency')}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {nodes_.map((node: ProxyNode) => {
+                    const checked = selectedNodes.includes(node.id)
+                    return (
+                      <TableRow key={node.id} data-state={checked ? 'selected' : undefined}>
+                        <TableCell className="pl-5">
+                          <Checkbox
+                            checked={checked}
+                            disabled={fetching || refreshing || downloading}
+                            onCheckedChange={() => handleSelectNode(node.id)}
+                            aria-label={node.name}
+                          />
+                        </TableCell>
+                        <TableCell className="font-medium text-foreground">
+                          {node.name}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground">
+                          {node.protocol}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {node.countryCode || node.country || t('common.unknown')}
+                        </TableCell>
+                        <TableCell>
+                          <StatusBadge status={node.status} size="sm" />
+                        </TableCell>
+                        <TableCell className="pr-5 text-right font-mono text-xs text-muted-foreground">
+                          {node.latency}ms
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
         {/* Available pool stats */}
         <Card className="rounded-2xl border-border bg-card">
           <CardHeader className="flex flex-row items-center gap-3 border-b border-border pb-4">
@@ -590,113 +759,7 @@ export default function DistributePage() {
           </CardContent>
         </Card>
 
-        {/* Selected nodes table */}
-        <Card className="rounded-2xl border-border bg-card">
-          <CardHeader className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
-                <Share2 className="h-5 w-5 text-primary" />
-              </div>
-              <div>
-                <CardTitle className="text-sm font-semibold text-foreground">
-                  {t('distribute.resultsTitle')}
-                </CardTitle>
-                <p className="text-xs text-muted-foreground">
-                  {result
-                    ? result.nodes.length === 1
-                      ? t('distribute.resultsDescOne', {
-                          total: result.total,
-                        })
-                      : t('distribute.resultsDesc', {
-                          count: result.nodes.length,
-                          total: result.total,
-                        })
-                    : t('distribute.statsDesc')}
-                </p>
-              </div>
-            </div>
-            <CardAction>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 gap-2"
-                onClick={handleRefreshSelected}
-                disabled={!canEdit || refreshing || fetching || downloading || selectedNodes.length === 0}
-              >
-                {refreshing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <RefreshCw className="h-4 w-4" />
-                )}
-                {refreshing ? t('distribute.refreshing') : t('distribute.refreshSelected')}
-              </Button>
-            </CardAction>
-          </CardHeader>
-          <CardContent className="p-0">
-            {fetching && !result ? (
-              <div className="p-5">
-                <Skeleton className="h-24 w-full" />
-              </div>
-            ) : nodes_.length === 0 ? (
-              <div className="flex flex-col items-center justify-center px-5 py-10 text-center">
-                <Share2 className="h-8 w-8 text-muted-foreground" />
-                <p className="mt-3 text-sm font-medium text-foreground">
-                  {t(result ? 'distribute.noMatches' : 'distribute.noResults')}
-                </p>
-              </div>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-[40px] pl-5">
-                      <Checkbox
-                        checked={allSelected}
-                        onCheckedChange={() => handleSelectAll()}
-                        aria-label={t('common.all')}
-                      />
-                    </TableHead>
-                    <TableHead>{t('distribute.nodeSelected')}</TableHead>
-                    <TableHead>{t('common.protocol')}</TableHead>
-                    <TableHead>{t('common.country')}</TableHead>
-                    <TableHead>{t('common.status')}</TableHead>
-                    <TableHead className="pr-5 text-right">{t('common.latency')}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {nodes_.map((node: ProxyNode) => {
-                    const checked = selectedNodes.includes(node.id)
-                    return (
-                      <TableRow key={node.id} data-state={checked ? 'selected' : undefined}>
-                        <TableCell className="pl-5">
-                          <Checkbox
-                            checked={checked}
-                            onCheckedChange={() => handleSelectNode(node.id)}
-                            aria-label={node.name}
-                          />
-                        </TableCell>
-                        <TableCell className="font-medium text-foreground">
-                          {node.name}
-                        </TableCell>
-                        <TableCell className="font-mono text-xs text-muted-foreground">
-                          {node.protocol}
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground">
-                          {node.countryCode || node.country || t('common.unknown')}
-                        </TableCell>
-                        <TableCell>
-                          <StatusBadge status={node.status} size="sm" />
-                        </TableCell>
-                        <TableCell className="pr-5 text-right font-mono text-xs text-muted-foreground">
-                          {node.latency}ms
-                        </TableCell>
-                      </TableRow>
-                    )
-                  })}
-                </TableBody>
-              </Table>
-            )}
-          </CardContent>
-        </Card>
+
       </div>
     </AppShell>
   )

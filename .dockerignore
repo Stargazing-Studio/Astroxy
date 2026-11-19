@@ -24,6 +24,7 @@ web/node_modules
 web/out
 web/.next
 web/.vite
+.vite
 internal/web/dist
 
 # Go build cache / vendor
@@ -56,6 +57,8 @@ smoke.pid
 
 # Local-only configs
 configs/config.local.yaml
+configs/config.yaml
+configs/config.docker.yaml
 
 # Docker files themselves (not needed in the build context)
 Dockerfile

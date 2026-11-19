@@ -103,3 +103,18 @@ it('cancels pending metadata and download reads when leaving the page', async ()
   page.unmount()
   expect(signal?.aborted).toBe(true)
 })
+
+it('selects the exact subscription URL for manual copying when clipboard access fails', async () => {
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:vi.fn().mockRejectedValue(new Error('denied'))}})
+  showPage()
+  await ready()
+  const input=screen.getByLabelText('clash subscription URL') as HTMLInputElement
+  fireEvent.click(screen.getAllByRole('button',{name:'Copy'})[0])
+  expect(await screen.findByText('Clipboard access is unavailable. The text is selected; copy it manually.')).toBeTruthy()
+  expect(document.activeElement).toBe(input)
+  expect(input.selectionStart).toBe(0)
+  expect(input.selectionEnd).toBe(input.value.length)
+  expect(navigator.clipboard.writeText).toHaveBeenCalledWith(input.value)
+  fireEvent.change(screen.getByLabelText('Token'),{target:{value:'changed-token'}})
+  expect(screen.queryByText('Clipboard access is unavailable. The text is selected; copy it manually.')).toBeNull()
+})

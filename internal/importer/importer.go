@@ -49,10 +49,11 @@ type ParseResult struct {
 
 // ImportResult is the output of Import.
 type ImportResult struct {
-	Imported  int `json:"imported"`
-	Valid     int `json:"valid"`
-	Invalid   int `json:"invalid"`
-	Duplicate int `json:"duplicate"`
+	NodeIDs   []string `json:"nodeIDs"`
+	Imported  int      `json:"imported"`
+	Valid     int      `json:"valid"`
+	Invalid   int      `json:"invalid"`
+	Duplicate int      `json:"duplicate"`
 }
 
 // Parse parses content using the requested format (or auto-detect when "auto").
@@ -114,6 +115,7 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 	}
 	res := Parse(content, format)
 	out := ImportResult{
+		NodeIDs:   []string{},
 		Valid:     len(res.Valid),
 		Invalid:   res.Invalid,
 		Duplicate: res.Duplicate,
@@ -123,6 +125,7 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 	}
 	ps := make([]model.Proxy, 0, len(res.Valid))
 	for _, p := range res.Valid {
+		p.UserManaged = true
 		p.Source = sourceName
 		p.SourceID = store.SourceID(sourceName, "")
 		if p.CreatedAt.IsZero() {
@@ -130,25 +133,38 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 		}
 		ps = append(ps, p)
 	}
-	// Preserve check/lifecycle/traffic state across a manual re-import. BulkSave
-	// upserts by ID, so re-importing the same content (a common operator flow:
-	// paste the same subscription twice, or re-import after a tweak) would
-	// overwrite every accumulated field a node has earned through checking and
-	// forwarding — Alive, Status, LatencyMs, SpeedKBps, counts, LastCheck,
-	// Country, traffic totals, Enabled, IP-quality, the operator-edited Name —
-	// exactly the regression scheduler.saveFetched was written to prevent. We
-	// mirror that preservation here: look up existing records by ID and, for
-	// each match, copy the stored node's check/lifecycle/traffic/identity fields
-	// back onto the fresh node, refreshing only the source-material fields
-	// (Source, Raw, Username, Password, Transport). A node the import no longer
-	// mentions is left untouched (manual imports don't prune). When List fails we
-	// fall back to a plain BulkSave so a store that can't List still ingests.
-	existing, err := st.List(ctx, store.Filter{})
-	if err == nil {
-		mergePreserved(ps, existing)
+	ids := make([]string, 0, 2*len(ps))
+	for _, p := range ps {
+		ids = append(ids, p.ID, model.LegacyProxyID(p))
 	}
+	existing, err := store.GetMany(ctx, st, ids)
+	if err != nil {
+		return out, fmt.Errorf("read existing nodes: %w", err)
+	}
+	preserved := make([]model.Proxy, 0, len(ps))
+	legacy := make(map[string]bool)
+	for _, p := range ps {
+		old, ok := existing[p.ID]
+		key := model.LegacyProxyID(p)
+		if previous, found := existing[key]; found && key != p.ID && model.ConfigHashOf(previous) == model.ConfigHashOf(p) {
+			legacy[key] = true
+			if !ok {
+				old, ok = previous, true
+			}
+		}
+		if ok {
+			old.ID = p.ID
+			preserved = append(preserved, old)
+		}
+	}
+	mergePreserved(ps, preserved)
 	if err := st.BulkSave(ctx, ps); err != nil {
 		return out, fmt.Errorf("save nodes: %w", err)
+	}
+	for id := range legacy {
+		if err := st.Delete(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return out, fmt.Errorf("remove legacy duplicate: %w", err)
+		}
 	}
 	out.Imported = len(ps)
 
@@ -162,7 +178,12 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 		NodeCount: out.Imported,
 		Quality:   "good",
 	}
-	_ = st.SaveSource(ctx, src)
+	if err := st.SaveSource(ctx, src); err != nil {
+		return out, fmt.Errorf("save import source: %w", err)
+	}
+	for _, p := range ps {
+		out.NodeIDs = append(out.NodeIDs, p.ID)
+	}
 	return out, nil
 }
 
@@ -188,11 +209,13 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 			continue // genuinely new node: keep rawToProxy's defaults
 		}
 		// Preserve check/lifecycle/traffic state.
+		f.Observation = old.Observation
 		f.Alive = old.Alive
 		f.HealthExpiresAt = old.HealthExpiresAt
 		f.AutoBlacklisted = old.AutoBlacklisted
 		f.QuarantinedUntil = old.QuarantinedUntil
 		f.ProbeFailureStreak = old.ProbeFailureStreak
+		f.ProbeFailureSince = old.ProbeFailureSince
 		f.NextCheckAt = old.NextCheckAt
 		f.Status = old.Status
 		f.LatencyMs = old.LatencyMs
@@ -217,6 +240,7 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 		// must survive a re-import the same way check state does.
 		f.IPQualityScore = old.IPQualityScore
 		f.IPQualityType = old.IPQualityType
+		f.IPQualityStatus = old.IPQualityStatus
 		f.ASN = old.ASN
 		f.ASOrg = old.ASOrg
 		f.Name = old.Name
@@ -285,6 +309,13 @@ func parseRawLines(content string) ([]model.RawProxy, []ParseError, error) {
 
 // parseRawLine parses one "host:port [scheme]" entry.
 func parseRawLine(line string) (model.RawProxy, bool) {
+	if strings.Contains(line, "://") {
+		parsed := source.ParseList(line, model.SchemeHTTP, "manual")
+		if len(parsed) != 1 {
+			return model.RawProxy{}, false
+		}
+		return parsed[0], true
+	}
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
 		return model.RawProxy{}, false

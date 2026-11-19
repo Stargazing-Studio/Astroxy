@@ -57,9 +57,9 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	ps, err := s.store.List(r.Context(), f)
+	ps, err := s.listNodeSelection(r, f)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeError(w, statusForErr(err), err)
 		return
 	}
 	sortNodes(ps, q.Get("sort"), q.Get("dir"))
@@ -103,9 +103,9 @@ func (s *Server) handleNodesExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	ps, err := s.store.List(r.Context(), f)
+	ps, err := s.listNodeSelection(r, f)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeError(w, statusForErr(err), err)
 		return
 	}
 	sortNodes(ps, q.Get("sort"), q.Get("dir"))
@@ -216,7 +216,13 @@ func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusForErr(err), err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.nodeDTO(p))
+	dto := s.nodeDTO(p)
+	dto.Observation = p.Observation
+	if s.metrics != nil {
+		recent := s.metrics.RecentForward(p.ID)
+		dto.RecentForward = &recent
+	}
+	writeJSON(w, http.StatusOK, dto)
 }
 
 // handleNodeCreate adds a manual node (201).
@@ -241,18 +247,19 @@ func (s *Server) handleNodeCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := model.Proxy{
-		Name:      body.Name,
-		Host:      body.Host,
-		Port:      body.Port,
-		Scheme:    scheme,
-		Username:  body.Username,
-		Password:  body.Password,
-		Source:    orDefault(body.Source, "manual"),
-		Country:   body.Country,
-		Region:    body.Region,
-		Enabled:   true,
-		Status:    model.StatusPending,
-		CreatedAt: s.nowT(),
+		Name:        body.Name,
+		Host:        body.Host,
+		Port:        body.Port,
+		Scheme:      scheme,
+		Username:    body.Username,
+		Password:    body.Password,
+		Source:      orDefault(body.Source, "manual"),
+		UserManaged: true,
+		Country:     body.Country,
+		Region:      body.Region,
+		Enabled:     true,
+		Status:      model.StatusPending,
+		CreatedAt:   s.nowT(),
 	}
 	p.Host = strings.TrimSpace(p.Host)
 	if err := validateNodeAddress(p); err != nil {
@@ -308,6 +315,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	p.ConfigHash = model.ConfigHashOf(p)
 	if p.ConfigHash != previousHash {
+		p.UserManaged = true
 		invalidateNodeHealth(&p)
 	}
 	if newID := model.ProxyIdentity(p); newID != p.ID {
@@ -431,6 +439,9 @@ func (s *Server) persistProbe(ctx context.Context, p model.Proxy) (model.Proxy, 
 		return cur, errStaleProbe
 	}
 	merged := mergeProbeInto(cur, p)
+	if merged.Alive && s.checker != nil {
+		s.checker.ScoreQuality(ctx, &merged)
+	}
 	if !cur.LastCheck.After(p.LastCheck) {
 		s.cfgMu.RLock()
 		interval := time.Duration(s.cfg.Scheduler.CheckIntervalS) * time.Second
@@ -459,6 +470,7 @@ func mergeProbeInto(cur, probed model.Proxy) model.Proxy {
 	if cur.LastCheck.After(probed.LastCheck) {
 		return cur
 	}
+	cur.Observation = probed.Observation
 	cur.Alive = probed.Alive
 	cur.HealthExpiresAt = probed.HealthExpiresAt
 	cur.NextCheckAt = probed.NextCheckAt
@@ -475,12 +487,16 @@ func mergeProbeInto(cur, probed model.Proxy) model.Proxy {
 			cur.LastSuccessAt = probed.LastCheck
 		}
 		cur.ProbeFailureStreak = 0
+		cur.ProbeFailureSince = time.Time{}
 	} else {
 		cur.FailureCount++
 		if probed.LastCheck.After(cur.LastFailureAt) {
 			cur.LastFailureAt = probed.LastCheck
 		}
 		cur.ProbeFailureStreak++
+		if cur.ProbeFailureSince.IsZero() {
+			cur.ProbeFailureSince = cur.LastCheck
+		}
 	}
 	cur.LatestError = probed.LatestError
 	cur.Country = probed.Country
@@ -489,6 +505,7 @@ func mergeProbeInto(cur, probed model.Proxy) model.Proxy {
 	cur.EgressIP = probed.EgressIP
 	cur.IPQualityScore = probed.IPQualityScore
 	cur.IPQualityType = probed.IPQualityType
+	cur.IPQualityStatus = probed.IPQualityStatus
 	cur.ASN = probed.ASN
 	cur.ASOrg = probed.ASOrg
 	if !cur.Enabled {
@@ -554,6 +571,7 @@ func (s *Server) handleNodeEnable(w http.ResponseWriter, r *http.Request) {
 	p.QuarantinedUntil = time.Time{}
 	p.NextCheckAt = time.Time{}
 	p.ProbeFailureStreak = 0
+	p.ProbeFailureSince = time.Time{}
 	p.Status = "" // clear blacklist/disabled so the next probe re-derives.
 	if s.metrics != nil {
 		s.metrics.ResetFailStreak(p.ID)
@@ -732,6 +750,9 @@ func (s *Server) getNode(r *http.Request) (model.Proxy, error) {
 
 // statusForErr maps a store error to an HTTP status.
 func statusForErr(err error) int {
+	if errors.Is(err, errImportBatchGone) {
+		return http.StatusGone
+	}
 	if errors.Is(err, errStaleProbe) {
 		return http.StatusConflict
 	}
@@ -881,7 +902,7 @@ func invalidateNodeHealth(p *model.Proxy) {
 		ID: p.ID, ConfigHash: p.ConfigHash, Name: p.Name,
 		Host: p.Host, Port: p.Port, Scheme: p.Scheme,
 		Username: p.Username, Password: p.Password, Transport: p.Transport,
-		Source: p.Source, SourceID: p.SourceID, Country: p.Country, CountryName: p.CountryName, Region: p.Region,
+		Source: p.Source, SourceID: p.SourceID, UserManaged: p.UserManaged, Country: p.Country, CountryName: p.CountryName, Region: p.Region,
 		Enabled: p.Enabled, Status: status, Tags: p.Tags,
 		CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt,
 	}
@@ -934,6 +955,7 @@ func (s *Server) bulkSetState(ctx context.Context, id, action string) error {
 		p.QuarantinedUntil = time.Time{}
 		p.NextCheckAt = time.Time{}
 		p.ProbeFailureStreak = 0
+		p.ProbeFailureSince = time.Time{}
 		if s.metrics != nil {
 			s.metrics.ResetFailStreak(p.ID)
 		}

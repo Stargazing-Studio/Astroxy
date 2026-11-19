@@ -36,6 +36,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
+	"github.com/Stargazing-Studio/Astroxy/internal/probe"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
@@ -68,6 +69,8 @@ type ipqualityAdapter struct {
 	e *ipquality.Evaluator
 }
 
+func (a *ipqualityAdapter) Enabled() bool { return a.e.Enabled() }
+
 func (a *ipqualityAdapter) Evaluate(ctx context.Context, ip string) checker.QualityResult {
 	q := a.e.Evaluate(ctx, ip)
 	return checker.QualityResult{Score: q.Score, Type: q.Type, ASN: q.ASN, Org: q.Org}
@@ -75,6 +78,9 @@ func (a *ipqualityAdapter) Evaluate(ctx context.Context, ip string) checker.Qual
 
 // run is the entrypoint; split out for testability.
 func run(args []string) int {
+	if len(args) > 0 && args[0] == "probe" {
+		return runProbe(args[1:])
+	}
 	fs := flag.NewFlagSet("astroxy", flag.ContinueOnError)
 	cfgPath := fs.String("config", "configs/config.yaml", "path to config file")
 	showVersion := fs.Bool("version", false, "print version and exit")
@@ -86,10 +92,13 @@ func run(args []string) int {
 		return 0
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, created, err := config.LoadOrCreate(*cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		return 1
+	}
+	if created {
+		fmt.Fprintf(os.Stderr, "created default config: %s\n", *cfgPath)
 	}
 	// Leveled application logger. config.LogLevel (config.go) is now a live
 	// field: ParseLevel maps it to a Level and every appLog.Debugf/Infof/...
@@ -112,6 +121,7 @@ func run(args []string) int {
 		return 1
 	}
 	defer st.Close()
+	nodeWriteGuard := nodelock.New()
 
 	resolver, closeGeo, err := buildGeoResolver(cfg, appLog)
 	if err != nil {
@@ -126,10 +136,24 @@ func run(args []string) int {
 	// the corresponding signal; all-empty disables scoring (the evaluator stays
 	// disabled and the checker skips step 5).
 	qualityEval := ipquality.New()
+	// Checker.
+	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
+		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
+		checker.WithGeoResolver(resolver),
+		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks),
+		checker.WithEchoURLs(cfg.Checker.EgressEchoURLs),
+		checker.WithQualityEvaluator(&ipqualityAdapter{e: qualityEval}),
+	)
+
 	qualityUpdater := ipquality.NewUpdater(cfg.IPQuality.Dir,
 		cfg.IPQuality.ASNSources, cfg.IPQuality.VPNSources, cfg.IPQuality.TorSources,
 		cfg.IPQuality.IP2ProxySources,
 		parseGeoInterval(cfg.IPQuality.RefreshInterval), qualityEval,
+		ipquality.WithAfterRefresh(func(ctx context.Context) {
+			if err := rescoreIPQuality(ctx, st, nodeWriteGuard, chk); err != nil {
+				appLog.Warnf("ipquality: rescore: %v", err)
+			}
+		}),
 		ipquality.WithUpdaterUserAgent(cfg.UserAgent),
 		ipquality.WithUpdaterLogger(func(format string, args ...any) {
 			appLog.Infof("ipquality: "+format, args...)
@@ -180,15 +204,6 @@ func run(args []string) int {
 		appLog.Errorf("seed users: %v", err)
 		return 1
 	}
-
-	// Checker.
-	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
-		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
-		checker.WithGeoResolver(resolver),
-		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks),
-		checker.WithEchoURLs(cfg.Checker.EgressEchoURLs),
-		checker.WithQualityEvaluator(&ipqualityAdapter{e: qualityEval}),
-	)
 
 	// --- v2 subsystems: shared eventbus, metrics, log buffer, entry listener.
 	bus := eventbus.New()
@@ -265,7 +280,6 @@ func run(args []string) int {
 
 	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the
 	// health endpoint reports listener state; Start is a no-op when disabled.
-	nodeWriteGuard := nodelock.New()
 	entryOpts := []entry.Option{
 		entry.WithBlacklister(storeBlacklister{st: st, guard: nodeWriteGuard}),
 		entry.WithEventBus(bus),
@@ -301,6 +315,7 @@ func run(args []string) int {
 		scheduler.WithSourceManager(mgr),
 		scheduler.WithLogger(appLog),
 		scheduler.WithLeaseLookup(leaseLookup),
+		scheduler.WithActiveLookup(entrySvc.ActiveNodeConnections),
 		scheduler.WithNodeWriteGuard(nodeWriteGuard),
 	}
 	if cfg.EnableMetrics {
@@ -314,6 +329,8 @@ func run(args []string) int {
 		NodeTTL:          time.Duration(cfg.Scheduler.NodeTTLS) * time.Second,
 		ReaperInterval:   time.Duration(cfg.Scheduler.ReaperIntervalS) * time.Second,
 		DisableFetch:     !cfg.AutoRefresh,
+		Cleanup:          *cfg.Scheduler.Cleanup,
+		ProbeParameters:  probe.Parameters{Targets: append([]string{cfg.Checker.SpeedtestURL}, cfg.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), cfg.Checker.EgressEchoURLs...)},
 	}, schedOpts...)
 
 	// API server. The per-IP rate limiter protecting the /distribute read
@@ -377,6 +394,8 @@ func run(args []string) int {
 				NodeTTL:          time.Duration(updated.Scheduler.NodeTTLS) * time.Second,
 				ReaperInterval:   time.Duration(updated.Scheduler.ReaperIntervalS) * time.Second,
 				DisableFetch:     !updated.AutoRefresh,
+				Cleanup:          *updated.Scheduler.Cleanup,
+				ProbeParameters:  probe.Parameters{Targets: append([]string{updated.Checker.SpeedtestURL}, updated.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), updated.Checker.EgressEchoURLs...)},
 			})
 			entrySvc.UpdateConfig(entryRuntimeConfig(updated))
 			// Rebuild the live source set from the store (the single source of

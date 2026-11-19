@@ -34,14 +34,17 @@ const (
 
 // nodeStats is the per-node counter set.
 type nodeStats struct {
-	upload     atomic.Uint64
-	download   atomic.Uint64
-	success    atomic.Int64
-	failure    atomic.Int64
-	active     atomic.Int64
-	speedMu    sync.Mutex
-	speed      [speedWindowSeconds]speedSample
-	failStreak atomic.Int64 // consecutive failures for blacklist decisions
+	observedSince time.Time
+	outcomeMu     sync.Mutex
+	outcomes      [outcomeMinutes]outcomeBucket
+	upload        atomic.Uint64
+	download      atomic.Uint64
+	success       atomic.Int64
+	failure       atomic.Int64
+	active        atomic.Int64
+	speedMu       sync.Mutex
+	speed         [speedWindowSeconds]speedSample
+	failStreak    atomic.Int64 // consecutive failures for blacklist decisions
 }
 
 type speedSample struct {
@@ -113,7 +116,7 @@ func (m *Metrics) stats(id string) *nodeStats {
 	m.mu.Lock()
 	s, ok := m.node[id]
 	if !ok {
-		s = &nodeStats{}
+		s = &nodeStats{observedSince: m.now()}
 		m.node[id] = s
 	}
 	m.mu.Unlock()
@@ -153,6 +156,7 @@ func (m *Metrics) updateSpeed(s *nodeStats, upload, download uint64) {
 func (m *Metrics) RecordSuccess(nodeID string) {
 	s := m.stats(nodeID)
 	s.success.Add(1)
+	m.recordRecent(s, true)
 	s.failStreak.Store(0)
 }
 
@@ -161,6 +165,7 @@ func (m *Metrics) RecordSuccess(nodeID string) {
 func (m *Metrics) RecordFailure(nodeID string) int64 {
 	s := m.stats(nodeID)
 	s.failure.Add(1)
+	m.recordRecent(s, false)
 	return s.failStreak.Add(1)
 }
 

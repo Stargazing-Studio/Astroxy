@@ -53,7 +53,7 @@ func TestCompletedCheckRemainsQueryable(t *testing.T) {
 			require.Eventually(t, func() bool { return !s.IsRunning() }, time.Second, time.Millisecond)
 			result, found := s.CheckJob(id)
 			require.True(t, found)
-			assert.Equal(t, CheckStatus{JobID: id, Done: 3, Total: 3, Healthy: 3}, result)
+			assert.Equal(t, CheckStatus{JobID: id, Done: 3, Total: 3, Healthy: 3, Persisted: 3}, result)
 		})
 	}
 }
@@ -92,4 +92,48 @@ func TestNewCheckDoesNotExposePreviousProgress(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, "database unavailable", result.Err)
 	assert.False(t, result.Running)
+}
+
+func TestCheckProgressExcludesDeletedChangedAndSupersededResults(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemStore()
+	clk := newFakeClock()
+	ps := nodes(5)
+	for i := range ps {
+		ps[i].Enabled = true
+		ps[i].Alive = i != 4
+		ps[i].LastCheck = time.Time{}
+	}
+	require.NoError(t, st.BulkSave(ctx, ps))
+	c := reviewInterleavingChecker{during: func() {
+		require.NoError(t, st.Delete(ctx, ps[0].ID))
+		p := ps[1]
+		p.Password = "changed"
+		require.NoError(t, st.Save(ctx, p))
+		p = ps[2]
+		p.LastCheck = clk.Now().Add(time.Minute)
+		require.NoError(t, st.Save(ctx, p))
+	}}
+	bus := eventbus.New()
+	events, cancel := bus.Subscribe(10)
+	defer cancel()
+	s := New(nil, c, st, Config{}, WithClock(clk), WithEventBus(bus))
+	require.NoError(t, s.runCheck(ctx, true))
+	result, ok := s.LatestCheck()
+	require.True(t, ok)
+	require.Equal(t, 5, result.Done)
+	require.Equal(t, 2, result.Persisted)
+	require.Equal(t, 3, result.Skipped)
+	require.Equal(t, 1, result.Healthy)
+	require.Equal(t, 1, result.Unhealthy)
+	for len(events) > 0 {
+		e := <-events
+		if e.Type == eventbus.EventCheckDone {
+			require.Equal(t, 3, e.Skipped)
+			require.Equal(t, 2, e.Persisted)
+			require.Equal(t, 1, e.Unhealthy)
+		}
+	}
+	_, err := st.Get(ctx, ps[0].ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }

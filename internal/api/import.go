@@ -54,6 +54,8 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"nodeIDs":   res.NodeIDs,
+		"batchID":   s.importBatches.add(res.NodeIDs, s.nowT()),
 		"imported":  res.Imported,
 		"valid":     res.Valid,
 		"invalid":   res.Invalid,

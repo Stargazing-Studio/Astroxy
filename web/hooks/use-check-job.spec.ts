@@ -11,7 +11,7 @@ const listeners = vi.hoisted(() => ({
 
 vi.mock('@/lib/api', () => ({
   ApiError: class ApiError extends Error { status = 404 },
-  api: { check: { start: vi.fn(), status: vi.fn() } },
+  api: { check: { start: vi.fn(), status: vi.fn(), active: vi.fn() } },
   getWSClient: () => ({
     onCheckProgress: (h: (e: WSCheckProgress) => void) => {
       listeners.progress.add(h)
@@ -31,6 +31,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(api.check.start).mockResolvedValue({ job_id: 'job' })
   vi.mocked(api.check.status).mockResolvedValue(running)
+  vi.mocked(api.check.active).mockResolvedValue({})
 })
 
 afterEach(() => {
@@ -135,4 +136,43 @@ it('reports repeated network failure after three polls', async () => {
   expect(api.check.status).toHaveBeenCalledTimes(3)
   expect(result.current.running).toBe(false)
   expect(onError).toHaveBeenCalledWith('network unavailable')
+})
+
+it('attaches to a startup job on mount without posting another check', async () => {
+  vi.mocked(api.check.active).mockResolvedValue(running)
+  const { result } = renderHook(() => useCheckJob({}, true))
+  await act(async () => {})
+  expect(result.current.running).toBe(true)
+  expect(result.current.progress?.done).toBe(2)
+  expect(api.check.start).not.toHaveBeenCalled()
+  expect(api.check.active).toHaveBeenCalledWith(expect.any(AbortSignal), true)
+})
+
+it('recovers a completed job on reload without repeatedly completing it', async () => {
+  vi.mocked(api.check.active).mockResolvedValue(running)
+  vi.mocked(api.check.status).mockResolvedValue({ ...running, running: false, done: 10 })
+  const onDone = vi.fn()
+  const { result } = renderHook(() => useCheckJob({ onDone }, true))
+  await act(async () => {})
+  expect(result.current.running).toBe(false)
+  expect(result.current.progress?.done).toBe(10)
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+  expect(onDone).toHaveBeenCalledOnce()
+  expect(api.check.start).not.toHaveBeenCalled()
+})
+
+it('discovers scheduled jobs after an idle page and resumes after temporary polling failure', async () => {
+  const { result } = renderHook(() => useCheckJob({}, true))
+  await act(async () => {})
+  expect(result.current.running).toBe(false)
+  vi.mocked(api.check.active).mockResolvedValue(running)
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+  expect(result.current.running).toBe(true)
+  vi.mocked(api.check.status).mockRejectedValue(Object.assign(new Error('offline'), { status: 0 }))
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+  vi.mocked(api.check.status).mockResolvedValue({ ...running, done: 5 })
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  expect(result.current.running).toBe(true)
+  expect(result.current.progress?.done).toBe(5)
+  expect(api.check.start).not.toHaveBeenCalled()
 })

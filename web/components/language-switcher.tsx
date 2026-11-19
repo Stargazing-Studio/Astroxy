@@ -19,12 +19,12 @@ const LOCALES: { value: Locale; label: string }[] = [
 // LanguageSwitcher is the top-bar locale toggle. Uses the i18n context; the
 // choice persists to localStorage and updates <html lang>.
 export function LanguageSwitcher() {
-  const { locale, setLocale } = useI18n()
+  const { locale, setLocale, t } = useI18n()
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-9 w-9">
+        <Button variant="ghost" size="icon" className="h-9 w-9" aria-label={t('workspace.language')}>
           <Languages className="h-4 w-4 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>

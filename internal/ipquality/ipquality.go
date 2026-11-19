@@ -1,39 +1,5 @@
-// Package ipquality scores an IP's "quality" for proxy use: a 0-100 score and a
-// type label (residential / datacenter / vpn / tor / proxy), derived purely
-// from OFFLINE databases — no online IP/country service is ever queried.
-//
-// Four offline signals are combined:
-//
-//  1. ASN (MaxMind GeoLite2-ASN, an MMDB read with the existing geoip2 reader):
-//     the Autonomous System number + organization name. The org name is matched
-//     against a keyword set of hosting/cloud providers — a hit means the IP is
-//     in a datacenter ASN, not a residential ISP.
-//  2. VPN CIDR lists (X4BNet lists_vpn, a plain CIDR text file): an IP inside a
-//     listed range is a known VPN exit.
-//  3. Tor exit list (check.torproject.org bulk exit list, plain IP text): a
-//     listed IP is a Tor exit.
-//  4. IP2Location/IP2Proxy BIN (PX11 LITE, read by the in-package ip2location
-//     Reader): a dedicated proxy/VPN detection database. It refines the
-//     proxy/vpn/tor classification (is_proxy + proxy_type) and backfills ASN/org
-//     when the ASN MMDB has no record. Loaded via SetIP2; optional.
-//
-// Scoring (penalties subtracted from a residential baseline of 100):
-//
-//	datacenter ASN   → type "datacenter", score 60
-//	anonymous proxy  → type "proxy",     score 50  (from anonymity heuristics)
-//	VPN CIDR hit     → type "vpn",       score 30
-//	Tor exit hit     → type "tor",       score 15
-//	otherwise        → type "residential", score 100
-//
-// When multiple signals match, the most severe (lowest-score) type wins so a
-// Tor exit that also sits in a datacenter ASN is reported as "tor". The
-// IP2Location BIN is consulted last and may override the type with its own
-// proxy_type when it reports a more specific classification.
-//
-// The Evaluator is safe for concurrent use; its underlying readers/lists are
-// swapped atomically by the updaters (SetASN / SetVPN / SetTor / SetIP2) so a
-// refresh never blocks a lookup. With no source loaded it returns a zero-value
-// Quality so the checker degrades gracefully.
+// Package ipquality classifies exit IPs using offline ASN, VPN, Tor and IP2Proxy data.
+// Missing evidence stays unknown; the lowest score among matching signals wins.
 package ipquality
 
 import (
@@ -80,7 +46,7 @@ type Evaluator struct {
 	asn     *geoip2.Reader // may be nil; ASN MMDB
 	vpn     *prefixSet     // may be nil
 	tor     *prefixSet     // may be nil
-	ip2     *Reader        // may be nil; IP2Location/IP2Proxy BIN (PX11 LITE)
+	ip2     *Reader        // may be nil; IP2Proxy BIN (PX1-PX12)
 	enabled bool           // false until at least one source loaded
 }
 
@@ -132,7 +98,7 @@ func (e *Evaluator) SetTor(s *prefixSet) {
 	e.mu.Unlock()
 }
 
-// SetIP2 atomically swaps the IP2Location/IP2Proxy BIN reader. Passing nil
+// SetIP2 atomically swaps the IP2Proxy BIN reader. Passing nil
 // clears it. The reader is owned by the evaluator (closed on swap after a
 // grace period).
 func (e *Evaluator) SetIP2(r *Reader) {
@@ -166,7 +132,7 @@ func (e *Evaluator) Evaluate(_ context.Context, ip string) Quality {
 		return Quality{Score: 0, Type: TypeUnknown}
 	}
 
-	q := Quality{Score: 100, Type: TypeResidential}
+	q := Quality{Score: 100, Type: TypeUnknown}
 
 	// ASN lookup + datacenter keyword detection.
 	if e.asn != nil {
@@ -174,6 +140,9 @@ func (e *Evaluator) Evaluate(_ context.Context, ip string) Quality {
 		if err == nil {
 			q.ASN = int(rec.AutonomousSystemNumber)
 			q.Org = strings.TrimSpace(rec.AutonomousSystemOrganization)
+			if q.ASN != 0 && q.Org != "" {
+				q.Type = TypeResidential
+			}
 			if isDatacenterASN(q.Org) {
 				q.Score = 60
 				q.Type = TypeDatacenter
@@ -192,57 +161,34 @@ func (e *Evaluator) Evaluate(_ context.Context, ip string) Quality {
 		q.Type = TypeTor
 	}
 
-	// IP2Location/IP2Proxy BIN (PX11 LITE) — a dedicated proxy/VPN detection
-	// database. When loaded it both refines the proxy/vpn/tor classification
-	// (it carries is_proxy + proxy_type) and, when the ASN MMDB is absent or
-	// returned no record, fills in ASN/ASName from its own columns. The PX11
-	// is_proxy values: 0=not proxy, 1=proxy, 2=SOCKS, 3=HTTPS proxy, 4=Tor,
-	// 5=hosting/proxy (datacenter exit). proxy_type labels: VPN/TOR/DCH/PUB/WEB/SES.
 	if e.ip2 != nil {
 		if rec, err := e.ip2.Lookup(ip); err == nil {
-			// Backfill ASN/org from the BIN when the MMDB had nothing.
 			if q.ASN == 0 && rec.ASN != "" {
 				q.ASN = safeAtoi(strings.TrimPrefix(rec.ASN, "AS"))
-				if q.ASN == 0 {
-					// Non-numeric ASN: keep 0 but preserve the org text.
-					q.ASN = 0
-				}
 			}
-			if q.Org == "" && rec.ASName != "" {
+			if q.Org == "" {
 				q.Org = rec.ASName
 			}
-			switch rec.IsProxy {
-			case 4:
-				// Tor — most severe.
-				q.Score = 15
-				q.Type = TypeTor
-			case 1, 2, 3:
-				// Proxy / SOCKS / HTTPS proxy.
-				if q.Score > 50 {
-					q.Score = 50
-					q.Type = TypeProxy
-				}
-			case 5:
-				// Hosting/datacenter proxy.
-				if q.Score > 60 {
-					q.Score = 60
-					q.Type = TypeDatacenter
+			score, kind := 100, TypeUnknown
+			switch strings.ToUpper(rec.ProxyType) {
+			case "TOR":
+				score, kind = 15, TypeTor
+			case "VPN":
+				score, kind = 30, TypeVPN
+			case "DCH", "SES", "AIC":
+				score, kind = 60, TypeDatacenter
+			default:
+				if rec.IsProxy > 0 {
+					score, kind = 50, TypeProxy
 				}
 			}
-			// proxy_type VPN is a strong, specific signal even when is_proxy is 0
-			// or 5 (some VPN exits are tagged DCH/hosting rather than is_proxy=1).
-			if strings.EqualFold(rec.ProxyType, "VPN") {
-				if q.Score > 30 {
-					q.Score = 30
-					q.Type = TypeVPN
-				}
-			} else if strings.EqualFold(rec.ProxyType, "TOR") {
-				if q.Score > 15 {
-					q.Score = 15
-					q.Type = TypeTor
-				}
+			if kind != TypeUnknown && score < q.Score {
+				q.Score, q.Type = score, kind
 			}
 		}
+	}
+	if q.Type == TypeUnknown {
+		q.Score = 0
 	}
 	return q
 }

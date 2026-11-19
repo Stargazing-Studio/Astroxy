@@ -194,7 +194,7 @@ func TestReviewSQLCreateTableStatementsPerDriver(t *testing.T) {
 
 	// The metadata table keeps source initialization separate from source records.
 	for _, driver := range []string{driverSQLite, driverMySQL, driverPostgres} {
-		assert.Len(t, sqlCreateTableStatements(driver), 5, "%s table count", driver)
+		assert.Len(t, sqlCreateTableStatements(driver), 7, "%s table count", driver)
 	}
 }
 

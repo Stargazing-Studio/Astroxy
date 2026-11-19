@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sort"
@@ -15,7 +16,25 @@ import (
 
 // handleCheck starts a check run; an already-running one returns the same id.
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
-	id, err := s.sched.TriggerCheck(r.Context())
+	var id string
+	var err error
+	if batch := r.URL.Query().Get("batch"); batch != "" {
+		ids, readErr := s.importBatches.get(batch, s.nowT())
+		if readErr != nil {
+			writeError(w, statusForErr(readErr), readErr)
+			return
+		}
+		scoped, ok := s.sched.(interface {
+			TriggerCheckNodes(context.Context, []string) (string, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, errors.New("selected node checks unavailable"))
+			return
+		}
+		id, err = scoped.TriggerCheckNodes(r.Context(), ids)
+	} else {
+		id, err = s.sched.TriggerCheck(r.Context())
+	}
 	if err != nil && !errors.Is(err, scheduler.ErrAlreadyRunning) {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -29,6 +48,16 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 // batches persist, so this is real progress (also delivered over /api/ws as
 // check.progress events).
 func (s *Server) handleCheckActive(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("latest") == "true" && r.URL.Query().Get("job_id") == "" {
+		if reporter, ok := s.sched.(interface {
+			LatestCheck() (scheduler.CheckStatus, bool)
+		}); ok {
+			if result, found := reporter.LatestCheck(); found {
+				writeJSON(w, http.StatusOK, result)
+				return
+			}
+		}
+	}
 	if id := r.URL.Query().Get("job_id"); id != "" {
 		if reporter, ok := s.sched.(interface {
 			CheckJob(string) (scheduler.CheckStatus, bool)
@@ -40,6 +69,14 @@ func (s *Server) handleCheckActive(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusNotFound, errors.New("check result unavailable; the service may have restarted or a newer check has completed"))
 		return
+	}
+	if reporter, ok := s.sched.(interface {
+		LatestCheck() (scheduler.CheckStatus, bool)
+	}); ok {
+		if result, found := reporter.LatestCheck(); found && result.Running {
+			writeJSON(w, http.StatusOK, result)
+			return
+		}
 	}
 	type progressReporter interface {
 		Progress() (jobID string, done, total, healthy, unhealthy int)

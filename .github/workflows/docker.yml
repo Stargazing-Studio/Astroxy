@@ -54,6 +54,9 @@ jobs:
           # No platforms: override — single-arch keeps the emulated npm build off
           # the critical path (see the header note).
           push: true
+          build-args: |
+            VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.2.0-dev' }}
+            REVISION=${{ github.sha }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

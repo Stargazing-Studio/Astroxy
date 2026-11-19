@@ -182,7 +182,8 @@ type Transport struct {
 const HealthMaxAge = 15 * time.Minute
 
 type Proxy struct {
-	ID                 string // stable hash of host:port:scheme
+	Observation        *ProbeObservation `json:"observation,omitempty"`
+	ID                 string            // stable hash of host:port:scheme
 	Host               string
 	Port               int
 	Scheme             string
@@ -196,6 +197,8 @@ type Proxy struct {
 	HealthExpiresAt    time.Time `json:"health_expires_at,omitempty"`
 	AutoBlacklisted    bool      `json:"auto_blacklisted,omitempty"`
 	QuarantinedUntil   time.Time `json:"quarantined_until,omitempty"`
+	ProbeFailureSince  time.Time `json:"probe_failure_since,omitempty"`
+	UserManaged        bool      `json:"user_managed,omitempty"`
 	ProbeFailureStreak int       `json:"probe_failure_streak,omitempty"`
 	NextCheckAt        time.Time `json:"next_check_at,omitempty"`
 	Alive              bool
@@ -261,7 +264,8 @@ type Proxy struct {
 	IPQualityScore int
 	// IPQualityType is the quality label: residential / datacenter / vpn / tor
 	// / proxy / unknown. Empty when not evaluated.
-	IPQualityType string
+	IPQualityType   string
+	IPQualityStatus string
 	// ASN is the exit IP's Autonomous System number (0 when unknown).
 	ASN int
 	// ASOrg is the exit IP's AS organization name ("" when unknown).

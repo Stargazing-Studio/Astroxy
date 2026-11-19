@@ -133,7 +133,7 @@ func TestWebSocketLegacyStreamRevalidatesSession(t *testing.T) {
 	sc.sub <- scheduler.Event{Type: "check.progress", JobID: "job", Done: 3, Total: 5, Alive: 2, Err: "example"}
 	_, payload, err := c.Read(ctx)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"type":"check.progress","job_id":"job","done":3,"total":5,"healthy":2,"unhealthy":1,"err":"example"}`, string(payload))
+	require.JSONEq(t, `{"type":"check.progress","job_id":"job","done":3,"total":5,"healthy":2,"unhealthy":1,"persisted":3,"skipped":0,"err":"example"}`, string(payload))
 	for _, eventType := range []string{"fetch.start", "fetch.done", "fetch.error"} {
 		sc.sub <- scheduler.Event{Type: eventType, Source: "shared name", SourceID: "source-one", Total: 0, JobID: "fetch", Err: "example"}
 		_, payload, err = c.Read(ctx)

@@ -38,6 +38,7 @@ interface QualityBadgeProps {
   score?: number
   /** residential | datacenter | vpn | tor | proxy | unknown */
   type?: string
+  status?: string
   /** Show the numeric score alongside the type label. Default true. */
   showScore?: boolean
   size?: 'sm' | 'md'
@@ -47,11 +48,12 @@ interface QualityBadgeProps {
 // off the type label + the localized type name + (optionally) the numeric score.
 // When no evaluation ran (score 0, empty type) it renders a muted "—" so the
 // column stays visually consistent rather than empty.
-export function QualityBadge({ score, type, showScore = true, size = 'sm' }: QualityBadgeProps) {
+export function QualityBadge({ score, type, status, showScore = true, size = 'sm' }: QualityBadgeProps) {
   const { t } = useI18n()
   const label = type && typeConfig[type] ? type : 'unknown'
   const cfg = typeConfig[label]
   const evaluated = (score ?? 0) > 0 || (!!type && type !== 'unknown')
+  const reason = status && ['no_exit_ip', 'database_unavailable', 'unknown'].includes(status) ? status : null
 
   if (!evaluated) {
     return (
@@ -61,9 +63,9 @@ export function QualityBadge({ score, type, showScore = true, size = 'sm' }: Qua
           size === 'sm' ? 'h-5 min-w-[1.75rem]' : 'h-6 min-w-[2rem] px-2 text-xs',
           cfg.className,
         )}
-        title={t('quality.notEvaluatedHint')}
+        title={reason ? t(`quality.status.${reason}Hint`) : t('quality.notEvaluatedHint')}
       >
-        —
+        {reason ? t(`quality.status.${reason}`) : '—'}
       </span>
     )
   }

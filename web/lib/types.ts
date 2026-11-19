@@ -39,7 +39,19 @@ export type HealthEventType =
 
 export type LogLevel = 'info' | 'warn' | 'error'
 
+export interface ProbeObservation {
+  checkedAt: string
+  durationMs: number
+  steps: { stage: string; target?: string; state: string; durationMs: number; timeoutMs?: number; error?: string }[]
+}
+
 export interface ProxyNode {
+  recentForward?: { since: string; until: string; success: number; failure: number }
+  observation?: ProbeObservation
+  lastCheck?: string | null
+  healthExpiresAt?: string | null
+  egressIP?: string
+
   id: string
   name: string
   protocol: Protocol
@@ -49,6 +61,7 @@ export interface ProxyNode {
   country?: string
   countryCode?: string
   status: NodeStatus
+  statusReason?: string
   enabled?: boolean
   latency: number
   activeConnections?: number
@@ -70,6 +83,7 @@ export interface ProxyNode {
   ipQualityScore?: number
   /** IP-quality type: residential | datacenter | vpn | tor | proxy | unknown. */
   ipQualityType?: string
+  ipQualityStatus?: string
   /** Exit IP's Autonomous System number (0 when unknown). */
   asn?: number
   /** Exit IP's AS organization name. */
@@ -162,6 +176,7 @@ export interface RuleConfig {
 }
 
 export interface Settings {
+  cleanup?: { enabled: boolean; failures: number; afterSeconds: number; cooldownSeconds: number }
   requiresReload?: boolean
   systemName: string
   logLevel: LogLevelSetting
@@ -252,6 +267,8 @@ export interface ImportParseResult {
 }
 
 export interface ImportResult {
+	batchID: string
+	nodeIDs: string[]
   imported: number
   valid: number
   invalid: number
@@ -382,6 +399,8 @@ export interface Enable2FAConfirmResponse {
 
 // WebSocket event payloads (contract section 6)
 export interface WSCheckProgress {
+  skipped?: number
+  persisted?: number
   done: number
   total: number
   healthy: number
@@ -447,3 +466,35 @@ export type WSEvent =
   | { type: 'fetch.done'; payload: WSFetchDone }
   | { type: 'fetch.error'; payload: WSFetchError }
   | { type: string; payload: unknown }
+export interface ProbeRun {
+  pace?: { processed_per_second: number; estimated_total_s: number; remaining_s: number; freshness_window_s: number; coverage_limited: boolean }
+  id: string; agent_id: string; state: 'running' | 'complete' | 'cancelled'
+  total: number; done: number; healthy: number; unhealthy: number; skipped: number
+  started_at: string; finished_at: string
+}
+export interface ProbeAgent {
+  id: string; name: string; region: string; expected_ip: string; source_ip: string; peer_ip: string
+  enabled: boolean; interval_s: number; last_seen: string; status: 'online' | 'offline' | 'disabled'; run?: ProbeRun
+  controller: string; source_ip_urls: string[] | null; targets: string[] | null; echo_urls: string[] | null
+  timeout_s: number; concurrency: number
+}
+export type ProbeSettings = Pick<ProbeAgent, 'name' | 'region' | 'expected_ip' | 'enabled' | 'interval_s' | 'controller' | 'source_ip_urls' | 'targets' | 'echo_urls' | 'timeout_s' | 'concurrency'>
+export interface ProbeDeployment { controller: string; id: string; token: string; source_ip_urls?: string[] }
+export interface ProbeResult {
+  observation?: ProbeObservation
+  stale_reason?: string
+  parameters?: { targets: string[]; echo_urls: string[]; timeout_s?: number; concurrency?: number }
+  node_id: string; config_hash: string; agent_id: string; run_id: string; name: string; protocol: string
+  source_ip: string; egress_ip: string; state: 'healthy' | 'unavailable' | 'pending' | 'skipped' | 'stale'
+  alive: boolean; latency_ms: number; error: string; skipped?: string; checked_at: string; expires_at: string
+}
+export interface ProbeMatrix {
+  coverage?: Record<string, ProbeCoverage>
+  agents: ProbeAgent[]
+  items: { node_id: string; name: string; protocol: string; results: Record<string, ProbeResult> }[]
+  total: number
+}
+
+export interface ProbeCoverage {
+  total: number; healthy: number; unavailable: number; pending: number; stale: number; skipped: number
+}

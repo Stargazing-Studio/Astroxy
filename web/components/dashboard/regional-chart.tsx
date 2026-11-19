@@ -35,7 +35,7 @@ export function RegionalChart({ data, loading }: RegionalChartProps) {
                   dataKey="region"
                   axisLine={false}
                   tickLine={false}
-                  tick={{ fontSize: 11, fill: 'oklch(0.6 0 0)' }}
+                  tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
                   width={100}
                 />
                 <Tooltip
@@ -54,13 +54,13 @@ export function RegionalChart({ data, loading }: RegionalChartProps) {
                 />
                 <Bar
                   dataKey="count"
-                  fill="oklch(0.7 0.15 260 / 0.3)"
+                  fill="var(--secondary)"
                   radius={[0, 4, 4, 0]}
                   barSize={20}
                 />
                 <Bar
                   dataKey="healthy"
-                  fill="oklch(0.7 0.18 145)"
+                  fill="var(--status-healthy)"
                   radius={[0, 4, 4, 0]}
                   barSize={20}
                 />

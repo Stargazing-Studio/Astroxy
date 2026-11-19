@@ -35,6 +35,8 @@
 首次启动默认密码 `admin`(`config.auth.password`)。浏览器打开
 `http://127.0.0.1:8090/` 登录。
 
+直接运行下载的二进制也会自动创建缺失的 `configs/config.yaml` 和父目录，路径相对于当前工作目录。`-config` 可指定其他路径；已有配置保持原样，语法错误会报错，不会被默认值覆盖。
+
 > ⚠️ **默认口令警告**:`admin` 仅用于首次开箱即用。生产部署**必须**在 `configs/config.yaml` 把 `auth.password` 改成强口令(或换成 bcrypt 哈希,见下),并通过管理 UI 创建 admin 用户、启用 2FA。启动时若检测到仍在用默认口令,日志会打印 `using default password — change it immediately` 警告。
 
 ### 运行模式切换
@@ -121,9 +123,15 @@ GitHub Actions(`.github/workflows/`):
 `next/font/google` 在 **构建期**下载 Inter / JetBrains Mono,因此 CI 的前端构建
 需要到 `fonts.googleapis.com` 的网络出口。
 
+## 多机器、多地区拨测
+
+管理页面的“多地区拨测”可以比较同一个代理从国内、海外和不同运营商网络能否使用。添加探测机后下载独立配置，在目标机器运行 `astroxy probe -config probe.yaml`。中心端展示各探测点的可用性、延迟、来源 IP 和检查进度，并可导出某个探测点当前可用的代理。远程结果独立保存，不覆盖中心端本地健康状态。
+
+部署、权限和结果有效期见 [多地区拨测指南](docs/REGIONAL_PROBES.md)。需要在对应网络实际部署探测端，地区标签描述该机器及网络。
+
 ## 配置
 
-`configs/config.yaml` 是默认配置。关键段:
+`configs/config.yaml` 是运行配置，首次启动时自动生成。默认模板在 [internal/config/templates/config.yaml](internal/config/templates/config.yaml)，Docker 模板在同目录的 `config.docker.yaml`。关键段：
 
 | Section | 用途 |
 |---|---|
@@ -139,7 +147,9 @@ GitHub Actions(`.github/workflows/`):
 | `ip_quality` | `dir`、`asn_sources` / `vpn_sources` / `tor_sources` / `ip2proxy_sources`、`refresh_interval`(24h) |
 | 顶层标量 | `strategy`、`unhealthy_threshold`、`auto_blacklist`、`refresh_on_startup`、`log_level` 等;`auto_refresh` / `refresh_interval_h` / `enable_geoip` / `enable_metrics` 已接入运行时;`preferred_regions` 热应用于入口选节点；`geoip_database` 在重启后选择 GeoIP 查询来源 |
 
-> 顶层 `refresh_on_startup: true` 时,启动先 `fetch` 再 `check`(顺序执行),避免校验仍在拉取中的旧节点。
+> `refresh_on_startup: true` 时，启动先复测已有的可检查节点，忽略它们的旧检查期限；随后刷新来源，再检查新增或到期节点。关闭此选项会保留等待定时任务的行为。页面顶部显示完成数、总数、可用数和不可用数；刷新页面或切换页面后仍可查看进度。
+
+IP 质量评分使用实际出口 IP。出口查询的各个备用接口独立计时；质量数据库加载后，会自动补评已存活且启用的节点。节点表会区分“未取得出口 IP”“质量库未就绪”和“数据库未覆盖”。IP2Proxy 来源支持原始 PX BIN 或包含单个 BIN 的 ZIP；普通 IP2Location 地理库不能用于代理质量评分。分类与分数是离线数据库的判断，不是网站风控通过率。
 
 `entry.enable_multi_port: true` 启用额外的端口范围。例如 `port_range_start: 10000`、`port_range_end: 10002` 会建立 3 个入口，每个都支持 HTTP CONNECT 和 SOCKS5。端口范围包含两端，可只开一个端口，且不能包含独立的 HTTP 或 SOCKS5 端口。所有入口共用认证、健康池、地区偏好、路由和账号粘性策略；端口不固定绑定节点。
 

@@ -45,6 +45,7 @@ interface ImportResultDisplay {
   message: string
   parsed?: ParsedResult
   imported?: number
+  batchID?: string
 }
 
 export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
@@ -53,6 +54,9 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
   const [content, setContent] = useState('')
   const [isImporting, setIsImporting] = useState(false)
   const [isParsing, setIsParsing] = useState(false)
+  const [isStartingCheck, setIsStartingCheck] = useState(false)
+  const [checkError, setCheckError] = useState<string | null>(null)
+  const [checkJobID, setCheckJobID] = useState<string | null>(null)
   const parseRequest = useRef<AbortController | null>(null)
   useEffect(() => () => { parseRequest.current?.abort() }, [])
   const [detectedFormat, setDetectedFormat] = useState<string | null>(null)
@@ -137,7 +141,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
   }
 
   const handleImport = async () => {
-    if (readOnly || !parsedResult) return
+    if (readOnly || !parsedResult || isImporting) return
 
     setIsImporting(true)
 
@@ -148,6 +152,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
         message: t('importPanel.importCompleted'),
         parsed: parsedResult,
         imported: res.imported,
+        batchID: res.batchID,
       })
 
       toast.success(t('importPanel.importCompletedToast'), {
@@ -171,6 +176,21 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
     setParsedResult(null)
     setImportResult(null)
     setDetectedFormat(null)
+    setCheckError(null)
+    setCheckJobID(null)
+  }
+
+  const handleCheck = async () => {
+    if (readOnly || isStartingCheck || !importResult?.batchID) return
+    setIsStartingCheck(true)
+    setCheckError(null)
+    try {
+      const job = await api.check.start(importResult.batchID)
+      setCheckJobID(job.job_id)
+      window.dispatchEvent(new CustomEvent('check:started', { detail: job.job_id }))
+    } catch (err) {
+      setCheckError(err instanceof ApiError && err.status === 409 ? t('importPanel.checkBusy') : err instanceof ApiError && err.status === 410 ? t('importPanel.batchExpired') : err instanceof Error ? err.message : t('importPanel.checkFailed'))
+    } finally { setIsStartingCheck(false) }
   }
 
   return (
@@ -184,6 +204,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
 
         <Textarea
           value={content}
+          aria-label={t('importPanel.importTitle')}
           onChange={(e) => {
             parseRequest.current?.abort()
             parseRequest.current = null
@@ -192,13 +213,15 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
             detectFormat(e.target.value)
             setParsedResult(null)
             setImportResult(null)
+            setCheckError(null)
+            setCheckJobID(null)
           }}
           placeholder={t('importPanel.placeholder')}
-          className="mt-4 h-[200px] resize-none font-mono text-xs"
-          disabled={readOnly || isImporting}
+          className="mt-4 h-[200px] resize-y font-mono text-base sm:text-sm"
+          disabled={readOnly || isImporting || isStartingCheck}
         />
 
-        <div className="mt-4 flex items-center justify-between">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-4">
             <span className="text-xs text-muted-foreground">
               {t('importPanel.linesCount', { count: content.trim().split('\n').filter(l => l.trim()).length })}
@@ -215,7 +238,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
               variant="outline"
               size="sm"
               onClick={handleReset}
-              disabled={!content || isImporting || isParsing}
+              disabled={!content || isImporting || isParsing || isStartingCheck}
             >
               {t('importPanel.clear')}
             </Button>
@@ -239,7 +262,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
               <Button
                 size="sm"
                 onClick={handleImport}
-                disabled={readOnly || isImporting || parsedResult.valid === 0}
+                disabled={readOnly || isImporting || parsedResult.valid === 0 || importResult?.success}
                 className="gap-2"
               >
                 {isImporting ? (
@@ -337,18 +360,24 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
                 >
                   {importResult.message}
                 </p>
-                <p className="mt-1 text-xs text-muted-foreground">
+                {importResult.success && <p className="mt-1 text-sm text-muted-foreground">
                   {t('importPanel.addedToPool', { count: importResult.imported ?? 0 })}
-                </p>
-                <div className="mt-3 flex items-center gap-2">
-                  <Button size="sm" variant="outline" onClick={handleReset}>
+                </p>}
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Button size="sm" variant="outline" onClick={handleReset} disabled={isStartingCheck}>
                     {t('importPanel.importMore')}
                   </Button>
-                  <Button size="sm" onClick={() => router.push('/nodes')} className="gap-2">
-                    {t('importPanel.goToNodes')}
+                  {importResult.success && <Button size="sm" onClick={() => router.push(importResult.batchID ? `/nodes?batch=${encodeURIComponent(importResult.batchID)}` : '/nodes')} className="gap-2">
+                    {t(importResult.batchID ? 'importPanel.viewBatch' : 'importPanel.goToNodes')}
                     <ArrowRight className="h-3 w-3" />
-                  </Button>
+                  </Button>}
+                  {importResult.success && importResult.batchID && !readOnly && <Button size="sm" variant="outline" onClick={handleCheck} disabled={isStartingCheck || !!checkJobID}>
+                    {isStartingCheck && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                    {t('importPanel.checkBatch')}
+                  </Button>}
                 </div>
+                {checkJobID && <p role="status" className="mt-2 text-sm">{t('importPanel.checkStarted')}</p>}
+                {checkError && <p role="alert" className="mt-2 break-words text-sm text-destructive">{checkError}</p>}
               </div>
             </div>
           </div>
@@ -362,7 +391,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
           {t('importPanel.supportedFormatsDesc')}
         </p>
 
-        <div className="mt-4 grid grid-cols-5 gap-3">
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           {supportedFormats.map((format) => (
             <div
               key={format.labelKey}
@@ -378,7 +407,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
                 detectedFormat === format.id ? 'text-primary' : 'text-muted-foreground'
               )} />
               <span className="text-xs font-medium text-foreground">{t(format.labelKey)}</span>
-              <span className="text-[10px] text-muted-foreground">{t(format.hintKey)}</span>
+              <span className="text-xs text-muted-foreground">{t(format.hintKey)}</span>
             </div>
           ))}
         </div>
@@ -400,6 +429,7 @@ export function ImportPanel({ readOnly = false }: { readOnly?: boolean }) {
             onClick={async () => {
               try {
                 const text = await api.nodes.export({}, 'plain')
+                if (!text.trim()) { toast.error(t('importPanel.emptyExport')); return }
                 const blob = new Blob([text], { type: 'text/plain' })
                 const url = URL.createObjectURL(blob)
                 const a = document.createElement('a')

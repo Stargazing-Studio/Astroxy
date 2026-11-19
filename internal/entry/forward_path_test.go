@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,132 +264,23 @@ func TestHandleConnectionAbandonedNodeRecordFailure(t *testing.T) {
 	assert.Empty(t, bl.hits)
 }
 
-// --- A4: pipe idle-timeout firing --------------------------------------------
-
-// TestPipeIdleTimeoutFires verifies the pipe idle deadline tears the tunnel
-// down when both sides go silent. Both copyTo goroutines block on Read with a
-// refreshable deadline set to now+idle; with no bytes flowing, neither read
-// ever succeeds, so each Read returns os.ErrDeadlineExceeded after idle and
-// pipe returns. We can't flow a byte AND test idle: pipe's two directions are
-// cross-wired (a.Write feeds b.Read and b.Write feeds a.Read), so a single
-// byte echoes between the copyTo goroutines forever, continuously refreshing
-// the deadline. The silent path is the correct way to exercise the idle branch.
-//
-// net.Pipe ignores SetReadDeadline (records but never enforces it), so a
-// blocked Read on a silent pipe never returns — pipe would hang forever. The
-// deadlineConn below wraps an io.Pipe pair and actually enforces the deadline
-// by racing the blocked Read against a timer.
 func TestPipeIdleTimeoutFires(t *testing.T) {
-	a, b := newDeadlineConnPair(t)
-	idle := 100 * time.Millisecond
+	a, client := net.Pipe()
+	b, remote := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	defer client.Close()
+	defer remote.Close()
 	done := make(chan struct{})
 	var up, down uint64
-	go func() {
-		up, down, _ = pipe(a, b, idle)
-		close(done)
-	}()
-	// Both sides silent: no writes. pipe must return within a small multiple
-	// of idle, not block forever.
+	var err error
+	go func() { up, down, err = pipe(a, b, 100*time.Millisecond); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("pipe did not return within idle window")
 	}
-	// No bytes flowed in either direction.
-	assert.Equal(t, uint64(0), atomic.LoadUint64(&up))
-	assert.Equal(t, uint64(0), atomic.LoadUint64(&down))
+	require.NoError(t, err)
+	require.Zero(t, up)
+	require.Zero(t, down)
 }
-
-// deadlineConn is a net.Conn wrapper around a paired io.Pipe reader/writer that
-// honors SetReadDeadline by failing a blocked read past the deadline. It is the
-// minimum needed to exercise pipe's idle-timeout path in-memory: net.Pipe
-// ignores SetReadDeadline (the deadline is recorded but never enforced), and
-// a blocking read on a silent pipe never returns, so pipe's refreshable-deadline
-// loop can't fire its idle-timeout branch against a bare net.Pipe.
-//
-// The deadline is enforced only when a read is pending when it elapses: a
-// goroutine races the pipe Read against a timer; whichever wins returns first.
-// This mirrors how a real TCP conn behaves under SetReadDeadline and is enough
-// for the idle-timeout path, which only ever has one Read outstanding per
-// direction at a time.
-type deadlineConn struct {
-	rw        io.ReadWriter
-	mu        sync.Mutex
-	rdeadline time.Time
-}
-
-func newDeadlineConnPair(t *testing.T) (*deadlineConn, *deadlineConn) {
-	t.Helper()
-	ar, bw := io.Pipe()
-	br, aw := io.Pipe()
-	a := &deadlineConn{rw: struct {
-		io.Reader
-		io.Writer
-	}{ar, aw}}
-	b := &deadlineConn{rw: struct {
-		io.Reader
-		io.Writer
-	}{br, bw}}
-	return a, b
-}
-
-func (c *deadlineConn) Read(p []byte) (int, error) {
-	c.mu.Lock()
-	dl := c.rdeadline
-	c.mu.Unlock()
-	if !dl.IsZero() {
-		remaining := time.Until(dl)
-		if remaining <= 0 {
-			return 0, os.ErrDeadlineExceeded
-		}
-		// Race the pipe read against the remaining deadline. io.Pipe.Read blocks
-		// until the writer side writes or closes, so without the timer a silent
-		// peer blocks forever; the timer returns ErrDeadlineExceeded so pipe's
-		// idle-timeout branch fires. The loser of the race is abandoned (a closed
-		// pipe cancels the reader; the reader goroutine is GC'd once the writer
-		// side closes), which the test never does — it just reads once.
-		timer := time.NewTimer(remaining)
-		defer timer.Stop()
-		ch := make(chan readResult, 1)
-		go func() {
-			n, err := c.rw.Read(p)
-			ch <- readResult{n: n, err: err}
-		}()
-		select {
-		case r := <-ch:
-			return r.n, r.err
-		case <-timer.C:
-			// Deadline elapsed. Close the underlying pipe reader to unblock the
-			// abandoned goroutine rather than leaking it waiting on a silent peer.
-			if cl, ok := c.rw.(interface{ Close() error }); ok {
-				_ = cl.Close()
-			}
-			return 0, os.ErrDeadlineExceeded
-		}
-	}
-	return c.rw.Read(p)
-}
-
-type readResult struct {
-	n   int
-	err error
-}
-
-func (c *deadlineConn) Write(p []byte) (int, error) { return c.rw.Write(p) }
-func (c *deadlineConn) Close() error {
-	type closer interface{ Close() error }
-	if cl, ok := c.rw.(closer); ok {
-		return cl.Close()
-	}
-	return nil
-}
-func (c *deadlineConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.rdeadline = t
-	c.mu.Unlock()
-	return nil
-}
-func (c *deadlineConn) SetDeadline(t time.Time) error    { return c.SetReadDeadline(t) }
-func (c *deadlineConn) SetWriteDeadline(time.Time) error { return nil }
-func (*deadlineConn) LocalAddr() net.Addr                { return nil }
-func (*deadlineConn) RemoteAddr() net.Addr               { return nil }

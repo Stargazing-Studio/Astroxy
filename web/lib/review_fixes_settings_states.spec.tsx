@@ -28,6 +28,7 @@ vi.mock('@/lib/api', () => {
   return {
     ApiError,
     api: {
+      nodes: { cleanupStatus: vi.fn().mockResolvedValue({lastRun: "0001-01-01T00:00:00Z", removed:0, protected:0}) },
       config: { get: vi.fn(), save: vi.fn(), reload: vi.fn(), import: vi.fn() },
       entryKeys: { list: vi.fn() },
       system: { health: vi.fn(), restore: vi.fn() },
@@ -89,7 +90,7 @@ it('selects an online GeoIP provider and keeps the server restart requirement', 
     expect(screen.getByRole('status').textContent).toContain('Restart the Astroxy service')
     fireEvent.keyDown(trigger, { key: 'ArrowDown' })
     fireEvent.click(await screen.findByRole('option', { name: 'IPinfo' }))
-    const section = screen.getByText('IP geolocation').closest('.rounded-2xl')!
+    const section = screen.getByRole('heading', { name: 'GeoIP' }).closest('section')!
     fireEvent.click(within(section as HTMLElement).getByRole('button', { name: 'Discard edits' }))
     expect(trigger.textContent).toContain('IP2Location.io')
     expect(api.config.save).toHaveBeenCalledOnce()
@@ -119,7 +120,7 @@ it('saves a region preference when GeoIP is off and discards edits back to the s
     fireEvent.click(await screen.findByRole('option', { name: 'Oceania' }))
     expect(trigger.textContent).toContain('Oceania')
     expect(saveButton().disabled).toBe(false)
-    const section = screen.getByText('Load Balancing').closest('.rounded-2xl')!
+    const section = screen.getByRole('heading', { name: 'Load Balancing' }).closest('section')!
     fireEvent.click(within(section as HTMLElement).getByRole('button', { name: 'Discard edits' }))
     expect(trigger.textContent).toContain('Europe')
     expect(saveButton().disabled).toBe(true)
@@ -494,4 +495,21 @@ it('keeps the import confirmation open while the replacement request is running'
   await act(async () => { fail(new Error('disk full')) })
   expect(screen.getByRole('alertdialog')).toBeTruthy()
   expect((confirm as HTMLButtonElement).disabled).toBe(false)
+})
+
+
+it('saves cleanup settings and rejects a cleared failure count', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({ cleanup: { enabled: true, failures: 3, afterSeconds: 1800, cooldownSeconds: 86400 } } as never)
+  vi.mocked(api.config.save).mockResolvedValue({ ok: true, requiresReload: false })
+  renderPage()
+  const count = await screen.findByLabelText('Consecutive failures')
+  fireEvent.change(count, { target: { value: '' } })
+  fireEvent.click(saveButton())
+  expect(count.getAttribute('aria-invalid')).toBe('true')
+  expect(document.getElementById(count.getAttribute('aria-describedby')!)?.textContent).toContain('Enter an integer from 2 to 100')
+  expect(api.config.save).not.toHaveBeenCalled()
+  fireEvent.change(count, { target: { value: '4' } })
+  fireEvent.change(screen.getByLabelText('Failure observation window (seconds)'), { target: { value: '3600' } })
+  fireEvent.click(saveButton())
+  await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({ cleanup: { enabled: true, failures: 4, afterSeconds: 3600, cooldownSeconds: 86400 } })))
 })

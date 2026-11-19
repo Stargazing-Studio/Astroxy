@@ -8,6 +8,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 SKIP_WEB=0
+VERSION="${VERSION:-0.2.0-dev}"
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+  echo 'Invalid VERSION' >&2
+  exit 2
+fi
 for arg in "$@"; do
   case "$arg" in
     --skip-web) SKIP_WEB=1 ;;
@@ -37,7 +42,10 @@ cp -r web/out/. internal/web/dist/
 # --- 3. Go build with the dist tag ---------------------------------------
 echo "==> Building Go binary (tags: dist)"
 mkdir -p bin
-go build -tags dist -o bin/astroxy ./cmd/astroxy
+revision="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+go build -tags dist -trimpath \
+  -ldflags "-s -w -X main.version=$VERSION -X github.com/Stargazing-Studio/Astroxy/internal/api.version=$VERSION -X github.com/Stargazing-Studio/Astroxy/internal/api.build=$revision" \
+  -o bin/astroxy ./cmd/astroxy
 
 echo ""
 echo "Done. Binary: bin/astroxy"

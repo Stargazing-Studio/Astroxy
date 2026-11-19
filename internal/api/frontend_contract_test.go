@@ -27,6 +27,10 @@ func (s *checkResultScheduler) CheckJob(id string) (scheduler.CheckStatus, bool)
 	return s.result, id == s.result.JobID
 }
 
+func (s *checkResultScheduler) LatestCheck() (scheduler.CheckStatus, bool) {
+	return s.result, s.result.JobID != ""
+}
+
 func TestCheckStatusRecoversTerminalResultAndReportsMissingJob(t *testing.T) {
 	s, _, _, a := newServer(t)
 	s.sched = &checkResultScheduler{result: scheduler.CheckStatus{JobID: "job", Total: 10, Done: 3, Healthy: 2, Unhealthy: 1, Err: "disk full"}}
@@ -42,6 +46,12 @@ func TestCheckStatusRecoversTerminalResultAndReportsMissingJob(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, w.Code)
 	w = do(s, "GET", "/api/check/active", token)
 	assert.JSONEq(t, `{}`, w.Body.String())
+	w = do(s, "GET", "/api/check/active?latest=true", token)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	assert.Equal(t, "job", result.JobID)
+	assert.Equal(t, 3, result.Done)
+	assert.False(t, result.Running)
 }
 
 func TestSourcePatchRejectsInvalidValuesWithoutChangingRecord(t *testing.T) {

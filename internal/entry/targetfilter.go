@@ -20,11 +20,6 @@ import (
 // before any upstream dial so SSRF (forwarding to the operator's own admin API,
 // cloud metadata endpoints, or other RFC 1918 / link-local addresses) is denied
 // by default.
-//
-// The filter is intentionally conservative: when in doubt it refuses. This is
-// the correct trade-off for a proxy entrypoint — a false positive merely
-// prompts the operator to set AllowPrivateTargets, while a false negative
-// leaks internal services to an untrusted client.
 type targetFilterConfig struct {
 	// allowPrivate, when true, skips every IP-based block. Reserved for trusted
 	// intranet deployments where the entry listener deliberately forwards to
@@ -81,6 +76,9 @@ func (c targetFilterConfig) isBlockedTarget(ctx context.Context, host string) (b
 		resolve = defaultResolveHost
 	}
 	ips, err := resolve(ctx, host)
+	if err == nil && len(ips) == 0 {
+		err = &net.DNSError{Err: "no addresses returned", Name: host, IsNotFound: true}
+	}
 	if err != nil {
 		// Resolution failure is treated as blocked: we cannot prove the target
 		// is safe, so refuse rather than tunnel to an unknown address. The
@@ -94,6 +92,12 @@ func (c targetFilterConfig) isBlockedTarget(ctx context.Context, host string) (b
 		}
 	}
 	return false, nil
+}
+
+func (s *Service) checkTarget(ctx context.Context, host string) (bool, error) {
+	resolveCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout())
+	defer cancel()
+	return s.snapshotFilter().isBlockedTarget(resolveCtx, host)
 }
 
 // isPrivateIP reports whether ip is in a private, loopback, link-local,

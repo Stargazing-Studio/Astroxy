@@ -207,7 +207,33 @@ type CheckerConfig struct {
 }
 
 // SchedulerConfig holds the periodic fetch / check intervals.
+type CleanupConfig struct {
+	Enabled   bool `yaml:"enabled" json:"enabled"`
+	Failures  int  `yaml:"failures" json:"failures"`
+	AfterS    int  `yaml:"after_s" json:"afterSeconds"`
+	CooldownS int  `yaml:"cooldown_s" json:"cooldownSeconds"`
+}
+
+func DefaultCleanup() CleanupConfig {
+	return CleanupConfig{Enabled: true, Failures: 3, AfterS: 1800, CooldownS: 86400}
+}
+
+func (c CleanupConfig) Validate() error {
+	if c.Failures < 2 || c.Failures > 100 {
+		return fmt.Errorf("cleanup.failures must be between 2 and 100")
+	}
+	if c.AfterS < 60 || c.AfterS > 2592000 {
+		return fmt.Errorf("cleanup.afterSeconds must be between 60 and 2592000")
+	}
+	if c.CooldownS < 60 || c.CooldownS > 2592000 {
+		return fmt.Errorf("cleanup.cooldownSeconds must be between 60 and 2592000")
+	}
+	return nil
+}
+
 type SchedulerConfig struct {
+	Cleanup *CleanupConfig `yaml:"cleanup,omitempty"`
+
 	FetchIntervalS int `yaml:"fetch_interval_s"`
 	CheckIntervalS int `yaml:"check_interval_s"`
 	// NodeTTLS is the per-node time-to-live in seconds. When > 0, every fetched
@@ -471,6 +497,10 @@ func (c *Config) ApplyDefaults() {
 	// NodeTTLS defaults to 0 (disabled) — nodes live indefinitely unless an
 	// operator opts into age-based expiry. Do not force a non-zero default; a
 	// surprise reaper deleting nodes would surprise existing deployments.
+	if c.Scheduler.Cleanup == nil {
+		policy := DefaultCleanup()
+		c.Scheduler.Cleanup = &policy
+	}
 	if c.Scheduler.ReaperIntervalS <= 0 {
 		c.Scheduler.ReaperIntervalS = 3600 // 1h
 	}
@@ -674,6 +704,11 @@ func (c *Config) Validate() error {
 	} {
 		if int64(value.n) > int64((1<<63-1)/value.unit) {
 			return fmt.Errorf("%s exceeds the supported duration range", value.name)
+		}
+	}
+	if c.Scheduler.Cleanup != nil {
+		if err := c.Scheduler.Cleanup.Validate(); err != nil {
+			return err
 		}
 	}
 	if c.Scheduler.NodeTTLS < 0 {

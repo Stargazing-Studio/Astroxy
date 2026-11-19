@@ -3,6 +3,7 @@ import { Inter, JetBrains_Mono } from 'next/font/google'
 import { Analytics } from '@vercel/analytics/next'
 import './globals.css'
 import { ThemeProvider } from '@/components/theme-provider'
+import { NavigationGuard } from '@/lib/navigation-guard'
 import { AuthProvider } from '@/lib/auth-context'
 import { I18nProvider } from '@/lib/i18n'
 import { Toaster } from '@/components/ui/sonner'
@@ -19,8 +20,7 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: 'Astroxy - Proxy Pool Control Panel',
-  description: 'Premium proxy pool operations dashboard for power users',
-  generator: 'v0.app',
+  description: 'Manage proxies, compare network availability, and connect clients.',
 }
 
 export default function RootLayout({
@@ -46,7 +46,7 @@ export default function RootLayout({
               i18n context above it. Nesting AuthProvider outside I18nProvider
               throws "useI18n must be used within I18nProvider" during prerender. */}
           <I18nProvider>
-            <AuthProvider>{children}</AuthProvider>
+            <NavigationGuard><AuthProvider>{children}</AuthProvider></NavigationGuard>
             <Toaster closeButton />
           </I18nProvider>
         </ThemeProvider>

@@ -468,6 +468,9 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 		return 0, 0, err
 	}
 	defer upstream.Close()
+	if sample, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok && sample.onEstablished != nil {
+		sample.onEstablished()
+	}
 	if sample, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok && sample.traffic != nil {
 		sample.trafficReported = true
 		return pipeContext(ctx, client, upstream, forwardIdleTimeout(ctx), sample.traffic)
@@ -483,6 +486,7 @@ func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.
 type forwardSample struct {
 	connectMs       int64
 	established     bool
+	onEstablished   func()
 	traffic         func(up, down uint64)
 	trafficReported bool
 }
@@ -527,6 +531,8 @@ type idleTimeoutKey struct{}
 // handshakeTimeoutKey is the context key for the upstream handshake timeout.
 type handshakeTimeoutKey struct{}
 
+type connectDeadlineKey struct{}
+
 // dialNode dials the upstream proxy and prepares it to reach target. For
 // ss/vmess/trojan/socks4/hysteria2/anytls it uses the shared proxydial package
 // for a real protocol handshake addressed to target. For HTTP/HTTPS it issues a
@@ -534,7 +540,11 @@ type handshakeTimeoutKey struct{}
 // handshake. The returned net.Conn is already handshaked and addressed to
 // target so the caller can pipe bytes directly.
 func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, forwardHandshakeTimeout(ctx))
+	deadline := time.Now().Add(forwardHandshakeTimeout(ctx))
+	if shared, ok := ctx.Value(connectDeadlineKey{}).(time.Time); ok && shared.Before(deadline) {
+		deadline = shared
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	return proxydial.DialWith(ctx, node, target, f.dialer)
 }

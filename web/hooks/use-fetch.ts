@@ -1,11 +1,14 @@
 'use client'
 
+import type { RefreshRequest } from '@/lib/page-refresh'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 export interface FetchState<T> {
   data: T | null
   loading: boolean
   error: string | null
+  updatedAt: Date | null
+  pollPaused: boolean
 }
 
 export interface UseFetchOptions {
@@ -18,15 +21,19 @@ export function useFetch<T>(
   fetcher: (signal?: AbortSignal) => Promise<T>,
   deps: ReadonlyArray<unknown> = [],
   options: UseFetchOptions = {},
-): FetchState<T> & { refresh: () => Promise<void>; setData: (d: T | null) => void } {
+): FetchState<T> & { refresh: () => Promise<boolean>; setData: (d: T | null) => void } {
   const { pollMs = 0, skipInitial = false } = options
+  const pollMsRef = useRef(pollMs)
+  pollMsRef.current = pollMs
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
+  const [pollPaused, setPollPaused] = useState(false)
   const [data, setData] = useState<T | null>(null)
   const [loading, setLoading] = useState(!skipInitial)
   const [error, setError] = useState<string | null>(null)
   const fetcherRef = useRef(fetcher)
   fetcherRef.current = fetcher
   const mountedRef = useRef(false)
-  const requestRef = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null)
+  const requestRef = useRef<{ controller: AbortController; promise: Promise<boolean> } | null>(null)
   const pollErrors = useRef(0)
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -36,7 +43,7 @@ export function useFetch<T>(
   }, [])
 
   const run = useCallback((foreground: boolean) => {
-    if (!mountedRef.current) return Promise.resolve()
+    if (!mountedRef.current) return Promise.resolve(false)
     if (!foreground && requestRef.current) return requestRef.current.promise
     requestRef.current?.controller.abort()
     const controller = new AbortController()
@@ -53,15 +60,22 @@ export function useFetch<T>(
     const promise = (async () => {
       try {
         const result = await pending
-        if (!mountedRef.current || controller.signal.aborted) return
+        if (!mountedRef.current || controller.signal.aborted) return false
         setData(result)
+        setUpdatedAt(new Date())
         setError(null)
         pollErrors.current = 0
+        return true
       } catch (err) {
-        if (!mountedRef.current || controller.signal.aborted) return
+        if (!mountedRef.current || controller.signal.aborted) return false
         setError(err instanceof Error ? err.message : 'Failed to load data')
         pollErrors.current += 1
-        if (pollErrors.current >= 3) stopPolling()
+        if (pollErrors.current >= 3 && pollMsRef.current > 0) {
+          stopPolling()
+          setPollPaused(true)
+          window.dispatchEvent(new Event('app:poll-paused'))
+        }
+        return false
       } finally {
         if (requestRef.current?.controller === controller) {
           requestRef.current = null
@@ -75,11 +89,12 @@ export function useFetch<T>(
 
   const startPolling = useCallback(() => {
     stopPolling()
-    if (pollMs > 0) pollTimer.current = setInterval(() => { void run(false) }, pollMs)
-  }, [pollMs, run, stopPolling])
+    if (pollMs > 0 && !skipInitial && document.visibilityState !== 'hidden') pollTimer.current = setInterval(() => { void run(false) }, pollMs)
+  }, [pollMs, skipInitial, run, stopPolling])
 
   const refresh = useCallback(() => {
     pollErrors.current = 0
+    setPollPaused(false)
     startPolling()
     return run(true)
   }, [run, startPolling])
@@ -88,6 +103,8 @@ export function useFetch<T>(
     mountedRef.current = true
     pollErrors.current = 0
     setData(null)
+    setUpdatedAt(null)
+    setPollPaused(false)
     setError(null)
     setLoading(!skipInitial)
     if (!skipInitial) void run(true)
@@ -99,13 +116,32 @@ export function useFetch<T>(
       stopPolling()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, run, skipInitial, startPolling, stopPolling])
+  }, [...deps, run, skipInitial, stopPolling])
 
   useEffect(() => {
-    const handler = () => { void refresh() }
+    if (!pollPaused) startPolling()
+    return stopPolling
+  }, [pollPaused, startPolling, stopPolling])
+
+  useEffect(() => {
+    if (skipInitial || pollMs <= 0) return
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') { stopPolling(); return }
+      if (!pollPaused) { startPolling(); void run(false) }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [skipInitial, pollMs, pollPaused, startPolling, stopPolling, run])
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      if (skipInitial) return
+      const result = refresh()
+      ;(event as CustomEvent<RefreshRequest>).detail?.waitUntil(result)
+    }
     window.addEventListener('app:refresh', handler)
     return () => window.removeEventListener('app:refresh', handler)
-  }, [refresh])
+  }, [refresh, skipInitial])
 
-  return { data, loading, error, refresh, setData }
+  return { data, loading, error, updatedAt, pollPaused, refresh, setData }
 }

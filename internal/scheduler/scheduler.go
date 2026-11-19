@@ -26,14 +26,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/checker"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
+	"github.com/Stargazing-Studio/Astroxy/internal/probe"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
@@ -96,6 +100,7 @@ type Event struct {
 	Done     int
 	Total    int
 	Alive    int
+	Skipped  int
 	Err      string
 	Source   string // source name for fetch events
 	SourceID string
@@ -103,8 +108,10 @@ type Event struct {
 
 // Config holds the loop intervals.
 type Config struct {
-	FetchInterval time.Duration
-	CheckInterval time.Duration
+	Cleanup         config.CleanupConfig
+	ProbeParameters probe.Parameters
+	FetchInterval   time.Duration
+	CheckInterval   time.Duration
 	// RefreshOnStartup controls the startup kick: when true (the default the API
 	// layer applies) Start() runs an immediate fetch+check on boot so a freshly
 	// restarted instance re-acquires its proxy set and re-probes liveness instead
@@ -146,6 +153,7 @@ type Scheduler struct {
 	// across a blocking operation, so a writer is never starved by a reader.
 	mu               sync.Mutex
 	activeJob        string // job id of an in-flight check, "" when idle
+	activeCheckIDs   []string
 	lastCheck        CheckStatus
 	stopping         bool
 	startedAt        time.Time
@@ -177,11 +185,14 @@ type Scheduler struct {
 	progDone      int
 	progTotal     int
 	progAlive     int
+	progSkipped   int
 	progUnhealthy int
 
 	subs   map[chan Event]struct{}
 	subsMu sync.RWMutex
 
+	cleanupStatus CleanupStatus
+	activeLookup  func(string) int
 	// rootCtx is the long-lived background context manual triggers
 	// (TriggerCheck / RefreshSource / RefreshAll) run under. It must NOT be the
 	// per-request context the API passes in, because that is cancelled the moment
@@ -441,8 +452,8 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	ttl := s.snapshotNodeTTL()
 	s.nodeWriteGuard.Lock()
 	defer s.nodeWriteGuard.Unlock()
+	sources := make(map[string]store.Source)
 	if s.sourceStore != nil {
-		sources := make(map[string]store.Source)
 		out := fresh[:0]
 		for _, p := range fresh {
 			if p.SourceID != "" {
@@ -470,6 +481,18 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	if len(fresh) == 0 {
 		return nil
 	}
+	retired, err := s.store.Retirements(ctx)
+	if err != nil {
+		return err
+	}
+	allowed := fresh[:0]
+	for _, p := range fresh {
+		if r, ok := retired[model.ConfigHashOf(p)]; ok && s.clock.Now().Before(r.Until) {
+			continue
+		}
+		allowed = append(allowed, p)
+	}
+	fresh = allowed
 	ids := make([]string, 0, 2*len(fresh))
 	for i := range fresh {
 		fresh[i].ConfigHash = model.ConfigHashOf(fresh[i])
@@ -483,18 +506,34 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 		return err
 	}
 	legacy := make(map[string]string)
+	manualSources := map[string]bool{}
 	for i := range fresh {
 		f := &fresh[i]
 		old, ok := byID[f.ID]
-		if !ok {
-			key := model.LegacyProxyID(*f)
-			old, ok = byID[key]
-			ok = ok && model.ConfigHashOf(old) == f.ConfigHash
-			if ok && key != f.ID {
-				legacy[f.ID] = key
+		key := model.LegacyProxyID(*f)
+		if previous, found := byID[key]; found && key != f.ID && model.ConfigHashOf(previous) == f.ConfigHash {
+			legacy[f.ID] = key
+			if !ok {
+				old, ok = previous, true
 			}
 		}
 		if ok {
+			if old.SourceID != "" && !old.UserManaged {
+				manual, seen := manualSources[old.SourceID]
+				if !seen {
+					src, found := sources[old.SourceID]
+					var err error
+					if !found {
+						src, err = s.store.GetSource(ctx, old.SourceID)
+					}
+					if err != nil && !errors.Is(err, store.ErrSourceNotFound) {
+						return err
+					}
+					manual = err == nil && src.Type == "manual"
+					manualSources[old.SourceID] = manual
+				}
+				old.UserManaged = manual
+			}
 			preserveStoredState(f, old, ttl, s.clock.Now(), false)
 		} else if ttl > 0 && f.Source != "manual" {
 			f.ExpiresAt = s.clock.Now().Add(ttl)
@@ -512,16 +551,23 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 }
 
 func preserveStoredState(f *model.Proxy, old model.Proxy, nodeTTL time.Duration, now time.Time, noTTL bool) {
+	f.UserManaged = old.UserManaged || old.Source == "manual"
+	if f.UserManaged {
+		f.Source, f.SourceID = old.Source, old.SourceID
+	}
+	f.Observation = old.Observation
 	f.Alive = old.Alive
 	f.HealthExpiresAt = old.HealthExpiresAt
 	f.AutoBlacklisted = old.AutoBlacklisted
 	f.QuarantinedUntil = old.QuarantinedUntil
 	f.ProbeFailureStreak = old.ProbeFailureStreak
+	f.ProbeFailureSince = old.ProbeFailureSince
 	f.NextCheckAt = old.NextCheckAt
 	f.Name = old.Name
 	f.Tags = old.Tags
 	f.IPQualityScore = old.IPQualityScore
 	f.IPQualityType = old.IPQualityType
+	f.IPQualityStatus = old.IPQualityStatus
 	f.ASN = old.ASN
 	f.ASOrg = old.ASOrg
 	if old.LatencyMs > 0 {
@@ -573,7 +619,7 @@ func preserveStoredState(f *model.Proxy, old model.Proxy, nodeTTL time.Duration,
 	if old.EgressIP != "" {
 		f.EgressIP = old.EgressIP
 	}
-	if !noTTL && nodeTTL > 0 && f.Source != "manual" {
+	if !noTTL && nodeTTL > 0 && !f.UserManaged && f.Source != "manual" {
 		f.ExpiresAt = now.Add(nodeTTL)
 	}
 }
@@ -603,7 +649,7 @@ func (s *Scheduler) Unsubscribe(ch chan Event) {
 func (s *Scheduler) publish(ev Event) {
 	if ev.Type == "check.done" {
 		s.mu.Lock()
-		s.lastCheck = CheckStatus{JobID: ev.JobID, Done: ev.Done, Total: ev.Total, Healthy: ev.Alive, Unhealthy: max(0, ev.Done-ev.Alive), Err: ev.Err}
+		s.lastCheck = CheckStatus{JobID: ev.JobID, Done: ev.Done, Total: ev.Total, Healthy: ev.Alive, Unhealthy: max(0, ev.Done-ev.Alive-ev.Skipped), Skipped: ev.Skipped, Persisted: max(0, ev.Done-ev.Skipped), Err: ev.Err}
 		s.mu.Unlock()
 	}
 	s.subsMu.RLock()
@@ -620,9 +666,14 @@ func (s *Scheduler) publish(ev Event) {
 		et := eventbus.EventType(ev.Type)
 		switch ev.Type {
 		case "check.progress":
-			s.bus.Publish(eventbus.CheckProgress(ev.Done, ev.Total, ev.Alive, max(0, ev.Done-ev.Alive), ev.JobID))
+			out := eventbus.CheckProgress(ev.Done, ev.Total, ev.Alive, max(0, ev.Done-ev.Alive-ev.Skipped), ev.JobID)
+			out.Skipped = ev.Skipped
+			out.Persisted = max(0, ev.Done-ev.Skipped)
+			s.bus.Publish(out)
 		case "check.done":
-			out := eventbus.CheckDone(ev.Done, ev.Total, ev.Alive, max(0, ev.Done-ev.Alive), ev.JobID, 0)
+			out := eventbus.CheckDone(ev.Done, ev.Total, ev.Alive, max(0, ev.Done-ev.Alive-ev.Skipped), ev.JobID, 0)
+			out.Skipped = ev.Skipped
+			out.Persisted = max(0, ev.Done-ev.Skipped)
 			out.Err = ev.Err
 			s.bus.Publish(out)
 		case "fetch.done":
@@ -672,12 +723,7 @@ func (s *Scheduler) publishNodeEvent(p *model.Proxy, status, message string) {
 // Start launches the fetch and check loops until ctx is cancelled. It blocks
 // until both loops have exited.
 //
-// On startup, when cfg.RefreshOnStartup is set, it runs an immediate fetch THEN a
-// check — in that order, not concurrently. Without ordering, the check kicks off
-// against whatever proxies are already persisted (possibly stale from a prior
-// run) while the fetch is still saving the freshly-fetched set, so the check
-// probes the wrong (stale) nodes and finishes suspiciously fast. Sequencing
-// guarantees the check runs against the just-fetched set.
+// Startup checks persisted nodes before refreshing sources, then checks newly fetched nodes.
 func (s *Scheduler) Start(ctx context.Context) error {
 	s.rootCtxMu.Lock()
 	s.rootCtx = ctx
@@ -690,8 +736,14 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		s.jobWg.Add(1)
 		go func() {
 			defer s.jobWg.Done()
-			_ = s.runFetch(ctx)
 			if ps, err := s.store.List(ctx, allFilter()); err == nil && len(ps) > 0 {
+				_ = s.runCheck(ctx, true)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			_ = s.runFetch(ctx)
+			if ps, err := s.store.List(ctx, allFilter()); err == nil && len(s.checkCandidates(ps, false)) > 0 {
 				_ = s.runCheck(ctx)
 			}
 		}()
@@ -727,6 +779,7 @@ func (s *Scheduler) checkLoop(ctx context.Context) {
 
 func (s *Scheduler) reaperLoop(ctx context.Context) {
 	s.intervalLoop(ctx, intervalReaper, func() {
+		s.runCleanup(ctx)
 		removed, err := s.reapExpired(ctx)
 		if err != nil {
 			s.logger.Errorf("reaper: delete stale failed: %v", err)
@@ -738,42 +791,43 @@ func (s *Scheduler) reaperLoop(ctx context.Context) {
 	})
 }
 
-// reapExpired runs one expiry sweep. When leaseLookup is unset it is a thin
-// wrapper over store.DeleteStale (the original blunt sweep) so unwired callers
-// see no behavior change. When leaseLookup is set, it walks the store via List
-// and applies the same expiry predicate as store.DeleteStale (manual → skip,
-// ExpiresAt.IsZero → skip, !ExpiresAt.Before(now) → skip), but additionally
-// retains an expired non-manual node whose EgressIP still serves one or more
-// active sticky leases — those are left in place and not counted as removed.
-// The retained set ages out naturally on a later tick once its leases drain.
-// A List or Delete error aborts the sweep and surfaces to the loop's logger;
-// the loop tolerates a store that cannot List by falling back to DeleteStale.
 func (s *Scheduler) reapExpired(ctx context.Context) (int, error) {
-	if s.leaseLookup == nil {
-		return s.store.DeleteStale(ctx, s.clock.Now())
-	}
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
+	cfg, _ := s.configSnapshot()
 	now := s.clock.Now()
 	nodes, err := s.store.List(ctx, allFilter())
 	if err != nil {
-		// Fall back to the blunt sweep so a store that cannot List still
-		// reaps expired nodes (the lease-pinned retention is a refinement,
-		// not a correctness gate).
-		return s.store.DeleteStale(ctx, now)
+		return 0, err
+	}
+	sources, err := s.store.ListSources(ctx)
+	if err != nil {
+		return 0, err
+	}
+	manual := map[string]bool{}
+	for _, src := range sources {
+		if src.Type == "manual" {
+			manual[src.ID] = true
+		}
+	}
+	candidates := make([]model.Proxy, 0)
+	for _, p := range nodes {
+		if !store.IsStale(p, now) || manual[p.SourceID] || p.ActiveConnections > 0 || s.activeLookup != nil && s.activeLookup(p.ID) > 0 || s.leaseLookup != nil && s.leaseLookup(p.EgressIP) > 0 {
+			continue
+		}
+		candidates = append(candidates, p)
+	}
+	remote := &probe.Service{Store: s.store, Now: s.clock.Now, Parameters: cfg.ProbeParameters}
+	protected, err := remote.CleanupProtection(ctx, candidates)
+	if err != nil {
+		return 0, err
 	}
 	removed := 0
-	for _, p := range nodes {
-		// Delegate the stale test to store.IsStale so this loop's only
-		// behavioral delta vs DeleteStale is the lease-pinned retention.
-		if !store.IsStale(p, now) {
+	for _, p := range candidates {
+		if protected[p.ID] {
 			continue
 		}
-		// Expired and non-manual: keep it only if a live sticky lease is
-		// still pinned to its egress IP. An empty EgressIP (never captured)
-		// reports lease count 0 and is reaped normally.
-		if s.leaseLookup(p.EgressIP) > 0 {
-			continue
-		}
-		if err := s.store.Delete(ctx, p.ID); err != nil {
+		if err := s.store.Delete(ctx, p.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return removed, err
 		}
 		removed++
@@ -838,6 +892,31 @@ func (s *Scheduler) runFetch(ctx context.Context) error {
 // the run for progress events. The provided ctx is ignored in favor of the
 // scheduler's own long-lived context (see TriggerFetch for why).
 func (s *Scheduler) TriggerCheck(_ context.Context) (string, error) {
+	return s.triggerCheck(nil)
+}
+
+func (s *Scheduler) TriggerCheckNodes(_ context.Context, ids []string) (string, error) {
+	if len(ids) == 0 {
+		return "", errors.New("no nodes selected")
+	}
+	unique := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			unique[id] = true
+		}
+	}
+	if len(unique) == 0 {
+		return "", errors.New("no nodes selected")
+	}
+	selected := make([]string, 0, len(unique))
+	for id := range unique {
+		selected = append(selected, id)
+	}
+	sort.Strings(selected)
+	return s.triggerCheck(selected)
+}
+
+func (s *Scheduler) triggerCheck(ids []string) (string, error) {
 	jobID := newJobID()
 	s.mu.Lock()
 	if s.stopping {
@@ -846,10 +925,15 @@ func (s *Scheduler) TriggerCheck(_ context.Context) (string, error) {
 	}
 	if s.activeJob != "" {
 		id := s.activeJob
+		same := slices.Equal(s.activeCheckIDs, ids)
 		s.mu.Unlock()
+		if !same {
+			return "", ErrDifferentCheckScope
+		}
 		return id, ErrAlreadyRunning
 	}
 	s.activeJob = jobID
+	s.activeCheckIDs = ids
 	s.resetProgress(0)
 	s.jobWg.Add(1)
 	s.mu.Unlock()
@@ -859,16 +943,17 @@ func (s *Scheduler) TriggerCheck(_ context.Context) (string, error) {
 	// and the probes outlive the originating HTTP request.
 	go func() {
 		defer s.jobWg.Done()
-		s.runCheckWithJob(s.backgroundCtx(), jobID, true)
+		s.runCheckScopeWithJob(s.backgroundCtx(), jobID, ids, true)
 	}()
 	return jobID, nil
 }
 
 // ErrAlreadyRunning is returned by TriggerCheck when a run is in flight.
 var ErrAlreadyRunning = errors.New("check already running")
+var ErrDifferentCheckScope = errors.New("a check with a different node selection is running; wait for it to finish and retry")
 
 // runCheck is the tick-driven entry point; it generates its own job id.
-func (s *Scheduler) runCheck(ctx context.Context) error {
+func (s *Scheduler) runCheck(ctx context.Context, force ...bool) error {
 	jobID := newJobID()
 	s.mu.Lock()
 	if s.activeJob != "" {
@@ -876,9 +961,10 @@ func (s *Scheduler) runCheck(ctx context.Context) error {
 		return ErrAlreadyRunning
 	}
 	s.activeJob = jobID
+	s.activeCheckIDs = nil
 	s.resetProgress(0)
 	s.mu.Unlock()
-	return s.runCheckWithJob(ctx, jobID)
+	return s.runCheckWithJob(ctx, jobID, force...)
 }
 
 // runCheckWithJob lists all proxies, runs the checker, persists results, and
@@ -888,31 +974,56 @@ func (s *Scheduler) runCheck(ctx context.Context) error {
 // dashboard's progress bar advances in real time instead of jumping from 0%
 // to 100% at the end.
 func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string, force ...bool) error {
+	return s.runCheckScopeWithJob(ctx, jobID, nil, len(force) > 0 && force[0])
+}
+
+func (s *Scheduler) runCheckScopeWithJob(ctx context.Context, jobID string, ids []string, force bool) error {
 	defer s.updateSourceQuality(ctx)
 	defer func() {
 		s.mu.Lock()
 		if s.activeJob == jobID {
 			s.activeJob = ""
+			s.activeCheckIDs = nil
 		}
 		s.mu.Unlock()
 	}()
 
 	checkStart := s.clock.Now()
-	ps, err := s.store.List(ctx, allFilter())
+	var ps []model.Proxy
+	var err error
+	if ids == nil {
+		ps, err = s.store.List(ctx, allFilter())
+	} else {
+		var found map[string]model.Proxy
+		found, err = store.GetMany(ctx, s.store, ids)
+		for _, id := range ids {
+			if p, ok := found[id]; ok {
+				ps = append(ps, p)
+			}
+		}
+	}
 	if err != nil {
 		s.publish(Event{JobID: jobID, Type: "check.done", Err: err.Error()})
 		s.logger.Errorf("check: list proxies failed: %v", err)
 		s.publishLog("error", "check failed to list proxies: "+err.Error())
 		return err
 	}
-	ps = s.checkCandidates(ps, len(force) > 0 && force[0])
+	ps = s.checkCandidates(ps, force)
 	total := len(ps)
+	var initialSkipped int
+	if ids != nil {
+		total = len(ids)
+		initialSkipped = total - len(ps)
+	}
 	s.resetProgress(total)
-	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: 0, Alive: 0})
+	s.setProgress(initialSkipped, 0, initialSkipped)
+	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: initialSkipped, Skipped: initialSkipped})
 
+	defer s.runCleanup(ctx)
 	finish := s.finishCheck
 
 	var alive int
+	skipped := initialSkipped
 
 	// Streaming path: persist + publish per batch.
 	if pc, ok := s.checker.(progressChecker); ok {
@@ -925,14 +1036,11 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string, force ...
 		// looks successful while only the pre-failure batches were persisted.
 		var streamErr error
 		progress := func(batch []model.Proxy) error {
-			batchAlive := 0
 			for i := range batch {
 				finish(&batch[i])
-				if batch[i].Alive {
-					batchAlive++
-				}
 			}
-			if err := s.persistCheckedBatch(ctx, batch); err != nil {
+			counts, err := s.persistCheckOutcomes(ctx, batch)
+			if err != nil {
 				// Remember the first failure so the terminal check.done
 				// carries it; abort further batch processing by returning the
 				// error to CheckWithProgress.
@@ -941,14 +1049,15 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string, force ...
 				}
 				return err
 			}
-			alive += batchAlive
-			s.addProgress(len(batch), alive)
+			alive += counts.healthy
+			skipped += counts.skipped
+			s.addProgress(len(batch), alive, skipped)
 			s.publish(Event{
 				JobID: jobID,
 				Type:  "check.progress",
 				Total: total,
 				Done:  s.progressDone(),
-				Alive: alive,
+				Alive: alive, Skipped: skipped,
 			})
 			return nil
 		}
@@ -957,14 +1066,14 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string, force ...
 			streamErr = ctx.Err()
 		}
 		if streamErr != nil {
-			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progressDone(), Err: streamErr.Error()})
+			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Skipped: skipped, Done: s.progressDone(), Err: streamErr.Error()})
 			s.logger.Errorf("check: batch persist failed: %v", streamErr)
 			s.publishLog("error", "check persist failed: "+streamErr.Error())
 		} else {
-			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Done: s.progressDone()})
+			s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Alive: alive, Skipped: skipped, Done: s.progressDone()})
 		}
 		if pm, ok := s.metrics.(promSchedulerMetrics); ok {
-			pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, total)
+			pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, max(0, s.progressDone()-skipped))
 		}
 		if s.afterCheck != nil {
 			s.afterCheck(jobID, alive)
@@ -980,21 +1089,20 @@ func (s *Scheduler) runCheckWithJob(ctx context.Context, jobID string, force ...
 	}
 	for i := range checked {
 		finish(&checked[i])
-		if checked[i].Alive {
-			alive++
-		}
 	}
-	if err := s.persistCheckedBatch(ctx, checked); err != nil {
+	counts, err := s.persistCheckOutcomes(ctx, checked)
+	if err != nil {
 		s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Err: err.Error()})
 		s.logger.Errorf("check: persist failed: %v", err)
 		s.publishLog("error", "check persist failed: "+err.Error())
 		return err
 	}
-	s.setProgress(len(checked), alive)
-	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: len(checked), Alive: alive})
-	s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Done: len(checked), Alive: alive})
+	alive, skipped = counts.healthy, counts.skipped+initialSkipped
+	s.setProgress(len(checked)+initialSkipped, alive, skipped)
+	s.publish(Event{JobID: jobID, Type: "check.progress", Total: total, Done: s.progressDone(), Alive: alive, Skipped: skipped})
+	s.publish(Event{JobID: jobID, Type: "check.done", Total: total, Done: s.progressDone(), Alive: alive, Skipped: skipped})
 	if pm, ok := s.metrics.(promSchedulerMetrics); ok {
-		pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, total)
+		pm.RecordCheckResult(s.clock.Now().Sub(checkStart), alive, max(0, s.progressDone()-skipped))
 	}
 	if s.afterCheck != nil {
 		s.afterCheck(jobID, alive)
@@ -1012,12 +1120,16 @@ func (s *Scheduler) finishCheck(p *model.Proxy) {
 	}
 	if p.Alive {
 		p.ProbeFailureStreak = 0
+		p.ProbeFailureSince = time.Time{}
 		p.LastSuccessAt = now
 		p.SuccessCount++
 	} else {
 		p.LastFailureAt = now
 		p.FailureCount++
 		p.ProbeFailureStreak++
+		if p.ProbeFailureSince.IsZero() {
+			p.ProbeFailureSince = p.LastCheck
+		}
 	}
 	p.ScheduleNextCheck(s.currentInterval(intervalCheck))
 	newStatus := string(p.Status)
@@ -1041,6 +1153,20 @@ func (s *Scheduler) refreshServingNodes(ctx context.Context) error {
 	}
 	if len(serving) == 0 {
 		return nil
+	}
+	if pc, ok := s.checker.(progressChecker); ok {
+		var persistErr error
+		pc.CheckWithProgress(ctx, serving, func(batch []model.Proxy) error {
+			for i := range batch {
+				s.finishCheck(&batch[i])
+			}
+			persistErr = s.persistCheckedBatch(ctx, batch)
+			return persistErr
+		}, 50)
+		if persistErr != nil {
+			return persistErr
+		}
+		return ctx.Err()
 	}
 	checked := s.checker.Check(ctx, serving)
 	for i := range checked {
@@ -1067,8 +1193,16 @@ func (s *Scheduler) refreshServingNodes(ctx context.Context) error {
 //     Enabled / Name / Tags / traffic counters and the operator's blacklist or
 //     disable marker (Status is re-derived from the current record).
 func (s *Scheduler) persistCheckedBatch(ctx context.Context, checked []model.Proxy) error {
+	_, err := s.persistCheckOutcomes(ctx, checked)
+	return err
+}
+
+type checkOutcomes struct{ healthy, skipped int }
+
+func (s *Scheduler) persistCheckOutcomes(ctx context.Context, checked []model.Proxy) (checkOutcomes, error) {
+	counts := checkOutcomes{}
 	if len(checked) == 0 {
-		return nil
+		return counts, nil
 	}
 	// Shared with fetch and API edits; hold across the entire read-modify-write.
 	s.nodeWriteGuard.Lock()
@@ -1079,7 +1213,7 @@ func (s *Scheduler) persistCheckedBatch(ctx context.Context, checked []model.Pro
 	}
 	current, err := store.GetMany(ctx, s.store, ids)
 	if err != nil {
-		return err
+		return checkOutcomes{}, err
 	}
 	out := make([]model.Proxy, 0, len(checked))
 	var recovered []string
@@ -1087,6 +1221,7 @@ func (s *Scheduler) persistCheckedBatch(ctx context.Context, checked []model.Pro
 		c := &checked[i]
 		cur, ok := current[c.ID]
 		if !ok {
+			counts.skipped++
 			// Operator deleted the node while it was being probed; a check result
 			// must never resurrect it.
 			continue
@@ -1095,30 +1230,39 @@ func (s *Scheduler) persistCheckedBatch(ctx context.Context, checked []model.Pro
 		// changed since, the result describes the old config and is discarded.
 		curHash := model.ConfigHashOf(cur)
 		probedHash := model.ConfigHashOf(*c)
-		if curHash != probedHash {
+		if curHash != probedHash || cur.LastCheck.After(c.LastCheck) {
+			counts.skipped++
 			continue
 		}
 		merged := mergeCheckResult(cur, *c)
+		if scorer, ok := s.checker.(interface {
+			ScoreQuality(context.Context, *model.Proxy)
+		}); ok && merged.Alive {
+			scorer.ScoreQuality(ctx, &merged)
+		}
 		if !cur.LastCheck.After(c.LastCheck) {
 			merged.ScheduleNextCheck(s.currentInterval(intervalCheck))
 		}
 		if cur.AutoBlacklisted && !merged.AutoBlacklisted && merged.Status == model.StatusHealthy {
 			recovered = append(recovered, cur.ID)
 		}
+		if merged.Alive {
+			counts.healthy++
+		}
 		out = append(out, merged)
 	}
 	if len(out) == 0 {
-		return nil
+		return counts, nil
 	}
 	if err := s.store.BulkSave(ctx, out); err != nil {
-		return err
+		return checkOutcomes{}, err
 	}
 	if s.metrics != nil {
 		for _, id := range recovered {
 			s.metrics.ResetFailStreak(id)
 		}
 	}
-	return nil
+	return counts, nil
 }
 
 // mergeCheckResult copies the checker-owned health fields from checked onto the
@@ -1130,6 +1274,7 @@ func mergeCheckResult(cur, checked model.Proxy) model.Proxy {
 	if cur.LastCheck.After(checked.LastCheck) {
 		return cur
 	}
+	cur.Observation = checked.Observation
 	cur.Alive = checked.Alive
 	cur.HealthExpiresAt = checked.HealthExpiresAt
 	cur.NextCheckAt = checked.NextCheckAt
@@ -1149,9 +1294,13 @@ func mergeCheckResult(cur, checked model.Proxy) model.Proxy {
 	if checked.Alive {
 		cur.SuccessCount++
 		cur.ProbeFailureStreak = 0
+		cur.ProbeFailureSince = time.Time{}
 	} else {
 		cur.FailureCount++
 		cur.ProbeFailureStreak++
+		if cur.ProbeFailureSince.IsZero() {
+			cur.ProbeFailureSince = cur.LastCheck
+		}
 	}
 	cur.LatestError = checked.LatestError
 	cur.Country = checked.Country
@@ -1160,6 +1309,7 @@ func mergeCheckResult(cur, checked model.Proxy) model.Proxy {
 	cur.EgressIP = checked.EgressIP
 	cur.IPQualityScore = checked.IPQualityScore
 	cur.IPQualityType = checked.IPQualityType
+	cur.IPQualityStatus = checked.IPQualityStatus
 	cur.ASN = checked.ASN
 	cur.ASOrg = checked.ASOrg
 	// ExpiresAt is list-time state the checker never sets: checked carries the
@@ -1190,25 +1340,32 @@ func (s *Scheduler) resetProgress(total int) {
 	s.progTotal = total
 	s.progAlive = 0
 	s.progUnhealthy = 0
+	s.progSkipped = 0
 	s.progMu.Unlock()
 }
 
 // addProgress records the completion of n more nodes with the running alive
 // total, publishing the unhealthy count as the complement.
-func (s *Scheduler) addProgress(n, alive int) {
+func (s *Scheduler) addProgress(n, alive int, skipped ...int) {
 	s.progMu.Lock()
 	s.progDone += n
 	s.progAlive = alive
-	s.progUnhealthy = s.progDone - alive
+	if len(skipped) > 0 {
+		s.progSkipped = skipped[0]
+	}
+	s.progUnhealthy = s.progDone - alive - s.progSkipped
 	s.progMu.Unlock()
 }
 
 // setProgress sets the final totals.
-func (s *Scheduler) setProgress(done, alive int) {
+func (s *Scheduler) setProgress(done, alive int, skipped ...int) {
 	s.progMu.Lock()
 	s.progDone = done
 	s.progAlive = alive
-	s.progUnhealthy = done - alive
+	if len(skipped) > 0 {
+		s.progSkipped = skipped[0]
+	}
+	s.progUnhealthy = done - alive - s.progSkipped
 	s.progMu.Unlock()
 }
 

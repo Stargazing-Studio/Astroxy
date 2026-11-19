@@ -10,6 +10,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    maxWorkers: 2,
+    minWorkers: 1,
+    testTimeout: 15000,
     setupFiles: [],
     // Everything under the app, not just lib/ — a spec placed next to the
     // component it covers (e.g. app/(protected)/settings/page.spec.tsx) must

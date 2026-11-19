@@ -18,6 +18,8 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 const node = { id: 'first', name: 'First node', protocol: 'HTTP', host: 'example.test', port: 8080, status: 'disabled', latency: 12, successCount: 1, failureCount: 0, createdAt: '2026-11-09T00:00:00Z', uri: 'http://example.test:8080' } as ProxyNode
 beforeEach(() => {
   vi.resetAllMocks()
+  navigation.params = new URLSearchParams()
+  window.history.replaceState(null, '', '/nodes')
   localStorage.setItem('ep_locale', 'en')
   vi.mocked(api.nodes.list).mockResolvedValue({ items: [node], total: 1 })
   vi.mocked(api.nodes.regions).mockResolvedValue([])
@@ -58,4 +60,34 @@ it('keeps a bulk confirmation visible while running and after a request fails', 
   expect(screen.queryByRole('alertdialog')).toBeTruthy()
   await act(async () => { fail(new Error('write failed')) })
   expect(screen.queryByRole('alertdialog')).toBeTruthy()
+})
+
+
+it('exposes sortable headers, a node details button, and a mixed selection state', () => {
+  const sort = vi.fn(), open = vi.fn()
+  render(<I18nProvider><NodesTable nodes={[node, { ...node, id: 'second', name: 'Second node' }]} selectedNodes={['first']}
+    onSelectNode={() => {}} onSelectAll={() => {}} onNodeClick={open} onSort={sort} sortColumn="name" sortDirection="asc" /></I18nProvider>)
+  const name = screen.getByRole('button', { name: 'Name' })
+  name.focus()
+  expect(document.activeElement).toBe(name)
+  expect(name.closest('th')?.getAttribute('aria-sort')).toBe('ascending')
+  fireEvent.click(name)
+  expect(sort).toHaveBeenCalledWith('name')
+  fireEvent.click(screen.getByRole('button', { name: 'First node' }))
+  expect(open).toHaveBeenCalledWith(node)
+  expect(screen.getByRole('checkbox', { name: 'Select all' }).getAttribute('aria-checked')).toBe('mixed')
+})
+
+
+it('restores page, ordering and source filters from the URL and writes changes back', async () => {
+  navigation.params = new URLSearchParams('page=3&size=50&sort=latency&dir=desc&country=JP&sourceId=source-a')
+  window.history.replaceState(null, '', `/nodes?${navigation.params}`)
+  vi.mocked(api.nodes.list).mockResolvedValue({ items: [node], total: 300 })
+  render(<I18nProvider><NodesPage /></I18nProvider>)
+  await waitFor(() => expect(api.nodes.list).toHaveBeenCalledWith(expect.objectContaining({ page: 3, size: 50, sort: 'latency', dir: 'desc', sourceId: 'source-a', country: 'JP' }), expect.anything()))
+  fireEvent.click(await screen.findByRole('button', { name: 'Name' }))
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get('sort')).toBe('name'))
+  expect(new URLSearchParams(window.location.search).get('sourceId')).toBe('source-a')
+  fireEvent.click(screen.getByRole('button', { name: /remove.*source/i }))
+  await waitFor(() => expect(new URLSearchParams(window.location.search).has('sourceId')).toBe(false))
 })

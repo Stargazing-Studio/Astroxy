@@ -6,7 +6,7 @@ import { api } from '@/lib/api'
 import type { ProxyNode } from '@/lib/types'
 import { toast } from 'sonner'
 
-vi.mock('@/lib/api', () => ({ ApiError: class extends Error {}, api: { nodes: { get: vi.fn(), probe: vi.fn(), enable: vi.fn(), disable: vi.fn(), blacklist: vi.fn(), remove: vi.fn() }, events: { list: vi.fn() } } }))
+vi.mock('@/lib/api', () => ({ ApiError: class extends Error {}, api: { probes: { matrix: vi.fn() }, nodes: { get: vi.fn(), probe: vi.fn(), enable: vi.fn(), disable: vi.fn(), blacklist: vi.fn(), remove: vi.fn() }, events: { list: vi.fn() } } }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 const node = { id: 'first', name: 'First node', protocol: 'HTTP', host: 'example.test', port: 8080, status: 'healthy', latency: 12, successCount: 1, failureCount: 0, createdAt: '2026-11-09T00:00:00Z', uri: 'http://example.test:8080' } as ProxyNode
@@ -101,4 +101,16 @@ it('shows read failures with retry and makes no requests while closed', async ()
   expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('read unavailable'))
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+})
+
+
+it('loads regional results by exact node ID and keeps local status independent', async () => {
+  vi.mocked(api.nodes.get).mockResolvedValue(node)
+  vi.mocked(api.probes.matrix).mockResolvedValue({ agents: [{ id: 'tokyo', name: 'Tokyo', region: 'JP', source_ip: '203.0.113.1' }], items: [{ node_id: node.id, results: { tokyo: { state: 'healthy', egress_ip: '203.0.113.2' } } }], total: 1 } as never)
+  render(view())
+  await screen.findByText('12ms')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Compare regions' }), { button: 0 })
+  expect(await screen.findByText('Tokyo · JP')).toBeTruthy()
+  expect(api.probes.matrix).toHaveBeenCalledWith({ node_id: node.id }, expect.anything())
+  expect(screen.getByText('Available')).toBeTruthy()
 })

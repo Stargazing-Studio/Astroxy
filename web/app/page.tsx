@@ -12,6 +12,8 @@ import { clearSession, REMEMBER_KEY } from '@/lib/session'
 import { useAuth } from '@/lib/auth-context'
 import { useHealthStatus } from '@/hooks/use-health'
 import { useI18n } from '@/lib/i18n'
+import { LanguageSwitcher } from '@/components/language-switcher'
+import { ThemeToggle } from '@/components/theme-toggle'
 
 interface ValidationError {
   field: string
@@ -171,38 +173,27 @@ export default function LoginPage() {
   const passwordError = getFieldError('password')
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background">
-      {/* Background effects */}
-      <div className="pointer-events-none absolute inset-0">
-        {/* Gradient orbs */}
-        <div className="absolute left-1/4 top-1/4 h-[500px] w-[500px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary/5 blur-3xl" />
-        <div className="absolute bottom-1/4 right-1/4 h-[400px] w-[400px] translate-x-1/2 translate-y-1/2 rounded-full bg-chart-2/5 blur-3xl" />
-
-        {/* Grid pattern */}
-        <div
-          className="absolute inset-0 opacity-[0.02]"
-          style={{
-            backgroundImage: `linear-gradient(rgba(0,0,0,0.1) 1px, transparent 1px),
-                              linear-gradient(90deg, rgba(0,0,0,0.1) 1px, transparent 1px)`,
-            backgroundSize: '64px 64px',
-          }}
-        />
-      </div>
-
-      {/* Login card */}
-      <div className="relative z-10 w-full max-w-[400px] px-4">
-        <div className="animate-slide-up rounded-3xl border border-border bg-card/80 p-8 shadow-2xl backdrop-blur-xl">
-          {/* Logo and brand */}
-          <div className="mb-8 flex flex-col items-center">
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary shadow-lg shadow-primary/25">
-              <Zap className="h-7 w-7 text-primary-foreground" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              {t('login.brand')}
-            </h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {t('login.tagline')}
-            </p>
+    <div className="login-layout bg-background">
+      <section className="login-story hidden flex-col justify-between p-12 lg:flex xl:p-16">
+        <div className="flex items-center gap-3"><Zap className="h-7 w-7 text-sidebar-primary" /><span className="text-xl font-semibold">Astroxy</span></div>
+        <div className="max-w-lg py-16">
+          <h1 className="text-4xl font-semibold leading-tight tracking-tight xl:text-5xl">{t('workspace.loginTitle')}</h1>
+          <p className="mt-6 max-w-md text-base leading-7 text-sidebar-foreground/75">{t('workspace.loginHint')}</p>
+          <div className="mt-12 divide-y divide-sidebar-border border-y border-sidebar-border">
+            {[
+              ['addTitle', 'addHint'], ['compareTitle', 'compareHint'], ['useTitle', 'useHint'],
+            ].map(([title, hint]) => <div key={title} className="flex flex-wrap items-baseline justify-between gap-2 py-5"><span className="font-medium">{t(`workspace.${title}`)}</span><span className="text-sm text-sidebar-foreground/65">{t(`workspace.${hint}`)}</span></div>)}
+          </div>
+        </div>
+        <p className="text-sm text-sidebar-foreground/60">{t('workspace.brandDescription')}</p>
+      </section>
+      <div className="relative flex min-h-dvh flex-col items-center justify-center px-6 py-20">
+        <div className="absolute right-5 top-5 flex gap-1"><LanguageSwitcher /><ThemeToggle /></div>
+        <div className="w-full max-w-[380px]">
+          <div className="mb-8">
+            <div className="mb-6 flex items-center gap-2 text-primary lg:hidden"><Zap className="h-6 w-6" /><span className="text-xl font-semibold">Astroxy</span></div>
+            <h2 className="text-2xl font-semibold tracking-tight">{t('login.signIn')}</h2>
+            <p className="mt-2 text-sm text-muted-foreground">{t('login.tagline')}</p>
           </div>
 
           {/* Success state */}
@@ -354,7 +345,7 @@ export default function LoginPage() {
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
-                    tabIndex={-1}
+                    aria-label={t(showPassword ? 'workspace.hidePassword' : 'workspace.showPassword')}
                   >
                     {showPassword ? (
                       <EyeOff className="h-4 w-4" />
@@ -410,7 +401,7 @@ export default function LoginPage() {
           )}
 
           {/* System status — derived from the live /api/health poll */}
-          <div className="mt-8 flex items-center justify-center gap-2 rounded-xl bg-muted/50 px-4 py-3">
+          <div className="mt-8 flex items-center gap-2 border-t border-border py-5">
             <Server className="h-4 w-4 text-muted-foreground" />
             <span className="text-xs text-muted-foreground">
               {health === 'online'
@@ -422,7 +413,7 @@ export default function LoginPage() {
             <span
               className={cn(
                 'h-2 w-2 rounded-full',
-                health === 'online' && 'bg-status-healthy animate-pulse',
+                health === 'online' && 'bg-status-healthy',
                 health === 'connecting' && 'bg-status-pending animate-pulse',
                 health === 'offline' && 'bg-status-unavailable',
               )}
@@ -431,7 +422,7 @@ export default function LoginPage() {
         </div>
 
         {/* Footer text */}
-        <p className="mt-6 text-center text-xs text-muted-foreground">
+        <p className="mt-6 max-w-sm text-center text-xs text-muted-foreground">
           {t('login.footer')}
         </p>
       </div>

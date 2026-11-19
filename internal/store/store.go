@@ -115,6 +115,8 @@ func (s Source) EffectiveRefreshInterval(fallback time.Duration) time.Duration {
 
 // Store is the proxy + source + user persistence interface.
 type Store interface {
+	ProbeStore
+	RetirementStore
 	Save(ctx context.Context, p model.Proxy) error
 	Get(ctx context.Context, id string) (model.Proxy, error)
 	List(ctx context.Context, f Filter) ([]model.Proxy, error)
@@ -182,6 +184,8 @@ type storeSnapshot struct {
 	Sources  map[string]Source          `json:"sources"`
 	Users    map[string]User            `json:"users"`
 	Sessions map[string]json.RawMessage `json:"sessions,omitempty"`
+	Probes   map[string]json.RawMessage `json:"probes,omitempty"`
+	Retired  map[string]Retirement      `json:"retired,omitempty"`
 }
 
 // decodeSnapshot is the single gate every JSON Restore runs before mutating
@@ -248,6 +252,16 @@ func decodeSnapshot(r io.Reader) (storeSnapshot, error) {
 // was not produced by Backup or is corrupt, so importing it would silently
 // re-key records; rejecting is safer.
 func validateSnapshotKeys(snap storeSnapshot) error {
+	for k, v := range snap.Retired {
+		if k == "" || v.Until.IsZero() {
+			return errors.New("invalid retirement snapshot record")
+		}
+	}
+	for k, v := range snap.Probes {
+		if k == "" || !json.Valid(v) {
+			return errors.New("invalid probe snapshot record")
+		}
+	}
 	for id, p := range snap.Proxies {
 		if id == "" || p.ID != id {
 			return fmt.Errorf("invalid snapshot: proxy key %q does not match record ID %q", id, p.ID)
@@ -432,7 +446,7 @@ func (s *bboltStore) Delete(_ context.Context, id string) error {
 // predicate shared by bboltStore.DeleteStale, memStore.DeleteStale, and
 // scheduler.reapExpired (which layers lease-pinned retention on top).
 func IsStale(p model.Proxy, before time.Time) bool {
-	return p.Source != "manual" && !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(before)
+	return !p.UserManaged && p.Source != "manual" && !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(before)
 }
 
 // DeleteStale removes every expired proxy (ExpiresAt non-zero and before the
@@ -507,11 +521,14 @@ func (s *bboltStore) Restore(ctx context.Context, r io.Reader) error {
 		return fmt.Errorf("open restore snapshot: %w", err)
 	}
 	defer srcDB.Close()
-	buckets := [][]byte{s.bucket, s.sourceBucket, sessionBucket, userBucket}
+	buckets := [][]byte{s.bucket, s.sourceBucket, sessionBucket, userBucket, probeBucket, retirementBucket}
 	return srcDB.View(func(src *bbolt.Tx) error {
 		var validator boltSnapshotValidator
 		for _, name := range buckets {
 			bucket := src.Bucket(name)
+			if bucket == nil && (string(name) == string(probeBucket) || string(name) == string(retirementBucket)) {
+				continue
+			}
 			if bucket == nil {
 				return fmt.Errorf("not an Astroxy backup: missing bucket %q", name)
 			}
@@ -541,6 +558,9 @@ func (s *bboltStore) Restore(ctx context.Context, r io.Reader) error {
 				}
 				// Source keys are sorted; pack the rebuilt tree densely.
 				bucket.FillPercent = 0.9
+				if src.Bucket(name) == nil {
+					continue
+				}
 				if err := src.Bucket(name).ForEach(func(k, v []byte) error {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -574,6 +594,20 @@ func (v *boltSnapshotValidator) validateRecord(bucket string, key, data []byte) 
 	}
 	var id string
 	switch bucket {
+	case "retired_nodes":
+		var r Retirement
+		if err := json.Unmarshal(data, &r); err != nil {
+			return err
+		}
+		if r.Until.IsZero() {
+			return errors.New("invalid retirement snapshot record")
+		}
+		return nil
+	case "probe_data":
+		if !json.Valid(data) {
+			return errors.New("invalid probe snapshot record")
+		}
+		return nil
 	case "proxies":
 		v.proxy = model.Proxy{}
 		if err := json.Unmarshal(data, &v.proxy); err != nil {
@@ -614,6 +648,8 @@ func putProxy(b *bbolt.Bucket, p model.Proxy) error {
 }
 
 // matches reports whether p satisfies the filter.
+func (f Filter) Matches(p model.Proxy) bool { return matches(p, f) }
+
 func matches(p model.Proxy, f Filter) bool {
 	if f.Country != "" {
 		country := p.Country

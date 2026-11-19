@@ -19,6 +19,7 @@ coverage.html
 /web/node_modules/
 /web/dist/
 /web/.vite/
+/.vite/
 # The compiled Next.js export mirrored into the embed dir by `make web` is a
 # build artifact, but the directory itself must stay tracked so a fresh clone
 # has a valid target for `//go:embed all:dist` (build tag `dist`) and so the
@@ -44,6 +45,8 @@ Thumbs.db
 
 # Config secrets
 configs/config.local.yaml
+/configs/config.yaml
+/configs/config.docker.yaml
 
 # Agent harness / worktrees
 .claude/

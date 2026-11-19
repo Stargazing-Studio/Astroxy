@@ -201,6 +201,11 @@ checker:
     # port pool and made the back half of a run fail instantly.
     download_bytes: 262144
 scheduler:
+    cleanup:
+        enabled: true
+        failures: 3
+        after_s: 1800
+        cooldown_s: 86400
     fetch_interval_s: 600
     check_interval_s: 300
     # Per-node time-to-live. When > 0, every fetched node gets
@@ -311,7 +316,7 @@ ip_quality:
     # IP2Proxy BIN (IP2Location PX11 LITE). Empty = disabled. To enable, sign up
     # free at ip2location.com and set your token URL:
     #   - https://www.ip2location.com/download/?product=PX11LITEBIN&token=YOUR_TOKEN
-    # The reader also accepts any PX*/DB* BIN, so a GitHub-mirrored copy works too.
+    # Accepts raw PX BIN or a ZIP containing one BIN; geo-only DB files are rejected.
     ip2proxy_sources: []
 user_agent: Astroxy/1.0
 auth:
@@ -326,8 +331,15 @@ auth:
 entry:
     http_port: 8081
     socks_port: 1080
-    bind_address: 127.0.0.1
-    allow_lan: false
+    # Container override of the host/dev config: the entry listener must bind
+    # all interfaces or Docker's DNAT cannot reach it. Published-port traffic is
+    # delivered to the container's eth0, never to container loopback, so the
+    # 127.0.0.1 default makes 8081/1080 unreachable from the host.
+    # NOTE: this also makes the listener reachable from any sibling container on
+    # the same Docker network — see the auth_token note below.
+    # Host-side publishing stays bound to 127.0.0.1 in docker-compose.yml.
+    bind_address: 0.0.0.0
+    allow_lan: true
     # Inclusive HTTP CONNECT + SOCKS5 range; restart to apply.
     enable_multi_port: false
     port_range_start: 0
@@ -339,7 +351,15 @@ entry:
     # logs "open proxy" at startup. Set a strong random token whenever the
     # listener is reachable beyond 127.0.0.1, e.g.:
     #   auth_token: "pt-9f3c4a8e7b2d1f6a5c0e"
-    auth_token: ""
+    # REPLACE THIS. With allow_lan/0.0.0.0 above the entry listener is reachable
+    # from other containers on the same Docker network, so an empty token would
+    # ship an open proxy. This placeholder is deliberately non-empty
+    # (fail-closed); set a strong random secret before exposing the listener.
+    # Clients present it as `Proxy-Authorization: Basic <base64(username:auth_token)>` (HTTP) or
+    # the RFC 1929 password (SOCKS5).
+    # Listener-level bind/port changes are NOT hot-applied — run
+    # `docker compose restart` after editing them.
+    auth_token: "CHANGE-ME-docker-entry-token"
     # Per-client entry API keys, layered ON TOP of auth_token. A client passes
     # authentication when its presented token matches auth_token OR any of these
     # keys (constant-time compare per key). This lets an operator issue separate

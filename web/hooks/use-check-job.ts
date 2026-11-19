@@ -7,12 +7,13 @@ import type { CheckJobStatus, WSCheckDone } from '@/lib/types'
 export function useCheckJob(callbacks: {
   onDone?: (result: WSCheckDone) => void
   onError?: (message: string) => void
-} = {}) {
+} = {}, observe = false) {
   const [running, setRunning] = useState(false)
   const [progress, setProgress] = useState<WSCheckDone | null>(null)
   const [error, setError] = useState<string | null>(null)
   const callbacksRef = useRef(callbacks)
   callbacksRef.current = callbacks
+  const completedJob = useRef<string | null>(null)
   const cleanupRef = useRef<(() => void) | null>(null)
 
   const stop = useCallback(() => {
@@ -23,7 +24,7 @@ export function useCheckJob(callbacks: {
 
   useEffect(() => () => { cleanupRef.current?.() }, [])
 
-  const start = useCallback(async () => {
+  const track = useCallback(async (request: () => Promise<{ job_id: string }>) => {
     if (cleanupRef.current) return
     setRunning(true)
     setProgress(null)
@@ -43,6 +44,7 @@ export function useCheckJob(callbacks: {
     }
     cleanupRef.current = cleanup
     const finish = (message?: string, result?: WSCheckDone) => {
+      completedJob.current = result ? jobID ?? null : null
       cleanup()
       cleanupRef.current = null
       setRunning(false)
@@ -79,7 +81,7 @@ export function useCheckJob(callbacks: {
       // Polling also recovers events lost during a WebSocket reconnect.
     }
     try {
-      const job = await api.check.start()
+      const job = await request()
       if (stopped) return
       jobID = job.job_id
       for (const event of early) apply(event)
@@ -105,6 +107,43 @@ export function useCheckJob(callbacks: {
       if (!stopped) finish(err instanceof Error ? err.message : 'Check could not start')
     }
   }, [])
+
+  const start = useCallback(() => track(() => api.check.start()), [track])
+
+  useEffect(() => {
+    if (!observe) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
+    const follow = (id?: string) => {
+      if (!id || stopped || cleanupRef.current || completedJob.current === id) return
+      void track(async () => ({ job_id: id }))
+    }
+    const discover = async () => {
+      if (stopped) return
+      if (!cleanupRef.current) {
+        try {
+          const active = await api.check.active(controller.signal, true)
+          follow(active.job_id)
+        } catch {
+          // Retry discovery; an outage must not start another server job.
+        }
+      }
+      if (!stopped) timer = setTimeout(discover, 3000)
+    }
+    const ws = getWSClient()
+    const unsubscribe = ws.onCheckProgress(event => follow(event.job_id))
+    const onStarted = (event: Event) => follow((event as CustomEvent<string>).detail)
+    window.addEventListener('check:started', onStarted)
+    void discover()
+    return () => {
+      stopped = true
+      controller.abort()
+      clearTimeout(timer)
+      unsubscribe()
+      window.removeEventListener('check:started', onStarted)
+    }
+  }, [observe, track])
 
   return { running, progress, error, start, stop }
 }

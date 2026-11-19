@@ -158,7 +158,9 @@ func schedulerWSMessage(ev scheduler.Event) map[string]any {
 		"done":      ev.Done,
 		"total":     ev.Total,
 		"healthy":   ev.Alive,
-		"unhealthy": max(0, ev.Done-ev.Alive),
+		"skipped":   ev.Skipped,
+		"persisted": max(0, ev.Done-ev.Skipped),
+		"unhealthy": max(0, ev.Done-ev.Alive-ev.Skipped),
 	}
 	if ev.JobID != "" {
 		msg["job_id"] = ev.JobID

@@ -51,7 +51,9 @@ const formats = [
 ] as const
 
 export default function SubscriptionsPage() {
-  const [copied, setCopied] = useState<string | null>(null)
+  const [copied, setCopied] = useState<{ key: FormatKey; text: string } | null>(null)
+  const [manualCopy, setManualCopy] = useState<{ key: FormatKey; text: string } | null>(null)
+  const linkInputs = useRef<Partial<Record<FormatKey, HTMLInputElement | null>>>({})
   const [downloading, setDownloading] = useState<FormatKey | null>(null)
   const downloadController = useRef<AbortController | null>(null)
   const { t } = useI18n()
@@ -72,13 +74,16 @@ export default function SubscriptionsPage() {
   const [sort, setSort] = useState<string>('latency')
   const [token, setToken] = useState<string>('')
 
-  const copy = async (text: string, key: string) => {
+  const copy = async (text: string, key: FormatKey) => {
     try {
       await navigator.clipboard.writeText(text)
-      setCopied(key)
+      setCopied({ key, text })
+      setManualCopy(null)
       toast.success(t('subscriptions.copied'))
     } catch {
-      toast.error(t('subscriptions.copyFailed'))
+      setManualCopy({ key, text })
+      linkInputs.current[key]?.focus()
+      linkInputs.current[key]?.select()
     }
   }
 
@@ -178,8 +183,10 @@ export default function SubscriptionsPage() {
     url: string,
     filename: string,
   ) => (
+    <div className="space-y-2">
     <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
       <Input
+        ref={element => { linkInputs.current[key] = element }}
         readOnly
         value={url}
         aria-label={t('subscriptions.linkLabel', { format: key })}
@@ -193,7 +200,7 @@ export default function SubscriptionsPage() {
         onClick={() => copy(url, key)}
         disabled={!canUseLinks}
       >
-        {copied === key ? (
+        {copied?.key === key && copied.text === url ? (
           <CheckCircle className="h-4 w-4 text-status-healthy" />
         ) : (
           <Copy className="h-4 w-4" />
@@ -210,6 +217,8 @@ export default function SubscriptionsPage() {
         {downloading === key ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
         {t('common.download')}
       </Button>
+    </div>
+    {manualCopy?.key === key && manualCopy.text === url && <p role="status" className="text-sm">{t('subscriptions.manualCopy')}</p>}
     </div>
   )
 

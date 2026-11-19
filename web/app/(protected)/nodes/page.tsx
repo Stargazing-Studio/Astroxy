@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { NodesTable } from '@/components/nodes/nodes-table'
 import { NodeDrawer } from '@/components/nodes/node-drawer'
@@ -20,6 +20,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   DropdownMenuCheckboxItem,
+  DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import {
   AlertDialog,
@@ -39,6 +40,7 @@ import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useI18n } from '@/lib/i18n'
 import { useAuth } from '@/lib/auth-context'
+import { useNodeView } from '@/hooks/use-node-view'
 import {
   Search,
   Filter,
@@ -85,15 +87,22 @@ export default function NodesPage() {
 }
 
 function NodesPageInner() {
-  const { role } = useAuth()
+  const { role, username } = useAuth()
   const canEdit = role === 'admin' || role === 'operator'
   const searchParams = useSearchParams()
   const { t } = useI18n()
+  const writtenQuery = useRef(searchParams.toString())
+  const restoringQuery = useRef(false)
+  const queryInt = (key: string, fallback: number) => { const value = Number(searchParams.get(key)); return Number.isSafeInteger(value) && value > 0 ? value : fallback }
 
   const [searchQuery, setSearchQuery] = useState(searchParams.get('search') || '')
   const [debouncedSearch, setDebouncedSearch] = useState(searchQuery)
   const [selectedProtocol, setSelectedProtocol] = useState(searchParams.get('protocol') || 'All')
   const [selectedCountry, setSelectedCountry] = useState(searchParams.get('country') || '')
+  const [selectedSource, setSelectedSource] = useState(searchParams.get('source') || '')
+  const [selectedSourceID, setSelectedSourceID] = useState(searchParams.get('sourceId') || '')
+  const [selectedBatch, setSelectedBatch] = useState(searchParams.get('batch') || '')
+  const completedQuery = useRef('')
   const [selectedTier, setSelectedTier] = useState(searchParams.get('tier') || '')
   const [selectedRegion, setSelectedRegion] = useState(searchParams.get('region') || 'All')
   const [selectedStatus, setSelectedStatus] = useState<'all' | NodeStatus>(
@@ -104,27 +113,15 @@ function NodesPageInner() {
   const [drawerOpen, setDrawerOpen] = useState(false)
 
   // Pagination
-  const [currentPage, setCurrentPage] = useState(1)
-  const [pageSize, setPageSize] = useState(25)
+  const [currentPage, setCurrentPage] = useState(() => queryInt('page', 1))
+  const [pageSize, setPageSize] = useState(() => PAGE_SIZE_OPTIONS.includes(queryInt('size', 25)) ? queryInt('size', 25) : 25)
 
   // Sorting
-  const [sortColumn, setSortColumn] = useState<string | undefined>(undefined)
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc')
+  const [sortColumn, setSortColumn] = useState<string | undefined>(() => searchParams.get('sort') || undefined)
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(() => searchParams.get('dir') === 'desc' ? 'desc' : 'asc')
 
-  // Column visibility
-  const [visibleColumns, setVisibleColumns] = useState({
-    name: true,
-    protocol: true,
-    region: true,
-    status: true,
-    latency: true,
-    connections: true,
-    success: true,
-    failures: true,
-    forward: true,
-    quality: true,
-    source: true,
-  })
+  const view = useNodeView(username)
+  const visibleColumns = view.columns
 
   // Bulk action state
   const [bulkAction, setBulkAction] = useState<'probe' | 'blacklist' | 'remove' | 'enable' | 'disable' | null>(null)
@@ -142,6 +139,9 @@ function NodesPageInner() {
   const listParams = useMemo(
     () => ({
       search: debouncedSearch || undefined,
+      source: selectedSource || undefined,
+      sourceId: selectedSourceID || undefined,
+      batch: selectedBatch || undefined,
       protocol: selectedProtocol !== 'All' ? selectedProtocol : undefined,
       region: selectedRegion !== 'All' ? selectedRegion : undefined,
       country: selectedCountry || undefined,
@@ -152,13 +152,21 @@ function NodesPageInner() {
       page: currentPage,
       size: pageSize,
     }),
-    [debouncedSearch, selectedProtocol, selectedRegion, selectedCountry, selectedTier, selectedStatus, sortColumn, sortDirection, currentPage, pageSize],
+    [selectedBatch, selectedSource, selectedSourceID, debouncedSearch, selectedProtocol, selectedRegion, selectedCountry, selectedTier, selectedStatus, sortColumn, sortDirection, currentPage, pageSize],
   )
 
+  const queryKey = JSON.stringify(listParams)
   const listFetch = useFetch<Paginated<ProxyNode>>(
-    (signal) => api.nodes.list(listParams, signal),
+    async (signal) => {
+      const data = await api.nodes.list(listParams, signal)
+      if (!signal?.aborted) completedQuery.current = queryKey
+      return data
+    },
     [
       listParams.search,
+      listParams.source,
+      listParams.sourceId,
+      listParams.batch,
       listParams.protocol,
       listParams.region,
       listParams.country,
@@ -172,15 +180,11 @@ function NodesPageInner() {
     { pollMs: 15000 },
   )
 
-  // Debounce the search box so we don't fire on every keystroke.
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedSearch(searchQuery), 350)
-    return () => clearTimeout(t)
-  }, [searchQuery])
-  // Reset to first page whenever the debounced search changes.
-  useEffect(() => {
-    setCurrentPage(1)
-  }, [debouncedSearch])
+    if (searchQuery === debouncedSearch) return
+    const timer = setTimeout(() => { setDebouncedSearch(searchQuery); setCurrentPage(1) }, 350)
+    return () => clearTimeout(timer)
+  }, [searchQuery, debouncedSearch])
   // Clear the row selection whenever the query (search/protocol/region/status/
   // sort/page/size) changes. Without this, checkboxes carry across pages and
   // silently target rows the user can no longer see — a bulk action would then
@@ -200,21 +204,46 @@ function NodesPageInner() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
   useEffect(() => {
-    if (!listFetch.loading && !listFetch.error && listFetch.data && currentPage > totalPages) {
+    if (completedQuery.current === queryKey && !listFetch.loading && !listFetch.error && listFetch.data && currentPage > totalPages) {
       setCurrentPage(totalPages)
     }
-  }, [listFetch.loading, listFetch.error, listFetch.data, currentPage, totalPages])
+  }, [queryKey, listFetch.loading, listFetch.error, listFetch.data, currentPage, totalPages])
 
   useEffect(() => {
+    const query = searchParams.toString()
+    if (query === writtenQuery.current) return
+    writtenQuery.current = query
+    restoringQuery.current = true
     setSearchQuery(searchParams.get('search') || '')
+    setDebouncedSearch(searchParams.get('search') || '')
     setSelectedProtocol(searchParams.get('protocol') || 'All')
     setSelectedStatus((searchParams.get('status') as NodeStatus) || 'all')
+    setSelectedSource(searchParams.get('source') || '')
+    setSelectedSourceID(searchParams.get('sourceId') || '')
+    setSelectedBatch(searchParams.get('batch') || '')
     setSelectedCountry(searchParams.get('country') || '')
     setSelectedTier(searchParams.get('tier') || '')
     setSelectedRegion(searchParams.get('region') || 'All')
-    setCurrentPage(1)
+    const page = Number(searchParams.get('page'))
+    const size = Number(searchParams.get('size'))
+    setCurrentPage(Number.isSafeInteger(page) && page > 0 ? page : 1)
+    setPageSize(PAGE_SIZE_OPTIONS.includes(size) ? size : 25)
+    setSortColumn(searchParams.get('sort') || undefined)
+    setSortDirection(searchParams.get('dir') === 'desc' ? 'desc' : 'asc')
   }, [searchParams])
 
+  useEffect(() => {
+    if (restoringQuery.current) { restoringQuery.current = false; return }
+    const query = new URLSearchParams(writtenQuery.current)
+    for (const [key, value] of Object.entries(listParams)) {
+      if (value == null || key === 'page' && value === 1 || key === 'size' && value === 25) query.delete(key)
+      else query.set(key, String(value))
+    }
+    const next = query.toString()
+    if (next === writtenQuery.current) return
+    writtenQuery.current = next
+    window.history.replaceState(null, '', `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`)
+  }, [listParams, searchParams])
 
   const stats = statsFetch.data
   const statusCounts: Record<string, number> = {
@@ -257,6 +286,8 @@ function NodesPageInner() {
     setSearchQuery('')
     setSelectedProtocol('All')
     setSelectedRegion('All')
+    setSelectedSource('')
+    setSelectedSourceID('')
     setSelectedCountry('')
     setSelectedTier('')
     setSelectedStatus('all')
@@ -266,6 +297,8 @@ function NodesPageInner() {
   const applyPreset = (preset: (typeof savedFilters)[0]) => {
     setSelectedProtocol(preset.protocol)
     setSelectedRegion(preset.region)
+    setSelectedSource('')
+    setSelectedSourceID('')
     setSelectedCountry('')
     setSelectedTier('')
     setSelectedStatus(preset.status)
@@ -303,7 +336,7 @@ function NodesPageInner() {
   const hasActiveFilters =
     debouncedSearch ||
     selectedProtocol !== 'All' ||
-    selectedRegion !== 'All' || !!selectedCountry || !!selectedTier ||
+    selectedRegion !== 'All' || !!selectedCountry || !!selectedTier || !!selectedSource || !!selectedSourceID ||
     selectedStatus !== 'all'
 
   // Export the currently-filtered view as CSV. We reuse the exact listParams
@@ -343,9 +376,9 @@ function NodesPageInner() {
 
   return (
     <AppShell title={t('nav.nodes')} subtitle={subtitle}>
-      <div className="space-y-4 animate-fade-in">
+      <div className={cn('space-y-4', view.compact && 'table-compact')}>
         {/* Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             {/* Search */}
             <div className="relative">
@@ -353,6 +386,7 @@ function NodesPageInner() {
               <Input
                 type="search"
                 placeholder={t('nodes.searchPlaceholder')}
+                aria-label={t('nodes.searchPlaceholder')}
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value)
@@ -451,11 +485,16 @@ function NodesPageInner() {
                   <DropdownMenuCheckboxItem
                     key={key}
                     checked={value}
-                    onCheckedChange={(checked) => setVisibleColumns((prev) => ({ ...prev, [key]: checked }))}
+                    disabled={key === 'name'}
+                    onCheckedChange={(checked) => view.setColumn(key as keyof typeof visibleColumns, checked)}
                   >
                     {t(`nodes.col_${key}`)}
                   </DropdownMenuCheckboxItem>
                 ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuCheckboxItem checked={view.compact} onCheckedChange={view.setCompact}>{t('workspace.compact')}</DropdownMenuCheckboxItem>
+                <DropdownMenuItem onSelect={view.reset}>{t('workspace.resetView')}</DropdownMenuItem>
+                <p className="max-w-56 px-2 py-2 text-xs text-muted-foreground">{t('workspace.viewSaved')}</p>
               </DropdownMenuContent>
             </DropdownMenu>
 
@@ -464,14 +503,22 @@ function NodesPageInner() {
               {t('nodes.exportCsv')}
             </Button>
 
-            <Button variant="outline" size="sm" className="h-9" onClick={() => { listFetch.refresh(); statsFetch.refresh() }}>
+            <Button variant="outline" size="sm" className="h-9" aria-label={t('common.refresh')} onClick={() => { listFetch.refresh(); statsFetch.refresh() }}>
               <RefreshCw className={cn('h-4 w-4', listFetch.loading && 'animate-spin')} />
             </Button>
           </div>
         </div>
 
-        {(selectedCountry || selectedTier) && (
+        {(selectedBatch || selectedCountry || selectedTier || selectedSource || selectedSourceID) && (
           <div className="flex flex-wrap items-center gap-2">
+            {selectedBatch && <Button variant="secondary" size="sm" className="gap-2" aria-label={t('nodes.removeFilter', { filter: t('importPanel.batchFilter') })}
+              onClick={() => { setSelectedBatch(''); setCurrentPage(1) }}>
+              {t('importPanel.batchFilter')}<X className="h-3 w-3" />
+            </Button>}
+            {(selectedSource || selectedSourceID) && <Button variant="secondary" size="sm" className="gap-2" aria-label={t('nodes.removeFilter', { filter: t('common.source') })}
+              onClick={() => { setSelectedSource(''); setSelectedSourceID(''); setCurrentPage(1) }}>
+              {t('common.source')}: {selectedSource || selectedSourceID}<X className="h-3 w-3" />
+            </Button>}
             {selectedCountry && (
               <Button variant="secondary" size="sm" className="gap-2" aria-label={t('nodes.removeFilter', { filter: t('common.country') })} onClick={() => { setSelectedCountry(''); setCurrentPage(1) }}>
                 {t('common.country')}: {selectedCountry}
@@ -522,12 +569,13 @@ function NodesPageInner() {
         )}
 
         {/* Status summary */}
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-2">
           {(['healthy', 'pending', 'unavailable', 'blacklisted', 'disabled'] as NodeStatus[]).map((status) => {
             const count = statusCounts[status] ?? 0
             return (
               <button
                 key={status}
+                aria-pressed={selectedStatus === status}
                 onClick={() => {
                   setSelectedStatus(selectedStatus === status ? 'all' : status)
                   setCurrentPage(1)
@@ -589,7 +637,7 @@ function NodesPageInner() {
 
         {/* Pagination */}
         {total > 0 && (
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <span>{t('nodes.rowsPerPage')}:</span>
               <Select value={pageSize.toString()} onValueChange={(v) => { setPageSize(Number(v)); setCurrentPage(1) }}>
@@ -614,6 +662,7 @@ function NodesPageInner() {
                 size="icon"
                 className="h-8 w-8"
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                aria-label={t('common.previous')}
                 disabled={currentPage === 1}
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -626,6 +675,7 @@ function NodesPageInner() {
                 size="icon"
                 className="h-8 w-8"
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                aria-label={t('common.next')}
                 disabled={currentPage === totalPages}
               >
                 <ChevronRight className="h-4 w-4" />

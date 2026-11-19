@@ -84,7 +84,7 @@ func TestEvaluateVPNAndTor(t *testing.T) {
 	assert.Equal(t, 15, tor.Score)
 
 	res := e.Evaluate(context.Background(), "8.8.8.8")
-	assert.Equal(t, TypeResidential, res.Type)
-	assert.Equal(t, 100, res.Score)
+	assert.Equal(t, TypeUnknown, res.Type)
+	assert.Zero(t, res.Score)
 	assert.True(t, e.Enabled())
 }

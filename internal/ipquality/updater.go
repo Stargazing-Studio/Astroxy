@@ -1,6 +1,7 @@
 package ipquality
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,10 +23,7 @@ import (
 // content-identical re-downloads are skipped, and a failed download leaves the
 // previously-loaded set in place (no restart needed).
 //
-// All three source kinds share one download primitive but validate + parse
-// differently: the ASN file is opened with geoip2 (any valid MMDB), the VPN and
-// Tor lists are parsed as text into prefixSets, and the IP2Proxy BIN is opened
-// with the in-package ip2location.Reader.
+// ASN databases, CIDR lists and IP2Proxy BINs are validated before replacement.
 type Updater struct {
 	dir       string
 	asnURLs   []string
@@ -37,9 +35,14 @@ type Updater struct {
 	target    *Evaluator
 	userAgent string
 
-	stop chan struct{}
-	done chan struct{}
-	logf func(format string, args ...any)
+	stop         chan struct{}
+	done         chan struct{}
+	logf         func(format string, args ...any)
+	afterRefresh func(context.Context)
+}
+
+func WithAfterRefresh(fn func(context.Context)) UpdaterOption {
+	return func(u *Updater) { u.afterRefresh = fn }
 }
 
 // UpdaterOption configures an Updater.
@@ -137,8 +140,7 @@ func (u *Updater) refresh(ctx context.Context) {
 		return
 	}
 	var wg sync.WaitGroup
-	// ASN: last URL wins (later sources override earlier); pick the first that
-	// opens as a valid MMDB.
+	// First valid ASN source wins.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -173,17 +175,26 @@ func (u *Updater) refresh(ctx context.Context) {
 		}
 	}()
 	wg.Wait()
+	if ctx.Err() == nil && u.afterRefresh != nil {
+		u.afterRefresh(ctx)
+	}
 }
 
 // refreshASN downloads the first ASN URL that yields a valid MMDB and returns an
 // open geoip2 reader. The reader is owned by the evaluator (closed on swap).
 func (u *Updater) refreshASN(ctx context.Context) (*geoip2.Reader, bool) {
 	for _, url := range u.asnURLs {
-		path, ok := u.download(ctx, url, "asn.mmdb")
+		path, ok := u.download(ctx, url, "asn.mmdb", func(path string) error {
+			r, err := openASN(path)
+			if err == nil {
+				_ = r.Close()
+			}
+			return err
+		})
 		if !ok {
 			continue
 		}
-		r, err := geoip2.Open(path)
+		r, err := openASN(path)
 		if err != nil {
 			u.logf("ipquality: open asn %s: %v", path, err)
 			continue
@@ -196,7 +207,17 @@ func (u *Updater) refreshASN(ctx context.Context) (*geoip2.Reader, bool) {
 // refreshList downloads the first list URL that yields a non-empty prefixSet.
 func (u *Updater) refreshList(ctx context.Context, kind string, urls []string) (*prefixSet, bool) {
 	for _, url := range urls {
-		path, ok := u.download(ctx, url, kind+".txt")
+		path, ok := u.download(ctx, url, kind+".txt", func(path string) error {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if parsePrefixSet(f).len() == 0 {
+				return fmt.Errorf("empty %s list", kind)
+			}
+			return nil
+		})
 		if !ok {
 			continue
 		}
@@ -224,7 +245,7 @@ func (u *Updater) loadASNFromDisk() (*geoip2.Reader, bool) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".mmdb") {
 			continue
 		}
-		r, err := geoip2.Open(filepath.Join(u.dir, e.Name()))
+		r, err := openASN(filepath.Join(u.dir, e.Name()))
 		if err == nil {
 			return r, true
 		}
@@ -271,10 +292,7 @@ func (u *Updater) refreshIP2(ctx context.Context) (*Reader, bool) {
 	return nil, false
 }
 
-// downloadIP2 is like download but validates the downloaded file with Open
-// before the atomic rename, so a corrupt download never replaces a working BIN
-// on disk. The temp file is left in place for the caller's Open; on validation
-// failure it is removed.
+// downloadIP2 normalizes ZIP downloads and validates the BIN before replacement.
 func (u *Updater) downloadIP2(ctx context.Context, url, name string) (string, bool) {
 	final := filepath.Join(u.dir, name)
 	tmp := final + ".tmp"
@@ -307,7 +325,20 @@ func (u *Updater) downloadIP2(ctx context.Context, url, name string) (string, bo
 	}
 	_ = f.Close()
 	sum := hex.EncodeToString(h.Sum(nil))
-	// Content-identical to the existing file? Skip the swap.
+	if unpacked, err := unpackIP2(tmp); err != nil {
+		_ = os.Remove(tmp)
+		u.logf("ipquality: invalid archive: %v", err)
+		return "", false
+	} else if unpacked {
+		data, err := os.ReadFile(tmp)
+		if err != nil {
+			_ = os.Remove(tmp)
+			return "", false
+		}
+		digest := sha256.Sum256(data)
+		sum = hex.EncodeToString(digest[:])
+	}
+	// Compare the unpacked BIN, not its ZIP container.
 	if prev, err := os.ReadFile(final); err == nil {
 		psum := sha256.Sum256(prev)
 		if hex.EncodeToString(psum[:]) == sum {
@@ -318,10 +349,12 @@ func (u *Updater) downloadIP2(ctx context.Context, url, name string) (string, bo
 	// Validate the downloaded file BEFORE replacing the good copy on disk. A
 	// corrupt/partial download fails to open and is removed, leaving the
 	// previously-downloaded good BIN in place.
-	if _, err := Open(tmp); err != nil {
+	if reader, err := Open(tmp); err != nil {
 		_ = os.Remove(tmp)
 		u.logf("ipquality: %s: invalid ip2proxy bin (%v)", url, err)
 		return "", false
+	} else {
+		_ = reader.Close()
 	}
 	if err := os.Rename(tmp, final); err != nil {
 		_ = os.Remove(tmp)
@@ -357,7 +390,7 @@ func (u *Updater) loadIP2FromDisk() (*Reader, bool) {
 // download fetches url into dir/name, skipping the write when the body's sha256
 // matches the existing file (identical content = no-op). Returns the final path
 // and ok=false on any failure.
-func (u *Updater) download(ctx context.Context, url, name string) (string, bool) {
+func (u *Updater) download(ctx context.Context, url, name string, validate ...func(string) error) (string, bool) {
 	final := filepath.Join(u.dir, name)
 	tmp := final + ".tmp"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -396,6 +429,13 @@ func (u *Updater) download(ctx context.Context, url, name string) (string, bool)
 			return final, true
 		}
 	}
+	for _, check := range validate {
+		if err := check(tmp); err != nil {
+			_ = os.Remove(tmp)
+			u.logf("ipquality: invalid %s: %v", name, err)
+			return "", false
+		}
+	}
 	if err := os.Rename(tmp, final); err != nil {
 		_ = os.Remove(tmp)
 		return "", false
@@ -405,3 +445,70 @@ func (u *Updater) download(ctx context.Context, url, name string) (string, bool)
 
 // FormatInterval is a small helper for log output.
 func (u *Updater) FormatInterval() string { return fmt.Sprint(u.interval) }
+
+func openASN(path string) (*geoip2.Reader, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	r, err := geoip2.FromBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(r.Metadata().DatabaseType, "ASN") {
+		_ = r.Close()
+		return nil, fmt.Errorf("not an ASN database")
+	}
+	return r, nil
+}
+
+func unpackIP2(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	var magic [4]byte
+	_, readErr := io.ReadFull(f, magic[:])
+	_ = f.Close()
+	if readErr != nil || string(magic[:]) != "PK\x03\x04" {
+		return false, nil
+	}
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return false, err
+	}
+	defer archive.Close()
+	var bin *zip.File
+	for _, file := range archive.File {
+		if !file.FileInfo().IsDir() && strings.EqualFold(filepath.Ext(file.Name), ".bin") {
+			if bin != nil {
+				return false, fmt.Errorf("multiple BIN files")
+			}
+			bin = file
+		}
+	}
+	if bin == nil {
+		return false, fmt.Errorf("no BIN file")
+	}
+	input, err := bin.Open()
+	if err != nil {
+		return false, err
+	}
+	defer input.Close()
+	unpacked := path + ".unpacked"
+	output, err := os.Create(unpacked)
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(unpacked)
+	_, copyErr := io.Copy(output, input)
+	closeErr := output.Close()
+	if copyErr != nil {
+		return false, copyErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	_ = archive.Close()
+	return true, os.Rename(unpacked, path)
+}

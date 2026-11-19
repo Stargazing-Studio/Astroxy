@@ -23,8 +23,6 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-[ -f "$CONFIG" ] || { echo "Config not found: $CONFIG" >&2; exit 1; }
-
 EXE="bin/astroxy"
 NEED_BUILD=0
 [ "$NO_BUILD" -eq 1 ] || [ -f "$EXE" ] || NEED_BUILD=1

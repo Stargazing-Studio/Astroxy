@@ -490,6 +490,21 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 // Anonymity is classified from the step-2 probe response headers.
 func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) model.Proxy {
 	now := time.Now()
+	observation := &model.ProbeObservation{CheckedAt: now, Steps: []model.ProbeStep{}}
+	p.Observation = observation
+	defer func() {
+		observation.DurationMS = time.Since(now).Milliseconds()
+		for i := range observation.Steps {
+			if len(observation.Steps[i].Error) > 1024 {
+				observation.Steps[i].Error = observation.Steps[i].Error[:1024]
+			}
+		}
+	}()
+	targets := c.probeTargets()
+	observation.Steps = append(observation.Steps, model.ProbeStep{Stage: "tcp", State: "not_tested", TimeoutMS: ts.dial.Milliseconds()})
+	for _, target := range targets {
+		observation.Steps = append(observation.Steps, model.ProbeStep{Stage: "target", Target: target, State: "not_tested", TimeoutMS: ts.probe.Milliseconds()})
+	}
 	p.LastCheck = now
 	p.HealthExpiresAt = now.Add(model.HealthMaxAge)
 	p.Alive = false
@@ -509,7 +524,14 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 	}
 	p.SpeedKBps = 0
 	if !isQUICScheme(p.Scheme) {
+		started := time.Now()
 		conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), ts.dial)
+		observation.Steps[0].DurationMS = time.Since(started).Milliseconds()
+		observation.Steps[0].State = "success"
+		if err != nil {
+			observation.Steps[0].State = "failed"
+			observation.Steps[0].Error = err.Error()
+		}
 		if err != nil {
 			p.Alive = false
 			if err != context.Canceled {
@@ -520,6 +542,8 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 		if conn != nil {
 			_ = conn.Close()
 		}
+	} else {
+		observation.Steps[0].State = "not_applicable"
 	}
 
 	// Pick the doer pair for this scheme. HTTP/HTTPS/SOCKS5 use the standard
@@ -534,14 +558,22 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 	var res Result
 	reachedIdx := -1
 	var lastErr error
-	for i, target := range c.probeTargets() {
+	for i, target := range targets {
 		if ctx.Err() != nil {
 			p.LatestError = ctx.Err().Error()
 			return p
 		}
 		attempt, cancel := context.WithTimeout(ctx, ts.probe)
+		started := time.Now()
 		r, err := prober.Probe(attempt, p, target, ts.probe)
 		cancel()
+		step := &observation.Steps[i+1]
+		step.DurationMS = time.Since(started).Milliseconds()
+		step.State = "success"
+		if err != nil {
+			step.State = "failed"
+			step.Error = err.Error()
+		}
 		if err == nil {
 			res = r
 			reachedIdx = i
@@ -575,9 +607,15 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 	if reachedIdx >= 0 && res.StatusCode != http.StatusNoContent {
 		measureCtx, measureCancel := context.WithTimeout(ctx, ts.measure())
 		measureStart := time.Now()
-		n, mErr := measurer.Measure(measureCtx, p, c.probeTargets()[reachedIdx], c.dlBytes, ts.measure())
+		n, mErr := measurer.Measure(measureCtx, p, targets[reachedIdx], c.dlBytes, ts.measure())
 		measureElapsed := time.Since(measureStart)
 		measureCancel()
+		step := model.ProbeStep{Stage: "speed", State: "success", DurationMS: measureElapsed.Milliseconds(), TimeoutMS: ts.measure().Milliseconds()}
+		if mErr != nil {
+			step.State = "failed"
+			step.Error = mErr.Error()
+		}
+		observation.Steps = append(observation.Steps, step)
 		if mErr == nil && n > 0 {
 			secs := measureElapsed.Seconds()
 			if secs <= 0 {
@@ -595,13 +633,20 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 	// must classify. Only when no egress IP can be captured (no echo endpoint
 	// configured, or the node can't reach any) do we fall back to the node's host
 	// IP: this misattributes relaying proxies (DE node egressing via US) but is
-	// better than no country. echoCtx bounds the echo fetch.
+	// better than no country. Each echo attempt has its own timeout.
+	echoStarted := time.Now()
 	egressIP := res.EgressIP
 	if egressIP == "" {
-		echoCtx, echoCancel := context.WithTimeout(ctx, ts.echo)
-		egressIP = captureEgressIP(echoCtx, prober, p, c.echoURLs, ts.echo)
-		echoCancel()
+		egressIP = captureEgressIP(ctx, prober, p, c.echoURLs, ts.echo)
 	}
+	echoState := "success"
+	if egressIP == "" {
+		echoState = "no_data"
+		if len(c.echoURLs) == 0 {
+			echoState = "not_configured"
+		}
+	}
+	observation.Steps = append(observation.Steps, model.ProbeStep{Stage: "exit_ip", State: echoState, DurationMS: time.Since(echoStarted).Milliseconds(), TimeoutMS: ts.echo.Milliseconds()})
 	// Persist the captured EXIT IP onto the node so the pool survives a restart
 	// without re-probing every node and so same-IP rotation has data to work on.
 	// This is ONLY set when echo succeeded (egressIP != "") — when echo failed
@@ -614,23 +659,38 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 	}
 	p.EgressIP = egressIP
 	if c.geo != nil {
+		geoStarted := time.Now()
 		geoCtx, geoCancel := context.WithTimeout(ctx, ts.echo)
 		c.attributeCountry(geoCtx, &p, egressIP)
 		geoCancel()
+		observation.Steps = append(observation.Steps, model.ProbeStep{Stage: "geo", State: "completed", DurationMS: time.Since(geoStarted).Milliseconds(), TimeoutMS: ts.echo.Milliseconds()})
 	}
 
-	// Step 5: IP-quality scoring (offline only). Run only on the EXIT IP (the
-	// same IP country was attributed from) and only when an evaluator is
-	// configured. A dead node or an evaluator with no DBs loaded leaves the
-	// zero value (Score 0, Type "") so the UI can show "not evaluated".
-	if c.quality != nil && egressIP != "" {
-		q := c.quality.Evaluate(ctx, egressIP)
-		p.IPQualityScore = q.Score
-		p.IPQualityType = q.Type
-		p.ASN = q.ASN
-		p.ASOrg = q.Org
-	}
+	// Quality uses the observed exit; the proxy host is only a GeoIP fallback.
+	c.ScoreQuality(ctx, &p)
 	return p
+}
+
+// ScoreQuality updates metadata for the observed exit without probing the proxy.
+func (c *Checker) ScoreQuality(ctx context.Context, p *model.Proxy) {
+	p.IPQualityScore, p.IPQualityType, p.ASN, p.ASOrg = 0, "", 0, ""
+	p.IPQualityStatus = "no_exit_ip"
+	if p.EgressIP == "" {
+		return
+	}
+	p.IPQualityStatus = "database_unavailable"
+	if c.quality == nil {
+		return
+	}
+	if ready, ok := c.quality.(interface{ Enabled() bool }); ok && !ready.Enabled() {
+		return
+	}
+	q := c.quality.Evaluate(ctx, p.EgressIP)
+	p.IPQualityScore, p.IPQualityType, p.ASN, p.ASOrg = q.Score, q.Type, q.ASN, q.Org
+	p.IPQualityStatus = "evaluated"
+	if q.Type == "" || q.Type == "unknown" {
+		p.IPQualityStatus = "unknown"
+	}
 }
 
 // doersForScheme returns the (prober, measurer) pair for the given scheme.

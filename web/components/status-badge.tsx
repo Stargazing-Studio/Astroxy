@@ -47,7 +47,7 @@ export function StatusBadge({ status, showLabel = true, size = 'md' }: StatusBad
       className={cn(
         'inline-flex items-center gap-1.5 rounded-full border font-medium',
         config.className,
-        size === 'sm' ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-xs'
+        size === 'sm' ? 'px-2 py-0.5 text-xs' : 'px-2.5 py-1 text-xs'
       )}
     >
       <span
@@ -55,7 +55,6 @@ export function StatusBadge({ status, showLabel = true, size = 'md' }: StatusBad
           'rounded-full',
           config.dotClass,
           size === 'sm' ? 'h-1.5 w-1.5' : 'h-2 w-2',
-          (status === 'healthy' || status === 'pending') && 'animate-pulse'
         )}
       />
       {showLabel && t(config.labelKey)}
@@ -71,7 +70,6 @@ export function StatusDot({ status }: { status: NodeStatus }) {
       className={cn(
         'h-2 w-2 rounded-full',
         config.dotClass,
-        (status === 'healthy' || status === 'pending') && 'animate-pulse'
       )}
     />
   )

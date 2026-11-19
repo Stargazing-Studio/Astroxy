@@ -4,7 +4,9 @@
 
 [CmdletBinding()]
 param(
-    [switch]$SkipWeb   # skip the frontend build (reuse existing web\out)
+    [switch]$SkipWeb,
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._+-]*$')]
+    [string]$Version = '0.2.0-dev'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,7 +50,10 @@ Copy-Item "$root\web\out\*" -Destination $dist -Recurse -Force
 # --- 3. Go build with the dist tag -----------------------------------------
 Step 'Building Go binary (tags: dist)'
 if (-not (Test-Path "$root\bin")) { New-Item -ItemType Directory "$root\bin" | Out-Null }
-go build -tags dist -o "$root\bin\astroxy.exe" "$root\cmd\astroxy"
+$revision = git rev-parse --short HEAD
+if ($LASTEXITCODE -ne 0) { $revision = 'unknown' }
+$ldflags = "-s -w -X main.version=$Version -X github.com/Stargazing-Studio/Astroxy/internal/api.version=$Version -X github.com/Stargazing-Studio/Astroxy/internal/api.build=$revision"
+go build -tags dist -trimpath -ldflags $ldflags -o "$root\bin\astroxy.exe" "$root\cmd\astroxy"
 if ($LASTEXITCODE -ne 0) { throw "go build failed (exit $LASTEXITCODE)" }
 
 Write-Host ""

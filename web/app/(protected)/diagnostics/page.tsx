@@ -1,5 +1,6 @@
 'use client'
 
+import type { RefreshRequest } from '@/lib/page-refresh'
 import { useTrafficSpeed } from '@/hooks/use-traffic-speed'
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
@@ -73,7 +74,7 @@ import {
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { useHealthStatus } from '@/hooks/use-health'
-import { useCheckJob } from '@/hooks/use-check-job'
+import { useGlobalCheckJob } from '@/lib/check-job-context'
 import { useAuth } from '@/lib/auth-context'
 
 // Event log types
@@ -111,15 +112,7 @@ export default function DiagnosticsPage() {
   const [isReconnecting, setIsReconnecting] = useState(false)
 
   const [showHealthCheckDialog, setShowHealthCheckDialog] = useState(false)
-  const checkJob = useCheckJob({
-    onDone: (result) => {
-      toast.success(t('diagnostics.checkComplete'), {
-        description: t('diagnostics.checkCompleteDesc', { healthy: result.healthy, total: result.total }),
-      })
-      void loadAll()
-    },
-    onError: (message) => toast.error(t('diagnostics.checkFailed'), { description: message }),
-  })
+  const checkJob = useGlobalCheckJob()!
   const isRunningHealthCheck = checkJob.running
   const healthCheckResults = checkJob.progress ? { ...checkJob.progress, checked: checkJob.progress.done } : null
   const healthCheckProgress = healthCheckResults?.total
@@ -158,17 +151,18 @@ export default function DiagnosticsPage() {
       api.diagnostics.latencyDistribution(),
       api.logs.list({ limit: 100 }),
     ])
-    if (generation !== loadGeneration.current) return
+    if (generation !== loadGeneration.current) return false
     const failures = results.filter((result) => result.status === 'rejected')
     setLoadError(failures.map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason)).join('; ') || null)
     const [summary, problems, topTraffic, ev, tr, ed, ld, lg] = results
-    setStats(summary.status === 'fulfilled' ? summary.value : null)
-    setProblemNodes(problems.status === 'fulfilled' ? problems.value : null)
-    setTopTrafficNodes(topTraffic.status === 'fulfilled' ? topTraffic.value : [])
-    setEvents(ev.status === 'fulfilled' ? ev.value : [])
-    setTrafficData(tr.status === 'fulfilled' ? tr.value : [])
-    setErrorDist(ed.status === 'fulfilled' ? ed.value : [])
-    setLatencyDist(ld.status === 'fulfilled' ? ld.value : [])
+    if (summary.status === 'fulfilled') setStats(summary.value)
+    if (problems.status === 'fulfilled') setProblemNodes(problems.value)
+    if (topTraffic.status === 'fulfilled') setTopTrafficNodes(topTraffic.value)
+    if (ev.status === 'fulfilled') setEvents(ev.value)
+    if (tr.status === 'fulfilled') setTrafficData(tr.value)
+    if (ed.status === 'fulfilled') setErrorDist(ed.value)
+    if (ld.status === 'fulfilled') setLatencyDist(ld.value)
+    if (lg.status === 'fulfilled') {
     const logItems: LogEntry[] =
       lg.status === 'fulfilled' && 'items' in lg.value ? lg.value.items : []
     setEventLog(
@@ -181,11 +175,22 @@ export default function DiagnosticsPage() {
       })),
     )
     nextLogId.current = logItems.length + 1
+    }
+    return failures.length === 0
   }, [])
 
   useEffect(() => {
     void loadAll()
     return () => { loadGeneration.current += 1 }
+  }, [loadAll])
+
+  useEffect(() => {
+    const refresh = (event: Event) => {
+      const result = loadAll()
+      ;(event as CustomEvent<RefreshRequest>).detail?.waitUntil(result)
+    }
+    window.addEventListener('app:refresh', refresh)
+    return () => window.removeEventListener('app:refresh', refresh)
   }, [loadAll])
 
   // Subscribe to live log events over WS and prepend them. Refs keep the
@@ -259,7 +264,7 @@ export default function DiagnosticsPage() {
 
   const handleHealthCheck = () => {
     setShowHealthCheckDialog(true)
-    void checkJob.start()
+    if (!checkJob.running) void checkJob.start()
   }
 
   // Export logs
@@ -441,7 +446,7 @@ export default function DiagnosticsPage() {
         <div className="flex items-center gap-3">
           <Button
             onClick={handleHealthCheck}
-            disabled={!canEdit || isRunningHealthCheck}
+            disabled={!canEdit && !isRunningHealthCheck}
             className="gap-2"
           >
             {isRunningHealthCheck ? (
@@ -449,7 +454,7 @@ export default function DiagnosticsPage() {
             ) : (
               <Zap className="h-4 w-4" />
             )}
-            {t('diagnostics.runHealthCheck')}
+            {isRunningHealthCheck ? t('checkProgress.view') : t('diagnostics.runHealthCheck')}
           </Button>
           <Button variant="outline" onClick={handleExportLogs} className="gap-2">
             <Download className="h-4 w-4" />
@@ -676,6 +681,7 @@ export default function DiagnosticsPage() {
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7"
+                  aria-label={t(isLogPaused ? 'workspace.resumeLog' : 'workspace.pauseLog')}
                   onClick={() => {
                     setIsLogPaused((p) => {
                       isLogPausedRef.current = !p
@@ -694,6 +700,7 @@ export default function DiagnosticsPage() {
                   size="icon"
                   className="h-7 w-7"
                   onClick={handleClearLogs}
+                  aria-label={t('workspace.clearLog')}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
@@ -811,7 +818,6 @@ export default function DiagnosticsPage() {
         open={showHealthCheckDialog}
         onOpenChange={(open) => {
           setShowHealthCheckDialog(open)
-          if (!open) checkJob.stop()
         }}
       >
         <DialogContent>
@@ -852,9 +858,8 @@ export default function DiagnosticsPage() {
           <DialogFooter>
             <Button
               onClick={() => setShowHealthCheckDialog(false)}
-              disabled={isRunningHealthCheck}
             >
-              {isRunningHealthCheck ? t('diagnostics.running') : t('common.close')}
+              {t('common.close')}
             </Button>
           </DialogFooter>
         </DialogContent>

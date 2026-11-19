@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,13 +22,16 @@ import (
 // stubDirectDialer records the dial address and returns a pipe pair so the
 // bridge completes without opening a real socket.
 type stubDirectDialer struct {
+	mu    sync.Mutex
 	addr  string
 	calls int
 }
 
 func (d *stubDirectDialer) DialContext(_ context.Context, _ string, address string) (net.Conn, error) {
+	d.mu.Lock()
 	d.calls++
 	d.addr = address
+	d.mu.Unlock()
 	a, b := net.Pipe()
 	go func() {
 		// Keep the pipe open briefly so the bridge doesn't immediately EOF.
@@ -35,6 +39,18 @@ func (d *stubDirectDialer) DialContext(_ context.Context, _ string, address stri
 		_ = b.Close()
 	}()
 	return a, nil
+}
+
+func (d *stubDirectDialer) Calls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+func (d *stubDirectDialer) Address() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.addr
 }
 
 // TestServeHTTPConnRuleReject verifies a reject rule yields 403 and the
@@ -101,8 +117,8 @@ func TestServeHTTPConnRuleDirect(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, line, "200", "direct rule should acknowledge the tunnel")
 	// The direct dialer was called with the target.
-	require.Eventually(t, func() bool { return dd.calls == 1 }, 1*time.Second, 5*time.Millisecond)
-	assert.Equal(t, "direct.example:443", dd.addr)
+	require.Eventually(t, func() bool { return dd.Calls() == 1 }, 1*time.Second, 5*time.Millisecond)
+	assert.Equal(t, "direct.example:443", dd.Address())
 	// The pool forwarder was NOT dialed.
 	require.Eventually(t, func() bool { return fw.Calls() == 0 }, 1*time.Second, 5*time.Millisecond)
 }
@@ -175,7 +191,7 @@ func TestServeHTTPConnRuleDirectSSRFBlock(t *testing.T) {
 	line, err := br.ReadString('\n')
 	require.NoError(t, err)
 	assert.Contains(t, line, "403")
-	require.Eventually(t, func() bool { return dd.calls == 0 && fw.Calls() == 0 }, 1*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return dd.Calls() == 0 && fw.Calls() == 0 }, 1*time.Second, 5*time.Millisecond)
 }
 
 // --- direct / reject routing over SOCKS5 -------------------------------------
@@ -238,8 +254,8 @@ func TestServeSOCKSConnRuleDirect(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, socks5ClientHandshakeDomainOnly(conn, "direct.example", 443))
-	require.Eventually(t, func() bool { return dd.calls == 1 }, 1*time.Second, 5*time.Millisecond)
-	assert.Equal(t, "direct.example:443", dd.addr)
+	require.Eventually(t, func() bool { return dd.Calls() == 1 }, 1*time.Second, 5*time.Millisecond)
+	assert.Equal(t, "direct.example:443", dd.Address())
 	require.Eventually(t, func() bool { return fw.Calls() == 0 }, 1*time.Second, 5*time.Millisecond)
 }
 

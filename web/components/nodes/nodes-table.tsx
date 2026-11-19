@@ -84,7 +84,7 @@ export function NodesTable({
 }: NodesTableProps) {
   const { t } = useI18n()
   const allSelected = nodes.length > 0 && nodes.every(node => selectedNodes.includes(node.id))
-  const someSelected = selectedNodes.length > 0 && selectedNodes.length < nodes.length
+  const someSelected = !allSelected && nodes.some(node => selectedNodes.includes(node.id))
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null)
   const [loadingNodes, setLoadingNodes] = useState<Set<string>>(() => new Set())
 
@@ -180,50 +180,49 @@ export function NodesTable({
             <TableRow className="bg-muted/30 hover:bg-muted/30">
               <TableHead className="w-[40px]">
                 <Checkbox
-                  checked={allSelected}
+                  checked={allSelected ? true : someSelected ? 'indeterminate' : false}
                   onCheckedChange={onSelectAll}
                   aria-label={t('nodesTable.selectAll')}
-                  className={cn(someSelected && 'opacity-50')}
                 />
               </TableHead>
               {visibleColumns.name !== false && <TableHead
                 className="text-xs font-medium cursor-pointer hover:text-foreground transition-colors"
-                onClick={() => handleSort('name')}
+                aria-sort={sortColumn === 'name' ? sortDirection === 'asc' ? 'ascending' : 'descending' : 'none'}
               >
-                <div className="flex items-center gap-1">
+                <button type="button" disabled={!onSort} onClick={() => handleSort('name')} className="w-full py-2 text-left focus-visible:outline-2 focus-visible:outline-primary flex items-center gap-1">
                   {t('common.name')}
                   <SortIndicator column="name" />
-                </div>
+                </button>
               </TableHead>}
               {visibleColumns.protocol !== false && <TableHead className="text-xs font-medium">{t('common.protocol')}</TableHead>}
               {visibleColumns.region !== false && <TableHead className="text-xs font-medium">{t('common.region')}</TableHead>}
               {visibleColumns.status !== false && <TableHead
                 className="text-xs font-medium cursor-pointer hover:text-foreground transition-colors"
-                onClick={() => handleSort('status')}
+                aria-sort={sortColumn === 'status' ? sortDirection === 'asc' ? 'ascending' : 'descending' : 'none'}
               >
-                <div className="flex items-center gap-1">
+                <button type="button" disabled={!onSort} onClick={() => handleSort('status')} className="w-full py-2 text-left focus-visible:outline-2 focus-visible:outline-primary flex items-center gap-1">
                   {t('common.status')}
                   <SortIndicator column="status" />
-                </div>
+                </button>
               </TableHead>}
               {visibleColumns.latency !== false && <TableHead
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
-                onClick={() => handleSort('latency')}
+                aria-sort={sortColumn === 'latency' ? sortDirection === 'asc' ? 'ascending' : 'descending' : 'none'}
               >
-                <div className="flex items-center justify-end gap-1">
+                <button type="button" disabled={!onSort} onClick={() => handleSort('latency')} className="w-full py-2 text-left focus-visible:outline-2 focus-visible:outline-primary flex items-center justify-end gap-1">
                   {t('common.latency')}
                   <SortIndicator column="latency" />
-                </div>
+                </button>
               </TableHead>}
               {visibleColumns.connections !== false && <TableHead className="text-xs font-medium text-right">{t('nodesTable.conn')}</TableHead>}
               {visibleColumns.success !== false && <TableHead
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
-                onClick={() => handleSort('successRate')}
+                aria-sort={sortColumn === 'successRate' ? sortDirection === 'asc' ? 'ascending' : 'descending' : 'none'}
               >
-                <div className="flex items-center justify-end gap-1" title={t('nodeDrawer.probeRateHint')}>
+                <button type="button" disabled={!onSort} onClick={() => handleSort('successRate')} className="w-full py-2 text-left focus-visible:outline-2 focus-visible:outline-primary flex items-center justify-end gap-1" title={t('nodeDrawer.probeRateHint')}>
                   {t('nodesTable.success')}
                   <SortIndicator column="successRate" />
-                </div>
+                </button>
               </TableHead>}
               {visibleColumns.failures !== false && <TableHead className="text-xs font-medium text-right">{t('nodesTable.failures')}</TableHead>}
               {visibleColumns.forward !== false && <TableHead className="text-xs font-medium text-right" title={t('nodeDrawer.forwardRateHint')}>
@@ -260,9 +259,10 @@ export function NodesTable({
                   {visibleColumns.name !== false && <TableCell>
                     <div className="flex items-center gap-2">
                       <CountryBadge code={node.countryCode} name={node.country} />
-                      <span className="text-sm font-medium text-foreground">
+                      <button type="button" className="text-left text-sm font-medium text-foreground underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-primary"
+                        onClick={(event) => { event.stopPropagation(); onNodeClick(node) }}>
                         {node.name}
-                      </span>
+                      </button>
                       {isLoading && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />}
                     </div>
                   </TableCell>}
@@ -314,7 +314,7 @@ export function NodesTable({
                     </span>
                   </TableCell>}
                   {visibleColumns.quality !== false && <TableCell className="text-right">
-                    <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} />
+                    <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} status={node.ipQualityStatus} />
                   </TableCell>}
                   {visibleColumns.source !== false && <TableCell>
                     <span className="text-sm text-muted-foreground">{node.source}</span>
