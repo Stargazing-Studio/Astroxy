@@ -124,22 +124,27 @@ func (s *weightedSelector) Select(nodes []model.Proxy) (model.Proxy, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	weights := make([]float64, len(nodes))
 	total := 0.0
-	for i, n := range nodes {
-		w := 1.0
-		if n.LatencyMs > 0 {
-			w = 1000.0 / float64(n.LatencyMs)
-		}
-		weights[i] = w
-		total += w
+	for i := range nodes {
+		total += selectionWeight(&nodes[i])
 	}
 	pick := s.rng.Float64() * total
-	for i, w := range weights {
-		pick -= w
+	for i := range nodes {
+		pick -= selectionWeight(&nodes[i])
 		if pick <= 0 {
 			return nodes[i], true
 		}
 	}
 	return nodes[len(nodes)-1], true
+}
+
+func selectionWeight(n *model.Proxy) float64 {
+	w := 1.0
+	if n.LatencyMs > 0 {
+		w = 1000 / float64(n.LatencyMs)
+	}
+	if n.SelectionReliability > 0 {
+		w *= n.SelectionReliability
+	}
+	return w
 }

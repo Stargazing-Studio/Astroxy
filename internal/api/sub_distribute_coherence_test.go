@@ -83,19 +83,20 @@ func TestSubAliveFalseCountsMatchClashBody(t *testing.T) {
 
 	w := do(s, "GET", "/api/sub?format=clash&alive=false&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "2", w.Header().Get("X-Astroxy-Node-Count"))
 	assert.Equal(t, 2, strings.Count(w.Body.String(), "server: 192.0.2.7"), "alive=false clash body must include dead nodes")
-	assert.Contains(t, w.Header().Get("subscription-userinfo"), "upload=500;", "userinfo must cover the emitted dead node")
+	assert.Empty(t, w.Header().Get("subscription-userinfo"), "node totals are not a client allowance")
 
 	// Default still drops the dead node from both body and counts.
 	w = do(s, "GET", "/api/sub?format=clash&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 1, strings.Count(w.Body.String(), "server: 192.0.2.7"))
-	assert.Contains(t, w.Header().Get("subscription-userinfo"), "upload=0;")
+	assert.Empty(t, w.Header().Get("subscription-userinfo"), "node totals are not a client allowance")
 }
 
 // TestClashCountsMatchBodyForSocks4 covers R26: the Clash renderer has no
 // socks4 representation, so socks4 nodes must not be counted in
-// subscription-userinfo on the clash path.
+// X-Astroxy-Node-Count on the clash path.
 func TestClashCountsMatchBodyForSocks4(t *testing.T) {
 	s, st, _, _ := newServer(t)
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
@@ -105,8 +106,9 @@ func TestClashCountsMatchBodyForSocks4(t *testing.T) {
 
 	w := do(s, "GET", "/api/sub?format=clash&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "1", w.Header().Get("X-Astroxy-Node-Count"))
 	assert.Equal(t, 1, strings.Count(w.Body.String(), "server: "), "socks4 must not appear in the clash body")
-	assert.Contains(t, w.Header().Get("subscription-userinfo"), "upload=7;", "userinfo must exclude the unrendered socks4 node")
+	assert.Empty(t, w.Header().Get("subscription-userinfo"), "node totals are not a client allowance")
 }
 
 // TestDistributeExcludesUnrenderableSocks4 covers the distribute side of R26:
@@ -131,5 +133,5 @@ func TestDistributeExcludesUnrenderableSocks4(t *testing.T) {
 	w = do(s, "GET", "/api/distribute?format=clash&count=10", tok)
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	assert.Equal(t, 1, strings.Count(w.Body.String(), "server: 192.0.2.9"))
-	assert.Contains(t, w.Header().Get("subscription-userinfo"), "upload=3;")
+	assert.Empty(t, w.Header().Get("subscription-userinfo"), "node totals are not a client allowance")
 }

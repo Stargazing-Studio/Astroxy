@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
@@ -139,9 +140,29 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "total": 0})
 		return
 	}
-	entries := s.logs.List(limit, level, search)
-	total := s.logs.Count(level, search)
-	writeJSON(w, http.StatusOK, map[string]any{"items": entries, "total": total})
+	entries := s.logs.List(1000, level, search)
+	q := r.URL.Query()
+	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+	filtered := entries[:0]
+	for _, e := range entries {
+		if after > 0 && e.ID <= after {
+			continue
+		}
+		if q.Get("profile") != "" && e.Profile != q.Get("profile") || q.Get("proxy_id") != "" && e.ProxyID != q.Get("proxy_id") || q.Get("client_id") != "" && e.ClientID != q.Get("client_id") || q.Get("connection_id") != "" && e.ConnectionID != q.Get("connection_id") || q.Get("stage") != "" && e.Stage != q.Get("stage") || q.Get("target") != "" && !strings.Contains(strings.ToLower(e.Target), strings.ToLower(q.Get("target"))) {
+			continue
+		}
+		if roleFromContext(r.Context()) == store.RoleViewer && e.ClientID != "" {
+			e.ClientID = ""
+			e.Actor = ""
+			e.IP = ""
+		}
+		filtered = append(filtered, e)
+	}
+	total := len(filtered)
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": filtered, "total": total, "dropped": s.logs.Dropped()})
 }
 
 // trafficBucketDTO matches the /api/traffic sample shape.
@@ -242,10 +263,11 @@ func (s *Server) handleDiagErrorDist(w http.ResponseWriter, r *http.Request) {
 		"Other":              0,
 	}
 	for _, p := range ps {
-		if p.LatestError == "" {
+		failure := p.LatestCheckError()
+		if failure == "" || p.CheckBlockReason() != "" || !proxydial.Probeable(p) && !proxydial.SupportedBy(s.engine, p) {
 			continue
 		}
-		counts[categorizeError(p.LatestError)]++
+		counts[categorizeError(failure)]++
 	}
 	out := make([]map[string]any, 0, len(counts))
 	for _, k := range []string{"Connection Timeout", "Connection Refused", "SSL Error", "DNS Resolution", "Other"} {
@@ -314,13 +336,13 @@ func parseLimit(r *http.Request, def, max int) int {
 func categorizeError(s string) string {
 	low := strings.ToLower(s)
 	switch {
-	case strings.Contains(low, "timeout"):
+	case strings.Contains(low, "timeout") || strings.Contains(low, "timed out") || strings.Contains(low, "deadline exceeded"):
 		return "Connection Timeout"
 	case strings.Contains(low, "refused"):
 		return "Connection Refused"
-	case strings.Contains(low, "ssl") || strings.Contains(low, "tls"):
+	case strings.Contains(low, "ssl") || strings.Contains(low, "tls") || strings.Contains(low, "x509") || strings.Contains(low, "certificate"):
 		return "SSL Error"
-	case strings.Contains(low, "dns") || strings.Contains(low, "resolve"):
+	case strings.Contains(low, "dns") || strings.Contains(low, "resolve") || strings.Contains(low, "lookup") || strings.Contains(low, "getaddrinfo"):
 		return "DNS Resolution"
 	}
 	return "Other"

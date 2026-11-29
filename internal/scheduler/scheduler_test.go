@@ -119,8 +119,13 @@ func TestFetchLoopFiresOnTick(t *testing.T) {
 	wg.Add(1)
 	go func() { defer wg.Done(); _ = s.Start(ctx) }()
 
-	// Allow Start to register its tickers before we tick.
-	time.Sleep(20 * time.Millisecond)
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	require.Eventually(t, func() bool {
+		clk.mu.Lock()
+		registered := len(clk.tickers) >= 2
+		clk.mu.Unlock()
+		return registered && f.callCount() >= 1
+	}, 2*time.Second, time.Millisecond)
 
 	// The immediate kick plus each tick should each fire a fetch.
 	clk.tick()

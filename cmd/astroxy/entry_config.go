@@ -3,11 +3,17 @@ package main
 import (
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"time"
 )
 
 // Shared by startup and live updates.
 func entryRuntimeConfig(cfg *config.Config) entry.Config {
 	return entry.Config{
+		Scenarios:           append([]model.ScenarioTemplate(nil), cfg.Checker.Scenarios...),
+		HandshakeTimeout:    time.Duration(cfg.Entry.ConnectTimeoutS) * time.Second,
+		HedgeDelay:          time.Duration(cfg.Entry.HedgeDelayMs) * time.Millisecond,
+		Profiles:            config.CloneListenerProfiles(cfg.Entry.Profiles),
 		BindAddress:         cfg.Entry.BindAddress,
 		HTTPPort:            cfg.Entry.HTTPPort,
 		SOCKSPort:           cfg.Entry.SOCKSPort,

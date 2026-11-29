@@ -29,6 +29,8 @@ package sticky
 import (
 	"context"
 	"errors"
+	"github.com/google/uuid"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +47,9 @@ import (
 // sync.Map, not on the Lease value. Persist/Restore are the only paths that
 // read or write this field.
 type Lease struct {
+	ID             string `json:",omitempty"`
+	Generation     uint64 `json:",omitempty"`
+	RotationKey    string `json:",omitempty"`
 	NodeID         string
 	EgressIP       string
 	CreatedAtNs    int64
@@ -60,9 +65,10 @@ type Lease struct {
 // Node is a snapshot of a node as seen from the routing layer. Only the fields
 // the sticky kernel cares about are present.
 type Node struct {
-	ID        string
-	EgressIP  string
-	LatencyMs int
+	Reliability float64
+	ID          string
+	EgressIP    string
+	LatencyMs   int
 }
 
 // NodeView provides a view of the currently routable live nodes. The
@@ -264,6 +270,9 @@ func (t *LeaseTable) CreateLease(account string, lease Lease) {
 		t.loads.Dec(old.(Lease).EgressIP)
 	}
 	t.loads.Inc(lease.EgressIP)
+	if lease.ID == "" {
+		lease.ID = uuid.NewString()
+	}
 	t.table.Store(account, lease)
 	t.markDirty(account, dirtyUpsert)
 }
@@ -315,11 +324,35 @@ func (t *LeaseTable) GetLease(account string) (Lease, bool) {
 // Range order is non-deterministic). Used by the cleaner and tests.
 func (t *LeaseTable) AllLeases() []Lease {
 	out := make([]Lease, 0)
-	t.table.Range(func(_, v any) bool {
-		out = append(out, v.(Lease))
+	t.table.Range(func(key, v any) bool {
+		lease := v.(Lease)
+		lease.Account = key.(string)
+		out = append(out, lease)
 		return true
 	})
 	return out
+}
+
+func (t *LeaseTable) ActiveCount(prefix string, nowNs int64) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := 0
+	t.table.Range(func(key, value any) bool {
+		account := key.(string)
+		if !strings.HasPrefix(account, prefix) {
+			return true
+		}
+		lease := value.(Lease)
+		if lease.ExpiryNs > nowNs {
+			count++
+		} else {
+			t.loads.Dec(lease.EgressIP)
+			t.table.Delete(account)
+			t.markDirty(account, dirtyDelete)
+		}
+		return true
+	})
+	return count
 }
 
 // allLeasesWithAccounts returns a snapshot of all leases alongside their
@@ -490,6 +523,9 @@ func (t *LeaseTable) Restore(ctx context.Context) error {
 		// The Account field is not used by the decision path, but keeping it
 		// set makes a subsequent Persist a no-op snapshot transformation.
 		l.Account = account
+		if l.ID == "" {
+			l.ID = uuid.NewString()
+		}
 		t.loads.Inc(l.EgressIP)
 		t.table.Store(account, l)
 	}
@@ -570,6 +606,7 @@ func (t *LeaseTable) createLeaseLocked(view NodeView, account, oldIP string, now
 		return DecideResult{}, ErrNoLiveNodes
 	}
 	lease := Lease{
+		ID:             uuid.NewString(),
 		NodeID:         node.ID,
 		EgressIP:       node.EgressIP,
 		CreatedAtNs:    nowNs,
@@ -580,6 +617,9 @@ func (t *LeaseTable) createLeaseLocked(view NodeView, account, oldIP string, now
 		t.loads.Dec(oldIP)
 	}
 	t.loads.Inc(lease.EgressIP)
+	if lease.ID == "" {
+		lease.ID = uuid.NewString()
+	}
 	t.table.Store(account, lease)
 	t.markDirty(account, dirtyUpsert)
 	return DecideResult{Lease: lease, Created: true}, nil
@@ -604,11 +644,15 @@ func (t *LeaseTable) tryLeaseSameIPRotationLocked(view NodeView, account string,
 			node, ok := pick(sameIP)
 			if ok {
 				lease := Lease{
+					ID: existing.ID, Generation: existing.Generation + 1,
 					NodeID:         node.ID,
 					EgressIP:       existing.EgressIP, // kept
 					CreatedAtNs:    nowNs,
 					ExpiryNs:       nowNs + ttlNs,
 					LastAccessedNs: nowNs,
+				}
+				if lease.ID == "" || existing.ExpiryNs <= nowNs {
+					lease.ID = uuid.NewString()
 				}
 				// IP counter unchanged: EgressIP did not change.
 				t.table.Store(account, lease)

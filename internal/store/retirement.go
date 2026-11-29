@@ -24,7 +24,7 @@ type RetirementStore interface {
 }
 
 func retirementMatches(current, candidate model.Proxy) bool {
-	return model.ConfigHashOf(current) == model.ConfigHashOf(candidate) &&
+	return !current.Retained && current.CheckBlockReason() == "" && model.ConfigHashOf(current) == model.ConfigHashOf(candidate) &&
 		current.LastCheck.Equal(candidate.LastCheck) && current.LastSuccessAt.Equal(candidate.LastSuccessAt) &&
 		current.Alive == candidate.Alive && current.Enabled == candidate.Enabled &&
 		current.UserManaged == candidate.UserManaged && current.AutoBlacklisted == candidate.AutoBlacklisted &&

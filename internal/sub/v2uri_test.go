@@ -14,6 +14,23 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
 )
 
+func TestVLESSXHTTPShareRoundTrip(t *testing.T) {
+	p := model.Proxy{Scheme: "vless", Host: "proxy.example", Port: 443, Password: "custom-user", Transport: &model.Transport{
+		Network: "xhttp", TLS: true, SNI: "front.example", Encryption: "custom-encryption",
+		WSPath: "/old", WSHeaders: map[string]string{"Host": "old.example"},
+		XHTTPOpts: map[string]any{"path": "/split", "host": "cdn.example", "mode": "packet-up", "extra": map[string]any{"noGRPCHeader": true}},
+	}}
+	uri, ok := URI(p)
+	require.True(t, ok)
+	parsed, err := source.ParseV2Base64([]byte(uri), "test")
+	require.NoError(t, err)
+	require.Len(t, parsed, 1)
+	require.Equal(t, p.Password, parsed[0].Password)
+	require.Equal(t, p.Transport.XHTTPOpts, parsed[0].Transport.XHTTPOpts)
+	require.Equal(t, p.Transport.Encryption, parsed[0].Transport.Encryption)
+	require.Equal(t, p.Transport.SNI, parsed[0].Transport.SNI)
+}
+
 // --- Bug-fix regression tests ------------------------------------------------
 
 // TestSSURINilTransport is the B1 regression: ssURI must not panic when
@@ -330,13 +347,13 @@ func TestTrojanTransportRoundTrip(t *testing.T) {
 	p := model.Proxy{
 		Host: "h", Port: 443, Scheme: model.SchemeTrojan, Password: "pw",
 		Transport: &model.Transport{
-			Network:      "ws",
-			WSPath:       "/ray",
-			WSHeaders:    map[string]string{"Host": "ws.example"},
-			GRPCService:  "gunservice", // set but unused for ws; ws path wins
-			SNI:          "s.example",
-			SkipCert:     true,
-			ALPN:         []string{"h2"},
+			Network:     "ws",
+			WSPath:      "/ray",
+			WSHeaders:   map[string]string{"Host": "ws.example"},
+			GRPCService: "gunservice", // set but unused for ws; ws path wins
+			SNI:         "s.example",
+			SkipCert:    true,
+			ALPN:        []string{"h2"},
 		},
 	}
 	u, ok := URI(p)

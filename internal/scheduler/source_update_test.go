@@ -64,9 +64,9 @@ func TestSourceQualityUsesIdentityForDuplicateNames(t *testing.T) {
 		require.NoError(t, st.SaveSource(ctx, store.Source{ID: id, Name: "same", Enabled: true}))
 	}
 	require.NoError(t, st.BulkSave(ctx, []model.Proxy{
-		{ID: "a", Source: "same", SourceID: "one", LastCheck: time.Now(), Enabled: true, Alive: true},
-		{ID: "b", Source: "same", SourceID: "two", LastCheck: time.Now(), Enabled: true, Alive: false},
-		{ID: "legacy", Source: "same", LastCheck: time.Now(), Alive: true},
+		{ID: "a", Scheme: "http", Source: "same", SourceID: "one", LastCheck: time.Now(), Enabled: true, Alive: true},
+		{ID: "b", Scheme: "http", Source: "same", SourceID: "two", LastCheck: time.Now(), Enabled: true, Alive: false},
+		{ID: "legacy", Scheme: "http", Source: "same", LastCheck: time.Now(), Alive: true},
 	}))
 	s := New(nil, nil, st, Config{}, WithSourceStore(st))
 	s.updateSourceQuality(ctx)

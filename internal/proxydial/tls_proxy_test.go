@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 )
 
 func TestHTTPSProxyHonorsTransportTLSOptions(t *testing.T) {
@@ -42,6 +43,9 @@ func TestHTTPSProxyHonorsTransportTLSOptions(t *testing.T) {
 		Transport: &model.Transport{SNI: "proxy.example", SkipCert: true, ALPN: []string{"http/1.1"}}}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	policy, err := netguard.New([]string{"127.0.0.1/32"})
+	require.NoError(t, err)
+	ctx = netguard.WithPolicy(ctx, policy)
 	conn, err := DialContext(ctx, p, "target.example:443")
 	require.NoError(t, err)
 	defer conn.Close()

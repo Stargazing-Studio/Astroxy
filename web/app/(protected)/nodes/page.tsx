@@ -1,6 +1,10 @@
 'use client'
 
+import { ChoiceSelect, ChoiceOption } from '@/components/ui/choice-select'
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { SelectionSelect } from '@/components/selection-select'
+import { SaveView } from '@/components/save-view'
+import { NodeAggregation } from '@/components/nodes/node-aggregation'
 import { AppShell } from '@/components/app-shell'
 import { NodesTable } from '@/components/nodes/nodes-table'
 import { NodeDrawer } from '@/components/nodes/node-drawer'
@@ -98,6 +102,7 @@ function NodesPageInner() {
   const [searchQuery, setSearchQuery] = useState(searchParams.get('search') || '')
   const [debouncedSearch, setDebouncedSearch] = useState(searchQuery)
   const [selectedProtocol, setSelectedProtocol] = useState(searchParams.get('protocol') || 'All')
+  const [selectedCapability, setSelectedCapability] = useState(searchParams.get('capability') || 'all')
   const [selectedCountry, setSelectedCountry] = useState(searchParams.get('country') || '')
   const [selectedSource, setSelectedSource] = useState(searchParams.get('source') || '')
   const [selectedSourceID, setSelectedSourceID] = useState(searchParams.get('sourceId') || '')
@@ -116,6 +121,9 @@ function NodesPageInner() {
   const [currentPage, setCurrentPage] = useState(() => queryInt('page', 1))
   const [pageSize, setPageSize] = useState(() => PAGE_SIZE_OPTIONS.includes(queryInt('size', 25)) ? queryInt('size', 25) : 25)
 
+  const [selectionID, setSelectionID] = useState(() => searchParams.get('selection_id') ?? '')
+  const [display, setDisplay] = useState('node')
+
   // Sorting
   const [sortColumn, setSortColumn] = useState<string | undefined>(() => searchParams.get('sort') || undefined)
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(() => searchParams.get('dir') === 'desc' ? 'desc' : 'asc')
@@ -124,7 +132,7 @@ function NodesPageInner() {
   const visibleColumns = view.columns
 
   // Bulk action state
-  const [bulkAction, setBulkAction] = useState<'probe' | 'blacklist' | 'remove' | 'enable' | 'disable' | null>(null)
+  const [bulkAction, setBulkAction] = useState<'probe' | 'blacklist' | 'remove' | 'enable' | 'disable' | 'pin' | 'unpin' | 'retain' | 'unretain' | null>(null)
   const [bulkLoading, setBulkLoading] = useState(false)
 
   // Stats for the status summary counts and region list.
@@ -138,11 +146,13 @@ function NodesPageInner() {
   // Build the query params the backend expects.
   const listParams = useMemo(
     () => ({
+      selection_id: selectionID || undefined,
       search: debouncedSearch || undefined,
       source: selectedSource || undefined,
       sourceId: selectedSourceID || undefined,
       batch: selectedBatch || undefined,
       protocol: selectedProtocol !== 'All' ? selectedProtocol : undefined,
+      capability: selectedCapability !== 'all' ? selectedCapability : undefined,
       region: selectedRegion !== 'All' ? selectedRegion : undefined,
       country: selectedCountry || undefined,
       tier: selectedTier || undefined,
@@ -152,7 +162,7 @@ function NodesPageInner() {
       page: currentPage,
       size: pageSize,
     }),
-    [selectedBatch, selectedSource, selectedSourceID, debouncedSearch, selectedProtocol, selectedRegion, selectedCountry, selectedTier, selectedStatus, sortColumn, sortDirection, currentPage, pageSize],
+    [selectionID, selectedCapability, selectedBatch, selectedSource, selectedSourceID, debouncedSearch, selectedProtocol, selectedRegion, selectedCountry, selectedTier, selectedStatus, sortColumn, sortDirection, currentPage, pageSize],
   )
 
   const queryKey = JSON.stringify(listParams)
@@ -168,10 +178,12 @@ function NodesPageInner() {
       listParams.sourceId,
       listParams.batch,
       listParams.protocol,
+      listParams.capability,
       listParams.region,
       listParams.country,
       listParams.tier,
       listParams.status,
+      listParams.selection_id,
       listParams.sort,
       listParams.dir,
       listParams.page,
@@ -217,6 +229,7 @@ function NodesPageInner() {
     setSearchQuery(searchParams.get('search') || '')
     setDebouncedSearch(searchParams.get('search') || '')
     setSelectedProtocol(searchParams.get('protocol') || 'All')
+    setSelectedCapability(searchParams.get('capability') || 'all')
     setSelectedStatus((searchParams.get('status') as NodeStatus) || 'all')
     setSelectedSource(searchParams.get('source') || '')
     setSelectedSourceID(searchParams.get('sourceId') || '')
@@ -228,6 +241,7 @@ function NodesPageInner() {
     const size = Number(searchParams.get('size'))
     setCurrentPage(Number.isSafeInteger(page) && page > 0 ? page : 1)
     setPageSize(PAGE_SIZE_OPTIONS.includes(size) ? size : 25)
+    setSelectionID(searchParams.get('selection_id') ?? '')
     setSortColumn(searchParams.get('sort') || undefined)
     setSortDirection(searchParams.get('dir') === 'desc' ? 'desc' : 'asc')
   }, [searchParams])
@@ -283,6 +297,8 @@ function NodesPageInner() {
   }
 
   const clearFilters = () => {
+    setSelectionID('')
+    setSelectedCapability('all')
     setSearchQuery('')
     setSelectedProtocol('All')
     setSelectedRegion('All')
@@ -295,6 +311,8 @@ function NodesPageInner() {
   }
 
   const applyPreset = (preset: (typeof savedFilters)[0]) => {
+    setSelectionID('')
+    setSelectedCapability('all')
     setSelectedProtocol(preset.protocol)
     setSelectedRegion(preset.region)
     setSelectedSource('')
@@ -334,6 +352,7 @@ function NodesPageInner() {
   }
 
   const hasActiveFilters =
+    selectedCapability !== 'all' ||
     debouncedSearch ||
     selectedProtocol !== 'All' ||
     selectedRegion !== 'All' || !!selectedCountry || !!selectedTier || !!selectedSource || !!selectedSourceID ||
@@ -378,7 +397,7 @@ function NodesPageInner() {
     <AppShell title={t('nav.nodes')} subtitle={subtitle}>
       <div className={cn('space-y-4', view.compact && 'table-compact')}>
         {/* Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4">
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             {/* Search */}
             <div className="relative">
@@ -441,6 +460,15 @@ function NodesPageInner() {
             </Select>
 
             {/* Clear filters */}
+            <Select value={selectedCapability} onValueChange={value => { setSelectedCapability(value); setCurrentPage(1) }}>
+              <SelectTrigger className="h-9 w-[200px] max-w-full" aria-label={t('capabilities.filter')}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t('capabilities.all')}</SelectItem>
+                <SelectItem value="probe">{t('capabilities.probe')}</SelectItem>
+                <SelectItem value="forward">{t('capabilities.forward')}</SelectItem>
+                {['clash', 'mihomo', 'sing-box', 'plain', 'v2ray', 'surge', 'quantumult', 'loon'].map(format => <SelectItem key={format} value={`export:${format}`}>{t('capabilities.exportFormat', { format })}</SelectItem>)}
+              </SelectContent>
+            </Select>
             {hasActiveFilters && (
               <Button
                 variant="ghost"
@@ -503,7 +531,8 @@ function NodesPageInner() {
               {t('nodes.exportCsv')}
             </Button>
 
-            <Button variant="outline" size="sm" className="h-9" aria-label={t('common.refresh')} onClick={() => { listFetch.refresh(); statsFetch.refresh() }}>
+            <Button variant={sortColumn === 'pinned' ? 'secondary' : 'outline'} size="sm" className="h-9" aria-pressed={sortColumn === 'pinned'} onClick={() => { setSortColumn(sortColumn === 'pinned' ? undefined : 'pinned'); setSortDirection('asc'); setCurrentPage(1) }}>{t('assets.pinnedFirst')}</Button>
+              <Button variant="outline" size="sm" className="h-9" aria-label={t('common.refresh')} onClick={() => { listFetch.refresh(); statsFetch.refresh() }}>
               <RefreshCw className={cn('h-4 w-4', listFetch.loading && 'animate-spin')} />
             </Button>
           </div>
@@ -541,7 +570,8 @@ function NodesPageInner() {
               {selectedNodes.length === 1 ? t('nodes.selectedOne', { count: selectedNodes.length }) : t('nodes.selectedMany', { count: selectedNodes.length })}
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('probe')}>
+              {(['pin', 'unpin', 'retain', 'unretain'] as const).map(action => <Button key={action} variant="secondary" size="sm" onClick={() => setBulkAction(action)}>{t(`assets.${action}`)}</Button>)}
+                <Button variant="secondary" size="sm" className="h-8 gap-2" onClick={() => setBulkAction('probe')}>
                 <RefreshCw className="h-3.5 w-3.5" />
                 {t('nodes.probe')}
               </Button>
@@ -593,8 +623,14 @@ function NodesPageInner() {
           })}
         </div>
 
+        <div className="flex flex-wrap items-end gap-3">
+          <SelectionSelect value={selectionID} onChange={id => { setSelectionID(id); setCurrentPage(1) }} />
+          {!selectedBatch && !selectionID && <SaveView spec={{ version: 1, sources: selectedSource ? [selectedSource] : [], tiers: selectedTier ? [selectedTier] : [], capability: selectedCapability !== 'all' ? selectedCapability : undefined, countries: selectedCountry ? [selectedCountry] : [], protocols: selectedProtocol !== 'All' ? [selectedProtocol.toLowerCase()] : [], regions: selectedRegion !== 'All' ? [selectedRegion] : [], sourceIds: selectedSourceID ? [selectedSourceID] : [], statuses: selectedStatus !== 'all' ? [selectedStatus] : [], search: debouncedSearch }} />}
+          <label className="grid gap-1.5 text-sm">{t('aggregation.display')}<ChoiceSelect className="h-10 rounded-md border border-input bg-background px-3" value={display} onValueChange={value => { setDisplay(value); setSelectedNodes([]) }}>{['node', 'exit', 'network', 'asn'].map(mode => <ChoiceOption key={mode} value={mode}>{t(`aggregation.${mode}`)}</ChoiceOption>)}</ChoiceSelect></label>
+        </div>
         {/* Table / loading / empty */}
-        {listFetch.loading ? (
+        <p className="text-sm text-muted-foreground">{t('capabilities.listHint')}</p>
+        {display !== 'node' ? <NodeAggregation key={`${display}:${JSON.stringify(listParams)}`} params={listParams} by={display} /> : listFetch.loading ? (
           <div className="rounded-2xl border border-border bg-card p-12 flex items-center justify-center">
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
           </div>
@@ -636,7 +672,7 @@ function NodesPageInner() {
         )}
 
         {/* Pagination */}
-        {total > 0 && (
+        {display === 'node' && total > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <span>{t('nodes.rowsPerPage')}:</span>
@@ -702,6 +738,7 @@ function NodesPageInner() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
+              {bulkAction && ['pin', 'unpin', 'retain', 'unretain'].includes(bulkAction) && t(`assets.${bulkAction}`)}
               {bulkAction === 'probe' && t('nodes.bulkProbeTitle')}
               {bulkAction === 'blacklist' && t('nodes.bulkBlacklistTitle')}
               {bulkAction === 'remove' && t('nodes.bulkRemoveTitle')}
@@ -709,6 +746,7 @@ function NodesPageInner() {
               {bulkAction === 'disable' && t('nodes.bulkDisableTitle')}
             </AlertDialogTitle>
             <AlertDialogDescription>
+              {bulkAction && ['pin', 'unpin', 'retain', 'unretain'].includes(bulkAction) && t('assets.bulkHint', { count: selectedNodes.length })}
               {bulkAction === 'probe' && t('nodes.bulkProbeDesc', { count: selectedNodes.length })}
               {bulkAction === 'blacklist' && t('nodes.bulkBlacklistDesc', { count: selectedNodes.length })}
               {bulkAction === 'remove' && t('nodes.bulkRemoveDesc', { count: selectedNodes.length })}

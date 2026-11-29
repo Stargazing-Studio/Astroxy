@@ -126,7 +126,7 @@ func TestCheckAlive(t *testing.T) {
 	require.Len(t, out, 1)
 	assert.True(t, out[0].Alive)
 	assert.Equal(t, 50, out[0].LatencyMs)
-	assert.Equal(t, model.AnonymityElite, out[0].Anonymity)
+	assert.Equal(t, model.AnonymityUnknown, out[0].Anonymity)
 	assert.Equal(t, "US", out[0].Country)
 	assert.Equal(t, "United States", out[0].CountryName)
 	assert.Greater(t, out[0].SpeedKBps, 0.0)
@@ -366,9 +366,9 @@ func TestAnonymity(t *testing.T) {
 		h    http.Header
 		want string
 	}{
-		{"transparent", http.Header{"X-Forwarded-For": {"1.2.3.4"}}, model.AnonymityTransparent},
-		{"anonymous", http.Header{"Via": {"1.1 proxy"}}, model.AnonymityAnonymous},
-		{"elite", http.Header{}, model.AnonymityElite},
+		{"response-xff", http.Header{"X-Forwarded-For": {"1.2.3.4"}}, model.AnonymityUnknown},
+		{"response-via", http.Header{"Via": {"1.1 proxy"}}, model.AnonymityUnknown},
+		{"no-evidence", http.Header{}, model.AnonymityUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -501,10 +501,10 @@ func TestEmptyInput(t *testing.T) {
 
 // TestClassifyAnonymityDirect covers the header classifier directly.
 func TestClassifyAnonymityDirect(t *testing.T) {
-	assert.Equal(t, model.AnonymityTransparent, classifyAnonymity(http.Header{"X-Forwarded-For": {"1"}}))
-	assert.Equal(t, model.AnonymityAnonymous, classifyAnonymity(http.Header{"Via": {"x"}}))
-	assert.Equal(t, model.AnonymityAnonymous, classifyAnonymity(http.Header{"X-Proxies": {"x"}}))
-	assert.Equal(t, model.AnonymityElite, classifyAnonymity(http.Header{}))
+	assert.Equal(t, model.AnonymityUnknown, classifyAnonymity(http.Header{"X-Forwarded-For": {"1"}}))
+	assert.Equal(t, model.AnonymityUnknown, classifyAnonymity(http.Header{"Via": {"x"}}))
+	assert.Equal(t, model.AnonymityUnknown, classifyAnonymity(http.Header{"X-Proxies": {"x"}}))
+	assert.Equal(t, model.AnonymityUnknown, classifyAnonymity(http.Header{}))
 }
 
 // TestGeoStubResolver just confirms the stub geo interface satisfies geo.Resolver.

@@ -17,7 +17,7 @@ func newTestLimiter(t *testing.T, rate float64, burst int) (*ipLimiter, *fakeClo
 
 // fakeClock is a controllable clock for deterministic limiter tests.
 type fakeClock struct {
-	mu  sync.Mutex
+	mu   sync.Mutex
 	nowT time.Time
 }
 

@@ -771,7 +771,7 @@ func TestSubV2Ray(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	// Content-Type + the Clash traffic header are set.
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
-	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	assert.Empty(t, w.Header().Get("subscription-userinfo"))
 	// Body is base64; decode and confirm it yields at least one v2ray URI line.
 	dec, err := base64.StdEncoding.DecodeString(w.Body.String())
 	require.NoError(t, err)
@@ -963,6 +963,7 @@ func TestSubMergeV2RayWithLocal(t *testing.T) {
 	defer srv.Close()
 
 	s, st, _, _ := newServer(t)
+	s.subscriptionClient = srv.Client()
 	seed(t, st) // local pool: US-1 HTTP alive, CN-1 HTTP dead, US-2 SOCKS5 alive.
 
 	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=clash&token="+testSubToken, "")
@@ -988,6 +989,7 @@ func TestSubMergeMultiURL(t *testing.T) {
 	defer srv2.Close()
 
 	s, _, _, _ := newServer(t)
+	s.subscriptionClient = srv1.Client()
 	w := do(s, "GET", "/api/sub/merge?url="+srv1.URL+"&url="+srv2.URL+"&format=plain&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	body := w.Body.String()
@@ -1003,6 +1005,7 @@ func TestSubMergeFormatV2Ray(t *testing.T) {
 	defer srv.Close()
 
 	s, st, _, _ := newServer(t)
+	s.subscriptionClient = srv.Client()
 	seed(t, st)
 	w := do(s, "GET", "/api/sub/merge?url="+srv.URL+"&format=v2ray&token="+testSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
@@ -1019,6 +1022,7 @@ func TestSubMergePreservesProtocolVariants(t *testing.T) {
 	defer srv.Close()
 
 	s, st, _, _ := newServer(t)
+	s.subscriptionClient = srv.Client()
 	// Local pool has an HTTP node at the SAME host:port 1.2.3.4:8388.
 	require.NoError(t, st.BulkSave(context.Background(), []model.Proxy{
 		{

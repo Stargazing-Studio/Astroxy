@@ -13,12 +13,22 @@ import (
 // are camelCase and match the contract exactly. Nullable timestamps use
 // omitempty + pointer helpers.
 type nodeDTO struct {
-	StatusReason    string                  `json:"statusReason"`
-	RecentForward   *metrics.RecentOutcomes `json:"recentForward,omitempty"`
-	Observation     *model.ProbeObservation `json:"observation,omitempty"`
-	LastCheck       *string                 `json:"lastCheck"`
-	HealthExpiresAt *string                 `json:"healthExpiresAt"`
-	EgressIP        string                  `json:"egressIP"`
+	AllowedClientIDs []string                `json:"allowedClientIds,omitempty"`
+	Pinned           bool                    `json:"pinned"`
+	Retained         bool                    `json:"retained"`
+	Asset            model.AssetMetadata     `json:"asset"`
+	RelayPath        []string                `json:"relayPath,omitempty"`
+	Discoveries      []model.SourceDiscovery `json:"discoveries,omitempty"`
+	Scenarios        []model.ScenarioResult  `json:"scenarios,omitempty"`
+	Stability        model.StabilitySummary  `json:"stability"`
+	HealthView       string                  `json:"healthView,omitempty"`
+	Capabilities     nodeCapabilities        `json:"capabilities"`
+	StatusReason     string                  `json:"statusReason"`
+	RecentForward    *metrics.RecentOutcomes `json:"recentForward,omitempty"`
+	Observation      *model.ProbeObservation `json:"observation,omitempty"`
+	LastCheck        *string                 `json:"lastCheck"`
+	HealthExpiresAt  *string                 `json:"healthExpiresAt"`
+	EgressIP         string                  `json:"egressIP"`
 
 	Enabled             bool    `json:"enabled"`
 	ID                  string  `json:"id"`
@@ -66,8 +76,18 @@ type nodeDTO struct {
 // upper-cased scheme (HTTP/HTTPS/SOCKS5/SS/VMess/Trojan).
 func toNodeDTO(p model.Proxy) nodeDTO {
 	uri, _ := sub.URI(p)
+	path := make([]string, 0, len(p.Relays))
+	for _, hop := range p.Relays {
+		path = append(path, hop.Name)
+	}
 	return nodeDTO{
-		LastCheck: ptrTime(p.LastCheck), HealthExpiresAt: ptrTime(p.HealthExpiresAt), EgressIP: p.EgressIP,
+		AllowedClientIDs: append([]string(nil), p.AllowedClientIDs...),
+		Pinned:           p.Pinned, Retained: p.Retained, Asset: p.Asset,
+		RelayPath:    path,
+		Scenarios:    p.Scenarios,
+		Stability:    p.Stability.Summary(time.Now()),
+		Capabilities: capabilitiesOf(p),
+		LastCheck:    ptrTime(p.LastCheck), HealthExpiresAt: ptrTime(p.HealthExpiresAt), EgressIP: p.EgressIP,
 		Enabled:         p.Enabled,
 		StatusReason:    nodeStatusReason(p),
 		ID:              p.ID,
@@ -85,7 +105,8 @@ func toNodeDTO(p model.Proxy) nodeDTO {
 		FailureCount:    p.FailureCount,
 		Source:          p.Source,
 		SourceID:        p.SourceID,
-		LatestError:     strPtrOrEmpty(p.LatestError),
+		Discoveries:     p.DiscoverySources(),
+		LatestError:     strPtrOrEmpty(p.LatestCheckError()),
 		UploadTotal:     p.UploadTotal,
 		DownloadTotal:   p.DownloadTotal,
 		LastSuccessAt:   ptrTime(p.LastSuccessAt),
@@ -172,28 +193,38 @@ func strPtrOrEmpty(s string) *string {
 
 // sourceDTO is the JSON shape for a source (API_CONTRACT.md §4).
 type sourceDTO struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	URL             string  `json:"url"`
-	Type            string  `json:"type"`
-	Format          string  `json:"format"`
-	Scheme          string  `json:"scheme"`
-	TimeoutS        int     `json:"timeout_s"`
-	Status          string  `json:"status"`
-	Enabled         bool    `json:"enabled"`
-	RefreshInterval string  `json:"refreshInterval"`
-	LastRefresh     *string `json:"lastRefresh"`
-	NextRefresh     *string `json:"nextRefresh"`
-	NodeCount       int     `json:"nodeCount"`
-	CheckedCount    int     `json:"checkedCount"`
-	HealthyCount    int     `json:"healthyCount"`
-	Quality         string  `json:"quality"`
-	LastError       *string `json:"lastError"`
+	Asset             model.AssetMetadata `json:"asset"`
+	ExtractRegex      string              `json:"extractRegex"`
+	LastYield         store.SourceYield   `json:"lastYield"`
+	AssociatedCount   int                 `json:"associatedCount"`
+	ScoredCount       int                 `json:"scoredCount"`
+	HighQualityCount  int                 `json:"highQualityCount"`
+	ConsecutiveErrors int                 `json:"consecutiveErrors"`
+	QualityUpdatedAt  *string             `json:"qualityUpdatedAt"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	URL               string              `json:"url"`
+	Type              string              `json:"type"`
+	Format            string              `json:"format"`
+	Scheme            string              `json:"scheme"`
+	TimeoutS          int                 `json:"timeout_s"`
+	Status            string              `json:"status"`
+	Enabled           bool                `json:"enabled"`
+	RefreshInterval   string              `json:"refreshInterval"`
+	LastRefresh       *string             `json:"lastRefresh"`
+	NextRefresh       *string             `json:"nextRefresh"`
+	NodeCount         int                 `json:"nodeCount"`
+	CheckedCount      int                 `json:"checkedCount"`
+	HealthyCount      int                 `json:"healthyCount"`
+	Quality           string              `json:"quality"`
+	LastError         *string             `json:"lastError"`
 }
 
 // toSourceDTO converts a store.Source to its DTO, deriving the runtime status.
 func toSourceDTO(s store.Source) sourceDTO {
 	return sourceDTO{
+		Asset:        s.Asset,
+		ExtractRegex: s.ExtractRegex, LastYield: s.LastYield, AssociatedCount: s.AssociatedCount, ScoredCount: s.ScoredCount, HighQualityCount: s.HighQualityCount, ConsecutiveErrors: s.ConsecutiveErrors, QualityUpdatedAt: ptrTime(s.QualityUpdatedAt),
 		ID:              s.ID,
 		Name:            s.Name,
 		URL:             s.URL,
@@ -234,6 +265,8 @@ func nodeStatusReason(p model.Proxy) string {
 		return "quarantined"
 	case p.Status == model.StatusBlacklisted:
 		return "blacklisted"
+	case p.CheckBlockReason() != "":
+		return p.CheckBlockReason()
 	case p.LastCheck.IsZero():
 		return "not_tested"
 	case !p.Alive:

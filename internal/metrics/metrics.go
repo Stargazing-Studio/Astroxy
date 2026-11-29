@@ -34,17 +34,20 @@ const (
 
 // nodeStats is the per-node counter set.
 type nodeStats struct {
-	observedSince time.Time
-	outcomeMu     sync.Mutex
-	outcomes      [outcomeMinutes]outcomeBucket
-	upload        atomic.Uint64
-	download      atomic.Uint64
-	success       atomic.Int64
-	failure       atomic.Int64
-	active        atomic.Int64
-	speedMu       sync.Mutex
-	speed         [speedWindowSeconds]speedSample
-	failStreak    atomic.Int64 // consecutive failures for blacklist decisions
+	reliability        float64
+	reliabilitySamples int
+	reliabilityAt      time.Time
+	observedSince      time.Time
+	outcomeMu          sync.Mutex
+	outcomes           [outcomeMinutes]outcomeBucket
+	upload             atomic.Uint64
+	download           atomic.Uint64
+	success            atomic.Int64
+	failure            atomic.Int64
+	active             atomic.Int64
+	speedMu            sync.Mutex
+	speed              [speedWindowSeconds]speedSample
+	failStreak         atomic.Int64 // consecutive failures for blacklist decisions
 }
 
 type speedSample struct {

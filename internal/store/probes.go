@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 
 	"go.etcd.io/bbolt"
@@ -21,6 +22,34 @@ type ProbeTx interface {
 
 type ProbeStore interface {
 	ProbeTransaction(context.Context, bool, func(ProbeTx) error) error
+}
+
+type revisionTx struct {
+	ProbeTx
+	changed bool
+}
+
+func (t *revisionTx) changedKey(key string) {
+	if strings.HasPrefix(key, "agent/") || strings.HasPrefix(key, "result/") || strings.HasPrefix(key, "workbench/selection/") {
+		t.changed = true
+	}
+}
+func (t *revisionTx) Put(key string, value []byte) error {
+	if err := t.ProbeTx.Put(key, value); err != nil {
+		return err
+	}
+	t.changedKey(key)
+	return nil
+}
+func (t *revisionTx) Delete(key string) error {
+	if err := t.ProbeTx.Delete(key); err != nil {
+		return err
+	}
+	t.changedKey(key)
+	return nil
+}
+func (t *revisionTx) Scan(prefix string, visit func(string, []byte) error) error {
+	return WalkProbes(context.Background(), t.ProbeTx, prefix, visit)
 }
 
 // WalkProbes lends each value until the callback returns; callbacks must not mutate the transaction or value.
@@ -104,8 +133,14 @@ func (s *bboltStore) ProbeTransaction(ctx context.Context, write bool, fn func(P
 				return err
 			}
 		}
-		if err := fn(boltProbeTx{b}); err != nil {
+		tracked := &revisionTx{ProbeTx: boltProbeTx{b}}
+		if err := fn(tracked); err != nil {
 			return err
+		}
+		if write && tracked.changed {
+			if err := bumpRecordRevision(boltProbeTx{b}); err != nil {
+				return err
+			}
 		}
 		return ctx.Err()
 	}
@@ -177,13 +212,19 @@ func (s *memStore) ProbeTransaction(ctx context.Context, write bool, fn func(Pro
 			records[k] = v
 		}
 	}
-	if err := fn(memProbeTx{records, write}); err != nil {
+	tracked := &revisionTx{ProbeTx: memProbeTx{records, write}}
+	if err := fn(tracked); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if write {
+		if tracked.changed {
+			if err := bumpRecordRevision(memProbeTx{records, true}); err != nil {
+				return err
+			}
+		}
 		s.probes = records
 	}
 	return nil
@@ -256,8 +297,45 @@ func (s *sqlStore) ProbeTransaction(ctx context.Context, write bool, fn func(Pro
 			return err
 		}
 	}
-	if err = fn(sqlProbeTx{tx, ctx, s.driver, write}); err != nil {
+	tracked := &revisionTx{ProbeTx: sqlProbeTx{tx, ctx, s.driver, write}}
+	if err = fn(tracked); err != nil {
 		return err
 	}
+	if write && tracked.changed {
+		if err = bumpRecordRevision(sqlProbeTx{tx, ctx, s.driver, true}); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+func bumpRecordRevision(tx ProbeTx) error {
+	raw, err := tx.Get("workbench/revision")
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	var revision uint64
+	if len(raw) > 0 {
+		revision, err = strconv.ParseUint(string(raw), 10, 64)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Put("workbench/revision", []byte(strconv.FormatUint(revision+1, 10)))
+}
+
+func RecordRevision(ctx context.Context, st ProbeStore) (uint64, error) {
+	var revision uint64
+	err := st.ProbeTransaction(ctx, false, func(tx ProbeTx) error {
+		raw, err := tx.Get("workbench/revision")
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		revision, err = strconv.ParseUint(string(raw), 10, 64)
+		return err
+	})
+	return revision, err
 }

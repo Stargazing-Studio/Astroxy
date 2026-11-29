@@ -22,14 +22,16 @@ var errSourceURLNotAbsolute = errors.New("source URL must be an absolute http(s)
 
 // sourceCreateBody is the POST /api/sources body.
 type sourceCreateBody struct {
-	Name            string  `json:"name"`
-	URL             string  `json:"url"`
-	Format          string  `json:"format"`
-	Type            string  `json:"type"`
-	Scheme          string  `json:"scheme"`
-	TimeoutS        int     `json:"timeout_s"`
-	RefreshInterval *string `json:"refreshInterval"`
-	Enabled         *bool   `json:"enabled"`
+	Asset           model.AssetMetadata `json:"asset"`
+	ExtractRegex    string              `json:"extractRegex"`
+	Name            string              `json:"name"`
+	URL             string              `json:"url"`
+	Format          string              `json:"format"`
+	Type            string              `json:"type"`
+	Scheme          string              `json:"scheme"`
+	TimeoutS        int                 `json:"timeout_s"`
+	RefreshInterval *string             `json:"refreshInterval"`
+	Enabled         *bool               `json:"enabled"`
 }
 
 // knownSourceSchemes is the set of proxy schemes an operator may pin as a
@@ -164,6 +166,8 @@ func (s *Server) handleSourceCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src := store.Source{
+		Asset:           body.Asset,
+		ExtractRegex:    body.ExtractRegex,
 		ID:              store.SourceID(body.Name, body.URL),
 		Name:            body.Name,
 		URL:             body.URL,
@@ -219,13 +223,21 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	for _, key := range []string{"name", "url", "format", "scheme", "refreshInterval"} {
+	for _, key := range []string{"name", "url", "format", "scheme", "refreshInterval", "extractRegex"} {
 		if value, present := body[key]; present {
 			if _, ok := value.(string); !ok {
 				writeError(w, http.StatusBadRequest, fmt.Errorf("%s must be a string", key))
 				return
 			}
 		}
+	}
+	if value, ok := body["asset"]; ok {
+		asset, err := patchAsset(value)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		src.Asset = asset
 	}
 	if value, present := body["enabled"]; present {
 		if _, ok := value.(bool); !ok {
@@ -248,6 +260,9 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if v, ok := body["format"].(string); ok {
 		src.Format = v
+	}
+	if v, ok := body["extractRegex"].(string); ok {
+		src.ExtractRegex = v
 	}
 	if v, ok := body["scheme"].(string); ok {
 		scheme, err := normalizeSourceScheme(v)
@@ -284,6 +299,8 @@ func (s *Server) handleSourceUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		current.ID, current.Name, current.URL = src.ID, src.Name, src.URL
 		current.Format, current.Scheme, current.TimeoutS = src.Format, src.Scheme, src.TimeoutS
+		current.ExtractRegex = src.ExtractRegex
+		current.Asset = src.Asset
 		current.Enabled, current.RefreshInterval = src.Enabled, src.RefreshInterval
 		src = *current
 		return nil
@@ -348,6 +365,15 @@ func statusForSourceErr(err error) int {
 }
 
 func validateSource(src store.Source) error {
+	if err := src.Asset.Validate(); err != nil {
+		return err
+	}
+	if err := model.ValidateExtraction(src.ExtractRegex); err != nil {
+		return err
+	}
+	if src.ExtractRegex != "" && src.Format != "" && src.Format != "auto" && src.Format != "raw" {
+		return errors.New("custom extraction requires auto or raw format")
+	}
 	switch src.Format {
 	case "", "auto", "raw", "base64", "clash", "json":
 	default:

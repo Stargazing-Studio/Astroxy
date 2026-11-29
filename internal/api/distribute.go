@@ -11,6 +11,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/clash"
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
@@ -31,8 +33,13 @@ const maxDistributeCount = 500
 
 // distributeResponse is the JSON payload for GET /api/distribute?format=json.
 type distributeResponse struct {
-	Nodes []nodeDTO `json:"nodes"`
-	Total int       `json:"total"`
+	Receipts       map[string]string `json:"receipts,omitempty"`
+	Returned       int               `json:"returned"`
+	UniqueExitIPs  int               `json:"uniqueExitIPs"`
+	UnknownExitIPs int               `json:"unknownExitIPs"`
+	HealthView     string            `json:"healthView,omitempty"`
+	Nodes          []nodeDTO         `json:"nodes"`
+	Total          int               `json:"total"`
 }
 
 // refreshBody is the POST /api/distribute/refresh request body.
@@ -49,6 +56,7 @@ type refreshResponse struct {
 
 // distributeStatsResponse is the GET /api/distribute/stats response.
 type distributeStatsResponse struct {
+	Scenarios      []string       `json:"scenarios"`
 	TotalAvailable int            `json:"totalAvailable"`
 	ByCountry      map[string]int `json:"byCountry"`
 	ByTier         map[string]int `json:"byTier"`
@@ -100,90 +108,100 @@ func (s *Server) handleDistribute(w http.ResponseWriter, r *http.Request) {
 		format = "json"
 	}
 	switch format {
-	case "json", "clash", "v2ray", "plain", "surge", "quantumult", "loon":
+	case "json", "clash", "v2ray", "plain", "surge", "quantumult", "loon", "sing-box", "mihomo":
 	default:
 		writeError(w, http.StatusBadRequest, unknownFormatErr(format))
 		return
 	}
 
-	// Fetch healthy + enabled nodes. The store's Alive filter handles the
-	// alive flag; Enabled is pushed into the store.Filter (new) so the engine
-	// prunes disabled nodes before the candidate loop, and we keep the
-	// explicit Status != blacklisted/disabled guard as a defence-in-depth
-	// check (a healthy node that is disabled has Status "disabled" but may
-	// also carry Enabled=true if the two got out of sync — the store filter
-	// is the fast path, the loop is the correctness backstop).
-	f := store.Filter{Alive: boolPtr(true), Enabled: boolPtr(true)}
-	if country := q.Get("country"); country != "" {
-		f.Country = country
-	}
-	if anon := q.Get("anonymity"); anon != "" {
-		f.Anonymity = anon
-	}
-	if src := q.Get("source"); src != "" {
-		f.Source = src
-	}
-	f.SourceID = q.Get("sourceId")
-	ps, err := s.store.List(r.Context(), f)
+	f := store.Filter{Alive: boolPtr(true), Enabled: boolPtr(true), Country: q.Get("country"), Anonymity: q.Get("anonymity"), Source: q.Get("source"), SourceID: q.Get("sourceId")}
+	candidates, err := s.candidates(r, candidateOptions{Filter: f, AliveOnly: true, Format: format, Group: q.Get("group"), Tier: q.Get("tier")})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeCandidateError(w, err)
 		return
 	}
-
-	// Filter to enabled nodes and apply tier + exportability. Exportability is
-	// a capability of the TARGET CLIENT, not of Astroxy's local forwarder: an
-	// external client consumes the node itself, so the distributor must not
-	// hide VLESS/HY2/AnyTLS/TUIC just because the in-process entry cannot dial
-	// them (that filter belongs to the entry selector, not this path). We keep
-	// only schemes the requested subscription formats can render.
-	var candidates []model.Proxy
-	for _, p := range ps {
-		if !p.Enabled || !p.HealthFresh(s.nowT()) {
-			continue
+	if q.Get("protocol") != "" || q.Get("qualityType") != "" || q.Get("client") == "env" {
+		protocols := map[string]bool{}
+		for _, v := range strings.Split(q.Get("protocol"), ",") {
+			protocols[schemeFromProtocol(strings.TrimSpace(v))] = true
 		}
-		if p.Status == model.StatusBlacklisted || p.Status == model.StatusDisabled {
-			continue
-		}
-		if !proxydial.Exportable(p) {
-			continue
-		}
-		if tier := q.Get("tier"); tier != "" {
-			if model.SpeedTier(p.LatencyMs) != tier {
+		filtered := candidates[:0]
+		for _, p := range candidates {
+			if q.Get("protocol") != "" && !protocols[p.Scheme] {
 				continue
 			}
+			if q.Get("qualityType") != "" && p.IPQualityType != q.Get("qualityType") {
+				continue
+			}
+			if q.Get("client") == "env" && (len(p.Relays) > 0 || p.Transport != nil || (p.Scheme != "http" && p.Scheme != "https" && p.Scheme != "socks5")) {
+				continue
+			}
+			filtered = append(filtered, p)
 		}
-		candidates = append(candidates, p)
+		candidates = filtered
 	}
-	// group narrows the candidate set to a generated group label (the same
-	// country-XX / tier-XX / protocol-XX labels /api/sub uses), applied after
-	// the candidate loop so it composes with the tier/exportability filters.
-	if group := q.Get("group"); group != "" {
-		candidates = filterByGroup(candidates, group)
-	}
-	if format != "json" {
-		candidates = renderableNodes(candidates, format)
+	if target := q.Get("target"); target != "" {
+		if service, ok := s.entry.(interface {
+			FilterScopedDistributionCandidates(context.Context, string, string, string, []model.Proxy) []model.Proxy
+		}); ok {
+			candidates = service.FilterScopedDistributionCandidates(r.Context(), q.Get("profile"), r.Header.Get("X-API-Key"), target, candidates)
+		}
 	}
 	totalAvailable := len(candidates)
 
 	// Select up to `count` DISTINCT nodes (without replacement). See
 	// selectDistinct for why replacing-and-deduping was wrong.
 	selected := selectDistinct(strategy, candidates, count)
+	var named bool
+	selected, named = outputNames(w, r, selected)
+	if !named {
+		return
+	}
+	selectionHeaders(w, selected, totalAvailable)
 
 	if format == "json" {
 		dtos := make([]nodeDTO, 0, len(selected))
 		for _, p := range selected {
-			dtos = append(dtos, s.nodeDTO(p))
+			dto := s.nodeDTO(p)
+			if probeView(r) != "" {
+				dto = nodeDTOWithMetrics(p, s.metrics)
+				if proxydial.SupportedBy(s.engine, p) {
+					dto.Capabilities.Probe = proxydial.Support{Supported: true}
+					dto.Capabilities.Forward = proxydial.Support{Supported: true}
+				}
+			}
+			dto.HealthView = probeView(r)
+			dtos = append(dtos, dto)
 		}
+		var receipts map[string]string
+		if service, ok := s.entry.(interface {
+			ClientIdentity(string, string) (string, string, bool)
+			IssueScopedDistributionReceipt(string, string, string, string) string
+		}); ok && q.Get("target") != "" {
+			if clientID, _, valid := service.ClientIdentity(r.Header.Get("X-API-Key"), q.Get("profile")); valid {
+				receipts = map[string]string{}
+				for _, p := range selected {
+					if receipt := service.IssueScopedDistributionReceipt(q.Get("profile"), clientID, p.ID, q.Get("target")); receipt != "" {
+						receipts[p.ID] = receipt
+					}
+				}
+			}
+		}
+		known, unknown := exitCounts(selected)
 		writeJSON(w, http.StatusOK, distributeResponse{
-			Nodes: dtos,
-			Total: totalAvailable,
+			Receipts: receipts, Returned: len(selected), UniqueExitIPs: known, UnknownExitIPs: unknown,
+			Nodes:      dtos,
+			Total:      totalAvailable,
+			HealthView: probeView(r),
 		})
 		return
 	}
 
 	// Non-JSON formats mirror /api/sub output but contain only the selected
 	// nodes.
-	writeSubscriptionFormat(w, r, selected, format, "Astroxy-Distributed")
+	if !s.nativeSubscription(w, r, selected, format) {
+		writeSubscriptionFormat(w, r, selected, format, "Astroxy-Distributed", s.subscriptionMetadataFor(r))
+	}
 }
 
 // handleDistributeRefresh re-probes the specified nodes and returns their
@@ -287,32 +305,24 @@ func (s *Server) handleDistributeRefresh(w http.ResponseWriter, r *http.Request)
 // handleDistributeStats returns aggregate statistics about the available (healthy
 // + enabled) node pool: total count, breakdown by country, tier, and protocol.
 func (s *Server) handleDistributeStats(w http.ResponseWriter, r *http.Request) {
-	f := store.Filter{Alive: boolPtr(true)}
-	ps, err := s.store.List(r.Context(), f)
+	names, err := s.scenarioNames(r)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeCandidateError(w, err)
+		return
+	}
+	ps, err := s.candidates(r, candidateOptions{Filter: store.Filter{Alive: boolPtr(true)}, AliveOnly: true, Format: "json"})
+	if err != nil {
+		writeCandidateError(w, err)
 		return
 	}
 
 	resp := distributeStatsResponse{
+		Scenarios:  names,
 		ByCountry:  map[string]int{},
 		ByTier:     map[string]int{},
 		ByProtocol: map[string]int{},
 	}
 	for _, p := range ps {
-		if !p.Enabled || !p.HealthFresh(s.nowT()) {
-			continue
-		}
-		if p.Status == model.StatusBlacklisted || p.Status == model.StatusDisabled {
-			continue
-		}
-		// Only count nodes the target client can consume, matching the
-		// /api/distribute candidate filter. A "totalAvailable" tied to the
-		// entry's local forwardability would under-report the pool by every
-		// vless/hy2/anytls/tuic node an external client can actually use.
-		if !proxydial.Exportable(p) {
-			continue
-		}
 		resp.TotalAvailable++
 		c := p.Country
 		if c == "" {
@@ -379,7 +389,11 @@ func selectDistinct(strategy string, candidates []model.Proxy, count int) []mode
 // name is used for the Clash profile name and download filename. An unknown
 // format falls back to 400 so the distribute allowlist (validated upstream in
 // handleDistribute) and this writer stay consistent.
-func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.Proxy, format, name string) {
+func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.Proxy, format, name string, options ...config.SubscriptionConfig) {
+	metadata := config.SubscriptionConfig{}
+	if len(options) > 0 {
+		metadata = options[0]
+	}
 	ps = renderableNodes(ps, format)
 	switch format {
 	case "clash":
@@ -394,53 +408,43 @@ func writeSubscriptionFormat(w http.ResponseWriter, r *http.Request, ps []model.
 			return
 		}
 		w.Header().Set("content-type", "text/yaml; charset=utf-8")
-		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s.yaml"`, strings.ToLower(name)))
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8(name))
+		subscriptionHeaders(w, name, strings.ToLower(name)+".yaml", metadata)
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "v2ray":
 		out := sub.V2Base64(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s.txt"`, strings.ToLower(name)))
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8(name))
+		subscriptionHeaders(w, name, strings.ToLower(name)+".txt", metadata)
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "plain":
 		out := sub.Plain(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-plain.txt"`, strings.ToLower(name)))
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		subscriptionHeaders(w, name, strings.ToLower(name)+"-plain.txt", metadata)
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "surge":
 		out := sub.Surge(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-surge.conf"`, strings.ToLower(name)))
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8(name))
+		subscriptionHeaders(w, name, strings.ToLower(name)+"-surge.conf", metadata)
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "quantumult":
 		out := sub.Quantumult(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-quantumult.conf"`, strings.ToLower(name)))
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8(name))
+		subscriptionHeaders(w, name, strings.ToLower(name)+"-quantumult.conf", metadata)
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "loon":
 		out := sub.Loon(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", fmt.Sprintf(`attachment; filename="%s-loon.conf"`, strings.ToLower(name)))
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8(name))
+		subscriptionHeaders(w, name, strings.ToLower(name)+"-loon.conf", metadata)
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	default:

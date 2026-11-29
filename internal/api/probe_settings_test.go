@@ -41,6 +41,8 @@ func TestProbeWebSettingsReloadWithoutWorkerRestart(t *testing.T) {
 	a = created.Agent
 	require.Equal(t, a.Controller, created.Config.Controller)
 	require.Equal(t, a.SourceIPURLs, created.Config.SourceIPURLs)
+	created.Config.FetchAllowedCIDRs = []string{"127.0.0.1/32"}
+	created.Config.ProxyAllowedCIDRs = []string{"127.0.0.1/32"}
 	w, err := probe.NewWorker(created.Config)
 	require.NoError(t, err)
 	defer w.Client.CloseIdleConnections()

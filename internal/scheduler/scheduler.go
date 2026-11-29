@@ -418,6 +418,7 @@ const (
 func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 	now := time.Now()
 	p := model.Proxy{
+		Relays:    rp.Relays,
 		Host:      rp.Host,
 		Port:      rp.Port,
 		Scheme:    rp.Scheme,
@@ -439,6 +440,7 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 	// ProxyID so existing records are matched in place.
 	p.ConfigHash = model.ConfigHashOf(p)
 	p.ID = model.ProxyIdentity(p)
+	p.RecordDiscovery(p.SourceID, p.Source, now)
 	return p
 }
 
@@ -446,6 +448,13 @@ func DefaultRawToProxy(rp model.RawProxy, source string) model.Proxy {
 func dedupByHostPort(fresh []model.Proxy) []model.Proxy { return model.Deduplicate(fresh) }
 
 func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error {
+	return s.saveFetchedMeasured(ctx, fresh, nil)
+}
+
+func (s *Scheduler) saveFetchedMeasured(ctx context.Context, fresh []model.Proxy, stats *store.SourceYield) error {
+	if stats != nil {
+		stats.Skipped = len(fresh)
+	}
 	if len(fresh) == 0 {
 		return nil
 	}
@@ -509,12 +518,20 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	manualSources := map[string]bool{}
 	for i := range fresh {
 		f := &fresh[i]
+		f.RecordDiscovery(f.SourceID, f.Source, s.clock.Now())
 		old, ok := byID[f.ID]
 		key := model.LegacyProxyID(*f)
 		if previous, found := byID[key]; found && key != f.ID && model.ConfigHashOf(previous) == f.ConfigHash {
 			legacy[f.ID] = key
 			if !ok {
 				old, ok = previous, true
+			}
+		}
+		if stats != nil {
+			if ok {
+				stats.Existing++
+			} else {
+				stats.New++
 			}
 		}
 		if ok {
@@ -542,6 +559,9 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 	if err := s.store.BulkSave(ctx, fresh); err != nil {
 		return err
 	}
+	if stats != nil {
+		stats.Skipped -= len(fresh)
+	}
 	for _, key := range legacy {
 		if err := s.store.Delete(ctx, key); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
@@ -551,11 +571,16 @@ func (s *Scheduler) saveFetched(ctx context.Context, fresh []model.Proxy) error 
 }
 
 func preserveStoredState(f *model.Proxy, old model.Proxy, nodeTTL time.Duration, now time.Time, noTTL bool) {
+	f.MergeDiscoveries(old)
 	f.UserManaged = old.UserManaged || old.Source == "manual"
 	if f.UserManaged {
 		f.Source, f.SourceID = old.Source, old.SourceID
 	}
 	f.Observation = old.Observation
+	f.LatestError = old.LatestCheckError()
+	f.Scenarios = old.Scenarios
+	f.AnonymityValidUntil = old.AnonymityValidUntil
+	f.Stability = old.Stability
 	f.Alive = old.Alive
 	f.HealthExpiresAt = old.HealthExpiresAt
 	f.AutoBlacklisted = old.AutoBlacklisted
@@ -564,6 +589,8 @@ func preserveStoredState(f *model.Proxy, old model.Proxy, nodeTTL time.Duration,
 	f.ProbeFailureSince = old.ProbeFailureSince
 	f.NextCheckAt = old.NextCheckAt
 	f.Name = old.Name
+	f.Pinned, f.Retained, f.Asset = old.Pinned, old.Retained, old.Asset
+	f.AllowedClientIDs = append([]string(nil), old.AllowedClientIDs...)
 	f.Tags = old.Tags
 	f.IPQualityScore = old.IPQualityScore
 	f.IPQualityType = old.IPQualityType
@@ -603,6 +630,7 @@ func preserveStoredState(f *model.Proxy, old model.Proxy, nodeTTL time.Duration,
 	f.Enabled = old.Enabled
 	if old.Anonymity != "" {
 		f.Anonymity = old.Anonymity
+		f.AnonymityEvidence = old.AnonymityEvidence
 	}
 	if old.Country != "" {
 		f.Country = old.Country
@@ -812,12 +840,12 @@ func (s *Scheduler) reapExpired(ctx context.Context) (int, error) {
 	}
 	candidates := make([]model.Proxy, 0)
 	for _, p := range nodes {
-		if !store.IsStale(p, now) || manual[p.SourceID] || p.ActiveConnections > 0 || s.activeLookup != nil && s.activeLookup(p.ID) > 0 || s.leaseLookup != nil && s.leaseLookup(p.EgressIP) > 0 {
+		if !store.IsStale(p, now) || p.CheckBlockReason() != "" || !s.probeable(p) || manual[p.SourceID] || p.ActiveConnections > 0 || s.activeLookup != nil && s.activeLookup(p.ID) > 0 || s.leaseLookup != nil && s.leaseLookup(p.EgressIP) > 0 {
 			continue
 		}
 		candidates = append(candidates, p)
 	}
-	remote := &probe.Service{Store: s.store, Now: s.clock.Now, Parameters: cfg.ProbeParameters}
+	remote := &probe.Service{Store: s.store, Now: s.clock.Now, Parameters: cfg.ProbeParameters, OfflineCleanupGrace: time.Duration(cfg.Cleanup.OfflineGraceS) * time.Second}
 	protected, err := remote.CleanupProtection(ctx, candidates)
 	if err != nil {
 		return 0, err
@@ -1111,6 +1139,9 @@ func (s *Scheduler) runCheckScopeWithJob(ctx context.Context, jobID string, ids 
 }
 
 func (s *Scheduler) finishCheck(p *model.Proxy) {
+	if p.CheckSkipped != "" {
+		return
+	}
 	now := s.clock.Now()
 
 	oldStatus := string(p.Status)
@@ -1230,7 +1261,15 @@ func (s *Scheduler) persistCheckOutcomes(ctx context.Context, checked []model.Pr
 		// changed since, the result describes the old config and is discarded.
 		curHash := model.ConfigHashOf(cur)
 		probedHash := model.ConfigHashOf(*c)
-		if curHash != probedHash || cur.LastCheck.After(c.LastCheck) {
+		if c.CheckSkipped != "" {
+			if curHash == probedHash && cur.MergeSkippedCheck(*c) {
+				cur.NextCheckAt = c.Observation.CheckedAt.Add(s.currentInterval(intervalCheck))
+				out = append(out, cur)
+			}
+			counts.skipped++
+			continue
+		}
+		if curHash != probedHash || cur.LastCheck.After(c.LastCheck) || cur.Observation != nil && cur.Observation.CheckedAt.After(c.LastCheck) {
 			counts.skipped++
 			continue
 		}
@@ -1271,16 +1310,20 @@ func (s *Scheduler) persistCheckOutcomes(ctx context.Context, checked []model.Pr
 // Status is re-derived from the merged record so an operator disable survives
 // while a successful probe of a blacklisted node still auto-recovers.
 func mergeCheckResult(cur, checked model.Proxy) model.Proxy {
-	if cur.LastCheck.After(checked.LastCheck) {
+	if cur.LastCheck.After(checked.LastCheck) || cur.Observation != nil && cur.Observation.CheckedAt.After(checked.LastCheck) {
 		return cur
 	}
 	cur.Observation = checked.Observation
+	cur.Scenarios = checked.Scenarios
+	cur.AnonymityValidUntil = checked.AnonymityValidUntil
+	cur.RecordStability(checked.LastCheck, checked.Alive)
 	cur.Alive = checked.Alive
 	cur.HealthExpiresAt = checked.HealthExpiresAt
 	cur.NextCheckAt = checked.NextCheckAt
 	cur.LatencyMs = checked.LatencyMs
 	cur.SpeedKBps = checked.SpeedKBps
 	cur.Anonymity = checked.Anonymity
+	cur.AnonymityEvidence = checked.AnonymityEvidence
 	cur.LastCheck = checked.LastCheck
 	if checked.LastSeen.After(cur.LastSeen) {
 		cur.LastSeen = checked.LastSeen
@@ -1489,6 +1532,7 @@ func (s *Scheduler) refreshSource(ctx context.Context, id, jobID string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	yield := store.SourceYield{Parsed: len(raws)}
 	ps := make([]model.Proxy, 0, len(raws))
 	if err == nil {
 		for _, rp := range raws {
@@ -1498,8 +1542,9 @@ func (s *Scheduler) refreshSource(ctx context.Context, id, jobID string) error {
 			ps = append(ps, s.rawToProxy(rp, src.Name))
 		}
 		ps = dedupByHostPort(ps)
+		yield.Duplicate = len(raws) - len(ps)
 		if len(ps) > 0 {
-			err = s.saveFetched(ctx, ps)
+			err = s.saveFetchedMeasured(ctx, ps, &yield)
 		}
 	}
 	now := s.clock.Now()
@@ -1513,9 +1558,13 @@ func (s *Scheduler) refreshSource(ctx context.Context, id, jobID string) error {
 			current.NextRefresh = now.Add(current.EffectiveRefreshInterval(fallback))
 			if err != nil {
 				current.LastError = err.Error()
+				current.ConsecutiveErrors++
 				current.Quality = "poor"
 			} else {
 				current.LastError = ""
+				current.ConsecutiveErrors = 0
+				yield.At = now
+				current.LastYield = yield
 				current.NodeCount = len(ps)
 				current.Quality = sourceQuality(current.HealthyCount, current.CheckedCount)
 			}
@@ -1633,7 +1682,7 @@ func (s *Scheduler) checkCandidates(nodes []model.Proxy, force bool) []model.Pro
 		if !force && now.Before(p.NextCheckAt) {
 			continue
 		}
-		if !proxydial.Probeable(p) {
+		if !s.probeable(p) {
 			continue
 		}
 		switch {
@@ -1646,6 +1695,13 @@ func (s *Scheduler) checkCandidates(nodes []model.Proxy, force bool) []model.Pro
 		}
 	}
 	return append(append(healthy, pending...), retry...)
+}
+
+func (s *Scheduler) probeable(p model.Proxy) bool {
+	if c, ok := s.checker.(interface{ Probeable(model.Proxy) bool }); ok {
+		return c.Probeable(p)
+	}
+	return proxydial.Probeable(p)
 }
 
 func sourceQuality(healthy, checked int) string {
@@ -1673,7 +1729,7 @@ func (s *Scheduler) updateSourceQuality(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	type counts struct{ checked, healthy int }
+	type counts struct{ associated, checked, healthy, scored, high int }
 	srcs, err := s.sourceStore.ListSources(ctx)
 	if err != nil {
 		return
@@ -1684,26 +1740,33 @@ func (s *Scheduler) updateSourceQuality(ctx context.Context) {
 	}
 	bySource := make(map[string]counts)
 	for _, p := range nodes {
-		if p.LastCheck.IsZero() {
-			continue
+		discoveries := p.DiscoverySources()
+		if len(discoveries) == 0 && len(byName[p.Source]) == 1 {
+			discoveries = append(discoveries, model.SourceDiscovery{ID: byName[p.Source][0]})
 		}
-		id := p.SourceID
-		if id == "" && len(byName[p.Source]) == 1 {
-			id = byName[p.Source][0]
+		for _, d := range discoveries {
+			c := bySource[d.ID]
+			c.associated++
+			if !p.LastCheck.IsZero() && p.CheckBlockReason() == "" && s.probeable(p) {
+				c.checked++
+			}
+			if p.Enabled && s.probeable(p) && p.HealthFresh(s.clock.Now()) && p.CurrentStatus() == model.StatusHealthy {
+				c.healthy++
+				if p.IPQualityStatus == "evaluated" {
+					c.scored++
+					if p.IPQualityScore >= 80 {
+						c.high++
+					}
+				}
+			}
+			bySource[d.ID] = c
 		}
-		if id == "" {
-			continue
-		}
-		c := bySource[id]
-		c.checked++
-		if p.Enabled && p.HealthFresh(s.clock.Now()) && p.CurrentStatus() == model.StatusHealthy {
-			c.healthy++
-		}
-		bySource[id] = c
 	}
 	for _, src := range srcs {
 		c := bySource[src.ID]
 		if err := s.sourceStore.UpdateSource(ctx, src.ID, func(current *store.Source) error {
+			current.AssociatedCount, current.ScoredCount, current.HighQualityCount = c.associated, c.scored, c.high
+			current.QualityUpdatedAt = s.clock.Now()
 			current.CheckedCount = c.checked
 			current.HealthyCount = c.healthy
 			current.Quality = sourceQuality(c.healthy, c.checked)

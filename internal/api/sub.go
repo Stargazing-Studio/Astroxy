@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +18,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
+	"github.com/Stargazing-Studio/Astroxy/internal/subgrant"
 )
 
 var (
@@ -134,11 +134,12 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	// and distribute it (or a subscription URL embedding it). This matches the
 	// /api/sub/merge gate below.
 	token := s.subTokenValue()
-	if token == "" {
+	_, granted := r.Context().Value(grantContextKey{}).(subgrant.Grant)
+	if !granted && token == "" {
 		writeError(w, http.StatusUnauthorized, errSubTokenNotConfigured)
 		return
 	}
-	if !subTokenMatches(r, token) {
+	if !granted && !subTokenMatches(r, token) {
 		writeError(w, http.StatusUnauthorized, errSubTokenRequired)
 		return
 	}
@@ -170,6 +171,7 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	if src := r.URL.Query().Get("source"); src != "" {
 		f.Source = src
 	}
+	f.SourceID = r.URL.Query().Get("sourceId")
 	// enabled mirrors alive: enabled=true (the default) serves enabled nodes,
 	// enabled=false DROPS the enabled filter so disabled nodes are included.
 	// The store filter alone would be contradictory — Enabled=false selects
@@ -195,11 +197,6 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		format = "clash"
 	}
 
-	ps, err := s.store.List(r.Context(), f)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
 	// include_inactive uses the same loose parser as enabled/alive, so 1/TRUE/on
 	// all opt in; an unparseable value keeps the default (excluded).
 	includeInactive := includeDisabled
@@ -208,27 +205,31 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 			includeInactive = true
 		}
 	}
-	if !includeInactive {
-		ps = excludeInactive(ps)
+	ps, err := s.candidates(r, candidateOptions{Filter: f, AliveOnly: aliveOnly, IncludeInactive: includeInactive, Format: format, Group: group, Tier: tier})
+	if err != nil {
+		writeCandidateError(w, err)
+		return
 	}
-	if aliveOnly {
-		ps = freshNodes(ps, s.nowT())
-	}
-	if group != "" {
-		ps = filterByGroup(ps, group)
-	}
-	if tier != "" {
-		ps = filterByTier(ps, tier)
-	}
-
-	ps = renderableNodes(ps, format)
 	// Order the node set before applying the limit so the subscription keeps the
 	// best nodes when a client caps the count. Default: lowest latency first.
 	sortProxies(ps, r.URL.Query().Get("sort"))
+	totalCandidates := len(ps)
 	if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 && limit < len(ps) {
 		ps = ps[:limit]
 	}
+	selectionHeaders(w, ps, totalCandidates)
+	var named bool
+	ps, named = outputNames(w, r, ps)
+	if !named {
+		return
+	}
+	if view := probeView(r); view != "" {
+		w.Header().Set("X-Astroxy-Probe-View", view)
+	}
 
+	if s.nativeSubscription(w, r, ps, format) {
+		return
+	}
 	switch format {
 	case "clash":
 		opts := s.clashOpts
@@ -243,10 +244,8 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("content-type", "text/yaml; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy.yaml"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		subscriptionHeaders(w, "Astroxy", "astroxy.yaml", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "v2ray":
@@ -254,10 +253,8 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		// format Nekobox / v2rayN fetch as a single subscription blob.
 		out := sub.V2Base64(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy.txt"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		subscriptionHeaders(w, "Astroxy", "astroxy.txt", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "plain":
@@ -266,8 +263,8 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		// consuming the plain list reconstructs the node exactly.
 		out := sub.Plain(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-plain.txt"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
+		subscriptionHeaders(w, "Astroxy", "astroxy-plain.txt", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "surge":
@@ -277,10 +274,8 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		// does not synthesize [General]/[Policy] strategy sections.
 		out := sub.Surge(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-surge.conf"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		subscriptionHeaders(w, "Astroxy", "astroxy-surge.conf", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "quantumult":
@@ -289,10 +284,8 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		// protocols (vless/hysteria2/tuic) are skipped.
 		out := sub.Quantumult(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-quantumult.conf"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		subscriptionHeaders(w, "Astroxy", "astroxy-quantumult.conf", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "loon":
@@ -301,10 +294,8 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		// protocols (vless/tuic) are skipped.
 		out := sub.Loon(ps)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-loon.conf"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(ps))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy"))
+		subscriptionHeaders(w, "Astroxy", "astroxy-loon.conf", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	default:
@@ -317,16 +308,16 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 // the UI can show live node distribution instead of placeholder zeros.
 func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 	base := basePath(r)
-	ps, err := s.store.List(r.Context(), store.Filter{Alive: boolPtr(true)})
+	names, err := s.scenarioNames(r)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeCandidateError(w, err)
 		return
 	}
-	// The metadata must describe the same servable pool /api/sub serves by
-	// default, so apply the same lifecycle exclusion (disabled/blacklisted)
-	// before counting; otherwise the Subscriptions page advertises nodes the
-	// subscription itself drops.
-	ps = excludeInactive(ps)
+	ps, err := s.candidates(r, candidateOptions{Filter: store.Filter{Alive: boolPtr(true)}, AliveOnly: true, Format: "clash"})
+	if err != nil {
+		writeCandidateError(w, err)
+		return
+	}
 	total := len(ps)
 
 	// Country groups (sorted by count desc, then name) with live counts.
@@ -386,6 +377,7 @@ func (s *Server) handleSubMeta(w http.ResponseWriter, r *http.Request) {
 		"quantumultUrl": base + "/api/sub?format=quantumult",
 		"loonUrl":       base + "/api/sub?format=loon",
 		"subToken":      s.echoSubToken(r),
+		"scenarios":     names,
 		"groups":        groups,
 		"stats": map[string]any{
 			"total":     total,
@@ -439,25 +431,6 @@ func sortProxies(ps []model.Proxy, key string) {
 			return li < lj
 		})
 	}
-}
-
-// subUserInfo builds the Clash "subscription-userinfo" header: upload/download
-// totals + expiry, the convention Clash/Mihomo use to show traffic remaining.
-// We report cumulative forwarded bytes across the subscription's nodes; no
-// expiry is enforced (0), so clients display "unlimited".
-func subUserInfo(ps []model.Proxy) string {
-	var up, down uint64
-	for _, p := range ps {
-		up += p.UploadTotal
-		down += p.DownloadTotal
-	}
-	return fmt.Sprintf("upload=%d; download=%d; total=%d; expire=0", up, down, up+down)
-}
-
-// base64UTF8 returns base64(standard) of s, used for the profile-title header
-// (Clash expects a base64-encoded UTF-8 title so non-ASCII names render right).
-func base64UTF8(s string) string {
-	return base64.StdEncoding.EncodeToString([]byte(s))
 }
 
 // basePath returns the scheme+host of the request.
@@ -534,7 +507,7 @@ func excludeInactive(ps []model.Proxy) []model.Proxy {
 func renderableNodes(ps []model.Proxy, format string) []model.Proxy {
 	out := make([]model.Proxy, 0, len(ps))
 	for _, p := range ps {
-		if (format == "clash" && clash.Renderable(p)) || sub.Renderable(p, format) {
+		if exportSupport(p, format).Supported {
 			out = append(out, p)
 		}
 	}
@@ -545,6 +518,8 @@ func renderableNodes(ps []model.Proxy, format string) []model.Proxy {
 // endpoint accepts. It is the single source of truth so /api/sub,
 // /api/sub/merge, and /api/distribute never disagree on what is renderable.
 var knownFormats = map[string]bool{
+	"sing-box":   true,
+	"mihomo":     true,
 	"clash":      true,
 	"v2ray":      true,
 	"plain":      true,
@@ -645,6 +620,7 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// pool) still produce a usable subscription. This mirrors how Clash clients
 	// handle a flaky remote: they show what they got.
 	fetcher := &source.SubscriptionFetcher{
+		Client:    s.subscriptionClient,
 		UserAgent: s.cfg.UserAgent,
 		Timeout:   30 * time.Second,
 	}
@@ -724,6 +700,11 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// This mirrors the scheduler's dedupByHostPort so the merged output never
 	// contains two entries for the same IP:port.
 	merged = dedupByHostPort(merged)
+	merged, err = s.applySelection(r, merged)
+	if err != nil {
+		writeCandidateError(w, err)
+		return
+	}
 
 	merged = renderableNodes(merged, format)
 	// Sort before the limit so the best nodes survive the cap.
@@ -736,6 +717,14 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 	// URLs were skipped without breaking the 200-OK subscription response.
 	if len(fetchErrors) > 0 {
 		w.Header().Set("x-merge-warnings", strconv.Itoa(len(fetchErrors)))
+	}
+	var named bool
+	merged, named = outputNames(w, r, merged)
+	if !named {
+		return
+	}
+	if s.nativeSubscription(w, r, merged, format) {
+		return
 	}
 
 	switch format {
@@ -752,53 +741,43 @@ func (s *Server) handleSubMerge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("content-type", "text/yaml; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged.yaml"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(merged))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		subscriptionHeaders(w, "Astroxy-Merged", "astroxy-merged.yaml", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "v2ray":
 		out := sub.V2Base64(merged)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged.txt"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(merged))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		subscriptionHeaders(w, "Astroxy-Merged", "astroxy-merged.txt", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "plain":
 		out := sub.Plain(merged)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-plain.txt"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(merged))
+		subscriptionHeaders(w, "Astroxy-Merged", "astroxy-merged-plain.txt", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "surge":
 		out := sub.Surge(merged)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-surge.conf"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(merged))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		subscriptionHeaders(w, "Astroxy-Merged", "astroxy-merged-surge.conf", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "quantumult":
 		out := sub.Quantumult(merged)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-quantumult.conf"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(merged))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		subscriptionHeaders(w, "Astroxy-Merged", "astroxy-merged-quantumult.conf", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	case "loon":
 		out := sub.Loon(merged)
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
-		w.Header().Set("content-disposition", `attachment; filename="astroxy-merged-loon.conf"`)
-		w.Header().Set("subscription-userinfo", subUserInfo(merged))
-		w.Header().Set("profile-update-interval", "1")
-		w.Header().Set("profile-title", base64UTF8("Astroxy-Merged"))
+		subscriptionHeaders(w, "Astroxy-Merged", "astroxy-merged-loon.conf", s.subscriptionMetadataFor(r))
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 	}

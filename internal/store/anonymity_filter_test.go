@@ -26,11 +26,12 @@ func TestUnknownAnonymityIncludesUnsetNodes(t *testing.T) {
 			t.Cleanup(func() { _ = st.Close() })
 			ctx := context.Background()
 			require.NoError(t, st.BulkSave(ctx, []model.Proxy{
-				{ID: "unset"}, {ID: "unknown", Anonymity: "unknown"}, {ID: "elite", Anonymity: "elite"},
+				{ID: "unset"}, {ID: "unknown", Anonymity: "unknown"}, {ID: "old-label", Anonymity: "elite"},
+				{ID: "elite", Anonymity: "elite", AnonymityEvidence: "request-echo"},
 			}))
 			ps, err := st.List(ctx, Filter{Anonymity: "unknown"})
 			require.NoError(t, err)
-			require.Len(t, ps, 2)
+			require.Len(t, ps, 3)
 			for _, p := range ps {
 				require.Equal(t, "unknown", p.AnonymityOrUnknown())
 			}

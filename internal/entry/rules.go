@@ -65,15 +65,20 @@ func (e *ruleEngine) Update(rules []RuleConfig) {
 // (without port). It returns RuleActionProxy as the default when no rule
 // matches.
 func (e *ruleEngine) resolve(host string) (action, target string) {
+	action, target, _ = e.explain(host)
+	return
+}
+
+func (e *ruleEngine) explain(host string) (action, target, match string) {
 	// IP literals never match domain rules — a rule like "*.cn" must not match
 	// an IP target even if it happens to resolve to a .cn domain (the rule is
 	// about the literal host the client asked for, not the resolved IP).
 	if net.ParseIP(host) != nil {
-		return RuleActionProxy, ""
+		return RuleActionProxy, "", ""
 	}
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
-		return RuleActionProxy, ""
+		return RuleActionProxy, "", ""
 	}
 	for _, r := range e.rules {
 		if matchDomain(r.Match, host) {
@@ -81,10 +86,10 @@ func (e *ruleEngine) resolve(host string) (action, target string) {
 			if act == "" {
 				act = RuleActionProxy
 			}
-			return act, r.Target
+			return act, r.Target, r.Match
 		}
 	}
-	return RuleActionProxy, ""
+	return RuleActionProxy, "", ""
 }
 
 // matchDomain reports whether pattern matches host. Both are lower-cased

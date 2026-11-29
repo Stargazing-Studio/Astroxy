@@ -23,10 +23,8 @@ func TestGeoProviderConfigurationSelectsLookupService(t *testing.T) {
 		{"maxmind", "fallback.example", "/203.0.113.10", "", `{"countryCode":"DE","country":"Germany"}`},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
-			previous := http.DefaultTransport
-			t.Cleanup(func() { http.DefaultTransport = previous })
 			calls := 0
-			http.DefaultTransport = geoTransport(func(r *http.Request) (*http.Response, error) {
+			transport := geoTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
 				require.Equal(t, tc.host, r.URL.Host)
 				require.Equal(t, tc.path, r.URL.Path)
@@ -47,7 +45,7 @@ func TestGeoProviderConfigurationSelectsLookupService(t *testing.T) {
 			require.NoError(t, config.Persist(cfg, path))
 			loaded, err := config.Load(path)
 			require.NoError(t, err)
-			r, closeResolver, err := buildGeoResolver(loaded, nil)
+			r, closeResolver, err := buildGeoResolver(loaded, nil, transport)
 			require.NoError(t, err)
 			defer closeResolver()
 			for range 2 {

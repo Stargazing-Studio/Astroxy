@@ -58,6 +58,14 @@ type MMDBUpdater struct {
 // MMDBUpdaterOption configures an MMDBUpdater.
 type MMDBUpdaterOption func(*MMDBUpdater)
 
+func WithMMDBClient(client *http.Client) MMDBUpdaterOption {
+	return func(u *MMDBUpdater) {
+		if client != nil {
+			u.client = client
+		}
+	}
+}
+
 // WithMMDBUserAgent sets the User-Agent header on downloads.
 func WithMMDBUserAgent(ua string) MMDBUpdaterOption {
 	return func(u *MMDBUpdater) { u.userAgent = ua }

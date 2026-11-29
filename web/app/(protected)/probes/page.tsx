@@ -1,5 +1,9 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
+import { ValidatedForm, validateForm } from '@/components/ui/validated-form'
+import { Checkbox } from '@/components/ui/checkbox'
+import { ChoiceSelect, ChoiceOption } from '@/components/ui/choice-select'
 import { useEffect, useRef, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { Button } from '@/components/ui/button'
@@ -31,6 +35,7 @@ import { api } from '@/lib/api'
 import type { ProbeAgent, ProbeResult, ProbeDeployment } from '@/lib/types'
 import { probeDraft, probeSettings, type ProbeDraft } from '@/lib/probe-settings'
 import { ProbeObservationDetails } from '@/components/probe-observation'
+import { ScenarioResults } from '@/components/scenario-results'
 import { ProbeSettingsFields } from '@/components/probe-settings-fields'
 import { ProbeCoverage } from '@/components/probe-coverage'
 import { ResourceState } from '@/components/resource-state'
@@ -54,8 +59,8 @@ function ResultState({ result }: { result?: ProbeResult }) {
       ? new Date(result.checked_at).toLocaleString(locale)
       : ''
   return (
-    <span
-      title={[date, result?.error, result?.skipped].filter(Boolean).join(' · ')}
+    <Hint content={[date, result?.error, result?.skipped].filter(Boolean).join(' · ')}><span tabIndex={0}
+
       className={cn(
         'inline-flex whitespace-nowrap rounded-md px-2 py-1 text-sm',
         state === 'healthy'
@@ -67,7 +72,7 @@ function ResultState({ result }: { result?: ProbeResult }) {
     >
       {t(`probes.states.${state}`)}
       {state === 'healthy' && result ? ` · ${result.latency_ms} ms` : ''}
-    </span>
+    </span></Hint>
   )
 }
 
@@ -98,9 +103,11 @@ function ProbeDetails({ selection, onClose }: { selection: ProbeResult | null; o
             </dl>
             {(detail.error || detail.skipped) && <p className="break-words">{t('probes.reason')}: {detail.error || detail.skipped}</p>}
             {detail.observation && <ProbeObservationDetails observation={detail.observation} />}
+          <ScenarioResults value={detail.scenarios} />
             {detail.parameters && <>
               <p>{t('probes.effectiveParameters', { timeout: detail.parameters.timeout_s || 5, concurrency: detail.parameters.concurrency || 8 })}</p>
               <div><p className="font-medium">{t('probes.targets')}</p><ul className="mt-2 space-y-1 break-all">{detail.parameters.targets?.map(url => <li key={url}>{url}</li>)}</ul></div>
+              {detail.parameters.check_targets?.map(target => <div key={target.url} className="rounded-md border p-3"><p className="break-all font-mono text-sm">{target.url}</p><p>{t('checks.status')}: {target.status || '2xx'}</p>{target.bodyContains && <p className="whitespace-pre-wrap break-words">{t('checks.body')}: {target.bodyContains}</p>}</div>)}
               <div><p className="font-medium">{t('probes.echoURLs')}</p><ul className="mt-2 space-y-1 break-all">{detail.parameters.echo_urls?.map(url => <li key={url}>{url}</li>)}</ul></div>
             </>}
           </div>}
@@ -324,7 +331,7 @@ export default function ProbesPage() {
                 <section
                   key={a.id}
                   className={cn(
-                    'rounded-xl border bg-card p-4',
+                    'rounded-2xl border bg-card p-4',
                     view === 'agent' && selected === a.id ? 'border-primary' : 'border-border'
                   )}
                 >
@@ -352,6 +359,10 @@ export default function ProbesPage() {
                   <p className="mt-3 break-all font-mono text-sm">
                     {a.source_ip || t('probes.awaitingIP')}
                   </p>
+                    {a.cleanup_protection && <p className="mt-2 text-sm text-muted-foreground">
+                      {t(`cleanupGrace.states.${a.cleanup_protection}`)}
+                      {a.cleanup_grace_until && ` · ${new Date(a.cleanup_grace_until).toLocaleString()}`}
+                    </p>}
                   {a.run && (
                     <div className="mt-3 text-sm">
                       <p>
@@ -399,7 +410,7 @@ export default function ProbesPage() {
                 </section>
               ))}
             </div>
-            <section className="rounded-xl border border-border bg-card">
+            <section className="rounded-2xl border border-border bg-card">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
@@ -442,22 +453,22 @@ export default function ProbesPage() {
                       }}
                       className="w-48"
                     />
-                    <select
+                    <ChoiceSelect
                       aria-label={t('probes.state')}
                       className="h-9 rounded-md border bg-background px-2 text-sm"
                       value={state}
-                      onChange={(e) => {
-                        setState(e.target.value)
+                      onValueChange={value => {
+                        setState(value)
                         setPage(1)
                       }}
                     >
-                      <option value="">{t('probes.allStates')}</option>
+                      <ChoiceOption value="">{t('probes.allStates')}</ChoiceOption>
                       {['healthy', 'unavailable', 'pending', 'stale', 'skipped'].map((s) => (
-                        <option key={s} value={s}>
+                        <ChoiceOption key={s} value={s}>
                           {t(`probes.states.${s}`)}
-                        </option>
+                        </ChoiceOption>
                       ))}
-                    </select>
+                    </ChoiceSelect>
                     <Button
                       variant="outline"
                       disabled={busy || !selected || Boolean(state && state !== 'healthy')}
@@ -482,19 +493,19 @@ export default function ProbesPage() {
                 ] as const).map(([label, agentId, resultState, setAgent, setResultState, other]) => <div key={label} className="space-y-2">
                   <Label htmlFor={`compare-${label}`}>{t('probes.comparePoint', { label })}</Label>
                   <div className="flex flex-wrap gap-2">
-                    <select id={`compare-${label}`} value={agentId} className="h-9 max-w-56 rounded-md border bg-background px-2 text-sm"
-                      onChange={(event) => { setAgent(event.target.value); setPage(1) }}>
-                      <option value="">{t('probes.anyPoint')}</option>
-                      {agents.data?.filter(a => a.id !== other).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-                    </select>
-                    <select aria-label={t('probes.compareState', { label })} value={resultState} disabled={!agentId} className="h-9 rounded-md border bg-background px-2 text-sm disabled:opacity-50"
-                      onChange={(event) => { setResultState(event.target.value); setPage(1) }}>
-                      {['healthy', 'unavailable', 'pending', 'stale', 'skipped'].map(value => <option key={value} value={value}>{t(`probes.states.${value}`)}</option>)}
-                    </select>
+                    <ChoiceSelect id={`compare-${label}`} value={agentId} className="h-9 max-w-56 rounded-md border bg-background px-2 text-sm"
+                      onValueChange={value => { setAgent(value); setPage(1) }}>
+                      <ChoiceOption value="">{t('probes.anyPoint')}</ChoiceOption>
+                      {agents.data?.filter(a => a.id !== other).map(a => <ChoiceOption key={a.id} value={a.id}>{a.name}</ChoiceOption>)}
+                    </ChoiceSelect>
+                    <ChoiceSelect aria-label={t('probes.compareState', { label })} value={resultState} disabled={!agentId} className="h-9 rounded-md border bg-background px-2 text-sm disabled:opacity-50"
+                      onValueChange={value => { setResultState(value); setPage(1) }}>
+                      {['healthy', 'unavailable', 'pending', 'stale', 'skipped'].map(value => <ChoiceOption key={value} value={value}>{t(`probes.states.${value}`)}</ChoiceOption>)}
+                    </ChoiceSelect>
                   </div>
                 </div>)}
-                <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={comparable} disabled={!compareA || !compareB}
-                  onChange={(event) => { setComparable(event.target.checked); setPage(1) }} />{t('probes.comparable')}</label>
+                <label className="flex items-center gap-2 text-sm"><Checkbox  checked={comparable} disabled={!compareA || !compareB}
+                  onCheckedChange={checked => { setComparable((checked === true)); setPage(1) }} />{t('probes.comparable')}</label>
                 <Button variant="outline" disabled={busy || !compareA || stateA !== 'healthy'} onClick={() => void act(async () => {
                   const text = await api.probes.exportMatrix(matrixQuery, compareA)
                   if (!text.trim()) throw new Error(t('probes.noExport'))
@@ -545,9 +556,9 @@ export default function ProbesPage() {
                         ? matrix.data?.items.map((row) => (
                             <tr key={row.node_id} className="border-t">
                               <td className="max-w-xs px-4 py-3">
-                                <p className="truncate" title={row.name}>
+                                <Hint content={row.name}><p tabIndex={0} className="truncate" >
                                   {row.name}
-                                </p>
+                                </p></Hint>
                                 <span className="text-xs text-muted-foreground">
                                   {row.protocol.toUpperCase()}
                                 </span>
@@ -562,9 +573,9 @@ export default function ProbesPage() {
                         : results.data?.items.map((row) => (
                             <tr key={row.node_id} className="border-t">
                               <td className="max-w-xs px-4 py-3">
-                                <p className="truncate" title={row.name}>
+                                <Hint content={row.name}><p tabIndex={0} className="truncate" >
                                   {row.name}
-                                </p>
+                                </p></Hint>
                                 <span className="text-xs text-muted-foreground">
                                   {row.protocol.toUpperCase()}
                                 </span>
@@ -637,7 +648,7 @@ export default function ProbesPage() {
               {error}
             </p>
           )}
-          <form
+          <ValidatedForm
             className="space-y-4"
             onSubmit={(e) => {
               e.preventDefault()
@@ -689,10 +700,10 @@ export default function ProbesPage() {
             {editing && <ProbeSettingsFields draft={editing} onChange={changeDraft} />}
             {editing?.id && (
               <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
+                <Checkbox
+
                   checked={editing.enabled}
-                  onChange={(e) => changeDraft({ enabled: e.target.checked })}
+                  onCheckedChange={checked => changeDraft({ enabled: (checked === true) })}
                 />
                 {t('probes.enabled')}
               </label>
@@ -716,7 +727,7 @@ export default function ProbesPage() {
                     variant="outline"
                     disabled={busy}
                     onClick={(e) => {
-                      if (!e.currentTarget.form?.reportValidity()) return
+                      if (!validateForm(e.currentTarget.form)) return
                       setConfirmation({ agent: { ...editing, ...probeSettings(editing) } as ProbeAgent, action: 'rotate', draft: editing })
                       setEditing(null)
                     }}
@@ -730,7 +741,7 @@ export default function ProbesPage() {
               </Button>
             </DialogFooter>
             </fieldset>
-          </form>
+          </ValidatedForm>
         </DialogContent>
       </Dialog>
       <Dialog

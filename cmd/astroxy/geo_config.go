@@ -3,24 +3,39 @@ package main
 import (
 	"context"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/download"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 )
 
-func buildGeoResolver(cfg *config.Config, logger *logx.Logger) (geo.Resolver, func(), error) {
+func buildGeoResolver(cfg *config.Config, logger *logx.Logger, transports ...http.RoundTripper) (geo.Resolver, func(), error) {
 	stop := func() {}
 	if !cfg.EnableGeoIP {
 		logger.Infof("geo: disabled (enable_geoip=false)")
 		return nil, stop, nil
 	}
-	opts := []geo.ResolverOption{geo.WithResolverTimeout(time.Duration(cfg.Geo.TimeoutS) * time.Second)}
+	policy, err := netguard.New(cfg.Outbound.FetchAllowedCIDRs)
+	if err != nil {
+		return nil, stop, err
+	}
+	transport, err := download.New(policy, cfg.Outbound.FetchProxy)
+	if err != nil {
+		return nil, stop, err
+	}
+	var lookupTransport http.RoundTripper = transport
+	if len(transports) > 0 && transports[0] != nil {
+		lookupTransport = transports[0]
+	}
+	opts := []geo.ResolverOption{geo.WithResolverClient(&http.Client{Transport: lookupTransport}), geo.WithResolverTimeout(time.Duration(cfg.Geo.TimeoutS) * time.Second)}
 	if cfg.GeoIPDatabase == "ipinfo" || cfg.GeoIPDatabase == "ip2location" {
 		r, err := geo.NewProviderResolver(cfg.GeoIPDatabase, opts...)
 		logger.Infof("geo: using %s online resolver", cfg.GeoIPDatabase)
-		return r, stop, err
+		return r, transport.CloseIdleConnections, err
 	}
 	var resolver geo.Resolver
 	switch {
@@ -29,6 +44,7 @@ func buildGeoResolver(cfg *config.Config, logger *logx.Logger) (geo.Resolver, fu
 		updater := geo.NewMMDBUpdater(cfg.Geo.MMDBDir, cfg.Geo.MMDBSources,
 			parseGeoInterval(cfg.Geo.MMDBRefreshInterval), multi,
 			geo.WithMMDBUserAgent(cfg.UserAgent),
+			geo.WithMMDBClient(&http.Client{Transport: transport, Timeout: 90 * time.Second}),
 			geo.WithMMDBLogger(func(format string, args ...any) { logger.Infof("geo: "+format, args...) }),
 		)
 		updater.InitialBuild()
@@ -52,6 +68,7 @@ func buildGeoResolver(cfg *config.Config, logger *logx.Logger) (geo.Resolver, fu
 	}
 	return resolver, func() {
 		stop()
+		transport.CloseIdleConnections()
 		if closer, ok := resolver.(io.Closer); ok {
 			_ = closer.Close()
 		}

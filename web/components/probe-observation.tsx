@@ -7,6 +7,7 @@ export function ProbeObservationDetails({ observation }: { observation: ProbeObs
   const { t, locale } = useI18n()
   return <section className="space-y-3">
     <h3 className="text-sm font-semibold">{t('observation.title')}</h3>
+    {observation.skipped && <p className="text-sm text-status-pending">{t(`checkBlocked.${observation.skipped}`)}</p>}
     <p className="text-sm text-muted-foreground">{t('observation.summary', { time: new Date(observation.checkedAt).toLocaleString(locale), duration: observation.durationMs })}</p>
     <p className="text-sm text-muted-foreground">{t('observation.scope')}</p>
     <ul className="divide-y rounded-lg border px-4">

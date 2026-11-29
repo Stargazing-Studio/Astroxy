@@ -40,13 +40,36 @@ export type HealthEventType =
 export type LogLevel = 'info' | 'warn' | 'error'
 
 export interface ProbeObservation {
+  skipped?: string
   checkedAt: string
   durationMs: number
   steps: { stage: string; target?: string; state: string; durationMs: number; timeoutMs?: number; error?: string }[]
 }
 
+export interface CheckCoverage {
+  total: number; healthy: number; failed: number; pending: number; expired: number
+  unsupported: number; blocked: number; disabled: number; blacklisted: number
+}
+
+export interface AssetMetadata { vendor?: string; costMinor?: number; currency?: string; billingCycle?: string; expiresAt?: string; notes?: string }
+
 export interface ProxyNode {
+ allowedClientIds?: string[]
+  pinned?: boolean
+  retained?: boolean
+  asset?: AssetMetadata
+  relayPath?: string[]
+  discoveries?: { id: string; name: string; firstSeen: string; lastSeen: string }[]
+  healthView?: string
+  capabilities?: {
+    probe: { supported: boolean; reason?: string }
+    forward: { supported: boolean; reason?: string }
+    exports: Record<string, { supported: boolean; reason?: string }>
+    insecureTLS: boolean
+  }
   recentForward?: { since: string; until: string; success: number; failure: number }
+  scenarios?: ScenarioResult[]
+  stability?: { samples: number; successes: number; transitions: number; since: string | null; until: string | null }
   observation?: ProbeObservation
   lastCheck?: string | null
   healthExpiresAt?: string | null
@@ -100,6 +123,16 @@ export interface ProxyNode {
 }
 
 export interface Source {
+  asset?: AssetMetadata
+  extractRegex?: string
+  lastYield?: { at: string; parsed: number; new: number; existing: number; duplicate: number; skipped: number }
+  associatedCount?: number
+  checkedCount?: number
+  healthyCount?: number
+  scoredCount?: number
+  highQualityCount?: number
+  consecutiveErrors?: number
+  qualityUpdatedAt?: string | null
   id: string
   name: string
   url: string
@@ -165,6 +198,7 @@ export type Strategy =
 export type GeoIPDatabase = 'maxmind' | 'ipinfo' | 'ip2location'
 
 export interface APIKeyConfig {
+    id?: string
   name: string
   key: string
 }
@@ -175,8 +209,40 @@ export interface RuleConfig {
   target?: string
 }
 
+export interface ProbeTarget { url: string; status: number; bodyContains: string }
+
+export interface ListenerProfile {
+  id?: string
+    smartGroupId?: string
+  name: string
+  bindAddress: string
+  portStart: number
+  portEnd: number
+  countries: string[] | null
+  qualityTypes: string[] | null
+  minQuality: number
+  tags: string[] | null
+  strategy: Strategy | ''
+  stickyEnabled: boolean
+  stickyTTLSeconds: number
+  dynamicRouting: boolean
+  maxDynamicSessions: number
+  apiKeys: APIKeyConfig[]
+  rules: RuleConfig[] | null
+}
+
 export interface Settings {
-  cleanup?: { enabled: boolean; failures: number; afterSeconds: number; cooldownSeconds: number }
+  engine?: EngineSettings
+  alerts?: AlertSettings
+  scenarios?: ScenarioTemplate[] | null
+	connectTimeoutSeconds?: number
+	hedgeDelayMilliseconds?: number
+	listenerProfiles?: ListenerProfile[]
+  subscription?: { title: string; updateIntervalHours: number }
+  subscriptionTemplates?: { singBox: string; mihomo: string }
+  checkTargets?: ProbeTarget[] | null
+  outbound?: { proxyAllowedCIDRs: string[] | null; fetchAllowedCIDRs: string[] | null; allowInsecureProxyTLS?: boolean; fetchProxy?: string; proxyDNS?: string }
+  cleanup?: { enabled: boolean; failures: number; afterSeconds: number; cooldownSeconds: number; offlineGraceSeconds?: number }
   requiresReload?: boolean
   systemName: string
   logLevel: LogLevelSetting
@@ -215,6 +281,12 @@ export interface Settings {
 export type RunMode = 'proxy' | 'distributor'
 
 export interface DistributeParams {
+  selection_id?: string
+  name_template?: string
+  scenario?: string
+  unique_exit_ip?: boolean
+  unknown_exit_ip?: 'exclude' | 'include'
+  probe_view?: string
   count?: number
   strategy?: string
   country?: string
@@ -226,6 +298,10 @@ export interface DistributeParams {
 }
 
 export interface DistributeResult {
+  returned?: number
+  uniqueExitIPs?: number
+  unknownExitIPs?: number
+  healthView?: string
   nodes: ProxyNode[]
   total: number
 }
@@ -237,6 +313,7 @@ export interface DistributeRefreshResult {
 }
 
 export interface DistributeStats {
+  scenarios?: string[]
   totalAvailable: number
   byCountry: Record<string, number>
   byTier: Record<string, number>
@@ -251,6 +328,7 @@ export interface Paginated<T> {
 
 // Log entry from /api/logs
 export interface LogEntry {
+  proxy_id?: string; client_id?: string; target?: string; stage?: string; connection_id?: string
   id: string | number
   time: string
   level: LogLevel
@@ -259,6 +337,8 @@ export interface LogEntry {
 
 // Import parse result
 export interface ImportParseResult {
+  existing?: number
+  preview?: { id: string; host: string; port: number; scheme: string; name: string; existing: boolean }[]
   detectedFormat?: string
   valid: number
   invalid: number
@@ -267,6 +347,7 @@ export interface ImportParseResult {
 }
 
 export interface ImportResult {
+  existing?: number
 	batchID: string
 	nodeIDs: string[]
   imported: number
@@ -323,6 +404,7 @@ export interface SubStats {
 }
 
 export interface SubMeta {
+  scenarios?: string[]
   clashUrl: string
   v2rayUrl?: string
   plainUrl: string
@@ -340,7 +422,7 @@ export interface SystemHealth {
   ok: boolean
   version?: string
   uptime_s?: number
-  listener?: { http: boolean; socks: boolean; mixed_ports?: number[] }
+  listener?: { http: boolean; socks: boolean; mixed_ports?: number[]; profiles?: { name: string; bind_address: string; ports: number[] }[] }
   // Dual-mode indicators returned by /api/health. All optional so the type
   // stays backward-compatible with older backends that only sent ok/version.
   mode?: 'proxy' | 'distributor'
@@ -472,18 +554,26 @@ export interface ProbeRun {
   total: number; done: number; healthy: number; unhealthy: number; skipped: number
   started_at: string; finished_at: string
 }
+export interface ProbeScope { mode: 'all' | 'sources' | 'nodes'; ids: string[] }
 export interface ProbeAgent {
+  scope?: ProbeScope
+  scenarios?: ScenarioTemplate[] | null
+  cleanup_protection?: string
+  cleanup_grace_until?: string
+  enabled_since?: string
+  check_targets?: ProbeTarget[] | null
   id: string; name: string; region: string; expected_ip: string; source_ip: string; peer_ip: string
   enabled: boolean; interval_s: number; last_seen: string; status: 'online' | 'offline' | 'disabled'; run?: ProbeRun
   controller: string; source_ip_urls: string[] | null; targets: string[] | null; echo_urls: string[] | null
   timeout_s: number; concurrency: number
 }
-export type ProbeSettings = Pick<ProbeAgent, 'name' | 'region' | 'expected_ip' | 'enabled' | 'interval_s' | 'controller' | 'source_ip_urls' | 'targets' | 'echo_urls' | 'timeout_s' | 'concurrency'>
+export type ProbeSettings = Pick<ProbeAgent, 'name' | 'region' | 'expected_ip' | 'enabled' | 'interval_s' | 'controller' | 'source_ip_urls' | 'targets' | 'check_targets' | 'echo_urls' | 'timeout_s' | 'concurrency' | 'scenarios' | 'scope'>
 export interface ProbeDeployment { controller: string; id: string; token: string; source_ip_urls?: string[] }
 export interface ProbeResult {
+  scenarios?: ScenarioResult[]
   observation?: ProbeObservation
   stale_reason?: string
-  parameters?: { targets: string[]; echo_urls: string[]; timeout_s?: number; concurrency?: number }
+  parameters?: { targets: string[]; check_targets?: ProbeTarget[]; echo_urls: string[]; timeout_s?: number; concurrency?: number }
   node_id: string; config_hash: string; agent_id: string; run_id: string; name: string; protocol: string
   source_ip: string; egress_ip: string; state: 'healthy' | 'unavailable' | 'pending' | 'skipped' | 'stale'
   alive: boolean; latency_ms: number; error: string; skipped?: string; checked_at: string; expires_at: string
@@ -498,3 +588,56 @@ export interface ProbeMatrix {
 export interface ProbeCoverage {
   total: number; healthy: number; unavailable: number; pending: number; stale: number; skipped: number
 }
+
+export interface ScenarioTemplate { name: string; url: string; kind: "http" | "request_echo"; successStatus: number; successText: string; regionBlockedText: string; timeoutSeconds: number; ttlSeconds: number }
+export interface ScenarioResult { template: ScenarioTemplate; state: string; statusCode: number; durationMs: number; checkedAt: string; expiresAt: string; error?: string; anonymity?: string }
+
+export interface AlertSettings {
+  enabled: boolean
+  url: string
+  rules: { name: string; kind: 'pool_low' | 'source_failures' | 'probe_offline'; objectId: string; country: string; tag: string; threshold: number; forSeconds: number }[]
+}
+export interface AlertDelivery {
+  event: { id: string; rule: string; kind: string; objectId?: string; state: 'firing' | 'resolved'; value: number; at: string }
+  attempts: number
+  state: 'pending' | 'retrying' | 'delivered' | 'failed'
+  error?: string
+  next: string
+}
+
+export interface ProxyRequestResult {
+  status: number
+  headers: Record<string, string[]>
+  body: string
+  truncated: boolean
+  binary: boolean
+  error?: string
+  timings: Record<string, number>
+  certificate?: { subject: string; issuer: string; expires: string; protocol: string }
+}
+
+export interface EngineSettings { enabled: boolean; path: string; xrayPath?: string; maxProcesses: number; batchSize: number }
+
+export interface SelectionSpec {
+ version: 1
+ capability?: string; sources?: string[]; tiers?: string[]
+ countries?: string[]; regions?: string[]; protocols?: string[]; qualityTypes?: string[]; sourceIds?: string[]; tags?: string[]; scenarios?: string[]; statuses?: string[]
+ minQuality?: number; maxLatency?: number; search?: string; probeView?: string; retained?: boolean
+}
+export interface SelectionRecord { id: string; name: string; kind: 'view' | 'group'; owner: string; version: number; spec: SelectionSpec; updatedAt?: string }
+export interface NodeAggregate { key: string; nodes: number; healthy: number; uniqueExits: number; sources: Record<string, number>; types: Record<string, number> }
+
+export interface SubscriptionGrant { id: string; name: string; clientId?: string; groupId?: string; spec: SelectionSpec; format: string; limit: number; nameTemplate?: string; updateHours: number; expiresAt: string | null; disabled: boolean; version: number; createdAt: string }
+export interface SubscriptionAudit { at: string; ip: string; userAgent: string; nodes: number; status: number }
+
+export interface LiveConnection { id: string; profile: string; clientId: string; clientName: string; peer: string; target: string; rule: string; action: string; nodeId: string; nodeName: string; exitIp: string; stage: string; attempts: number; upload: number; download: number; uploadRate: number; downloadRate: number; startedAt: string }
+
+export interface DryRunResult {
+ stages?: {name:string;remaining:number}[]; target: string; profile: string; clientName: string; rule: string; action: string; strategy: string; candidates: number; nodeId: string; nodeName: string; exitIp: string; leaseHit: boolean; reasons: string[] }
+
+export interface ProxySession { id: string; profile: string; nodeId: string; exitIp: string; generation: number; expiresAt: string; session: string; country: string; quality: string }
+export interface FeedbackReceipt { id: string; nodeId: string; target: string; expiresAt: string }
+
+export interface ClientPolicy { disabled: boolean; expiresAt?: string; operations?: string[]; selection: SelectionSpec; groupId?: string; blockedDomains?: string[]; maxConnections: number; maxNetworkConnections: number; quotaBytes?: number; periodStart?: string; periodDays: number; bytesPerSecond: number }
+export interface ManagedClient { id: string; name: string; fingerprint: string; legacy: boolean; policy: ClientPolicy | null }
+export interface ClientUsage { clientId: string; periodStart: string; periodEnd?: string; upload: number; download: number; reserved: number; quota: number | null }

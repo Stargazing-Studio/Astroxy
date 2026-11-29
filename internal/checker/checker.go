@@ -27,6 +27,7 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
@@ -65,15 +66,21 @@ type Result struct {
 
 // Checker orchestrates a worker pool that checks proxies.
 type Checker struct {
-	slots       chan struct{}
-	dialer      Dialer
-	prober      Prober
-	measurer    Measurer
-	geo         geo.Resolver
-	hostRes     HostResolver
-	concurrency int
-	timeout     time.Duration
-	dialTimeout time.Duration
+	engine         proxydial.OutboundEngine
+	scenarios      []model.ScenarioTemplate
+	scenarioPolicy *netguard.Policy
+	verifyProxyTLS bool
+	targets        []model.ProbeTarget
+	endpointPolicy *netguard.Policy
+	slots          chan struct{}
+	dialer         Dialer
+	prober         Prober
+	measurer       Measurer
+	geo            geo.Resolver
+	hostRes        HostResolver
+	concurrency    int
+	timeout        time.Duration
+	dialTimeout    time.Duration
 	// probeTimeout bounds the connectivity probe (Step 2). It is a fraction of
 	// the full request timeout so a reachable-but-slow node is declared alive
 	// quickly without waiting on a body download that may never complete; the
@@ -155,6 +162,21 @@ type HostResolver interface {
 
 // Option configures a Checker.
 type Option func(*Checker)
+
+func WithTLSVerification(required bool) Option {
+	return func(c *Checker) { c.verifyProxyTLS = required }
+}
+
+func WithEngine(engine proxydial.OutboundEngine) Option {
+	return func(c *Checker) { c.engine = engine }
+}
+func (c *Checker) Probeable(p model.Proxy) bool {
+	return proxydial.Probeable(p) || proxydial.SupportedBy(c.engine, p)
+}
+
+func WithEndpointPolicy(p *netguard.Policy) Option {
+	return func(c *Checker) { c.endpointPolicy = p }
+}
 
 // WithDialer overrides the default dialer.
 func WithDialer(d Dialer) Option { return func(c *Checker) { c.dialer = d } }
@@ -355,6 +377,64 @@ func (c *Checker) Check(ctx context.Context, ps []model.Proxy) []model.Proxy {
 // nil this behaves exactly like Check. Results flush every 250 ms or at the
 // requested batch size, whichever comes first.
 func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progress Progress, batchSize ...int) []model.Proxy {
+	c.timeoutMu.RLock()
+	plans := append([]model.ScenarioTemplate(nil), c.scenarios...)
+	c.timeoutMu.RUnlock()
+	runner := newScenarioRunner(ctx, plans, c.scenarioPolicy)
+	defer runner.close()
+	ctx = context.WithValue(ctx, scenarioRunnerKey{}, runner)
+	ctx = proxydial.WithTLSVerification(ctx, c.verifyProxyTLS)
+	if c.engine != nil {
+		ctx = proxydial.WithEngine(ctx, c.engine)
+	}
+	ctx = context.WithValue(ctx, targetsKey{}, c.targetSnapshot())
+	if c.endpointPolicy != nil {
+		ctx = netguard.WithPolicy(ctx, c.endpointPolicy)
+	}
+	if planner, ok := c.engine.(interface {
+		CheckGroups([]model.Proxy) [][]model.Proxy
+		PrepareChecks(context.Context, []model.Proxy) (context.Context, []model.Proxy, func())
+	}); ok {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var callback Progress
+		if progress != nil {
+			callback = func(nodes []model.Proxy) error {
+				err := progress(nodes)
+				if err != nil {
+					cancel()
+				}
+				return err
+			}
+		}
+		out := make([]model.Proxy, 0, len(ps))
+		for _, group := range planner.CheckGroups(ps) {
+			for len(group) > 0 && ctx.Err() == nil {
+				batchCtx, ready, release := planner.PrepareChecks(ctx, group)
+				out = append(out, c.checkBatchWithProgress(batchCtx, ready, callback, batchSize...)...)
+				release()
+				if len(ready) == 0 {
+					break
+				}
+				done := make(map[string]bool, len(ready))
+				for _, p := range ready {
+					done[model.ConfigHashOf(p)] = true
+				}
+				remaining := make([]model.Proxy, 0, len(group)-len(ready))
+				for _, p := range group {
+					if !done[model.ConfigHashOf(p)] {
+						remaining = append(remaining, p)
+					}
+				}
+				group = remaining
+			}
+		}
+		return out
+	}
+	return c.checkBatchWithProgress(ctx, ps, progress, batchSize...)
+}
+
+func (c *Checker) checkBatchWithProgress(ctx context.Context, ps []model.Proxy, progress Progress, batchSize ...int) []model.Proxy {
 	if len(ps) == 0 {
 		return ps
 	}
@@ -487,10 +567,18 @@ func (c *Checker) CheckWithProgress(ctx context.Context, ps []model.Proxy, progr
 //     attributed from, when a QualityEvaluator is configured; attaches a 0-100
 //     score + type label (residential/datacenter/vpn/tor/proxy) + ASN/org.
 //
-// Anonymity is classified from the step-2 probe response headers.
+// Request anonymity remains unknown without an explicit echo measurement.
 func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) model.Proxy {
+	p.CheckSkipped = ""
+	original := p
 	now := time.Now()
 	observation := &model.ProbeObservation{CheckedAt: now, Steps: []model.ProbeStep{}}
+	skip := func(reason string) model.Proxy {
+		original.CheckSkipped = reason
+		observation.Skipped = reason
+		original.Observation = observation
+		return original
+	}
 	p.Observation = observation
 	defer func() {
 		observation.DurationMS = time.Since(now).Milliseconds()
@@ -501,13 +589,28 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 		}
 	}()
 	targets := c.probeTargets()
+	if configured, _ := ctx.Value(targetsKey{}).([]model.ProbeTarget); len(configured) > 0 {
+		targets = make([]string, len(configured))
+		for i, target := range configured {
+			targets[i] = target.URL
+		}
+	}
 	observation.Steps = append(observation.Steps, model.ProbeStep{Stage: "tcp", State: "not_tested", TimeoutMS: ts.dial.Milliseconds()})
 	for _, target := range targets {
 		observation.Steps = append(observation.Steps, model.ProbeStep{Stage: "target", Target: target, State: "not_tested", TimeoutMS: ts.probe.Milliseconds()})
 	}
 	p.LastCheck = now
+	if !c.Probeable(p) {
+		observation.Steps[0].State = "skipped"
+		observation.Steps[0].Error = "local checker does not support this protocol or transport"
+		return skip(proxydial.ProbeSupport(p).Reason)
+	}
 	p.HealthExpiresAt = now.Add(model.HealthMaxAge)
 	p.Alive = false
+	p.Anonymity = model.AnonymityUnknown
+	p.AnonymityEvidence = ""
+	p.AnonymityValidUntil = time.Time{}
+	p.Scenarios = nil
 
 	// Step 1: TCP reachability, for TCP-based protocols only. Use the
 	// (shorter) dial timeout so silent-drop hosts fail fast instead of burning
@@ -523,7 +626,7 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 		return p
 	}
 	p.SpeedKBps = 0
-	if !isQUICScheme(p.Scheme) {
+	if !isQUICScheme(p.Scheme) && !proxydial.UsesEngine(ctx, p) {
 		started := time.Now()
 		conn, err := c.dialer.DialContext(ctx, "tcp", addr(p), ts.dial)
 		observation.Steps[0].DurationMS = time.Since(started).Milliseconds()
@@ -534,6 +637,14 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 		}
 		if err != nil {
 			p.Alive = false
+			if errors.Is(err, netguard.ErrDNSUnavailable) {
+				observation.Steps[0].State = "skipped"
+				return skip("dns_unavailable")
+			}
+			if errors.Is(err, netguard.ErrDenied) {
+				observation.Steps[0].State = "skipped"
+				return skip("policy_blocked")
+			}
 			if err != context.Canceled {
 				p.LatestError = err.Error()
 			}
@@ -573,6 +684,25 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 		if err != nil {
 			step.State = "failed"
 			step.Error = err.Error()
+			if errors.Is(err, netguard.ErrDNSUnavailable) {
+				step.State = "skipped"
+				return skip("dns_unavailable")
+			}
+			if errors.Is(err, proxydial.ErrEngineUnavailable) {
+				step.State = "skipped"
+				return skip("engine_unavailable")
+			}
+			if errors.Is(err, proxydial.ErrInsecureTLS) {
+				step.State = "skipped"
+				return skip("tls_policy_blocked")
+			}
+			if errors.Is(err, netguard.ErrDenied) || errors.Is(err, proxydial.ErrUnsupported) {
+				step.State = "skipped"
+				if errors.Is(err, netguard.ErrDenied) {
+					return skip("policy_blocked")
+				}
+				return skip("unsupported_protocol")
+			}
 		}
 		if err == nil {
 			res = r
@@ -603,6 +733,7 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 	p.LastSeen = now
 	p.LatencyMs = res.LatencyMs
 	p.Anonymity = classifyAnonymity(res.Headers)
+	p.AnonymityEvidence = ""
 	p.LatestError = ""
 	if reachedIdx >= 0 && res.StatusCode != http.StatusNoContent {
 		measureCtx, measureCancel := context.WithTimeout(ctx, ts.measure())
@@ -668,6 +799,9 @@ func (c *Checker) checkOne(ctx context.Context, p model.Proxy, ts timeoutSet) mo
 
 	// Quality uses the observed exit; the proxy host is only a GeoIP fallback.
 	c.ScoreQuality(ctx, &p)
+	if runner, ok := ctx.Value(scenarioRunnerKey{}).(*scenarioRunner); ok {
+		runner.check(ctx, &p)
+	}
 	return p
 }
 
@@ -773,20 +907,9 @@ func supportsHTTPRequest(scheme string) bool {
 	}
 }
 
-// classifyAnonymity inspects the response headers to classify the proxy.
-//
-//	transparent: X-Forwarded-For present (the origin IP is leaked)
-//	anonymous:   Via / X-Proxies present but no X-Forwarded-For
-//	elite:       none of the proxy headers present
+// Response headers cannot prove which request headers reached the origin.
 func classifyAnonymity(h http.Header) string {
-	xff := h.Get("X-Forwarded-For")
-	if xff != "" {
-		return model.AnonymityTransparent
-	}
-	if h.Get("Via") != "" || h.Get("X-Proxies") != "" {
-		return model.AnonymityAnonymous
-	}
-	return model.AnonymityElite
+	return model.AnonymityUnknown
 }
 
 // --- Default (real) implementations ----------------------------------------
@@ -811,7 +934,7 @@ type realDialer struct{}
 // DialContext dials the address with the supplied timeout.
 func (realDialer) DialContext(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
 	d := net.Dialer{Timeout: timeout}
-	return d.DialContext(ctx, network, address)
+	return netguard.Dial(ctx, network, address, d.DialContext)
 }
 
 // realHostResolver uses the net package's DNS lookup, returning the first

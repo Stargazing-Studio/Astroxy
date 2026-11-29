@@ -130,3 +130,27 @@ func TestProbeFailureWindowResetsAfterSuccess(t *testing.T) {
 	require.Equal(t, 1, p.ProbeFailureStreak)
 	require.Equal(t, checked.LastCheck, p.ProbeFailureSince)
 }
+
+func TestCleanupOfflineGraceIsExplicit(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := store.NewMemStore()
+	svc := probe.New(st)
+	svc.Now = clk.Now
+	_, _, err := svc.Create(ctx, probe.Agent{Name: "offline"})
+	require.NoError(t, err)
+	clk.mu.Lock()
+	clk.now = clk.now.Add(2 * time.Hour)
+	clk.mu.Unlock()
+	require.NoError(t, st.Save(ctx, cleanupNode("expired-grace", clk.Now())))
+	policy := config.DefaultCleanup()
+	s := New(nil, nil, st, Config{Cleanup: policy}, WithClock(clk))
+	status, err := s.cleanupUnavailable(ctx)
+	require.NoError(t, err)
+	require.Zero(t, status.Removed)
+	policy.OfflineGraceS = 3600
+	s = New(nil, nil, st, Config{Cleanup: policy}, WithClock(clk))
+	status, err = s.cleanupUnavailable(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, status.Removed)
+}

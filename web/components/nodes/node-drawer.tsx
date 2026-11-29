@@ -1,12 +1,19 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
+import { Disclosure, DisclosureTitle } from '@/components/ui/disclosure'
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusBadge } from '@/components/status-badge'
 import { ProbeObservationDetails } from '@/components/probe-observation'
+import { ScenarioResults } from '@/components/scenario-results'
+import { NodeMetadataEditor } from './node-metadata-editor'
+import { RelayEditor } from './relay-editor'
+import { ProxyPlayground } from './proxy-playground'
 import { QualityBadge } from '@/components/quality-badge'
+import { NodeCapabilities } from './node-capabilities'
 import { ProxyNode, HealthEvent } from '@/lib/types'
 import { formatBytesI18n } from '@/lib/format-i18n'
 import { formatRelativeTimeI18n } from '@/lib/format-i18n'
@@ -94,7 +101,7 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
   const successRate =
     node.successCount + node.failureCount > 0
       ? Math.round((node.successCount / (node.successCount + node.failureCount)) * 100)
-      : 0
+      : null
   const fwdSuccess = node.forwardSuccessCount ?? 0
   const fwdFailure = node.forwardFailureCount ?? 0
   const forwardRate =
@@ -170,6 +177,10 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
         if (action === 'remove') onClose()
       }
     } catch (err) {
+      if (action === 'probe' && mounted.current) {
+        await detail.refresh()
+        onChanged?.()
+      }
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('nodeDrawer.actionFailed')
       toast.error(t('nodeDrawer.actionFailed'), { description: msg })
     } finally {
@@ -199,7 +210,7 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
               </div>
               <div className="flex items-center gap-2 pl-[52px] sm:pl-0">
                 <StatusBadge status={node.status} />
-                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={t('nodeDrawer.copyUri')} onClick={handleCopyUri}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" disabled={!node.uri} aria-label={t('nodeDrawer.copyUri')} onClick={handleCopyUri}>
                   <Copy className="h-4 w-4" />
                 </Button>
               </div>
@@ -216,7 +227,7 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
           {/* Tabs */}
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1">
             <div className="sticky top-0 z-10 border-b border-border bg-card/95 px-6 backdrop-blur-sm">
-              <TabsList className="h-10 w-full justify-start gap-4 overflow-x-auto rounded-none bg-transparent p-0">
+              <TabsList className="h-auto w-full flex-wrap justify-start gap-x-4 gap-y-0 rounded-none bg-transparent p-0">
                 <TabsTrigger
                   value="overview"
                   className="h-10 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent"
@@ -242,19 +253,31 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                 >
                   {t('nodeDrawer.tabActions')}
                 </TabsTrigger>
+                {!readOnly && <TabsTrigger value="request" className="h-10 shrink-0 rounded-none border-b-2 border-transparent px-0 pb-3 pt-3 data-[state=active]:border-primary data-[state=active]:bg-transparent">{t('playground.title')}</TabsTrigger>}
               </TabsList>
             </div>
 
+            {!readOnly && <TabsContent value="request" className="mt-0 p-6"><ProxyPlayground key={node.id} nodeId={node.id} /></TabsContent>}
             {/* Overview Tab */}
             <TabsContent value="overview" className="mt-0 p-6">
               <div className="space-y-6">
                 <div className="space-y-2 text-sm">
                   <p>{t('observation.localLocation')}</p>
-                  {node.statusReason && <p>{t(`observation.reasons.${node.statusReason}`)}</p>}
+                  {node.statusReason && node.statusReason !== node.observation?.skipped && <p>{t(`observation.reasons.${node.statusReason}`)}</p>}
                   <p className="text-muted-foreground">{t('observation.lastCheck')}: {node.lastCheck ? new Date(node.lastCheck).toLocaleString(locale) : '—'}</p>
                   <p className="text-muted-foreground">{t('observation.validUntil')}: {node.healthExpiresAt ? new Date(node.healthExpiresAt).toLocaleString(locale) : '—'}</p>
                   <p className="break-all text-muted-foreground">{t('probes.exitIP')}: {node.egressIP || '—'}</p>
                 </div>
+                <NodeCapabilities value={node.capabilities} />
+                <ScenarioResults value={node.scenarios} />
+                {node.stability && <section className="space-y-2 rounded-lg border p-4 text-sm">
+                  <h3 className="font-semibold">{t('stability.title')}</h3>
+                  {node.stability.samples > 0 ? <>
+                    <p>{t('stability.counts', { samples: node.stability.samples, successes: node.stability.successes, transitions: node.stability.transitions })}</p>
+                    <p className="text-muted-foreground">{node.stability.since && new Date(node.stability.since).toLocaleString(locale)} – {node.stability.until && new Date(node.stability.until).toLocaleString(locale)}</p>
+                  </> : <p>{t('stability.empty')}</p>}
+                  <p className="text-muted-foreground">{t('stability.hint')}</p>
+                </section>}
                 {node.recentForward && <section className="space-y-2 rounded-lg border p-4 text-sm">
                   <h3 className="font-semibold">{t('observation.recentForward')}</h3>
                   <p>{t('observation.recentCounts', { success: node.recentForward.success, failure: node.recentForward.failure, samples: node.recentForward.success + node.recentForward.failure })}</p>
@@ -290,21 +313,21 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                   <div className="rounded-lg bg-muted/50 p-4">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <Activity className="h-4 w-4" />
-                      <span className="text-xs" title={t('nodeDrawer.probeRateHint')}>
+                      <Hint content={t('nodeDrawer.probeRateHint')}><span tabIndex={0} className="text-xs" >
                         {t('nodeDrawer.successRate')}
-                      </span>
+                      </span></Hint>
                     </div>
                     <p
                       className={cn(
                         'mt-2 text-xl font-semibold',
-                        successRate >= 90
+                        successRate === null ? 'text-muted-foreground' : successRate >= 90
                           ? 'text-status-healthy'
-                          : successRate >= 70
+                          : successRate !== null && successRate >= 70
                             ? 'text-status-pending'
                             : 'text-status-unavailable'
                       )}
                     >
-                      {successRate}%
+                      {successRate === null ? t('common.unknown') : `${successRate}%`}
                     </p>
                   </div>
                 </div>
@@ -315,9 +338,9 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <TrendingUp className="h-4 w-4" />
-                      <span className="text-xs" title={t('nodeDrawer.forwardRateHint')}>
+                      <Hint content={t('nodeDrawer.forwardRateHint')}><span tabIndex={0} className="text-xs" >
                         {t('nodeDrawer.forwardRate')}
-                      </span>
+                      </span></Hint>
                     </div>
                     <span className="text-xs text-muted-foreground">
                       {hasForwardHistory
@@ -348,9 +371,9 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <ShieldCheck className="h-4 w-4" />
-                      <span className="text-xs" title={t('quality.labelHint')}>
+                      <Hint content={t('quality.labelHint')}><span tabIndex={0} className="text-xs" >
                         {t('quality.label')}
-                      </span>
+                      </span></Hint>
                     </div>
                     <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} status={node.ipQualityStatus} showScore={false} size="md" />
                   </div>
@@ -379,9 +402,9 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                     </div>
                     <div>
                       <span className="text-muted-foreground">{t('quality.asOrg')}</span>
-                      <p className="truncate text-foreground" title={node.asOrg || ''}>
+                      <Hint content={node.asOrg || ''}><p tabIndex={0} className="truncate text-foreground" >
                         {node.asOrg || '-'}
-                      </p>
+                      </p></Hint>
                     </div>
                   </div>
                 </div>
@@ -416,7 +439,7 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
                       <span className="text-muted-foreground">{t('common.source')}</span>
-                      <span className="text-foreground">{node.source || '-'}</span>
+                      <span className="text-foreground">{node.discoveries?.length ? node.discoveries.map(source => source.name).join(', ') : node.source || '-'}</span>
                     </div>
                     <div className="flex items-center justify-between py-2 border-b border-border">
                       <span className="text-muted-foreground">{t('nodeDrawer.created')}</span>
@@ -446,7 +469,8 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                     <p className="break-all text-muted-foreground">{t('probes.exitIP')}: {result?.egress_ip || '—'}</p>
                     {result?.stale_reason && <p>{t(`probes.staleReasons.${result.stale_reason}`)}</p>}
                     {result?.error && <p className="break-words text-destructive">{result.error}</p>}
-                    {result?.observation && <details><summary className="cursor-pointer py-2">{t('probes.measurementDetails')}</summary><ProbeObservationDetails observation={result.observation} /></details>}
+                    {result?.observation && <Disclosure><DisclosureTitle className="cursor-pointer py-2">{t('probes.measurementDetails')}</DisclosureTitle><ProbeObservationDetails observation={result.observation} /></Disclosure>}
+                    <ScenarioResults value={result?.scenarios} />
                   </section>
                 })}
             </TabsContent>
@@ -592,6 +616,8 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
 
             {/* Actions Tab */}
             <TabsContent value="actions" className="mt-0 p-6">
+              {!readOnly && !detail.loading && <NodeMetadataEditor node={node} onSaved={() => { onChanged?.(); onClose() }} />}
+              {!readOnly && <RelayEditor key={node.id} node={node} onSaved={() => { onChanged?.(); onClose() }} />}
               <div className="space-y-4">
                 <Button 
                   className="w-full justify-start gap-3 h-12" 
@@ -614,11 +640,12 @@ function NodeDetails({ node: initialNode, open, onClose, onChanged, readOnly = f
                   className="w-full justify-start gap-3 h-12"
                   variant="secondary"
                   onClick={handleCopyUri}
+                  disabled={!node.uri}
                 >
                   <Copy className="h-5 w-5" />
                   <div className="text-left">
                     <p className="font-medium">{t('nodeDrawer.copyUri')}</p>
-                    <p className="text-xs text-muted-foreground">{t('nodeDrawer.copyUriDesc')}</p>
+                    <p className="text-xs text-muted-foreground">{t(node.uri ? 'nodeDrawer.copyUriDesc' : 'nodes.uriUnavailable')}</p>
                   </div>
                 </Button>
 

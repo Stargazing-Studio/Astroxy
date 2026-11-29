@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
@@ -25,7 +26,11 @@ func (s *Service) CleanupProtection(ctx context.Context, nodes []model.Proxy) (m
 			if !a.Agent.Enabled {
 				continue
 			}
+			participation, _ := s.cleanupParticipation(a.Agent)
 			for _, p := range nodes {
+				if !a.Agent.Scope.allows(p) {
+					continue
+				}
 				if protected[p.ID] {
 					continue
 				}
@@ -33,6 +38,9 @@ func (s *Service) CleanupProtection(ctx context.Context, nodes []model.Proxy) (m
 				err := read(tx, "result/"+a.Agent.ID+"/"+p.ID, &r)
 				if err != nil && !errors.Is(err, store.ErrNotFound) {
 					return err
+				}
+				if participation == "grace_expired" && (err != nil || s.state(r, p, a.Agent) != "healthy") {
+					continue
 				}
 				if err != nil || s.state(r, p, a.Agent) != "unavailable" || r.CheckedAt.Before(p.ProbeFailureSince) {
 					protected[p.ID] = true
@@ -42,4 +50,28 @@ func (s *Service) CleanupProtection(ctx context.Context, nodes []model.Proxy) (m
 		return nil
 	})
 	return protected, err
+}
+
+func (s *Service) cleanupParticipation(a Agent) (string, *time.Time) {
+	if !a.Enabled {
+		return "disabled", nil
+	}
+	if s.OfflineCleanupGrace <= 0 {
+		return "strict", nil
+	}
+	if !a.LastSeen.IsZero() && s.Now().Sub(a.LastSeen) < 45*time.Second {
+		return "online", nil
+	}
+	since := a.LastSeen
+	if a.EnabledSince.After(since) {
+		since = a.EnabledSince
+	}
+	if since.IsZero() {
+		return "awaiting_heartbeat", nil
+	}
+	until := since.Add(s.OfflineCleanupGrace)
+	if !s.Now().Before(until) {
+		return "grace_expired", &until
+	}
+	return "grace", &until
 }

@@ -12,7 +12,11 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/alerts"
+	"github.com/Stargazing-Studio/Astroxy/internal/clienttemplate"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/outboundengine"
 )
 
 // DefaultPassword is the placeholder password used when the configured password
@@ -28,14 +32,19 @@ func warnf(format string, args ...any) {
 
 // Config is the top-level configuration object.
 type Config struct {
-	Sources   []SourceConfig  `yaml:"sources"`
-	Checker   CheckerConfig   `yaml:"checker"`
-	Scheduler SchedulerConfig `yaml:"scheduler"`
-	Store     StoreConfig     `yaml:"store"`
-	API       APIConfig       `yaml:"api"`
-	Geo       GeoConfig       `yaml:"geo"`
-	IPQuality IPQualityConfig `yaml:"ip_quality"`
-	UserAgent string          `yaml:"user_agent"`
+	Subscription          SubscriptionConfig       `yaml:"subscription"`
+	Engine                outboundengine.Config    `yaml:"engine"`
+	Alerts                alerts.Config            `yaml:"alerts"`
+	SubscriptionTemplates clienttemplate.Templates `yaml:"subscription_templates"`
+	Outbound              OutboundConfig           `yaml:"outbound"`
+	Sources               []SourceConfig           `yaml:"sources"`
+	Checker               CheckerConfig            `yaml:"checker"`
+	Scheduler             SchedulerConfig          `yaml:"scheduler"`
+	Store                 StoreConfig              `yaml:"store"`
+	API                   APIConfig                `yaml:"api"`
+	Geo                   GeoConfig                `yaml:"geo"`
+	IPQuality             IPQualityConfig          `yaml:"ip_quality"`
+	UserAgent             string                   `yaml:"user_agent"`
 
 	// Mode selects the runtime mode: "proxy" (full forward proxy with an entry
 	// listener) or "distributor" (node distribution only; no entry listener).
@@ -71,13 +80,16 @@ type AuthConfig struct {
 
 // EntryConfig configures the entry listeners (HTTP CONNECT + SOCKS5).
 type EntryConfig struct {
-	HTTPPort        int    `yaml:"http_port"`
-	SOCKSPort       int    `yaml:"socks_port"`
-	BindAddress     string `yaml:"bind_address"`
-	AllowLan        bool   `yaml:"allow_lan"`
-	EnableMultiPort bool   `yaml:"enable_multi_port"`
-	PortRangeStart  int    `yaml:"port_range_start"`
-	PortRangeEnd    int    `yaml:"port_range_end"`
+	ConnectTimeoutS int               `yaml:"connect_timeout_s"`
+	HedgeDelayMs    int               `yaml:"hedge_delay_ms"`
+	Profiles        []ListenerProfile `yaml:"profiles"`
+	HTTPPort        int               `yaml:"http_port"`
+	SOCKSPort       int               `yaml:"socks_port"`
+	BindAddress     string            `yaml:"bind_address"`
+	AllowLan        bool              `yaml:"allow_lan"`
+	EnableMultiPort bool              `yaml:"enable_multi_port"`
+	PortRangeStart  int               `yaml:"port_range_start"`
+	PortRangeEnd    int               `yaml:"port_range_end"`
 
 	// AuthToken, when non-empty, requires clients to authenticate on the entry
 	// listener. HTTP CONNECT clients must send
@@ -149,8 +161,11 @@ type StickyConfig struct {
 // human-readable label surfaced in metrics (and the management API); the Key is
 // the secret clients present. Names are unique within the list (validated).
 type APIKeyConfig struct {
-	Name string `yaml:"name" json:"name"`
-	Key  string `yaml:"key"  json:"key"`
+	KeyHash string        `yaml:"key_hash,omitempty" json:"-"`
+	Policy  *ClientPolicy `yaml:"policy,omitempty" json:"policy,omitempty"`
+	ID      string        `yaml:"id,omitempty" json:"id,omitempty"`
+	Name    string        `yaml:"name" json:"name"`
+	Key     string        `yaml:"key"  json:"key"`
 }
 
 // RuleConfig is a single domain-routing rule for the entry listener.
@@ -182,6 +197,7 @@ type RuleConfig struct {
 // SourceConfig describes a single fetch source. The Type selects which source
 // adapter handles it; URL is the address for HTTP-backed sources.
 type SourceConfig struct {
+	ExtractRegex    string `yaml:"extract_regex,omitempty"`
 	Name            string `yaml:"name"`
 	Type            string `yaml:"type"` // listparser | clashyaml | v2base64 | geonode
 	URL             string `yaml:"url"`
@@ -193,11 +209,13 @@ type SourceConfig struct {
 
 // CheckerConfig controls the verification worker pool.
 type CheckerConfig struct {
-	Concurrency        int      `yaml:"concurrency"`
-	TimeoutS           int      `yaml:"timeout_s"`
-	SpeedtestURL       string   `yaml:"speedtest_url"`
-	SpeedtestFallbacks []string `yaml:"speedtest_fallbacks"` // extra probe targets tried in order when the primary fails
-	DownloadBytes      int      `yaml:"download_bytes"`
+	Scenarios          []model.ScenarioTemplate `yaml:"scenarios"`
+	Targets            []model.ProbeTarget      `yaml:"targets,omitempty"`
+	Concurrency        int                      `yaml:"concurrency"`
+	TimeoutS           int                      `yaml:"timeout_s"`
+	SpeedtestURL       string                   `yaml:"speedtest_url"`
+	SpeedtestFallbacks []string                 `yaml:"speedtest_fallbacks"` // extra probe targets tried in order when the primary fails
+	DownloadBytes      int                      `yaml:"download_bytes"`
 	// EgressEchoURLs are HTTP endpoints that echo the caller's IP (Cloudflare
 	// cdn-cgi/trace, ipify, …). After a node is confirmed alive, a small GET to
 	// each is tunnelled through the proxy to capture its EXIT IP — the IP the
@@ -208,10 +226,11 @@ type CheckerConfig struct {
 
 // SchedulerConfig holds the periodic fetch / check intervals.
 type CleanupConfig struct {
-	Enabled   bool `yaml:"enabled" json:"enabled"`
-	Failures  int  `yaml:"failures" json:"failures"`
-	AfterS    int  `yaml:"after_s" json:"afterSeconds"`
-	CooldownS int  `yaml:"cooldown_s" json:"cooldownSeconds"`
+	OfflineGraceS int  `yaml:"offline_grace_s" json:"offlineGraceSeconds"`
+	Enabled       bool `yaml:"enabled" json:"enabled"`
+	Failures      int  `yaml:"failures" json:"failures"`
+	AfterS        int  `yaml:"after_s" json:"afterSeconds"`
+	CooldownS     int  `yaml:"cooldown_s" json:"cooldownSeconds"`
 }
 
 func DefaultCleanup() CleanupConfig {
@@ -219,6 +238,9 @@ func DefaultCleanup() CleanupConfig {
 }
 
 func (c CleanupConfig) Validate() error {
+	if c.OfflineGraceS != 0 && (c.OfflineGraceS < 3600 || c.OfflineGraceS > 2592000) {
+		return fmt.Errorf("cleanup.offlineGraceSeconds must be 0 (strict protection) or between 3600 and 2592000")
+	}
 	if c.Failures < 2 || c.Failures > 100 {
 		return fmt.Errorf("cleanup.failures must be between 2 and 100")
 	}
@@ -388,6 +410,8 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	r.EnableMetrics = true
 	r.RefreshOnStartup = true
 	r.Mode = "proxy"
+	r.MaxRetries = 1
+	r.RetryDelayMs = 200
 	return value.Decode(r)
 }
 
@@ -451,6 +475,7 @@ func (c *Config) applyDefaults() {
 // live DSN. Driver-level DSN normalization lives in the store layer instead
 // (OpenSQLStore), where it applies to every caller uniformly.
 func (c *Config) ApplyDefaults() {
+	c.EnsureClientIDs()
 	if c.UserAgent == "" {
 		c.UserAgent = "Astroxy/1.0"
 	}
@@ -645,11 +670,8 @@ func (c *Config) ApplyDefaults() {
 	if c.Strategy == "" {
 		c.Strategy = "round-robin"
 	}
-	if c.MaxRetries <= 0 {
-		c.MaxRetries = 1
-	}
-	if c.RetryDelayMs <= 0 {
-		c.RetryDelayMs = 200
+	if c.Entry.ConnectTimeoutS == 0 {
+		c.Entry.ConnectTimeoutS = 30
 	}
 	if c.UnhealthyThreshold <= 0 {
 		c.UnhealthyThreshold = 3
@@ -683,6 +705,18 @@ func (c *Config) ApplyDefaults() {
 // Validate checks the config for internal consistency. It is called after
 // applyDefaults, so it can rely on the defaults being present.
 func (c *Config) Validate() error {
+	if err := c.Subscription.Validate(); err != nil {
+		return err
+	}
+	if err := c.SubscriptionTemplates.Validate(); err != nil {
+		return err
+	}
+	if err := model.ValidateProbeTargets(c.Checker.Targets); err != nil {
+		return err
+	}
+	if err := c.Outbound.Validate(); err != nil {
+		return err
+	}
 	for _, value := range []struct {
 		name string
 		n    int
@@ -747,6 +781,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("api.addr must be set")
 	}
 	for i, s := range c.Sources {
+		if err := model.ValidateExtraction(s.ExtractRegex); err != nil {
+			return fmt.Errorf("sources[%d]: %w", i, err)
+		}
 		if int64(s.TimeoutS) > int64((1<<63-1)/time.Second) {
 			return fmt.Errorf("sources[%d].timeout_s exceeds the supported duration range", i)
 		}
@@ -769,6 +806,24 @@ func (c *Config) Validate() error {
 		}
 	}
 	// v2 validation.
+	if err := c.Engine.Validate(); err != nil {
+		return err
+	}
+	if err := c.Alerts.Validate(); err != nil {
+		return err
+	}
+	if err := model.ValidateScenarios(c.Checker.Scenarios); err != nil {
+		return err
+	}
+	if c.Entry.ConnectTimeoutS < 0 || c.Entry.ConnectTimeoutS > 300 {
+		return fmt.Errorf("entry.connect_timeout_s must be 1–300")
+	}
+	if c.Entry.HedgeDelayMs != 0 && (c.Entry.HedgeDelayMs < 10 || c.Entry.HedgeDelayMs > 5000) {
+		return fmt.Errorf("entry.hedge_delay_ms must be 0 or 10–5000")
+	}
+	if c.MaxRetries < 0 || c.MaxRetries > 10 {
+		return fmt.Errorf("max_retries must be 0–10")
+	}
 	switch c.Strategy {
 	case "", "round-robin", "random", "least-latency", "least-connections", "weighted":
 	default:
@@ -794,6 +849,9 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if err := c.Entry.ValidateProfiles(); err != nil {
+		return err
+	}
 	// Sticky load-balance strategy: must be one of the supported P2C scoring
 	// formulas (or empty, which the entry layer treats as "balanced").
 	switch c.Entry.Sticky.LoadBalanceStrategy {
@@ -805,12 +863,18 @@ func (c *Config) Validate() error {
 	// surfaced in metrics and revoked by name. Keys must be non-empty so an
 	// accidentally blank entry does not silently accept any blank password.
 	seenKeyNames := make(map[string]bool)
+	seenClientIDs := make(map[string]bool)
 	for i, k := range c.Entry.APIKeys {
+		id := k.ClientID("default")
+		if seenClientIDs[id] {
+			return fmt.Errorf("entry client ID is duplicated")
+		}
+		seenClientIDs[id] = true
 		if strings.TrimSpace(k.Name) == "" {
 			return fmt.Errorf("entry.api_keys[%d].name is required", i)
 		}
-		if k.Key == "" {
-			return fmt.Errorf("entry.api_keys[%d].key is required", i)
+		if err := k.ValidateCredential(); err != nil {
+			return fmt.Errorf("entry.api_keys[%d]: %w", i, err)
 		}
 		name := strings.TrimSpace(k.Name)
 		if seenKeyNames[name] {

@@ -27,7 +27,7 @@ vi.mock('@/lib/api', () => {
   }
   return {
     ApiError,
-    api: {
+    api: { clients: { list: vi.fn().mockResolvedValue({items:[]}) }, selections: { list: vi.fn().mockResolvedValue({ items: [], references: {} }), save: vi.fn() },
       nodes: { cleanupStatus: vi.fn().mockResolvedValue({lastRun: "0001-01-01T00:00:00Z", removed:0, protected:0}) },
       config: { get: vi.fn(), save: vi.fn(), reload: vi.fn(), import: vi.fn() },
       entryKeys: { list: vi.fn() },
@@ -56,6 +56,9 @@ class ResizeObserverStub {
   disconnect() {}
 }
 vi.stubGlobal('ResizeObserver', ResizeObserverStub)
+const originalScrollIntoView = HTMLElement.prototype.scrollIntoView
+beforeEach(() => { HTMLElement.prototype.scrollIntoView = vi.fn() })
+afterEach(() => { HTMLElement.prototype.scrollIntoView = originalScrollIntoView })
 
 // ---- helpers ----------------------------------------------------------------
 
@@ -67,9 +70,90 @@ function renderPage() {
   )
 }
 
+it('opens settings with an unconfigured null alert rule list', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({ alerts: { enabled: false, url: '', rules: null } } as never)
+  renderPage()
+  expect(await screen.findByLabelText('Enable alerts')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Add rule' }))
+  expect(screen.getByLabelText('Rule name')).toBeTruthy()
+})
+
 function saveButton(): HTMLButtonElement {
   return screen.getByRole('button', { name: /save changes/i }) as HTMLButtonElement
 }
+
+it('saves connection budgets and rejects invalid racing delay without losing edits', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({ connectTimeoutSeconds: 30, hedgeDelayMilliseconds: 0 } as never)
+  vi.mocked(api.config.save).mockResolvedValue({ ok: true, requiresReload: false })
+  renderPage()
+  const budget = await screen.findByLabelText('Total connection budget (seconds)')
+  const delay = screen.getByLabelText('Candidate race delay (milliseconds)')
+  fireEvent.change(budget, { target: { value: '12' } })
+  fireEvent.change(delay, { target: { value: '1' } })
+  fireEvent.click(saveButton())
+  expect(api.config.save).not.toHaveBeenCalled()
+  expect((delay as HTMLInputElement).value).toBe('1')
+  fireEvent.change(delay, { target: { value: '150' } })
+  fireEvent.click(saveButton())
+  await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({ connectTimeoutSeconds: 12, hedgeDelayMilliseconds: 150 })))
+})
+
+it('saves scoped outbound permissions and keeps failed edits for correction', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({ outbound: { proxyAllowedCIDRs: ['10.2.0.0/16'], fetchAllowedCIDRs: [] } } as never)
+  vi.mocked(api.config.save).mockRejectedValueOnce(new ApiError('Invalid CIDR', 400))
+  renderPage()
+  const input = await screen.findByLabelText('Allowed private proxy networks')
+  expect((input as HTMLTextAreaElement).value).toBe('10.2.0.0/16')
+  fireEvent.change(input, { target: { value: 'invalid' } })
+  fireEvent.click(saveButton())
+  await waitFor(() => expect(toast.error).toHaveBeenCalled())
+  expect((input as HTMLTextAreaElement).value).toBe('invalid')
+  vi.mocked(api.config.save).mockResolvedValue({ ok: true, requiresReload: true })
+  fireEvent.change(input, { target: { value: '10.2.0.0/16\n127.0.0.1/32' } })
+  fireEvent.click(saveButton())
+  await waitFor(() => expect(api.config.save).toHaveBeenLastCalledWith(expect.objectContaining({ outbound: { proxyDNS: '', fetchProxy: '', allowInsecureProxyTLS: false, proxyAllowedCIDRs: ['10.2.0.0/16', '127.0.0.1/32'], fetchAllowedCIDRs: [] } })))
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Restart the Astroxy service'))
+})
+
+it('lets operators inspect outbound permissions without changing them', async () => {
+  mockAuth.current = { isAdmin: false, role: 'operator' }
+  vi.mocked(api.config.get).mockResolvedValue({ outbound: { proxyAllowedCIDRs: ['10.2.0.0/16'], fetchAllowedCIDRs: [] } } as never)
+  renderPage()
+  expect((await screen.findByLabelText('Allowed private proxy networks') as HTMLTextAreaElement).disabled).toBe(true)
+  expect((screen.getByLabelText('Allowed private download networks') as HTMLTextAreaElement).disabled).toBe(true)
+  expect((screen.getByRole('combobox', { name: 'Download proxy' }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByLabelText('Proxy server DNS (DoH)') as HTMLInputElement).disabled).toBe(true)
+})
+
+it('validates proxy DNS and preserves download routing and TLS policy on save', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({outbound:{proxyDNS:'https://1.1.1.1/dns-query',fetchProxy:'direct',allowInsecureProxyTLS:false,proxyAllowedCIDRs:[],fetchAllowedCIDRs:[]}} as never)
+  vi.mocked(api.config.save).mockResolvedValue({ok:true,requiresReload:true})
+  renderPage()
+  const dns = await screen.findByLabelText('Proxy server DNS (DoH)')
+  fireEvent.change(dns,{target:{value:'https://resolver.example/dns-query'}})
+  fireEvent.click(saveButton())
+  expect(api.config.save).not.toHaveBeenCalled()
+  expect(dns.getAttribute('aria-invalid')).toBe('true')
+  fireEvent.change(dns,{target:{value:'https://223.5.5.5/dns-query'}})
+  fireEvent.click(saveButton())
+  await waitFor(()=>expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({outbound:expect.objectContaining({proxyDNS:'https://223.5.5.5/dns-query',fetchProxy:'direct',allowInsecureProxyTLS:false})})))
+})
+
+it('saves a custom download proxy and preserves it on validation errors', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({outbound:{fetchProxy:'http://127.0.0.1:7890',proxyAllowedCIDRs:[],fetchAllowedCIDRs:[]}} as never)
+  vi.mocked(api.config.save).mockResolvedValue({ok:true,requiresReload:true})
+  renderPage()
+  const input = await screen.findByLabelText('Download proxy URL')
+  expect((input as HTMLInputElement).value).toBe('http://127.0.0.1:7890')
+  fireEvent.change(input, {target:{value:'http://127.0.0.1:0'}})
+  fireEvent.click(saveButton())
+  expect(api.config.save).not.toHaveBeenCalled()
+  expect((input as HTMLInputElement).value).toBe('http://127.0.0.1:0')
+  fireEvent.change(input, {target:{value:'socks5://127.0.0.1:7891'}})
+  fireEvent.click(saveButton())
+  await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({outbound:expect.objectContaining({fetchProxy:'socks5://127.0.0.1:7891'})})))
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Restart the Astroxy service'))
+})
 
 it('selects an online GeoIP provider and keeps the server restart requirement', async () => {
   vi.mocked(api.config.get).mockResolvedValue({ enableGeoIP: true, geoIPDatabase: 'maxmind' } as never)
@@ -167,6 +251,8 @@ beforeEach(() => {
   // resetAllMocks (not clearAllMocks) so a mockResolvedValue from a previous
   // test does not leak its implementation into the next one.
   vi.resetAllMocks()
+  vi.mocked(api.selections.list).mockResolvedValue({ items: [], references: {} })
+ vi.mocked(api.clients.list).mockResolvedValue({items:[]})
   // Force English so text assertions are stable regardless of the browser
   // language jsdom reports.
   localStorage.setItem('ep_locale', 'en')
@@ -511,5 +597,37 @@ it('saves cleanup settings and rejects a cleared failure count', async () => {
   fireEvent.change(count, { target: { value: '4' } })
   fireEvent.change(screen.getByLabelText('Failure observation window (seconds)'), { target: { value: '3600' } })
   fireEvent.click(saveButton())
-  await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({ cleanup: { enabled: true, failures: 4, afterSeconds: 3600, cooldownSeconds: 86400 } })))
+  await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({ cleanup: { enabled: true, failures: 4, afterSeconds: 3600, cooldownSeconds: 86400, offlineGraceSeconds: 0 } })))
+})
+
+it('requires explicit offline cleanup grace and preserves an invalid draft', async () => {
+  vi.mocked(api.config.get).mockResolvedValue({} as never)
+  vi.mocked(api.config.save).mockResolvedValue({ ok: true, requiresReload: false })
+  renderPage()
+  const grace = await screen.findByLabelText('Offline probe cleanup grace (seconds)')
+  expect((grace as HTMLInputElement).value).toBe('0')
+  fireEvent.change(grace, { target: { value: '45' } })
+  fireEvent.click(saveButton())
+  expect(grace.getAttribute('aria-invalid')).toBe('true')
+  expect(api.config.save).not.toHaveBeenCalled()
+  expect((grace as HTMLInputElement).value).toBe('45')
+  fireEvent.change(grace, { target: { value: '86400' } })
+  fireEvent.click(saveButton())
+  await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({ cleanup: expect.objectContaining({ offlineGraceSeconds: 86400 }) })))
+})
+
+it('loads and saves subscription metadata and rejects fractional intervals', async () => {
+ vi.mocked(api.config.get).mockResolvedValue({ subscription: { title: 'Tokyo', updateIntervalHours: 12 } } as never)
+ vi.mocked(api.config.save).mockResolvedValue({ ok: true, requiresReload: false })
+ renderPage()
+ const name = await screen.findByLabelText('Subscription name')
+ const interval = screen.getByLabelText('Update interval (hours)')
+ expect((name as HTMLInputElement).value).toBe('Tokyo')
+ fireEvent.change(name, { target: { value: 'Japan' } })
+ fireEvent.change(interval, { target: { value: '1.5' } })
+ fireEvent.click(saveButton())
+ expect(api.config.save).not.toHaveBeenCalled()
+ fireEvent.change(interval, { target: { value: '6' } })
+ fireEvent.click(saveButton())
+ await waitFor(() => expect(api.config.save).toHaveBeenCalledWith(expect.objectContaining({ subscription: { title: 'Japan', updateIntervalHours: 6 } })))
 })

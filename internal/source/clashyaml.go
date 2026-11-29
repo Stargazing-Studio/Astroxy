@@ -46,10 +46,44 @@ func ParseClashYAML(body []byte, sourceName string) ([]model.RawProxy, error) {
 		return nil, fmt.Errorf("clash yaml: %w", err)
 	}
 	var out []model.RawProxy
+	byName := map[string]map[string]any{}
+	for _, p := range cfg.Proxies {
+		if name, _ := p["name"].(string); name != "" {
+			byName[name] = p
+		}
+	}
 	for _, p := range cfg.Proxies {
 		rp, ok := clashProxyToRaw(p)
 		if !ok {
 			continue
+		}
+		visited := map[string]bool{}
+		if name, _ := p["name"].(string); name != "" {
+			visited[name] = true
+		}
+		current := p
+		for {
+			parent, _ := current["dialer-proxy"].(string)
+			if parent == "" {
+				break
+			}
+			if visited[parent] || len(rp.Relays) >= 2 {
+				return nil, fmt.Errorf("clash relay cycle or more than two intermediate hops")
+			}
+			visited[parent] = true
+			candidate, exists := byName[parent]
+			if !exists {
+				return nil, fmt.Errorf("clash relay %q is not a concrete proxy", parent)
+			}
+			raw, ok := clashProxyToRaw(candidate)
+			if !ok {
+				return nil, fmt.Errorf("unsupported clash relay %q", parent)
+			}
+			rp.Relays = append([]model.RelayHop{{Name: parent, Host: raw.Host, Port: raw.Port, Scheme: raw.Scheme, Username: raw.Username, Password: raw.Password, Transport: raw.Transport}}, rp.Relays...)
+			current = candidate
+		}
+		if err := (model.Proxy{Relays: rp.Relays, Host: rp.Host, Port: rp.Port, Scheme: rp.Scheme, Username: rp.Username, Password: rp.Password, Transport: rp.Transport}).ValidateRelay(); err != nil {
+			return nil, err
 		}
 		out = append(out, rp)
 	}
@@ -302,6 +336,12 @@ func trojanTransport(p map[string]any) *model.Transport {
 // (folded into Password by clashProxyToRaw), so it is NOT read here.
 func vlessTransport(p map[string]any) *model.Transport {
 	t := &model.Transport{}
+	if opts, ok := p["xhttp-opts"].(map[string]any); ok {
+		t.XHTTPOpts = opts
+	}
+	if encryption, ok := p["encryption"].(string); ok && encryption != "none" {
+		t.Encryption = encryption
+	}
 	applyTLSBase(t, p)
 	if v, ok := p["network"].(string); ok {
 		t.Network = v

@@ -9,9 +9,10 @@ import (
 
 // socksAddr encodes a host:port target in the SOCKS-style address format used
 // by ss, vmess and trojan (each with minor framing differences). atyp:
-//   0x01 = IPv4 (4 bytes)
-//   0x03 = domain (1 byte length + bytes)
-//   0x04 = IPv6 (16 bytes)
+//
+//	0x01 = IPv4 (4 bytes)
+//	0x03 = domain (1 byte length + bytes)
+//	0x04 = IPv6 (16 bytes)
 func socksAddr(host, port string) (atyp byte, buf []byte, err error) {
 	portN, err := strconv.Atoi(port)
 	if err != nil || portN <= 0 || portN > 65535 {

@@ -258,22 +258,23 @@ func TestVMessFields(t *testing.T) {
 	c := decodeConfig(t, out)
 	require.Len(t, c.Proxies, 1)
 	assert.Equal(t, "abc-uuid", c.Proxies[0].UUID)
-	assert.Equal(t, 0, c.Proxies[0].AlterID)
-	assert.Equal(t, "ws", c.Proxies[0].Network)
-	require.NotNil(t, c.Proxies[0].WSOpts)
-	assert.Equal(t, "/", c.Proxies[0].WSOpts.Path)
+	require.NotNil(t, c.Proxies[0].AlterID)
+	assert.Equal(t, 0, *c.Proxies[0].AlterID)
+	assert.Equal(t, "auto", c.Proxies[0].Cipher)
+	assert.Equal(t, "tcp", c.Proxies[0].Network)
+	assert.Nil(t, c.Proxies[0].WSOpts)
 }
 
-// TestVMessGRPC verifies a grpc-tagged vmess node switches transport.
+// Names never select a transport.
 func TestVMessGRPC(t *testing.T) {
 	p := model.Proxy{Host: "v.example", Port: 443, Scheme: model.SchemeVMess, Alive: true, Password: "u", Raw: "grpc-node"}
 	out, err := Generate([]model.Proxy{p}, Options{})
 	require.NoError(t, err)
 	c := decodeConfig(t, out)
 	require.Len(t, c.Proxies, 1)
-	assert.Equal(t, "grpc", c.Proxies[0].Network)
+	assert.Equal(t, "tcp", c.Proxies[0].Network)
 	assert.Nil(t, c.Proxies[0].WSOpts)
-	assert.NotNil(t, c.Proxies[0].GRPCOpts)
+	assert.Nil(t, c.Proxies[0].GRPCOpts)
 }
 
 // TestGroupingByCountry verifies a select group is emitted per country.

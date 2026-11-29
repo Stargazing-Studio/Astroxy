@@ -40,6 +40,13 @@ afterEach(() => {
   localStorage.clear()
 })
 
+it('distinguishes new yield, duplicates, cooling skips and shared quality contribution', () => {
+  render(<I18nProvider><SourceCard source={{ ...source, lastYield: { at: new Date().toISOString(), parsed: 100, new: 5, existing: 80, duplicate: 10, skipped: 5 }, associatedCount: 85, healthyCount: 7, scoredCount: 4, highQualityCount: 2, qualityUpdatedAt: new Date().toISOString(), consecutiveErrors: 3 }} /></I18nProvider>)
+  expect(screen.getByText('Parsed 100 · New 5 · Existing 80 · Within-batch duplicates 10 · Skipped 5')).toBeTruthy()
+  expect(screen.getByText('Associated 85 · Healthy 7 · Scored 4 · High quality 2')).toBeTruthy()
+  expect(screen.getByText('3 consecutive failures')).toBeTruthy()
+})
+
 it('renders a disabled source with unassessed quality and a disabled refresh action', () => {
   render(<I18nProvider><SourceCard source={{ ...source, status: 'disabled', enabled: false }} /></I18nProvider>)
   expect(screen.getByText('Disabled')).toBeTruthy()

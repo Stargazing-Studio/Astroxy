@@ -25,10 +25,16 @@ const persistQueueCapacity = 1024
 
 // Entry is a single log line kept by the buffer.
 type Entry struct {
-	ID      int64     `json:"id"`
-	Time    time.Time `json:"time"`
-	Level   string    `json:"level"`
-	Message string    `json:"message"`
+	Profile      string    `json:"profile,omitempty"`
+	ProxyID      string    `json:"proxy_id,omitempty"`
+	ClientID     string    `json:"client_id,omitempty"`
+	Target       string    `json:"target,omitempty"`
+	Stage        string    `json:"stage,omitempty"`
+	ConnectionID string    `json:"connection_id,omitempty"`
+	ID           int64     `json:"id"`
+	Time         time.Time `json:"time"`
+	Level        string    `json:"level"`
+	Message      string    `json:"message"`
 	// Actor is the authenticated principal that produced this log line, used
 	// for audit entries ("admin" for session auth, "key:<name>" for API keys).
 	// Empty for system/runtime logs (scheduler, entry listener, main).
@@ -58,6 +64,7 @@ type Buffer struct {
 	persistStop  chan struct{}
 	persistDone  chan struct{}
 	closeOnce    sync.Once
+	dropped      atomic.Uint64
 }
 
 // New creates a buffer with the given capacity. A capacity <= 0 uses the
@@ -164,6 +171,19 @@ func (b *Buffer) AppendWith(level, message, actor, ip string, ts ...time.Time) E
 		Actor:   actor,
 		IP:      ip,
 	}
+	return b.AppendEntry(e)
+}
+
+func (b *Buffer) AppendEntry(e Entry) Entry {
+	if e.ID == 0 {
+		e.ID = b.nextID.Add(1)
+	}
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	if e.Level == "" {
+		e.Level = "info"
+	}
 	b.mu.Lock()
 	// Write into the next slot. When full, overwrite the oldest and advance head.
 	writeIdx := (b.head + b.count) % b.capacity
@@ -183,10 +203,13 @@ func (b *Buffer) AppendWith(level, message, actor, ip string, ts ...time.Time) E
 		select {
 		case b.persistQueue <- e:
 		default:
+			b.dropped.Add(1)
 		}
 	}
 	return e
 }
+
+func (b *Buffer) Dropped() uint64 { return b.dropped.Load() }
 
 // List returns up to limit entries, filtered by level ("" = all, one of
 // all/audit/info/warn/error; "all" means no level filter) and a case-insensitive

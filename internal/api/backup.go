@@ -131,6 +131,9 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Revalidate cached sessions against the restored tokens; keep persisted sessions.
+	if s.onRestored != nil {
+		s.onRestored()
+	}
 	if s.auth != nil {
 		s.auth.InvalidateAllTokens()
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/alerts"
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
 	"github.com/Stargazing-Studio/Astroxy/internal/checker"
 	"github.com/Stargazing-Studio/Astroxy/internal/clash"
@@ -34,7 +35,9 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
@@ -86,34 +89,39 @@ type SourceRebuilder interface {
 
 // Server is the HTTP API server.
 type Server struct {
-	store          store.Store
-	sched          Scheduler
-	clashOpts      clash.Options
-	cfg            *config.Config
-	cfgPath        string
-	cfgMu          sync.RWMutex
-	onSave         func(*config.Config) error
-	startupConfig  config.Config
-	configApplyMu  sync.Mutex
-	restartPending bool
-	importBatches  importBatchCache
+	onRestored      func()
+	engine          proxydial.OutboundEngine
+	playgroundSlots chan struct{}
+	alertMonitor    *alerts.Monitor
+	store           store.Store
+	sched           Scheduler
+	clashOpts       clash.Options
+	cfg             *config.Config
+	cfgPath         string
+	cfgMu           sync.RWMutex
+	onSave          func(*config.Config) error
+	startupConfig   config.Config
+	configApplyMu   sync.Mutex
+	restartPending  bool
+	importBatches   importBatchCache
 
 	auth *auth.Authenticator
 	// subToken gates the public /api/sub endpoints. Guarded by subTokenMu so a
 	// runtime SetSubToken (config hot-reload of auth.sub_token) is race-free
 	// against the sub handlers reading it.
-	subTokenMu     sync.RWMutex
-	subToken       string             // when set, /api/sub requires ?token= matching this
-	ssrfCheck      func(string) error // override for tests; nil → entry.IsBlockedURL
-	bus            *eventbus.Bus
-	logs           *logbuf.Buffer
-	metrics        *metrics.Metrics
-	entry          Entry
-	keyManager     KeyManager // optional; when nil, /api/entry/keys returns 503
-	checker        *checker.Checker
-	events         *eventRing
-	clock          func() time.Time
-	wsAuthInterval time.Duration
+	subTokenMu         sync.RWMutex
+	subToken           string             // when set, /api/sub requires ?token= matching this
+	ssrfCheck          func(string) error // override for tests; nil → entry.IsBlockedURL
+	subscriptionClient *http.Client
+	bus                *eventbus.Bus
+	logs               *logbuf.Buffer
+	metrics            *metrics.Metrics
+	entry              Entry
+	keyManager         KeyManager // optional; when nil, /api/entry/keys returns 503
+	checker            *checker.Checker
+	events             *eventRing
+	clock              func() time.Time
+	wsAuthInterval     time.Duration
 
 	// Exclusive for membership/role changes and restore; shared for per-user operations.
 	userManageMu sync.RWMutex
@@ -145,6 +153,9 @@ type Server struct {
 	// WithDistributeLimiter for tests.
 	distributeLimiter *ipLimiter
 }
+
+func WithEngine(engine proxydial.OutboundEngine) Option { return func(s *Server) { s.engine = engine } }
+func WithRestoreCallback(fn func()) Option              { return func(s *Server) { s.onRestored = fn } }
 
 // Option configures a Server.
 type Option func(*Server)
@@ -294,17 +305,22 @@ var (
 // New constructs a Server. cfgPath is where PUT /api/config persists.
 func New(st store.Store, sched Scheduler, cfg *config.Config, cfgPath string, opts ...Option) *Server {
 	s := &Server{
-		store:          st,
-		sched:          sched,
-		cfg:            cfg,
-		cfgPath:        cfgPath,
-		clock:          time.Now,
-		nodeWriteGuard: nodelock.New(),
+		playgroundSlots: make(chan struct{}, 4),
+		store:           st,
+		sched:           sched,
+		cfg:             cfg,
+		cfgPath:         cfgPath,
+		clock:           time.Now,
+		nodeWriteGuard:  nodelock.New(),
 	}
 	for _, o := range opts {
 		o(s)
 	}
 	s.startupConfig = *s.cfg
+	policy, _ := netguard.New(s.cfg.Outbound.FetchAllowedCIDRs)
+	s.alertMonitor = alerts.New(policy)
+	s.alertMonitor.Configure(s.cfg.Alerts)
+	s.startupConfig.Entry.Profiles = config.CloneListenerProfiles(s.cfg.Entry.Profiles)
 	if s.logs == nil {
 		s.logs = logbuf.New(logbuf.DefaultCapacity)
 	}
@@ -371,7 +387,10 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/metrics", s.handleMetrics)
 		}
 		// Subscription endpoints are public (Clash clients have no session).
+		r.Get("/entry-sub", s.handleEntrySubscription)
 		r.Get("/sub", s.handleSub)
+		r.Get("/sub/g/{id}", s.handleGrantSubscription)
+		r.Get("/sub/pac", s.handlePAC)
 		r.Get("/sub/meta", s.handleSubMeta)
 		r.Get("/sub/merge", s.handleSubMerge)
 
@@ -383,6 +402,8 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/auth/session", s.handleSession)
 
 			r.Get("/stats", s.handleStats)
+			r.Get("/assets/due", s.handleDueAssets)
+			r.Get("/alerts", s.handleAlertStatus)
 			r.Get("/probes", s.handleProbes)
 			r.Get("/probes/matrix", s.handleProbeMatrix)
 			r.Post("/probes", s.handleProbeCreate)
@@ -397,17 +418,20 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/nodes", s.handleNodesList)
 			r.Post("/nodes", s.handleNodeCreate)
 			r.Get("/nodes/regions", s.handleNodesRegions)
+			r.Get("/nodes/aggregate", s.handleNodeAggregation)
 			r.Get("/nodes/export", s.handleNodesExport)
 			r.Post("/nodes/bulk", s.handleNodesBulk)
 			r.Get("/nodes/{id}", s.handleNodeGet)
 			r.Put("/nodes/{id}", s.handleNodeUpdate)
 			r.Delete("/nodes/{id}", s.handleNodeDelete)
 			r.Post("/nodes/{id}/probe", s.handleNodeProbe)
+			r.Post("/nodes/{id}/request", s.handlePlayground)
 			r.Post("/nodes/{id}/blacklist", s.handleNodeBlacklist)
 			r.Post("/nodes/{id}/enable", s.handleNodeEnable)
 			r.Post("/nodes/{id}/disable", s.handleNodeDisable)
 
 			r.Get("/sources", s.handleSourcesList)
+			r.Get("/sources/catalog", s.handleSourceCatalog)
 			r.Post("/sources", s.handleSourceCreate)
 			r.Put("/sources/{id}", s.handleSourceUpdate)
 			r.Delete("/sources/{id}", s.handleSourceDelete)
@@ -423,10 +447,24 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Get("/events", s.handleEvents)
 			r.Get("/logs", s.handleLogs)
 			r.Get("/traffic", s.handleTraffic)
+			r.Get("/connections", s.handleConnections)
+			r.Get("/client/receipts", s.handleClientReceipts)
+			r.Get("/sessions", s.handleSessions)
+			r.Post("/sessions/{id}/rotate", s.handleSessionRotate)
+			r.Post("/feedback", s.handleFeedback)
+			r.Get("/entry/clients", s.handleClients)
+			r.Get("/entry/clients/{id}/usage", s.handleClientUsage)
+			r.Post("/entry/clients", s.handleClientCreate)
+			r.Put("/entry/clients/{id}", s.handleClientUpdate)
+			r.Post("/entry/clients/{id}/rotate-key", s.handleClientKeyRotate)
+			r.Post("/route/dry-run", s.handleRouteDryRun)
+			r.Delete("/connections/{id}", s.handleConnectionClose)
+			r.Post("/connections/close", s.handleConnectionsClose)
 
 			r.Get("/diagnostics/problematic", s.handleDiagProblematic)
 			r.Get("/diagnostics/top-traffic", s.handleDiagTopTraffic)
 			r.Get("/diagnostics/error-distribution", s.handleDiagErrorDist)
+			r.Get("/diagnostics/check-coverage", s.handleCheckCoverage)
 			r.Get("/diagnostics/latency-distribution", s.handleDiagLatencyDist)
 			r.Post("/diagnostics/reconnect", s.handleDiagReconnect)
 
@@ -440,6 +478,11 @@ func (s *Server) mountAPI(r chi.Router) {
 			r.Post("/config/import", s.handleConfigImport)
 
 			r.Get("/groups", s.handleGroups)
+			r.Get("/selections", s.handleSelections)
+			r.Post("/selections", s.handleSelectionSave)
+			r.Post("/selections/preview", s.handleSelectionPreview)
+			r.Put("/selections/{id}", s.handleSelectionSave)
+			r.Delete("/selections/{id}", s.handleSelectionDelete)
 
 			// Operator controls for fetch + drain. POST /api/fetch triggers an
 			// immediate aggregate fetch across all sources (same path the
@@ -473,6 +516,11 @@ func (s *Server) mountAPI(r chi.Router) {
 			// hot-swap the live key set via the KeyManager hook so new connections
 			// see the change without a listener restart.
 			r.Get("/entry/keys", s.handleEntryKeysList)
+			r.Get("/subscription-grants", s.handleGrants)
+			r.Post("/subscription-grants", s.handleGrantCreate)
+			r.Post("/subscription-grants/{id}/rotate", s.handleGrantRotate)
+			r.Delete("/subscription-grants/{id}", s.handleGrantRevoke)
+			r.Get("/subscription-grants/{id}/audit", s.handleGrantAudit)
 			r.Post("/entry/keys", s.handleEntryKeyCreate)
 			r.Delete("/entry/keys/{name}", s.handleEntryKeyDelete)
 
@@ -646,6 +694,22 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// the console's admin surface (/api/config, /api/entry/keys, /api/users,
 		// …). Restrict it to the /api/distribute* read paths; anything else is a
 		// 403 so a leaked distribution key cannot pivot into admin actions.
+		if key := r.Header.Get("X-API-Key"); key != "" && (businessKeyPath(r.Method, r.URL.Path) || r.URL.Query().Get("profile") != "" && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/distribute")) {
+			service, ok := s.entry.(businessEntry)
+			if !ok {
+				writeError(w, 503, errors.New("entry service is unavailable"))
+				return
+			}
+			_, name, valid := service.ClientIdentity(key, r.URL.Query().Get("profile"))
+			if !valid {
+				writeError(w, 401, errors.New("invalid client key for this listener"))
+				return
+			}
+			ctx := context.WithValue(r.Context(), ctxActor, "key:"+name)
+			ctx = context.WithValue(ctx, ctxActorIP, auth.ClientIPFromRequest(r))
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		if apiKey := r.Header.Get("X-API-Key"); apiKey != "" && s.keyManager != nil {
 			if name, ok := s.keyManager.ValidateAPIKey(apiKey); ok {
 				if !strings.HasPrefix(r.URL.Path, "/api/distribute") {
@@ -717,6 +781,12 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // Path matching is prefix-based so sub-routes (e.g. /api/users/{id}/enable-2fa)
 // inherit their parent's rule.
 func rbacAllowed(role, method, path string) bool {
+	if strings.HasPrefix(path, "/api/entry/clients") {
+		return role == "" || role == string(store.RoleAdmin)
+	}
+	if strings.HasPrefix(path, "/api/subscription-grants") {
+		return role == "" || role == string(store.RoleAdmin)
+	}
 	if role == "" || role == string(store.RoleAdmin) {
 		return true
 	}
@@ -738,6 +808,9 @@ func rbacAllowed(role, method, path string) bool {
 	}
 
 	// Mutations from here down.
+	if path == "/api/selections" || strings.HasPrefix(path, "/api/selections/") {
+		return true
+	}
 	if strings.HasPrefix(path, "/api/probes") && !strings.HasSuffix(path, "/check") && !strings.HasSuffix(path, "/cancel") {
 		return role == string(store.RoleAdmin)
 	}

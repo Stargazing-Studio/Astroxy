@@ -46,7 +46,7 @@ it('shows a failed account read with retry instead of an empty account list', as
 it('retries failed enrollment setup and keeps confirmation disabled without a secret', async () => {
   vi.mocked(api.users.enable2FA).mockRejectedValueOnce(new Error('temporarily unavailable')).mockResolvedValueOnce({ secret: 'test-secret', otpauth_uri: 'otpauth://totp/test' })
   page()
-  fireEvent.click(await screen.findByTitle('Enable 2FA'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }))
   const dialog = await screen.findByRole('dialog')
   expect(await within(dialog).findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('temporarily unavailable'))
   expect(within(dialog).queryByPlaceholderText('000000')).toBeNull()
@@ -57,7 +57,7 @@ it('retries failed enrollment setup and keeps confirmation disabled without a se
 it('keeps a failed deletion open with a retry action', async () => {
   vi.mocked(api.users.remove).mockRejectedValueOnce(new Error('write failed'))
   page()
-  fireEvent.click(await screen.findByTitle('Delete'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete' }))
   const dialog = await screen.findByRole('alertdialog')
   fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
   await waitFor(() => expect(api.users.remove).toHaveBeenCalled())
@@ -69,7 +69,7 @@ it('keeps backup codes visible on Escape and offers manual saving when copying f
   vi.mocked(api.users.enable2FA).mockResolvedValueOnce({ secret: 'test-secret', otpauth_uri: 'otpauth://totp/test' }).mockResolvedValueOnce({ ok: true, backup_codes: ['first-code', 'second-code'] })
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) } })
   page()
-  fireEvent.click(await screen.findByTitle('Enable 2FA'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }))
   const input = await screen.findByLabelText('6-digit code')
   fireEvent.change(input, { target: { value: '123456' } })
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
@@ -88,12 +88,12 @@ it.each(['reset', 'disable-2fa'])('clears the current session after its own %s s
   vi.mocked(api.users.disable2FA).mockResolvedValue({ ok: true })
   page()
   if (action === 'reset') {
-    fireEvent.click(await screen.findByTitle('Change Password'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Password' }))
     fireEvent.change(screen.getByPlaceholderText('At least 8 characters'), { target: { value: 'updated-value' } })
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))
     await waitFor(() => expect(api.users.changePassword).toHaveBeenCalledWith('self', 'updated-value'))
   } else {
-    fireEvent.click(await screen.findByTitle('Disable 2FA'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Disable 2FA' }))
     fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Disable' }))
     await waitFor(() => expect(api.users.disable2FA).toHaveBeenCalledWith('self'))
   }

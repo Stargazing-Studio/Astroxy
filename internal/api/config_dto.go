@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -47,6 +49,10 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	out.RequiresReload = requiresReload
 	if role := roleFromContext(r.Context()); role != "" && role != store.RoleAdmin {
 		out.SubToken = ""
+		out.SubscriptionTemplates = nil
+		out.ListenerProfiles = nil
+		out.Alerts = nil
+		out.Engine = nil
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -61,9 +67,12 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var explicit struct {
-		Cleanup  json.RawMessage `json:"cleanup"`
-		SubToken *string         `json:"subToken"`
-		NodeTTL  *int            `json:"nodeTTL"`
+		Subscription json.RawMessage `json:"subscription"`
+		Alerts       json.RawMessage `json:"alerts"`
+		Outbound     json.RawMessage `json:"outbound"`
+		Cleanup      json.RawMessage `json:"cleanup"`
+		SubToken     *string         `json:"subToken"`
+		NodeTTL      *int            `json:"nodeTTL"`
 	}
 	if err := json.Unmarshal(body, &explicit); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -72,6 +81,20 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if string(explicit.Cleanup) == "null" {
 		writeError(w, http.StatusBadRequest, errors.New("cleanup must be an object; use enabled=false to disable it"))
 		return
+	}
+	if string(explicit.Alerts) == "null" {
+		writeError(w, http.StatusBadRequest, errors.New("alerts must be an object; use enabled=false to disable"))
+		return
+	}
+	if string(explicit.Subscription) == "null" {
+		writeError(w, http.StatusBadRequest, errors.New("subscription must be an object"))
+		return
+	}
+	if len(explicit.Outbound) > 0 {
+		if string(explicit.Outbound) == "null" {
+			writeError(w, http.StatusBadRequest, errors.New("outbound must be an object; use empty CIDR lists to allow public addresses only"))
+			return
+		}
 	}
 	s.configApplyMu.Lock()
 	defer s.configApplyMu.Unlock()
@@ -83,13 +106,46 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if settings.Outbound != nil && roleFromContext(r.Context()) != store.RoleAdmin &&
+		(settings.Outbound.ProxyDNS != s.cfg.Outbound.ProxyDNS || settings.Outbound.FetchProxy != s.cfg.Outbound.FetchProxy || settings.Outbound.AllowInsecureProxyTLS != s.cfg.Outbound.AllowInsecureProxyTLS || !slices.Equal(settings.Outbound.ProxyAllowedCIDRs, s.cfg.Outbound.ProxyAllowedCIDRs) || !slices.Equal(settings.Outbound.FetchAllowedCIDRs, s.cfg.Outbound.FetchAllowedCIDRs)) {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusForbidden, errors.New("only administrators can change outbound permissions"))
+		return
+	}
 	// Only an admin may set the subscription token. GET /api/config blanks it for
 	// non-admin callers, so a legitimate non-admin round-trip always submits an
 	// empty value; a non-empty one here is an attempt to overwrite the operator's
 	// token (which would lock legitimate subscribers out). Ignore it rather than
 	// 403 so a stale UI payload cannot break an otherwise-valid config save.
 	if roleFromContext(r.Context()) != store.RoleAdmin {
+		if settings.Engine != nil && *settings.Engine != s.cfg.Engine {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusForbidden, errors.New("only administrators can change the outbound engine"))
+			return
+		}
+		currentSubscription := s.cfg.Subscription
+		currentSubscription.UpdateIntervalHours = currentSubscription.IntervalHours()
+		if settings.Subscription != nil && *settings.Subscription != currentSubscription {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusForbidden, errors.New("only administrators can change subscription metadata"))
+			return
+		}
+		if settings.Alerts != nil && !settings.Alerts.Equal(s.cfg.Alerts) {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusForbidden, errors.New("only administrators can change alerts"))
+			return
+		}
+		if !config.EqualListenerProfiles(settings.ListenerProfiles, s.cfg.Entry.Profiles) {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusForbidden, errors.New("only administrators can change listener profiles"))
+			return
+		}
 		settings.SubToken = ""
+		if settings.SubscriptionTemplates != nil && *settings.SubscriptionTemplates != s.cfg.SubscriptionTemplates {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusForbidden, errors.New("only administrators can change client templates"))
+			return
+		}
 	}
 	cfg := *s.cfg
 	_ = config.ApplySettings(&cfg, settings)
@@ -99,11 +155,67 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if explicit.NodeTTL != nil {
 		cfg.Scheduler.NodeTTLS = *explicit.NodeTTL
 	}
+	for i := range cfg.Entry.Profiles {
+		p := &cfg.Entry.Profiles[i]
+		var old *config.ListenerProfile
+		for j := range s.cfg.Entry.Profiles {
+			o := &s.cfg.Entry.Profiles[j]
+			if (p.ID != "" && p.ID == o.ProfileID()) || (p.ID == "" && p.Name == o.Name) {
+				old = o
+				break
+			}
+		}
+		if old != nil {
+			p.ID = old.ProfileID()
+			p.LegacyScope = old.LegacyScope
+			if old.ID == "" {
+				p.LegacyScope = old.Name
+			}
+			for j := range p.APIKeys {
+				k := &p.APIKeys[j]
+				for _, prior := range old.APIKeys {
+					if (k.ID != "" && k.ID == prior.ClientID(old.Name)) || (k.ID == "" && k.Name == prior.Name) {
+						k.ID = prior.ClientID(old.Name)
+						if k.Key == "" {
+							prior.ID = prior.ClientID(old.Name)
+							*k = prior
+						}
+						break
+					}
+				}
+			}
+			for _, prior := range old.APIKeys {
+				if prior.KeyHash == "" {
+					continue
+				}
+				present := false
+				for _, k := range p.APIKeys {
+					present = present || k.ID == prior.ClientID(old.Name)
+				}
+				if !present {
+					prior.ID = prior.ClientID(old.Name)
+					p.APIKeys = append(p.APIKeys, prior)
+				}
+			}
+		} else if p.ID == "" {
+			p.ID = uuid.NewString()
+		}
+	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		s.cfgMu.Unlock()
 		writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	for _, profile := range cfg.Entry.Profiles {
+		if profile.SmartGroupID != "" {
+			rec, err := s.selections().Get(r.Context(), profile.SmartGroupID)
+			if err != nil || rec.Kind != "group" {
+				s.cfgMu.Unlock()
+				writeError(w, 400, errors.New("listener smartGroupId must reference an existing business group"))
+				return
+			}
+		}
 	}
 	data, err := yamlMarshal(&cfg)
 	if err != nil {
@@ -118,6 +230,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	requiresReload := s.restartRequired(&cfg)
 	*s.cfg = cfg
+	s.alertMonitor.Configure(cfg.Alerts)
 	onSave := s.onSave
 	s.cfgMu.Unlock()
 
@@ -151,6 +264,13 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) restartRequired(cfg *config.Config) bool {
 	boot := s.startupConfig
 	return s.restartPending || cfg.Mode != boot.Mode ||
+		cfg.Engine != boot.Engine ||
+		!config.EqualListenerProfiles(cfg.Entry.Profiles, boot.Entry.Profiles) ||
+		cfg.Outbound.AllowInsecureProxyTLS != boot.Outbound.AllowInsecureProxyTLS ||
+		cfg.Outbound.FetchProxy != boot.Outbound.FetchProxy ||
+		cfg.Outbound.ProxyDNS != boot.Outbound.ProxyDNS ||
+		!slices.Equal(cfg.Outbound.ProxyAllowedCIDRs, boot.Outbound.ProxyAllowedCIDRs) ||
+		!slices.Equal(cfg.Outbound.FetchAllowedCIDRs, boot.Outbound.FetchAllowedCIDRs) ||
 		cfg.Entry.HTTPPort != boot.Entry.HTTPPort ||
 		cfg.Entry.SOCKSPort != boot.Entry.SOCKSPort ||
 		cfg.Entry.EnableMultiPort != boot.Entry.EnableMultiPort ||
@@ -202,6 +322,7 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	// array; redacting in place would overwrite the real keys in the running
 	// config (and, after a later save/reload, persist the placeholder to disk).
 	cfg.Entry.APIKeys = append([]config.APIKeyConfig(nil), s.cfg.Entry.APIKeys...)
+	cfg.Entry.Profiles = config.CloneListenerProfiles(s.cfg.Entry.Profiles)
 	s.cfgMu.RUnlock()
 
 	if !includeSecrets {
@@ -256,6 +377,16 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	// each Entry.APIKeys[].Key.
 	const placeholder = "<redacted>"
 	var redacted []string
+	if imported.Alerts.URL == placeholder {
+		redacted = append(redacted, "alerts.url")
+	}
+	for i, p := range imported.Entry.Profiles {
+		for j, k := range p.APIKeys {
+			if k.Key == placeholder || k.KeyHash == placeholder {
+				redacted = append(redacted, fmt.Sprintf("entry.profiles[%d].api_keys[%d].key", i, j))
+			}
+		}
+	}
 	if imported.Auth.Password == placeholder {
 		redacted = append(redacted, "auth.password")
 	}
@@ -266,7 +397,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		redacted = append(redacted, "entry.auth_token")
 	}
 	for i := range imported.Entry.APIKeys {
-		if imported.Entry.APIKeys[i].Key == placeholder {
+		if imported.Entry.APIKeys[i].Key == placeholder || imported.Entry.APIKeys[i].KeyHash == placeholder {
 			redacted = append(redacted, fmt.Sprintf("entry.api_keys[%d].key", i))
 		}
 	}
@@ -300,6 +431,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	*s.cfg = cfg
+	s.alertMonitor.Configure(cfg.Alerts)
 	s.restartPending = true
 	onSave := s.onSave
 	s.cfgMu.Unlock()
@@ -323,6 +455,19 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 // intact.
 func redactConfigSecrets(c *config.Config) {
 	const placeholder = "<redacted>"
+	if c.Alerts.URL != "" {
+		c.Alerts.URL = placeholder
+	}
+	for i := range c.Entry.Profiles {
+		for j := range c.Entry.Profiles[i].APIKeys {
+			if c.Entry.Profiles[i].APIKeys[j].KeyHash != "" {
+				c.Entry.Profiles[i].APIKeys[j].KeyHash = placeholder
+			}
+			if c.Entry.Profiles[i].APIKeys[j].Key != "" {
+				c.Entry.Profiles[i].APIKeys[j].Key = placeholder
+			}
+		}
+	}
 	if c.Auth.Password != "" {
 		c.Auth.Password = placeholder
 	}
@@ -333,6 +478,9 @@ func redactConfigSecrets(c *config.Config) {
 		c.Entry.AuthToken = placeholder
 	}
 	for i := range c.Entry.APIKeys {
+		if c.Entry.APIKeys[i].KeyHash != "" {
+			c.Entry.APIKeys[i].KeyHash = placeholder
+		}
 		if c.Entry.APIKeys[i].Key != "" {
 			c.Entry.APIKeys[i].Key = placeholder
 		}

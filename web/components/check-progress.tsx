@@ -12,7 +12,7 @@ export function CheckProgress() {
   if (!job || (!job.running && !job.progress && !job.error)) return null
   const { done = 0, total = 0, healthy = 0, unhealthy = 0, skipped = 0, persisted = done - skipped } = job.progress ?? {}
   const percentage = total ? Math.min(100, done / total * 100) : 0
-  return <section aria-label={t('checkProgress.title')} className="mb-5 rounded-xl border border-border bg-card px-4 py-3">
+  return <section aria-label={t('checkProgress.title')} className="mb-5 rounded-2xl border border-border bg-card px-4 py-3">
     <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
       <p role="status" className="flex items-center gap-2 font-medium tabular-nums"><Activity aria-hidden className="h-4 w-4 text-primary" />{job.error ? t('checkProgress.failed') : job.running ? t('checkProgress.running') : t('checkProgress.finished')} · {done}/{total}</p>
       <Link className="inline-flex items-center gap-1 text-primary hover:underline" href="/diagnostics">{t('checkProgress.view')}<ArrowUpRight aria-hidden className="h-4 w-4" /></Link>

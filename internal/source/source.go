@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -110,6 +112,7 @@ type HTTPFetcher struct {
 // the redirect chain is capped at 10 hops. Legitimate redirects (http→https, or
 // to a public CDN) are still followed — only private/reserved targets are blocked.
 var safeHTTPFetcher = &http.Client{
+	Transport: (&netguard.Policy{}).Transport(),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if err := entry.IsBlockedURL(req.URL.String()); err != nil {
 			return err
@@ -128,8 +131,29 @@ var safeHTTPFetcher = &http.Client{
 // (http→https, public CDN) remain allowed. Callers that need a custom client can
 // still set HTTPFetcher.Client directly after construction, but then they own
 // redirect safety.
-func NewHTTPFetcher(userAgent string) *HTTPFetcher {
-	return &HTTPFetcher{Client: safeHTTPFetcher, UserAgent: userAgent}
+func NewHTTPFetcher(userAgent string, policies ...*netguard.Policy) *HTTPFetcher {
+	client := safeHTTPFetcher
+	if len(policies) > 0 && policies[0] != nil {
+		client = &http.Client{Transport: policies[0].Transport(), CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errTooManyRedirects
+			}
+			return nil
+		}}
+	}
+	return &HTTPFetcher{Client: client, UserAgent: userAgent}
+}
+
+func NewHTTPFetcherWithTransport(userAgent string, transport http.RoundTripper) *HTTPFetcher {
+	return &HTTPFetcher{UserAgent: userAgent, Client: &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errTooManyRedirects
+			}
+			return nil
+		},
+	}}
 }
 
 // Fetch sends a GET request with the configured User-Agent and returns the
@@ -162,13 +186,17 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
 	// detectable by length: io.ReadAll on a LimitReader returns whatever was
 	// read up to the limit without an error when the limit is hit, so we
 	// reject explicitly when the returned length exceeds the cap.
-	limited := io.LimitReader(resp.Body, maxSourceBodyBytes+1)
+	limit := int64(maxSourceBodyBytes)
+	if requested, ok := ctx.Value(sourceBodyLimitKey{}).(int64); ok {
+		limit = min(limit, requested)
+	}
+	limited := io.LimitReader(resp.Body, limit+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > maxSourceBodyBytes {
-		return nil, fmt.Errorf("fetch %s: body exceeds %d bytes", url, maxSourceBodyBytes)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("fetch %s: body exceeds %d bytes", url, limit)
 	}
 	return data, nil
 }
@@ -261,6 +289,12 @@ func (m *Manager) rebuildLocked(cfg *config.Config, fetch Fetcher) error {
 // build constructs a single source from its config entry. The Fetcher is wrapped
 // with the source's configured timeout so a stalled source cannot hang the round.
 func build(sc config.SourceConfig, fetch Fetcher, userAgent string) (Source, error) {
+	if err := model.ValidateExtraction(sc.ExtractRegex); err != nil {
+		return nil, err
+	}
+	if sc.ExtractRegex != "" && fetch != nil {
+		fetch = extractionFetcher{inner: fetch, pattern: regexp.MustCompile(sc.ExtractRegex)}
+	}
 	if fetch != nil {
 		fetch = timeoutFetcher{inner: fetch, timeout: sourceTimeout(sc.TimeoutS)}
 	}
@@ -367,6 +401,7 @@ func ConfigFromStoreSources(srcs []store.Source) []config.SourceConfig {
 			continue
 		}
 		out = append(out, config.SourceConfig{
+			ExtractRegex:    s.ExtractRegex,
 			Name:            s.Name,
 			Type:            adapterType(s.Type, s.Format),
 			URL:             s.URL,

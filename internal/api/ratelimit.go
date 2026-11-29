@@ -28,8 +28,8 @@ import (
 type ipLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
-	rate    float64      // tokens added per second per IP; <= 0 disables
-	burst   float64      // max tokens per IP
+	rate    float64       // tokens added per second per IP; <= 0 disables
+	burst   float64       // max tokens per IP
 	idleTTL time.Duration // remove a bucket after this long idle
 	now     func() time.Time
 }

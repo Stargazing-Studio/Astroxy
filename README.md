@@ -1,13 +1,17 @@
 # Astroxy
 
-一个 Go 代理池系统:支持 **代理模式(proxy)** 与 **分发模式(distributor)** 两种运行模式。代理模式下作为完整正向代理转发所有流量;分发模式下仅下发节点供客户端使用。周期性抓取免费代理,经 **三阶段测活**(按协议预检 → 多目标 HTTPS 连通性探测 → 可选速度测量)、**出口 IP 地理定位** 与 **离线 IP 质量评分** 后入库,按国家/速度档位分组,生成 **六格式订阅**(Clash / V2ray / Plain / Surge / QuantumultX / Loon),支持外部订阅合并,并内置 Next.js + shadcn 管理 UI(编译进单个 Go 二进制)。
+一个 Go 代理池系统:支持 **代理模式(proxy)** 与 **分发模式(distributor)** 两种运行模式。代理模式下作为完整正向代理转发所有流量;分发模式下仅下发节点供客户端使用。周期性抓取免费代理,经 **三阶段测活**(按协议预检 → 多目标 HTTPS 连通性探测 → 可选速度测量)、**出口 IP 地理定位** 与 **离线 IP 质量评分** 后入库,按国家/速度档位分组,生成 **八格式订阅**（Clash / Mihomo / sing-box / V2ray / Plain / Surge / QuantumultX / Loon）,支持外部订阅合并,并内置 Next.js + shadcn 管理 UI(编译进单个 Go 二进制)。
 
 - 后端:`github.com/Stargazing-Studio/Astroxy`(Go 1.26,chi v5,bbolt,quic-go,utls)
 - 前端:Next.js 16 App Router + React 19 + shadcn/ui(静态导出后由 Go `//go:embed` 嵌入)
 
 [![CI](https://github.com/Stargazing-Studio/Astroxy/actions/workflows/ci.yml/badge.svg)](https://github.com/Stargazing-Studio/Astroxy/actions/workflows/ci.yml)
 
+工作台新增动态组、自由文本导入、客户配额、会话换出口、目标反馈、活跃连接和 CLI，使用方法见 [工作台与客户接入](docs/WORKBENCH_USAGE.md)。
+
 ## 协议支持矩阵
+
+下表是默认原生引擎的能力。管理员可在网页配置独立 sing-box 1.14.4 核心，扩展协议及 WS/gRPC/H2 传输的检测与 TCP 转发；实际可用能力在节点详情显示。安装、资源限制和许可证见 [可选出站引擎](docs/OUTBOUND_ENGINE.md)。
 
 | 协议 | 抓取/订阅 | 真协议握手测活 | 入口转发 | 说明 |
 |---|:---:|:---:|:---:|---|
@@ -266,13 +270,21 @@ CORS 由 `api.cors_origins` 控制:非空白名单(默认 `127.0.0.1:8090` / `lo
 - `POST /api/backup`(admin)流式下载全库快照 `astroxy-<ts>.db`,同时 tee 一份到 `store.backup_dir`(默认 `data/backups`,best-effort)。
 - `POST /api/restore`(admin)上传快照还原全库;上传上限 256 MiB,还原前自动写一份 `pre-restore-<ts>.db` 安全副本到 `backup_dir`。**还原始终需重启**——store 已重建,但 scheduler/entry 等内存态需重启才观察到还原后数据,UI 会提示 `reloadRequired`。
 
+## 后续演进功能
+
+本批工作包括出站地址保护、响应断言、场景探针、来源贡献统计、Webhook、网页请求调试、PAC、独立监听策略、动态认证路由与建连竞速。完整实施状态和验证边界见 [演进计划](docs/EVOLUTION_PLAN_2026-11-20.md)。
+
+- [中转链](docs/RELAY_CHAINS.md)：网页选择最多两个中转，检测和转发走同一路径，支持 sing-box/Mihomo 输出。
+- [探测机授权范围](docs/PROBE_SCOPE.md)：按来源或指定节点下发任务，范围变化取消在途批次。
+- [存储查询与部署边界](docs/STORAGE_QUERIES.md)：默认分页和 SQLite 静态筛选索引；部署模型为单中心、多探测机。
+
 ## 功能亮点
 
 - **三阶段测活** — TCP 可达性闸门 → 多目标连通性探测(primary + fallbacks,首个成功即活)→ 速度测量(只填 `SpeedKBps`,不杀节点)。
 - **双运行模式** — `mode: proxy`(默认)作为完整正向代理,入口监听器转发流量并自动黑名单失败节点;`mode: distributor` 跳过入口监听器,仅通过 `GET /api/distribute`、`POST /api/distribute/refresh`、`GET /api/distribute/stats` 下发节点供客户端使用。分发端点支持 X-API-Key 认证,无需 session 登录。
 - **出口 IP 地理定位 + 离线 IP 质量评分** — 国家从代理出口 IP 取,不依赖在线 API;质量分(0-100 + 类型)由 ASN MMDB + VPN CIDR + Tor + IP2 离线评分。
 - **VMess AEAD 真测活** — `proxydial/vmess.go` 按 v2fly v5.4.1 实现 AEAD 头(authID 16B + sealed length 18B + connectionNonce 8B + sealed payload)+ AES-128-GCM/ChaCha20-Poly1305/none + chunk-stream body。原生 TCP 的 vmess 节点现在真正测活;`ws`/`grpc`/`h2`/`http` 传输仍返回 `ErrUnsupported` 不误判。
-- **六格式订阅** — Clash YAML / V2ray base64 / Plain share-link / Surge `/api/sub?format=surge`(astroxy-surge.conf)/ QuantumultX `?format=quantumult`(astroxy-quantumult.conf)/ Loon `?format=loon`(astroxy-loon.conf);`/api/sub/meta` 返回全部六个 URL。
+- **八格式订阅** — 新增 sing-box JSON 与 Mihomo YAML，支持受限基础模板、探测点视角与出口 IP 去重，详见 [客户端配置](docs/CLIENT_CONFIGS.md)。兼容  Clash YAML / V2ray base64 / Plain share-link / Surge `/api/sub?format=surge`(astroxy-surge.conf)/ QuantumultX `?format=quantumult`(astroxy-quantumult.conf)/ Loon `?format=loon`(astroxy-loon.conf);`/api/sub/meta` 返回客户端订阅 URL。
 - **订阅合并** — `GET /api/sub/merge?url=<外链1>&url=<外链2>&format=clash|v2ray|plain` 拉取外部订阅 + 本地池节点合并后输出。SSRF 过滤拒内网/环回/file://;单源 body 上限 10 MiB;失败 URL 计入 `x-merge-warnings` 响应头。
 - **per-client API key** — `entry.api_keys: [{name, key}]` 多客户端各自可吊销;HTTP Basic 的密码与 SOCKS5 密码匹配任一 key(常量时间比较);管理端 `GET/POST/DELETE /api/entry/keys`(admin)热加载,无需重启 listener。
 - **域名路由规则** — `entry.rules: [{match, action, target}]`,action=`proxy`(可 pin 到 target 节点)/ `direct`(直连,仍走 SSRF 过滤)/ `reject`(拒绝);支持精确、`*.suffix`(严格子域,不含 apex)、`*`(任一域名)通配;IP 字面量永远不匹配(走默认 proxy);首条匹配胜出。

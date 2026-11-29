@@ -65,6 +65,7 @@ const (
 // zero value of `omitempty`-tagged fields so each scheme only emits the keys it
 // needs.
 type node struct {
+	DialerProxy    string         `yaml:"dialer-proxy,omitempty"`
 	Name           string         `yaml:"name"`
 	Type           string         `yaml:"type"`
 	Server         string         `yaml:"server"`
@@ -73,7 +74,7 @@ type node struct {
 	Password       string         `yaml:"password,omitempty"`
 	Cipher         string         `yaml:"cipher,omitempty"`
 	UUID           string         `yaml:"uuid,omitempty"`
-	AlterID        int            `yaml:"alterId,omitempty"`
+	AlterID        *int           `yaml:"alterId,omitempty"`
 	Network        string         `yaml:"network,omitempty"`
 	WSOpts         *wsOpts        `yaml:"ws-opts,omitempty"`
 	GRPCOpts       *grpcOpts      `yaml:"grpc-opts,omitempty"`
@@ -249,6 +250,12 @@ func Renderable(p model.Proxy) bool {
 // don't yet emit (so they are silently dropped rather than producing invalid
 // YAML).
 func buildNode(p model.Proxy, idx int) (node, bool) {
+	if t := p.Transport; t != nil && (t.Network == "xhttp" || t.Network == "splithttp" || t.Encryption != "" && t.Encryption != "none") {
+		return node{}, false
+	}
+	if len(p.Relays) > 0 {
+		return node{}, false
+	}
 	n := node{
 		Name:   nodeName(p),
 		Server: p.Host,
@@ -411,12 +418,12 @@ func applyAnyTLS(n *node, p model.Proxy) {
 // applyVLESS re-emits the vless transport: network, ws-opts, grpc-opts, tls,
 // sni, skip-cert-verify, alpn, the XTLS/reality flow, and the reality block
 // (public-key / short-id / spider-x + client-fingerprint). Without a Transport
-// we emit a minimal tls vless over tcp.
+// we emit TCP without adding TLS.
 func applyVLESS(n *node, p model.Proxy) {
 	t := p.Transport
 	if t == nil {
 		n.Network = "tcp"
-		n.TLS = true
+		n.TLS = false
 		return
 	}
 	if t.Network != "" {
@@ -437,7 +444,7 @@ func applyVLESS(n *node, p model.Proxy) {
 		n.ALPN = t.ALPN
 	}
 	switch t.Network {
-	case "ws", "":
+	case "ws":
 		n.WSOpts = &wsOpts{Path: t.WSPath, Headers: t.WSHeaders}
 		if t.WSPath == "" && len(t.WSHeaders) == 0 {
 			n.WSOpts.Path = "/"
@@ -518,39 +525,32 @@ func ssCipher(p model.Proxy) string {
 	return defaultSSCipher
 }
 
-// applyVMess populates vmess-specific transport fields. When the proxy carries
-// a Transport (parsed from a Clash/v2base64 source), we re-emit it faithfully:
-// network, ws-opts (path + headers), grpc-opts, tls, sni, skip-cert-verify,
-// http-opts and h2-opts. Without a Transport we fall back to a minimal ws
-// transport (switching to grpc when the Raw tag signals it) so the output is
-// always valid vmess YAML.
+// Missing transport means TCP; labels never change connection parameters.
 func applyVMess(n *node, p model.Proxy) {
 	n.UUID = p.Password
 	if n.UUID == "" {
 		n.UUID = nilVMessUUID
 	}
-	n.AlterID = 0
+	n.AlterID = new(int)
+	n.Cipher = "auto"
 	t := p.Transport
 	if t == nil {
-		n.Network = "ws"
-		n.WSOpts = &wsOpts{Path: "/"}
-		if strings.Contains(p.Raw, "grpc") {
-			n.Network = "grpc"
-			n.WSOpts = nil
-			n.GRPCOpts = &grpcOpts{ServiceName: ""}
-		}
+		n.Network = "tcp"
 		return
+	}
+	if t.Cipher != "" {
+		n.Cipher = t.Cipher
 	}
 	if t.Network != "" {
 		n.Network = t.Network
 	} else {
-		n.Network = "ws"
+		n.Network = "tcp"
 	}
 	n.TLS = t.TLS
 	n.SkipCertVerify = t.SkipCert
 	n.SNI = t.SNI
 	switch t.Network {
-	case "ws", "":
+	case "ws":
 		n.WSOpts = &wsOpts{Path: t.WSPath, Headers: t.WSHeaders}
 		if t.WSPath == "" && len(t.WSHeaders) == 0 {
 			n.WSOpts.Path = "/"

@@ -74,25 +74,25 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
             <AreaChart data={displayData} margin={{ top: 5, right: 5, left: 0, bottom: 0 }}>
               <defs>
                 <linearGradient id="uploadGradient" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.3} />
-                  <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
+                  <stop offset="0%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0.3} />
+                  <stop offset="100%" stopColor="oklch(0.7 0.15 260)" stopOpacity={0} />
                 </linearGradient>
                 <linearGradient id="downloadGradient" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--status-healthy)" stopOpacity={0.3} />
-                  <stop offset="100%" stopColor="var(--status-healthy)" stopOpacity={0} />
+                  <stop offset="0%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0.3} />
+                  <stop offset="100%" stopColor="oklch(0.7 0.18 145)" stopOpacity={0} />
                 </linearGradient>
               </defs>
               <XAxis
                 dataKey="time"
                 axisLine={false}
                 tickLine={false}
-                tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+                tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
                 interval="preserveStartEnd"
               />
               <YAxis
                 axisLine={false}
                 tickLine={false}
-                tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+                tick={{ fontSize: 10, fill: 'oklch(0.6 0 0)' }}
                 tickFormatter={(value) => formatBytesI18n(value, locale).split(' ')[0]}
                 width={40}
               />
@@ -115,7 +115,7 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
                 type="monotone"
                 dataKey="upload"
                 name={t('trafficChart.upload')}
-                stroke="var(--primary)"
+                stroke="oklch(0.7 0.15 260)"
                 strokeWidth={2}
                 fill="url(#uploadGradient)"
               />
@@ -123,7 +123,7 @@ export function TrafficChart({ data, loading, liveUpload, liveDownload }: Traffi
                 type="monotone"
                 dataKey="download"
                 name={t('trafficChart.download')}
-                stroke="var(--status-healthy)"
+                stroke="oklch(0.7 0.18 145)"
                 strokeWidth={2}
                 fill="url(#downloadGradient)"
               />

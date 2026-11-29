@@ -17,6 +17,8 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
+	"github.com/Stargazing-Studio/Astroxy/internal/selection"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
 )
@@ -46,7 +48,19 @@ const maxBulkNodes = 500
 // nodeDTO builds a node DTO and overlays the real forward success/failure
 // counters from the metrics store (s.metrics may be nil in tests).
 func (s *Server) nodeDTO(p model.Proxy) nodeDTO {
-	return nodeDTOWithMetrics(p, s.metrics)
+	s.cfgMu.RLock()
+	plans := append([]model.ScenarioTemplate(nil), s.cfg.Checker.Scenarios...)
+	s.cfgMu.RUnlock()
+	p.ScenarioView(plans, s.nowT())
+	d := nodeDTOWithMetrics(p, s.metrics)
+	if proxydial.SupportedBy(s.engine, p) {
+		d.Capabilities.Probe = proxydial.Support{Supported: true}
+		d.Capabilities.Forward = proxydial.Support{Supported: true}
+	}
+	if p.Enabled && p.Status != model.StatusDisabled && p.Status != model.StatusBlacklisted && !d.Capabilities.Probe.Supported {
+		d.StatusReason = d.Capabilities.Probe.Reason
+	}
+	return d
 }
 
 // handleNodesList returns the paginated, filtered, sorted node list.
@@ -55,6 +69,24 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	f, err := parseNodeFilter(q)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if q.Get("selection_id") == "" && q.Get("batch") == "" && q.Get("capability") == "" && f.Anonymity == "" && (q.Get("sort") == "" || q.Get("sort") == "id" || q.Get("sort") == "pinned") {
+		page, size := parsePage(q.Get("page"), q.Get("size"))
+		offset := math.MaxInt
+		if page-1 <= math.MaxInt/size {
+			offset = (page - 1) * size
+		}
+		result, err := store.QueryNodes(r.Context(), s.store, store.NodeQuery{PinnedFirst: q.Get("sort") == "pinned", Filter: f, Offset: offset, Limit: size, Descending: strings.EqualFold(q.Get("dir"), "desc")})
+		if err != nil {
+			writeError(w, statusForErr(err), err)
+			return
+		}
+		items := make([]nodeDTO, 0, len(result.Items))
+		for _, p := range result.Items {
+			items = append(items, s.nodeDTO(p))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": result.Total})
 		return
 	}
 	ps, err := s.listNodeSelection(r, f)
@@ -77,7 +109,12 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	pageItems := ps[start:end]
 	items := make([]nodeDTO, 0, len(pageItems))
 	for _, p := range pageItems {
-		items = append(items, s.nodeDTO(p))
+		d := s.nodeDTO(p)
+		if probeView(r) != "" {
+			d = toNodeDTO(p)
+			d.HealthView = probeView(r)
+		}
+		items = append(items, d)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 }
@@ -110,6 +147,11 @@ func (s *Server) handleNodesExport(w http.ResponseWriter, r *http.Request) {
 	}
 	sortNodes(ps, q.Get("sort"), q.Get("dir"))
 
+	var named bool
+	ps, named = outputNames(w, r, ps)
+	if !named {
+		return
+	}
 	if format == "plain" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="astroxy-nodes.txt"`)
@@ -132,6 +174,7 @@ func (s *Server) handleNodesExport(w http.ResponseWriter, r *http.Request) {
 		"success_count", "failure_count",
 		"forward_success", "forward_failure",
 		"latest_error",
+		"probe_supported", "forward_supported", "export_formats",
 	}
 	if err := cw.Write(header); err != nil {
 		return
@@ -157,7 +200,8 @@ func (s *Server) handleNodesExport(w http.ResponseWriter, r *http.Request) {
 			itoaN(p.FailureCount),
 			itoaN(d.ForwardSuccessCount),
 			itoaN(d.ForwardFailureCount),
-			p.LatestError,
+			p.LatestCheckError(),
+			boolStr(d.Capabilities.Probe.Supported), boolStr(d.Capabilities.Forward.Supported), strings.Join(exportFormats(d.Capabilities), "|"),
 		}); err != nil {
 			return
 		}
@@ -170,6 +214,9 @@ func (s *Server) handleNodesExport(w http.ResponseWriter, r *http.Request) {
 // / enabled flag so the caller can 400 instead of silently treating it as
 // "any".
 func parseNodeFilter(q url.Values) (store.Filter, error) {
+	if err := validateCapability(q); err != nil {
+		return store.Filter{}, err
+	}
 	f := store.Filter{
 		Country:   q.Get("country"),
 		Scheme:    schemeFromProtocol(q.Get("protocol")),
@@ -308,8 +355,20 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if _, ok := body["allowedClientIds"]; ok && roleFromContext(r.Context()) != "" && roleFromContext(r.Context()) != store.RoleAdmin {
+		writeError(w, 403, errors.New("exclusive client access requires an administrator"))
+		return
+	}
 	previousHash := model.ConfigHashOf(p)
 	if err := applyNodePatch(&p, body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.applyRelayPatch(r.Context(), &p, body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := p.ValidateRelay(); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -362,6 +421,15 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
 	s.nodeWriteGuard.Lock()
 	defer s.nodeWriteGuard.Unlock()
 	id := chi.URLParam(r, "id")
+	p, err := s.store.Get(r.Context(), id)
+	if err != nil {
+		writeError(w, statusForErr(err), err)
+		return
+	}
+	if p.Retained {
+		writeError(w, http.StatusConflict, errors.New("node is retained; remove retention before deleting"))
+		return
+	}
 	if err := s.store.Delete(r.Context(), id); err != nil {
 		writeError(w, statusForErr(err), err)
 		return
@@ -396,18 +464,8 @@ func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p = checked[0]
-	if p.LastCheck.IsZero() {
+	if p.CheckSkipped == "" && p.LastCheck.IsZero() {
 		p.LastCheck = s.nowT()
-	}
-	if p.Alive {
-		// Preserve LatestError set by the checker on an "alive" node (e.g.
-		// vmess grpc/h2 best-effort TCP-dial with an unsupported-transport
-		// note). Only a clean full-pass probe has an empty LatestError.
-		p.LastSuccessAt = p.LastCheck
-		p.SuccessCount++
-	} else {
-		p.LastFailureAt = p.LastCheck
-		p.FailureCount++
 	}
 	// Re-read the current record before persisting: a probe can take seconds and
 	// an operator may have disabled, re-configured or DELETED the node meanwhile.
@@ -436,6 +494,20 @@ func (s *Server) persistProbe(ctx context.Context, p model.Proxy) (model.Proxy, 
 	case gerr != nil:
 		return p, gerr
 	case !nodeConfigMatches(cur, p):
+		return cur, errStaleProbe
+	}
+	if p.CheckSkipped != "" {
+		if cur.MergeSkippedCheck(p) {
+			if err := s.store.Save(ctx, cur); err != nil {
+				return p, err
+			}
+		}
+		if p.CheckSkipped == "engine_unavailable" {
+			return cur, proxydial.ErrEngineUnavailable
+		}
+		return cur, fmt.Errorf("%w: %s; %s", errCheckSkipped, p.CheckSkipped, p.CheckBlockError())
+	}
+	if cur.Observation != nil && cur.Observation.CheckedAt.After(p.LastCheck) {
 		return cur, errStaleProbe
 	}
 	merged := mergeProbeInto(cur, p)
@@ -467,16 +539,20 @@ func nodeConfigMatches(a, b model.Proxy) bool { return model.ConfigHashOf(a) == 
 // Status so an operator disable survives while a blacklisted node still
 // auto-recovers on a successful probe.
 func mergeProbeInto(cur, probed model.Proxy) model.Proxy {
-	if cur.LastCheck.After(probed.LastCheck) {
+	if cur.LastCheck.After(probed.LastCheck) || cur.Observation != nil && cur.Observation.CheckedAt.After(probed.LastCheck) {
 		return cur
 	}
 	cur.Observation = probed.Observation
+	cur.Scenarios = probed.Scenarios
+	cur.AnonymityValidUntil = probed.AnonymityValidUntil
+	cur.RecordStability(probed.LastCheck, probed.Alive)
 	cur.Alive = probed.Alive
 	cur.HealthExpiresAt = probed.HealthExpiresAt
 	cur.NextCheckAt = probed.NextCheckAt
 	cur.LatencyMs = probed.LatencyMs
 	cur.SpeedKBps = probed.SpeedKBps
 	cur.Anonymity = probed.Anonymity
+	cur.AnonymityEvidence = probed.AnonymityEvidence
 	cur.LastCheck = probed.LastCheck
 	if probed.LastSeen.After(cur.LastSeen) {
 		cur.LastSeen = probed.LastSeen
@@ -616,7 +692,7 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch body.Action {
-	case "probe", "blacklist", "enable", "disable", "remove":
+	case "probe", "blacklist", "enable", "disable", "remove", "pin", "unpin", "retain", "unretain":
 	default:
 		writeError(w, http.StatusBadRequest, errors.New("unknown action"))
 		return
@@ -639,8 +715,12 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 			case "remove":
 				s.nodeWriteGuard.Lock()
 				defer s.nodeWriteGuard.Unlock()
-				if _, err := s.store.Get(r.Context(), id); err != nil {
+				p, err := s.store.Get(r.Context(), id)
+				if err != nil {
 					return err
+				}
+				if p.Retained {
+					return errors.New("node is retained; remove retention before deleting")
 				}
 				if err := s.store.Delete(r.Context(), id); err != nil {
 					return err
@@ -649,7 +729,7 @@ func (s *Server) handleNodesBulk(w http.ResponseWriter, r *http.Request) {
 					s.metrics.RemoveNode(id)
 				}
 				return nil
-			case "blacklist", "enable", "disable":
+			case "blacklist", "enable", "disable", "pin", "unpin", "retain", "unretain":
 				return s.bulkSetState(r.Context(), id, body.Action)
 			case "probe":
 				_, err := s.store.Get(r.Context(), id)
@@ -691,7 +771,7 @@ func (s *Server) bulkProbe(ctx context.Context, ids []string) (int, []map[string
 	// The checker owns concurrency; completed nodes are persisted without waiting for slow peers.
 	s.checker.CheckWithProgress(ctx, proxies, func(batch []model.Proxy) error {
 		for _, p := range batch {
-			if p.LastCheck.IsZero() {
+			if p.CheckSkipped == "" && p.LastCheck.IsZero() {
 				p.LastCheck = s.nowT()
 			}
 			_, results[p.ID] = s.persistProbe(ctx, p)
@@ -750,10 +830,19 @@ func (s *Server) getNode(r *http.Request) (model.Proxy, error) {
 
 // statusForErr maps a store error to an HTTP status.
 func statusForErr(err error) int {
+	if errors.Is(err, selection.ErrForbidden) {
+		return http.StatusForbidden
+	}
+	if errors.Is(err, selection.ErrConflict) {
+		return http.StatusConflict
+	}
+	if errors.Is(err, proxydial.ErrEngineUnavailable) {
+		return http.StatusServiceUnavailable
+	}
 	if errors.Is(err, errImportBatchGone) {
 		return http.StatusGone
 	}
-	if errors.Is(err, errStaleProbe) {
+	if errors.Is(err, errStaleProbe) || errors.Is(err, errCheckSkipped) {
 		return http.StatusConflict
 	}
 	if errors.Is(err, store.ErrNotFound) {
@@ -800,6 +889,8 @@ func sortNodes(ps []model.Proxy, sortKey, dir string) {
 		a, b := ps[i], ps[j]
 		var less bool
 		switch sortKey {
+		case "pinned":
+			less = a.ID < b.ID
 		case "name":
 			less = a.DisplayName() < b.DisplayName()
 		case "status":
@@ -821,10 +912,16 @@ func sortNodes(ps []model.Proxy, sortKey, dir string) {
 			ps[i], ps[j] = ps[j], ps[i]
 		}
 	}
+	if sortKey == "pinned" {
+		sort.SliceStable(ps, func(i, j int) bool { return ps[i].Pinned && !ps[j].Pinned })
+	}
 }
 
 // applyNodePatch merges a partial JSON patch into the proxy.
 func applyNodePatch(p *model.Proxy, body map[string]any) error {
+	if err := patchNodeMetadata(p, body); err != nil {
+		return err
+	}
 	for _, key := range []string{"name", "host", "protocol", "username", "password", "country", "region"} {
 		if value, present := body[key]; present {
 			if _, ok := value.(string); !ok {
@@ -899,10 +996,12 @@ func invalidateNodeHealth(p *model.Proxy) {
 		status = model.StatusBlacklisted
 	}
 	*p = model.Proxy{
+		Pinned: p.Pinned, Retained: p.Retained, Asset: p.Asset, AllowedClientIDs: append([]string(nil), p.AllowedClientIDs...),
 		ID: p.ID, ConfigHash: p.ConfigHash, Name: p.Name,
 		Host: p.Host, Port: p.Port, Scheme: p.Scheme,
 		Username: p.Username, Password: p.Password, Transport: p.Transport,
-		Source: p.Source, SourceID: p.SourceID, UserManaged: p.UserManaged, Country: p.Country, CountryName: p.CountryName, Region: p.Region,
+		Relays: p.Relays,
+		Source: p.Source, SourceID: p.SourceID, Discoveries: p.Discoveries, UserManaged: p.UserManaged, Country: p.Country, CountryName: p.CountryName, Region: p.Region,
 		Enabled: p.Enabled, Status: status, Tags: p.Tags,
 		CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt,
 	}
@@ -932,6 +1031,7 @@ func itoaN(n int) string {
 }
 
 var errStaleProbe = errors.New("node configuration changed during probe")
+var errCheckSkipped = errors.New("check skipped; local checker could not measure proxy availability")
 
 func (s *Server) bulkSetState(ctx context.Context, id, action string) error {
 	s.nodeWriteGuard.Lock()
@@ -941,6 +1041,10 @@ func (s *Server) bulkSetState(ctx context.Context, id, action string) error {
 		return err
 	}
 	switch action {
+	case "pin", "unpin":
+		p.Pinned = action == "pin"
+	case "retain", "unretain":
+		p.Retained = action == "retain"
 	case "blacklist":
 		p.Status = model.StatusBlacklisted
 		p.AutoBlacklisted = false

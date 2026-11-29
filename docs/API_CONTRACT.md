@@ -73,6 +73,10 @@ SQL 会话读取故障返回 `503`，客户端保留令牌等待恢复；明确�
   > `byProtocol` 的 key 是 `protocolLabel(scheme)` 大写化的协议标签(11 种)。未匹配的 scheme 以原始小写串回退。`byTier` 用 `model.SpeedTier(latencyMs)`。
 
 ## 3. Nodes(代理节点)
+
+节点包含 `capabilities: { probe: { supported, reason? }, forward: { supported, reason? }, exports: { [format]: { supported, reason? } }, insecureTLS }`。能力来自实际检测、转发及导出器判断，独立于健康状态。原因码为 `unsupported_protocol`、`unsupported_transport`、`unsupported_plugin`、`unsupported_flow`、`probe_only`、`unsupported_export`。`insecureTLS` 表示节点要求跳过证书校验，是否允许由运行时出站策略决定。
+
+列表及 CSV 导出支持 `capability=probe|forward|export:<format>`，按能力筛选后再排序和分页，总数为筛选后的全量计数。CSV 末尾附加 `probe_supported,forward_supported,export_formats`。订阅与分发复用同一导出能力判断；全池健康统计不改为转发数量。能力筛选表示协议兼容性，地址许可、证书策略和实时连接仍须在实际拨号时满足。
 Node JSON(所有节点响应的单对象 shape):
 ```json
 {
@@ -119,7 +123,9 @@ Node JSON(所有节点响应的单对象 shape):
 - **`sourceId`**：持久化来源身份，供同名来源区分和筛选。
 - **`ipQualityScore` / `ipQualityType` / `asn` / `asOrg`**：对已确认存活节点的出口 IP 离线评分。质量库刷新后自动补评，无需重新测活；评分回填不修改探测时间、计数和健康状态。ASN/ASOrg 来自 ASN MMDB 或 IP2Proxy。未命中风险名单且没有归属信息时保持未知。
 - **`ipQualityStatus`**：`evaluated` 已评分，`no_exit_ip` 未取得出口 IP，`database_unavailable` 质量库未就绪，`unknown` 数据库未覆盖；空字符串用于未检查节点或旧记录。
-- **`status`** — 由 `Proxy.CurrentStatus()` 派生:`blacklisted`/`disabled` 显式优先 → `Enabled=false` → `disabled` → `LastCheck` 零值 → `pending` → `Alive=true` 且健康结果与源 TTL 均未到期 → `healthy`，否则 `unavailable`。
+- **`status`** — 由 `Proxy.CurrentStatus()` 派生:`blacklisted`/`disabled` 显式优先 → `Enabled=false` → `disabled` → `LastCheck` 零值或最近一次检测受阻 → `pending` → `Alive=true` 且健康结果与源 TTL 均未到期 → `healthy`，否则 `unavailable`。
+- **`observation.skipped`** — 最近一次尝试被跳过的原因：`policy_blocked`、`dns_unavailable`、`engine_unavailable` 或 `unsupported_*`。`dns_unavailable` 表示配置的代理 DNS 服务暂不可用；旧版 `tls_policy_blocked` 表示曾因跳过证书参数被拒绝，重新检测会按强制校验实际尝试。跳过只记录尝试详情，不改 `LastCheck`、历史成功失败计数及连续失败次数；该状态不进入当前健康池，也不作为自动清理依据。后续有效检测解除受阻状态。
+- **`latestError`** — 来源刷新保留失败摘要。旧版本丢失摘要时，只从与 `LastCheck` 同时的失败端口连接或目标请求恢复；测速、出口查询失败不用于推断节点失效。
 - **`speedTier`** — `model.SpeedTier(latencyMs)`:`<200`=ultrafast、`<500`=fast、`<1500`=medium、`>=1500`=slow、`<=0`=auto。
 
 端点:
@@ -135,6 +141,7 @@ Node JSON(所有节点响应的单对象 shape):
 - 重复创建同一连接配置、或编辑后的配置与另一节点重复时返回 `409`，保留原记录。修改协议、地址或凭据后清除旧健康结果、出口评分和退避状态，等待重新探测；改名保留健康结果。
 - `DELETE /api/nodes/:id` → 204
 - `POST /api/nodes/:id/probe` → `{ latency, healthy, error }`(单节点健康探测,走 checker)
+  - 策略阻断或协议能力不支持返回 `409`；外部核心暂不可用返回 `503`。读取节点详情可查看已保存的尝试原因。已删除、配置已变或有更新观测时不写入旧结果。
 - `POST /api/nodes/:id/blacklist` → Node(status=blacklisted)
 - `POST /api/nodes/:id/enable` → Node（启用，状态由现有健康结果及有效期决定）
 - `POST /api/nodes/:id/disable` → Node(status=disabled)
@@ -171,6 +178,7 @@ Source JSON:
 }
 ```
 - `GET /api/sources` → Source[]
+- `GET /api/sources/catalog` → `{ name, url, homepage, scheme, extractRegex?, large }[]`。需要登录，提供内置公开来源目录，不抓取或写入来源。管理员和操作员通过原有 `POST /api/sources` 按需添加，查看者不能写入；`large` 提示大型聚合源的检测开销。
 - `POST /api/sources` body:`{ name, url, format, scheme?, timeout_s?, refreshInterval, enabled }` → Source (201)
 - `PUT /api/sources/:id` → Source
 - 来源身份迁移与运行状态更新在存储事务中完成；刷新完成不会覆盖并发禁用、恢复已删除来源。重复创建或迁移到已存在的身份返回 `409`。来源名称、URL 和刷新间隔需通过校验。
@@ -184,14 +192,29 @@ Source JSON:
 - `POST /api/sources/:id/refresh` → `{ job_id }`，等待该来源完成；失败返回错误。来源不存在为 `404`，来源已禁用为 `409`。
 - `POST /api/sources/refresh-all` → `{ job_id }`，异步执行，逐源结果经事件总线上报。
 
+订阅元信息统一应用于 `/api/sub`、`/api/sub/merge` 与非 JSON 分发的八种输出格式。`Profile-Title` 使用 `base64:` 加 UTF-8 Base64；`Content-Disposition` 为中文提供 `filename*` 和 ASCII 文件名回退。`Profile-Update-Interval` 单位为小时，默认 1；带凭据的订阅设置 `Cache-Control: private, no-store`。
+
+`GET/PUT /api/config` 支持 `subscription: {title, updateIntervalHours}`，对应 YAML `subscription.title/update_interval_hours`。管理员可修改；空名称使用原格式默认名称，名称至多 120 字且不能含控制字符，周期为 1–168 小时（旧配置省略或 0 使用默认 1）。部分更新保留未提交字段，保存立即生效。当前直接上游订阅不输出 `Subscription-Userinfo`：节点流量合计不能表示客户用量或额度。
+
 ## 5. Import(粘贴内容)
-- `POST /api/import/parse` body:`{ content: string, format?: "auto"|"raw"|"base64"|"clash"|"json"|"csv" }` →
+- `POST /api/import/parse` body:`{ content: string, format?: "auto"|"raw"|"base64"|"clash"|"json"|"csv"|"free-text", bareScheme?: "http"|"socks5" }` →
   `{ detectedFormat, valid, invalid, duplicate, errors: [{line, content, reason}] }`(预览,不落库)
 - `POST /api/import` body:`{ content, format? }` → `{ imported, valid, invalid, duplicate, nodeIDs: string[], batchID: string }`。`imported` 是保存或更新的唯一节点数，包含池内已存在的节点；`duplicate` 统计输入内重复。`nodeIDs` 是本次保存后的完整身份 ID；不同协议、凭据及传输配置分开。
 - `batchID` 可用于列表、导出和检测，仅在当前中心进程保留 24 小时，最多保留最近 32 批；不存储原始凭据内容。没有有效节点时返回空 `nodeIDs` 和空 `batchID`。批次失效不会删除已导入节点；多中心部署需将这些请求路由至处理导入的实例。
 - 重复导入保留健康、启停和人工名称；导入前读取旧状态失败时停止写入。人工导入与连接配置编辑标记为用户管理，自动失败清理和来源 TTL 清理均保留。
 
+自由文本模式 `free-text` 从正文、Markdown 和代码块提取代理链接与裸 IP:端口；普通 HTTP(S) 页面链接（无显式端口或带路径/查询）被忽略，不抓取外链。裸地址默认 HTTP，可用 `bareScheme` 批量改为 SOCKS5。内容上限 2 MiB（超限 413），最多 10,000 个候选；超过候选数时整批解析失败，不部分写入。
+
+预览额外返回 `existing`（已在库的有效节点数）与 `preview`（前 100 个有效节点的 id/host/port/scheme/name/existing）；不回传认证字段。`duplicate` 仍只计输入内重复。自由文本确认会在写锁内再次查库，跳过已有节点，`imported` 和 `nodeIDs` 只计新入库节点；其它格式保留原更新语义。修改文本、格式或裸地址协议后需重新预览。
+
 ## 6. Health Check / Diagnostics jobs
+
+`GET/PUT /api/config` 支持 `checkTargets: [{url,status,bodyContains}]`，对应 YAML `checker.targets: [{url,status,body_contains}]`。最多 6 个目标，有配置时替代旧 `speedtest_url` 与备用列表；空数组恢复旧目标。状态码为 0（任意 2xx）或 200–299；文本匹配区分大小写，文本不超过 4096 字节，响应读取上限为 64 KiB。204 和 `/generate_204` 不允许正文断言。保存后下一轮生效，执行中的任务固定使用启动时快照。已有本地健康记录保留原观测，复测后替换。
+
+探测机的 `check_targets` 使用同样对象，优先于该机器的旧 `targets`。未配置独立条件时，旧 `targets` 非空继续覆盖全局；否则继承全局。结果的 `parameters.check_targets` 保存实际断言，修改条件会取消旧轮次并使旧结果失效。任一目标通过仍判本轮可用，失败详情记录具体目标，不将单个目标返回的 403 或限流当作全局拉黑证据。
+
+匿名度不能由普通响应头确定。当前检查器返回 `unknown`；旧库中没有请求回显证据的标签也按未知呈现和筛选，原始字段保留供兼容读取。真实匿名度检测需受控请求回显；TLS 与响应断言通过也不证明节点不会记录流量。
+
 - `POST /api/check` → `{ job_id }`。可带 `?batch=<batchID>` 只检测本次导入；任务独立于 HTTP 请求继续执行。相同范围正在运行时返回已有 ID，不同范围正在运行时返回 `409`，请求不会悄悄改变范围。省略 `batch` 保持全池检查入口。
 - `GET /api/check/active` → `{ job_id, done, total, healthy, unhealthy }` | `{}` 无任务
 - `GET /api/check/active?job_id=<id>` → `{ job_id, done, total, healthy, unhealthy, persisted, skipped, running, err? }`。支持当前任务和最近一次结束结果；重启或结果已被新任务替换时返回 `404`。不带参数的旧接口保持原行为。
@@ -225,6 +248,8 @@ Source JSON:
 - `GET /api/diagnostics/problematic?limit=5` → Node[]（只包含有探测失败记录的节点，按失败率排序）
 - `GET /api/diagnostics/top-traffic?limit=5` → Node[](按 downloadTotal 排序)
 - `GET /api/diagnostics/error-distribution` → `[{ type, count }]`(聚合 latestError 分类:"Connection Timeout"、"Connection Refused"、"SSL Error"、"DNS Resolution"、"Other")
+- `GET /api/diagnostics/check-coverage` → `{ total, healthy, failed, pending, expired, unsupported, blocked, disabled, blacklisted }`。需登录；分类互斥，后八项之和等于 `total`。顺序为停用、黑名单、本机不支持、受阻、未测、当前健康、成功过期、最近失败。`unsupported` 结合本机原生能力和已配置外部核心；`blocked` 包含最近跳过及旧记录中的地址策略阻断。它描述当前全池，不能替代某次批次的成功率。
+  - 错误分布排除受阻和当前不支持的节点；`context deadline exceeded` 与 `timed out` 归为连接超时。
 - `GET /api/diagnostics/latency-distribution` → `[{ range, count }]`(带:0-50、50-100、100-150、150-200、200+)
 - `POST /api/diagnostics/reconnect` → `{ ok: true }`(no-op 标记;UI 用)
 
@@ -284,11 +309,29 @@ Settings JSON(设置页整体保存该对象):
 
 `GET /api/config` 的 `requiresReload` 为只读状态。设置页刷新后仍显示待重启提示；不会把重新应用 hook 当作监听器已重启。设置页的“撤销修改”恢复最近读取或保存的值，不发送写请求。
 
+### 出站地址许可
+
+`outbound.allowInsecureProxyTLS` 默认 false，拒绝上游节点中的 `skip-cert-verify` 设置。管理员可显式允许，保存后重启；目标 HTTPS 的证书校验始终启用。探测机在本地文件设置 `allow_insecure_proxy_tls`，中心下发任务不改变该许可。
+
+`GET/PUT /api/config` 增加 `outbound: { proxyAllowedCIDRs, fetchAllowedCIDRs }`。两个字段均为 CIDR 字符串数组，默认空数组，只允许公网地址。管理员可变更许可；操作员可原样提交已有值，但改变许可返回 403。省略对象或对象中的字段保留原值，空数组清除对应许可，`null` 对象返回 400。每项最多 64 个 CIDR，非法格式返回 400，不持久化任何改动。保存后需重启，`requiresReload` 与启动配置比较。
+
+`proxyAllowedCIDRs` 允许中心端的检查器和入口连接相应内网代理服务器；`fetchAllowedCIDRs` 允许来源、地理查询及质量数据库下载访问相应网段。公开订阅合并保持仅公网，不使用这两项内网许可。拨测、转发及直连下载使用已验证 IP，TLS 仍保留原始服务器名称；来源与数据库下载的代理行为见下节。重定向每次连接继续受限。客户端业务目标仍由入口自己的目标策略控制，不能用代理服务器许可扩大业务目标权限。
+
+远程探测机在本地 `probe.yaml` 设置 `proxy_allowed_cidrs` 和 `fetch_allowed_cidrs`。中心端运行设置不提供这些字段，不能通过更换来源查询地址扩大探测机内网访问范围。控制器地址由探测机本地配置明确指定，独立于任务和来源查询策略。
+
+
+### 下载代理配置
+
+`outbound.fetchProxy` 对应 YAML `outbound.fetch_proxy`：空值或 `auto` 使用环境变量及 Windows 手动系统代理，`direct` 强制直连，HTTP/HTTPS/SOCKS5/SOCKS5H URL 使用固定代理。仅管理员可修改；部分更新保留未提交值。变更后 `requiresReload=true`，直到重启使用已保存配置。
+
+代理 URL 不接受认证信息、路径或查询参数；错误不会回显地址中的凭据。需要认证时由启动环境提供。该设置用于来源、GeoIP 和 IP 质量数据下载，不改变入口及拨测线路。代理模式的域名解析和最终网络访问交给可信代理；直连保留实际 IP 校验。使用说明见 [下载代理](DOWNLOAD_PROXY.md)。
+
+
 ### 自动清理策略与执行结果
 
-`GET/PUT /api/config` 增加 `cleanup: { enabled, failures, afterSeconds, cooldownSeconds }`。默认启用，分别为连续失败 3 次、失败观察 1800 秒、来源重入冷却 86400 秒。失败次数范围为 2～100；两个时间范围为 60～2592000 秒。策略保存后热生效，省略字段保留原值，显式 `enabled: false` 停用清理。
+`GET/PUT /api/config` 增加 `cleanup: { enabled, failures, afterSeconds, cooldownSeconds, offlineGraceSeconds }`。默认启用，分别为连续失败 3 次、失败观察 1800 秒、来源重入冷却 86400 秒。失败次数范围为 2～100；两个时间范围为 60～2592000 秒。`offlineGraceSeconds` 默认 0（严格保护），显式设置 3600～2592000 秒允许长期离线探测点退出保护。策略保存后热生效，省略字段保留原值，显式 `enabled: false` 停用失败节点清理；节点 TTL 清理仍独立执行。
 
-每轮本地检测结束及 reaper 周期执行。只删除持续探测失败的自动来源节点；失败观察时间按首个连续失败至最近一次失败计算。一次成功即重置观察窗口。手动管理、人工停用、人工拉黑、活跃连接与租约、不支持的协议会保留。任何启用探测点缺少当前有效的失败结论时，也保留节点。
+每轮本地检测结束及 reaper 周期执行。只删除持续探测失败的自动来源节点；失败观察时间按首个连续失败至最近一次失败计算。一次成功即重置观察窗口。手动管理、人工停用、人工拉黑、活跃连接与租约、不支持的协议会保留。默认情况下，任何启用探测点缺少当前有效的失败结论时，也保留节点。开启离线宽限后，从最近心跳与最近启用时间的较晚者计算；到期只解除该探测点对未知、过期等结果的保护，仍有效的健康结果继续保护节点，不改写任何检测状态。探测点恢复心跳立即重新参与保护。旧记录缺少上述时间时继续保护，收到心跳或重新启用后开始计时。
 
 `GET /api/nodes/cleanup-status` 返回 `{ lastRun, removed, protected, error? }`，表示当前进程最近一次清理。尚未执行时 `lastRun` 为零时间；重启后该摘要重置。详细清理结果也进入日志。冷却记录持久化并纳入备份；重启不会清除冷却。人工导入可重新添加节点。
 
@@ -341,6 +384,8 @@ entry:
 设置页新增密钥发送 `replace: false`。同名替换先显示确认，成功后清空输入并重新隐藏密钥；删除失败保留确认框。导入配置后重新读取密钥，角色失去管理员权限时卸载密钥面板。删除最后一个密钥且没有全局入口口令，会恢复原有的免认证代理模式，删除确认会说明此行为。分发接口仍要求会话或有效的 `X-API-Key`。
 
 ## 8c. 存储后端 (Storage Backends)
+
+命名入口使用管理员字段 `listenerProfiles`，配置、权限、端口限制、筛选和重启契约见 [独立监听器策略](LISTENER_PROFILES.md)。它与旧客户端密钥 API 分别管理；策略密钥不会自动授权分发。`GET /api/health.listener.profiles` 显示实际绑定的策略端口。
 
 Astroxy 的存储层支持 4 种后端,通过 `config.yaml` 的 `store.driver` 字段选择。此节为运维配置契约;运行时查询语义见 [ARCHITECTURE.md · 存储后端](ARCHITECTURE.md#存储后端-storage-backends)。
 
@@ -525,6 +570,8 @@ subconverter 风格:拉取外部订阅 URL + 本地池节点,合并后输出。
 
 ## 9a. Distribute(分发)
 
+订阅、合并订阅与分发新增 `format=sing-box|mihomo`，分别输出原生 JSON/YAML；对应版本、参数范围和模板约束见 [原生客户端配置](CLIENT_CONFIGS.md)。`GET/PUT /api/config` 的管理员字段 `subscriptionTemplates: { singBox, mihomo }` 持久化并热生效，非管理员不返回内容且修改返回 403。新格式的候选计数使用对应原生生成器校验；无效凭据或未支持的参数不占用输出数量。
+
 distributor 模式的核心出口，proxy 模式下同样可用。`/api/distribute` 与 `/api/distribute/stats` 受保护，鉴权接受会话和客户端 `X-API-Key`。`/distribute/refresh` 仅重测请求中的节点，不重新抓取来源。三个端点共享按 IP 的令牌桶限流，超限返回 429 和 `Retry-After`。
 
 ### `GET /api/distribute` — 选中节点并按格式输出
@@ -540,9 +587,16 @@ distributor 模式的核心出口，proxy 模式下同样可用。`/api/distribu
 | `tier` | `ultrafast`/`fast`/`medium`/`slow`/`auto` | — | 后过滤(匹配 `model.SpeedTier(p.LatencyMs)`) |
 | `anonymity` | `transparent`/`anonymous`/`elite`/`unknown` | — | `unknown` 包含未设置匿名度的记录，与节点 DTO 一致 |
 | `source` | string | — | `store.Filter.Source`(按源名) |
+| `probe_view` | `local` 或探测点 ID | `local` | 按该地点的有效健康结果、延迟和出口选择；不回退到其他地点 |
+| `unique_exit_ip` | boolean | `false` | 按已知出口去重后选择；不删除池内节点 |
+| `unknown_exit_ip` | `exclude` / `include` | `exclude` | 仅与出口去重同时使用，未知出口不计为独立 IP |
 | `group` | `country-US` / `tier-fast` / `protocol-vmess` | — | 候选集生成后再按生成组标签过滤(与 `/api/sub` 同标签空间) |
 
-候选节点必须启用、健康结果未过期、源 TTL 未到期，且不在禁用或黑名单状态。`proxydial.Exportable` 判断默认外部客户端格式的支持能力；SOCKS4 不在该集合内。入口转发另用 `Forwardable` 判定。
+候选节点必须启用、所选视角健康结果未过期、源 TTL 未到期，且不在人工禁用或黑名单状态。具体格式使用对应生成器的能力过滤，JSON 使用默认 Clash 能力；SOCKS4 因而不能进入 JSON/Clash，但可使用其支持的 plain 格式。入口转发另用 `Forwardable` 判定。远端可用允许本地自动隔离的节点通过外部客户端使用，不影响本机转发。
+
+`probe_view`、`unique_exit_ip`、`unknown_exit_ip` 同时适用于 `/api/sub`、`/api/sub/meta`、`/api/distribute`、`/api/distribute/stats`。不存在的探测点返回 404，停用探测点返回 400，无有效结果返回空集合。远端视角不能与 `alive=false` 或包含停用节点组合。地区、条件、来源 IP 或节点配置变化导致结果失效时，不回退到本地。出口不同则清空本地出口的国家和质量数据；匿名度视角也保持未知。分发对象和响应附带 `healthView`，健康、延迟、出口来自该视角，累计检测和转发计数仍为本地历史。
+
+顺序为生命周期/所选视角、筛选、格式能力、排序及出口去重、数量上限。IP 以解析后的标准形式比较，IPv4 映射 IPv6 视为同一出口。保留排序最优的同出口候选，默认按最低延迟；未知出口默认排除，显式包含时各自保留但不算已知独立 IP。分发 JSON 新增 `returned`、`uniqueExitIPs`、`unknownExitIPs`；`total` 是应用出口策略后的候选数量。订阅和分发下载响应提供 `X-Astroxy-Candidate-Count`、`X-Astroxy-Node-Count`、`X-Astroxy-Unique-Exit-IPs`、`X-Astroxy-Unknown-Exit-IPs`，远端订阅另提供 `X-Astroxy-Probe-View`。
 
 选择时从候选集移除已选节点，`count` 不会因重复选择而缩水。`total` 为候选总数，`nodes` 为本次选择结果。`round-robin` / `top-n` 按本次候选顺序取前 N 个，不保存跨请求游标；需要每次变化时使用 `random` 或 `weighted`。
 
@@ -735,6 +789,8 @@ distributor 模式的核心出口，proxy 模式下同样可用。`/api/distribu
 
 任务状态为 `running`、`complete`、`cancelled`。`total/done/healthy/unhealthy/skipped` 均是本轮计数，已跳过与不可用分开。探测机状态为 `online/offline/disabled`；45 秒无心跳视为离线。
 
+探测点附带 `enabled_since`、`cleanup_protection` 和可选 `cleanup_grace_until`。保护原因包括 `strict`、`online`、`disabled`、`grace`、`grace_expired`、`awaiting_heartbeat`。这些字段由中心计算，客户端不能指定计时起点；与心跳状态及每个结果有效期独立。
+
 每轮优先检查未测或配置、来源 IP、检测参数已变化的节点，其余按中心记录的 `checked_at` 从旧到新排序；同时间按节点 ID 排序。`GET /api/probes` 的 `run.pace` 为派生可选字段，含 `processed_per_second`、`estimated_total_s`、`remaining_s`、`freshness_window_s` 和 `coverage_limited`。至少运行 5 秒且 `done > 0` 才提供；速率包含跳过项。运行中离线或停用、已取消任务不提供估计，完成任务使用固定结束时间。预计总耗时超过有效窗口时 `coverage_limited=true`，结果有效期不因此延长。
 
 可编辑设置为 `name`、`region`、`expected_ip`、`interval_s`、`enabled`、`controller`、`source_ip_urls`、`targets`、`echo_urls`、`timeout_s` 和 `concurrency`。创建时始终启用。`controller` 用于生成部署配置，远程地址必须使用 HTTPS；回环地址允许 HTTP。旧 API 调用可省略，但部署前必须填写。三组 URL 各最多 6 个，必须是无用户名、密码及 fragment 的 HTTP(S) 地址。`targets` 空数组或 null 表示继承中心端；`echo_urls` null 表示继承、空数组表示关闭。`source_ip_urls` null 保留探测端文件值，空数组恢复默认服务。`timeout_s` 为 0（默认 5 秒）或 1～30 秒；`concurrency` 为 0（默认 8）或 1～8。检测目标、出口查询或超时改变时取消当前任务，旧结果失效；并发改变在下一轮应用。
@@ -755,3 +811,76 @@ Worker 路径仅使用该探测机的 `Authorization: Bearer <token>`，管理�
 ## 测试
 - 后端:为新包扩展测试(auth、eventbus、entry stub、metrics、logbuf、region map、status 派生、import parser、sources CRUD、ipquality 评分、proxydial 握手、sub URI 还原)。httptest + mem store 集成测。新代码覆盖率 ≥80%。
 - 前端:Vitest(devDep)测 `lib/api.ts`(mock fetch)与关键 helper。`npm run build`(静态导出)必须通过。
+
+
+## 节点近期稳定性
+
+节点 DTO 的 `stability` 为 `{samples,successes,transitions,since,until}`。最多 32 次、24 小时内的本地检测；无样本时计数为 0、时间为 null。`transitions` 统计相邻样本的成功/失败切换，不是持续在线率或流量请求成功率。远端订阅视角不返回本地样本作为远端证据。节点详情显示实际覆盖时间。
+
+入口的加权与新粘性选点结合主动样本成功比例和近期被动建连 EWMA，至少 4 个样本才降权。被动数据沿用内存计数器生命周期，重启后重新积累，15 分钟无数据回到未知；主动历史持久化，24 小时外不参与评分。未知样本不伪造为失败。目标连接拒绝不增加全局建连失败计数，目标站业务 HTTP 403 也不等于代理 TCP 故障。
+
+
+### 场景检测与筛选
+
+中心设置新增 `scenarios`；探测点同名字段 `null` 继承、`[]` 关闭。节点及地区结果返回带模板、状态与有效期的 `scenarios`。订阅、分发新增 `scenario=<名称>`，仅选有效成功结果；metadata 的 `scenarios` 为当前视角配置的名称列表。完整字段、结果解释、资源预算见 [场景检测](SCENARIO_CHECKS.md)。
+
+
+### 来源贡献
+
+来源读写新增 `extractRegex`；列表返回 `lastYield`、`associatedCount`、`scoredCount`、`highQualityCount`、`consecutiveErrors`、`qualityUpdatedAt`。节点返回 `discoveries`，`sourceId` 筛选全部发现关系。旧 `source` 筛选语义保持。字段计数与提取限制见 [来源贡献](SOURCE_CONTRIBUTION.md)。
+
+
+### 告警、请求调试与 PAC
+
+- `alerts` 设置和 `GET /api/alerts` 仅管理员可用，接收地址在配置导出中脱敏。投递语义见 [Webhook 告警](WEBHOOK_ALERTS.md)。
+- `POST /api/nodes/{id}/request` 支持受限 GET/HEAD 调试，沿用操作员权限，详见 [请求调试](REQUEST_DEBUGGER.md)。
+- `GET /api/sub/pac` 使用订阅令牌和实际监听器生成 PAC，详见 [PAC 配置](PAC.md)。
+
+
+### 外部核心、中转链与探测权限
+
+- 管理员 `engine` 设置包含 `enabled`、`path`（sing-box）、`xrayPath`（Xray）、`maxProcesses`、`batchSize`，保存后重启生效。启用时至少提供一个核心的绝对路径；两种核心共用进程上限。YAML 字段对应 `path`、`xray_path`、`max_processes` 和 `batch_size`。非管理员不可修改或读取核心路径。能力 DTO 按实际运行引擎计算，见 [外部核心](OUTBOUND_ENGINE.md)。
+- 节点更新 `relayIds` 设置按顺序排列的中转快照；身份改变后使用响应中的新 `id`，见 [中转链](RELAY_CHAINS.md)。
+- 探测点 `scope` 指定全部、来源或节点集合；省略更新保留，空指定集合拒绝全池回退，见 [授权范围](PROBE_SCOPE.md)。
+- 节点列表的 API 参数和排序语义保持；可索引分页及后端支持范围见 [存储查询](STORAGE_QUERIES.md)。
+
+## 工作台节点整理与资产
+
+- 节点 DTO/PUT 增加 `pinned`、`retained`（布尔）和 `asset`。`sort=pinned` 让已置顶节点优先，组内按 ID 排序；只影响网页列表，不改变健康或转发权重。批量操作增加 `pin/unpin/retain/unretain`。
+- 保留节点继续检测，但免于失败清理及来源 TTL 清理。人工 DELETE 返回 409，批量删除逐项报错，需先解除保留。重新抓取、重新导入、连接参数编辑及备份恢复保留这些字段。
+- 节点和来源的 `asset` 使用 `{vendor,costMinor,currency,billingCycle,expiresAt,notes}`。`costMinor` 为非负整数最小货币单位（上限 9e12），有费用必须指定三字母大写币种；周期为 `once/monthly/yearly` 或空，时间为 RFC3339。省略 asset 保留，提交对象整体替换，null 清空。来源费用不摊算或复制到节点。
+- `GET /api/assets/due` 返回 `{items:[{kind,id,name,asset}],total}`，包含已经到期及 30 天内到期的节点/来源，按期限排序，最多返回 100 条。需要管理会话；合同到期不自动改健康、删除或停用。
+- `/api/sub`、`/api/sub/merge`、`/api/distribute`、`/api/nodes/export` 支持 `name_template`，占位符为 `{{flag}} {{cc}} {{ip_type}} {{latency}} {{seq}} {{name}}`。模板最多 240 字，未知占位符 400；输出清理控制字符/配置分隔符，重复名称追加序号。模板只应用本次输出，不改存储身份或连接配置；空模板保留原行为。网页订阅与分发页面可填写。
+
+
+## 工作台与客户访问增量
+
+使用流程、配额语义和 CLI 见 [工作台指南](WORKBENCH_USAGE.md)。
+
+| 接口 | 权限与结果 |
+|---|---|
+| GET/POST `/api/entry/clients` | 管理员列举/创建客户；新密钥一次性返回，持久记录仅含哈希 |
+| PUT `/api/entry/clients/{id}` | 管理员按稳定 ID 改名和 policy；限制变化关闭活动隧道 |
+| POST `/api/entry/clients/{id}/rotate-key` | 轮换密钥，客户 ID 和用量保持 |
+| GET `/api/entry/clients/{id}/usage` | 已确认 upload/download、reserved、quota、账期 |
+| GET `/api/entry-sub?entry=...&format=...&key=...` | 客户 Key 鉴权，只输出统一入口配置及该客户用量；不使用独立下载授权 |
+| GET `/api/client/receipts` | 本客户最近 100 个回执；有效期 10 分钟 |
+| POST `/api/feedback` | receipt、nodeId、target、cooldownSeconds；归属不符 403、限频/容量 429 |
+| GET `/api/sessions` | 本客户租约的 ID、generation、出口、到期及路由条件 |
+| POST `/api/sessions/{id}/rotate` | generation + idempotencyKey；无不同已知出口或旧版本 409 |
+| GET/DELETE `/api/connections[/{id}]` | 读取活动连接或取消指定 ID；查看者隐去客户身份和来源 |
+| POST `/api/connections/close` | 按固定 ids 关闭，最多 500 项，幂等 |
+| POST `/api/route/dry-run` | target/profile/clientId/username，只读评估运行规则 |
+
+反馈/会话支持 `X-API-Key` 和 `profile`；管理会话额外提供 clientId。分发的 `target` 启用目标冷却筛选并返回 receipts。`protocol` 接受逗号分隔协议，`qualityType` 限制质量类型，`client=env` 仅返回可由环境变量代理使用的简单节点。
+
+客户 policy 字段：disabled、expiresAt、operations、selection、groupId、blockedDomains、maxConnections、maxNetworkConnections、quotaBytes、periodStart、periodDays、bytesPerSecond。operations 缺省为兼容权限，空列表为全部拒绝。quotaBytes 缺省不限、0 禁流量；并发与速率 0 表示不限。非管理员不能修改节点 allowedClientIds。
+
+
+工作台客户接口 `GET/POST /api/entry/clients`、`PUT /api/entry/clients/{id}`、`POST /api/entry/clients/{id}/rotate-key` 和 `GET /api/entry/clients/{id}/usage` 接受可选 `profile` 查询参数（监听器 ID 或名称）。省略时使用默认入口；客户 ID 不能跨监听器操作。`/api/entry-sub` 同样支持 `profile`，输出相应客户用量。业务及分发 API 的 `profile` 用于选择同一运行监听器。
+
+`listenerProfiles[].id` 是持久身份。网页修改监听器时回传该字段，改名不改变客户 ID 和租约命名空间；旧配置自动建立兼容身份。专用客户 API 热更新密钥/策略，监听端口与路由仍需重启。监听器通用表单保留已托管的哈希凭据，停用、改名和轮换使用客户接口。
+
+### 代理服务器 DNS
+
+管理员可通过 `outbound.proxyDNS` 保存独立 DoH 地址，对应 YAML `outbound.proxy_dns`。留空使用系统 DNS；非空必须是 IP 主机的 HTTPS URL，不能带凭据、查询参数或片段，端点也须符合代理地址许可。保存后 `requiresReload=true`，部分更新保留已有字段；非管理员修改返回 403。此设置用于检测、入口与请求调试的代理地址解析，不改变来源下载线路。探测端在本地 `probe.yaml` 配置顶层 `proxy_dns`。

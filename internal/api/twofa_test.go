@@ -77,9 +77,9 @@ func Test2FAEndToEnd(t *testing.T) {
 	w := do(s, "POST", "/api/auth/login", "", []byte(`{"username":"2fa-user","password":"pw"}`))
 	require.Equal(t, http.StatusOK, w.Code, "login body: %s", w.Body.String())
 	var step1 struct {
-		Requires2FA   bool   `json:"requires_2fa"`
+		Requires2FA    bool   `json:"requires_2fa"`
 		ChallengeToken string `json:"challenge_token"`
-		Token         string `json:"token"`
+		Token          string `json:"token"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&step1))
 	assert.True(t, step1.Requires2FA, "TotpEnabled user must get requires_2fa=true")

@@ -7,7 +7,6 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/probe"
-	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
 func WithActiveLookup(lookup func(string) int) Option {
@@ -78,16 +77,16 @@ func (s *Scheduler) cleanupUnavailable(ctx context.Context) (CleanupStatus, erro
 			p.LastCheck.Sub(p.ProbeFailureSince) < time.Duration(cfg.Cleanup.AfterS)*time.Second {
 			continue
 		}
-		if p.UserManaged || p.Source == "manual" || manualSources[p.SourceID] || !p.Enabled ||
+		if p.CheckBlockReason() != "" || p.Retained || p.UserManaged || p.Source == "manual" || manualSources[p.SourceID] || !p.Enabled ||
 			p.Status == model.StatusDisabled || p.Status == model.StatusBlacklisted && !p.AutoBlacklisted ||
-			p.ActiveConnections > 0 || s.activeLookup != nil && s.activeLookup(p.ID) > 0 || !proxydial.Probeable(p) ||
+			p.ActiveConnections > 0 || s.activeLookup != nil && s.activeLookup(p.ID) > 0 || !s.probeable(p) ||
 			s.leaseLookup != nil && s.leaseLookup(p.EgressIP) > 0 {
 			status.Protected++
 			continue
 		}
 		candidates = append(candidates, p)
 	}
-	remote := &probe.Service{Store: s.store, Now: s.clock.Now, Parameters: cfg.ProbeParameters}
+	remote := &probe.Service{Store: s.store, Now: s.clock.Now, Parameters: cfg.ProbeParameters, OfflineCleanupGrace: time.Duration(cfg.Cleanup.OfflineGraceS) * time.Second}
 	protected, err := remote.CleanupProtection(ctx, candidates)
 	if err != nil {
 		return status, err

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	shadowsocks "github.com/shadowsocks/go-shadowsocks2/core"
 	"github.com/shadowsocks/go-shadowsocks2/socks"
-	"github.com/Stargazing-Studio/Astroxy/internal/model"
 )
 
 // TestMain disables go-shadowsocks2's shared salt-replay bloom filter by

@@ -28,6 +28,7 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/checker"
 	"github.com/Stargazing-Studio/Astroxy/internal/clash"
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
+	"github.com/Stargazing-Studio/Astroxy/internal/download"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/ipquality"
@@ -35,13 +36,17 @@ import (
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 	"github.com/Stargazing-Studio/Astroxy/internal/nodelock"
+	"github.com/Stargazing-Studio/Astroxy/internal/outboundengine"
 	"github.com/Stargazing-Studio/Astroxy/internal/probe"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/scheduler"
+	"github.com/Stargazing-Studio/Astroxy/internal/selection"
 	"github.com/Stargazing-Studio/Astroxy/internal/source"
 	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
+	"github.com/Stargazing-Studio/Astroxy/internal/usage"
 	"github.com/Stargazing-Studio/Astroxy/internal/web"
 )
 
@@ -78,6 +83,9 @@ func (a *ipqualityAdapter) Evaluate(ctx context.Context, ip string) checker.Qual
 
 // run is the entrypoint; split out for testability.
 func run(args []string) int {
+	if len(args) > 0 && (args[0] == "exec" || args[0] == "env") {
+		return runClientCLI(args[0], args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "probe" {
 		return runProbe(args[1:])
 	}
@@ -136,10 +144,42 @@ func run(args []string) int {
 	// the corresponding signal; all-empty disables scoring (the evaluator stays
 	// disabled and the checker skips step 5).
 	qualityEval := ipquality.New()
+	proxyPolicy, err := netguard.NewWithDNS(cfg.Outbound.ProxyAllowedCIDRs, cfg.Outbound.ProxyDNS)
+	if err != nil {
+		appLog.Errorf("outbound: %v", err)
+		return 1
+	}
+	defer proxyPolicy.CloseIdleConnections()
+	fetchPolicy, err := netguard.New(cfg.Outbound.FetchAllowedCIDRs)
+	if err != nil {
+		appLog.Errorf("outbound: %v", err)
+		return 1
+	}
+	downloadTransport, err := download.New(fetchPolicy, cfg.Outbound.FetchProxy)
+	if err != nil {
+		appLog.Errorf("download proxy: %v", err)
+		return 1
+	}
+	defer downloadTransport.CloseIdleConnections()
 	// Checker.
+	var engine proxydial.OutboundEngine
+	if cfg.Engine.Enabled {
+		core, err := outboundengine.New(context.Background(), cfg.Engine, proxyPolicy, !cfg.Outbound.AllowInsecureProxyTLS, func(ctx context.Context) ([]model.Proxy, error) { return st.List(ctx, store.Filter{}) })
+		if err != nil {
+			appLog.Errorf("engine: %v", err)
+			return 1
+		}
+		defer core.Close()
+		engine = core
+	}
 	chk := checker.New(cfg.Checker.Concurrency, cfg.Checker.TimeoutS,
 		cfg.Checker.SpeedtestURL, cfg.Checker.DownloadBytes,
+		checker.WithEngine(engine),
 		checker.WithGeoResolver(resolver),
+		checker.WithEndpointPolicy(proxyPolicy),
+		checker.WithTLSVerification(!cfg.Outbound.AllowInsecureProxyTLS),
+		checker.WithTargets(cfg.Checker.Targets),
+		checker.WithScenarios(cfg.Checker.Scenarios, fetchPolicy),
 		checker.WithSpeedtestFallbacks(cfg.Checker.SpeedtestFallbacks),
 		checker.WithEchoURLs(cfg.Checker.EgressEchoURLs),
 		checker.WithQualityEvaluator(&ipqualityAdapter{e: qualityEval}),
@@ -155,6 +195,7 @@ func run(args []string) int {
 			}
 		}),
 		ipquality.WithUpdaterUserAgent(cfg.UserAgent),
+		ipquality.WithUpdaterClient(&http.Client{Transport: downloadTransport, Timeout: 90 * time.Second}),
 		ipquality.WithUpdaterLogger(func(format string, args ...any) {
 			appLog.Infof("ipquality: "+format, args...)
 		}),
@@ -175,7 +216,7 @@ func run(args []string) int {
 	// refresh all read the same set. Building from the store (not cfg.Sources)
 	// means a source deleted via the API stays deleted across restarts instead of
 	// being re-seeded from config.yaml.
-	fetcher := source.NewHTTPFetcher(cfg.UserAgent)
+	fetcher := source.NewHTTPFetcherWithTransport(cfg.UserAgent, downloadTransport)
 	if err := seedSources(st, cfg); err != nil {
 		appLog.Errorf("seed sources: %v", err)
 		return 1
@@ -267,7 +308,7 @@ func run(args []string) int {
 	// bbolt-backed lease store that snapshots leases on shutdown and restores
 	// them on startup. Empty path = pure in-memory (default, no-op).
 	var leaseStore *sticky.BoltLeaseStore
-	if cfg.Entry.Sticky.Enabled && cfg.Entry.Sticky.LeaseStorePath != "" {
+	if (cfg.Entry.Sticky.Enabled || len(cfg.Entry.Profiles) > 0) && cfg.Entry.Sticky.LeaseStorePath != "" {
 		ls, err := sticky.OpenBoltLeaseStore(cfg.Entry.Sticky.LeaseStorePath)
 		if err != nil {
 			appLog.Errorf("open lease store: %v", err)
@@ -281,6 +322,8 @@ func run(args []string) int {
 	// Entry listener (HTTP CONNECT + SOCKS5). Constructed unconditionally so the
 	// health endpoint reports listener state; Start is a no-op when disabled.
 	entryOpts := []entry.Option{
+		entry.WithProxyPolicy(proxyPolicy),
+		entry.WithTLSVerification(!cfg.Outbound.AllowInsecureProxyTLS),
 		entry.WithBlacklister(storeBlacklister{st: st, guard: nodeWriteGuard}),
 		entry.WithEventBus(bus),
 		entry.WithLogger(appLog),
@@ -290,7 +333,11 @@ func run(args []string) int {
 		mtr = metrics.New(24) // 24-bucket traffic time-series.
 		entryOpts = append(entryOpts, entry.WithRecorder(mtr))
 	}
-	entrySvc := entry.New(entryRuntimeConfig(cfg), &storeNodeSource{st: st}, entryOpts...)
+	entryOpts = append(entryOpts, entry.WithEngine(engine))
+	entryOpts = append(entryOpts, entry.WithConnectionLogs(logs), entry.WithUsage(&usage.Ledger{Store: st}))
+	var srv *api.Server
+	groupRuntime := &selection.Runtime{Store: st, View: func() selection.ViewProjector { return srv.ProbeViewProjector() }}
+	entrySvc := entry.New(entryRuntimeConfig(cfg), &storeNodeSource{st: st, engine: engine, groups: groupRuntime}, entryOpts...)
 
 	// Scheduler.
 	// Lease-aware reaping: when sticky is enabled, hand the scheduler a live
@@ -300,7 +347,7 @@ func run(args []string) int {
 	// falls back to store.DeleteStale unchanged. Gated on Enabled so an
 	// operator who disabled sticky never pays the per-tick List+walk cost.
 	var leaseLookup func(egressIP string) int64
-	if cfg.Entry.Sticky.Enabled {
+	if cfg.Entry.Sticky.Enabled || len(cfg.Entry.Profiles) > 0 {
 		leaseLookup = entrySvc.LeaseLoadStats().Count
 	}
 	// nodeWriteGuard is the ONE node read-modify-write lock shared by the
@@ -330,7 +377,7 @@ func run(args []string) int {
 		ReaperInterval:   time.Duration(cfg.Scheduler.ReaperIntervalS) * time.Second,
 		DisableFetch:     !cfg.AutoRefresh,
 		Cleanup:          *cfg.Scheduler.Cleanup,
-		ProbeParameters:  probe.Parameters{Targets: append([]string{cfg.Checker.SpeedtestURL}, cfg.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), cfg.Checker.EgressEchoURLs...)},
+		ProbeParameters:  probe.Parameters{Scenarios: cfg.Checker.Scenarios, CheckTargets: cfg.Checker.Targets, Targets: append([]string{cfg.Checker.SpeedtestURL}, cfg.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), cfg.Checker.EgressEchoURLs...)},
 	}, schedOpts...)
 
 	// API server. The per-IP rate limiter protecting the /distribute read
@@ -339,8 +386,9 @@ func run(args []string) int {
 	// sweeper that prunes idle buckets is started below once the server exists.
 	// Declared before New so the config-save hook closure below can call
 	// srv.SetSubToken on the live server.
-	var srv *api.Server
+
 	srv = api.New(st, sched, cfg, *cfgPath,
+		api.WithRestoreCallback(groupRuntime.Invalidate),
 		api.WithClashOptions(clash.Options{URLTestURL: cfg.Checker.SpeedtestURL}),
 		api.WithAuth(authenticator),
 		api.WithSubToken(cfg.Auth.SubToken),
@@ -350,6 +398,7 @@ func run(args []string) int {
 		api.WithEntry(entrySvc),
 		api.WithKeyManager(entrySvc),
 		api.WithChecker(chk),
+		api.WithEngine(engine),
 		api.WithDistributeRateLimit(cfg.API.DistributeRate, cfg.API.DistributeBurst),
 		// Share the live source.Manager + HTTP fetcher with the API so a Sources
 		// admin-page create/update/delete can hot-rebuild the in-memory source set
@@ -380,10 +429,13 @@ func run(args []string) int {
 		// it; failing the whole save would surface a 500 for an otherwise-good
 		// commit and confuse the operator.
 		api.WithConfigSaveHook(func(updated *config.Config) error {
+			groupRuntime.Invalidate()
 			entrySvc.UpdateRules(toEntryRules(updated.Entry.Rules))
 			// Push the new checker timeout into the already-constructed Checker so
 			// health_check_timeout takes effect without a restart (R19).
 			chk.SetTimeoutS(updated.Checker.TimeoutS)
+			chk.SetTargets(updated.Checker.Targets)
+			chk.SetScenarios(updated.Checker.Scenarios)
 			// Rotate the live subscription token so an auth.sub_token change takes
 			// effect without a restart (R38). The value is never logged.
 			srv.SetSubToken(updated.Auth.SubToken)
@@ -395,7 +447,7 @@ func run(args []string) int {
 				ReaperInterval:   time.Duration(updated.Scheduler.ReaperIntervalS) * time.Second,
 				DisableFetch:     !updated.AutoRefresh,
 				Cleanup:          *updated.Scheduler.Cleanup,
-				ProbeParameters:  probe.Parameters{Targets: append([]string{updated.Checker.SpeedtestURL}, updated.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), updated.Checker.EgressEchoURLs...)},
+				ProbeParameters:  probe.Parameters{Scenarios: updated.Checker.Scenarios, CheckTargets: updated.Checker.Targets, Targets: append([]string{updated.Checker.SpeedtestURL}, updated.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), updated.Checker.EgressEchoURLs...)},
 			})
 			entrySvc.UpdateConfig(entryRuntimeConfig(updated))
 			// Rebuild the live source set from the store (the single source of
@@ -452,6 +504,8 @@ func run(args []string) int {
 	startTrafficPublisher(ctx, bus, mtr, cfg.API.TrafficSampleIntervalS)
 
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); srv.RunAlerts(ctx) }()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -589,7 +643,7 @@ func secsDuration(s int) time.Duration {
 func toEntryAPIKeys(ks []config.APIKeyConfig) []entry.APIKey {
 	out := make([]entry.APIKey, len(ks))
 	for i, k := range ks {
-		out[i] = entry.APIKey{Name: k.Name, Key: k.Key}
+		out[i] = entry.APIKey{ID: k.ClientID("default"), Name: k.Name, Key: k.Key, KeyHash: k.KeyHash, Policy: k.Policy}
 	}
 	return out
 }
@@ -678,7 +732,8 @@ func seedSources(st store.Store, cfg *config.Config) error {
 	sources := make([]store.Source, 0, len(cfg.Sources))
 	for _, sc := range cfg.Sources {
 		sources = append(sources, store.Source{
-			ID: store.SourceID(sc.Name, sc.URL), Name: sc.Name, URL: sc.URL,
+			ExtractRegex: sc.ExtractRegex,
+			ID:           store.SourceID(sc.Name, sc.URL), Name: sc.Name, URL: sc.URL,
 			Type: sc.Type, Scheme: sc.Scheme, TimeoutS: sc.TimeoutS,
 			Enabled: sc.Enabled, RefreshInterval: sc.RefreshInterval,
 		})

@@ -19,20 +19,26 @@ type boundListener struct {
 }
 
 type ListenerStatus struct {
-	HTTP       bool  `json:"http"`
-	SOCKS      bool  `json:"socks"`
-	MixedPorts []int `json:"mixed_ports"`
+	HTTP       bool                    `json:"http"`
+	SOCKS      bool                    `json:"socks"`
+	MixedPorts []int                   `json:"mixed_ports"`
+	Profiles   []ProfileListenerStatus `json:"profiles,omitempty"`
+}
+
+type ProfileListenerStatus struct {
+	Name        string `json:"name"`
+	BindAddress string `json:"bind_address"`
+	Ports       []int  `json:"ports"`
 }
 
 func (s *Service) Disabled() bool {
 	cfg := s.snapshotConfig()
-	return cfg.HTTPPort == 0 && cfg.SOCKSPort == 0 && !cfg.EnableMultiPort
+	return cfg.HTTPPort == 0 && cfg.SOCKSPort == 0 && !cfg.EnableMultiPort && len(s.profiles) == 0
 }
 
 // ListenerStatus reflects bound sockets, independent of pending configuration.
 func (s *Service) ListenerStatus() ListenerStatus {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	status := ListenerStatus{MixedPorts: []int{}}
 	for _, ln := range s.listeners {
 		switch ln.protocol {
@@ -45,17 +51,19 @@ func (s *Service) ListenerStatus() ListenerStatus {
 			status.MixedPorts = append(status.MixedPorts, ln.port)
 		}
 	}
+	s.mu.Unlock()
+	for _, child := range s.profiles {
+		live := child.ListenerStatus()
+		status.HTTP = status.HTTP || live.HTTP
+		status.SOCKS = status.SOCKS || live.SOCKS
+		status.Profiles = append(status.Profiles, ProfileListenerStatus{Name: child.profileName, BindAddress: child.snapshotConfig().BindAddress, Ports: live.MixedPorts})
+	}
 	return status
 }
 
 func (s *Service) Active() (http, socks bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, ln := range s.listeners {
-		http = http || ln.protocol == "http" || ln.protocol == "mixed"
-		socks = socks || ln.protocol == "socks" || ln.protocol == "mixed"
-	}
-	return
+	status := s.ListenerStatus()
+	return status.HTTP, status.SOCKS
 }
 
 func (cfg Config) listenerPlan() ([]boundListener, error) {
@@ -96,41 +104,60 @@ func (s *Service) Start(ctx context.Context) error {
 	if s.cancel != nil {
 		return errors.New("entry: already started; stop before starting again")
 	}
-	cfg := s.snapshotConfig()
-	plan, err := cfg.listenerPlan()
-	if err != nil {
-		return err
+	if s.profileErr != nil {
+		return s.profileErr
 	}
-	if len(plan) == 0 {
-		return nil
-	}
+	services := append([]*Service{s}, s.profiles...)
+	plans := make([][]boundListener, len(services))
 	committed := false
 	defer func() {
 		if !committed {
-			for _, ln := range plan {
-				if ln.Listener != nil {
-					_ = ln.Close()
+			for _, plan := range plans {
+				for _, ln := range plan {
+					if ln.Listener != nil {
+						_ = ln.Close()
+					}
 				}
 			}
 		}
 	}()
-	for i := range plan {
-		addr := joinHostPort(cfg.BindAddress, plan[i].port, cfg.AllowLan)
-		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	for index, service := range services {
+		cfg := service.snapshotConfig()
+		plan, err := cfg.listenerPlan()
 		if err != nil {
-			return fmt.Errorf("entry: listen %s %s: %w", plan[i].protocol, addr, err)
+			return err
 		}
-		plan[i].Listener = ln
+		plans[index] = plan
+		for i := range plan {
+			addr := joinHostPort(cfg.BindAddress, plan[i].port, cfg.AllowLan)
+			ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+			if err != nil {
+				return fmt.Errorf("entry: listen %s %s: %w", plan[i].protocol, addr, err)
+			}
+			plan[i].Listener = ln
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(plans[0]) == 0 && len(s.profiles) == 0 {
+		return nil
+	}
+	committed = true
+	rootCtx := s.startBound(ctx, plans[0])
+	for i, child := range s.profiles {
+		child.startBound(rootCtx, plans[i+1])
+	}
+	return nil
+}
+
+func (s *Service) startBound(ctx context.Context, plan []boundListener) context.Context {
+	cfg := s.snapshotConfig()
 	ctx, s.cancel = context.WithCancel(ctx)
 	s.mu.Lock()
 	s.listeners = plan
 	s.mu.Unlock()
-	committed = true
-	if !s.HasAuth() {
+	if len(plan) > 0 && !s.HasAuth() {
 		s.logger.Warnf("entry: entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)")
 		if s.bus != nil {
 			s.bus.Publish(eventbus.LogEvent("warn", "entry listener has no auth — open proxy (set entry.auth_token or entry.api_keys)"))
@@ -139,7 +166,7 @@ func (s *Service) Start(ctx context.Context) error {
 	if cfg.AllowPrivateTargets {
 		s.logger.Warnf("entry: allow_private_targets=true — private targets allowed")
 	}
-	if cfg.Sticky.Enabled && s.sticky != nil {
+	if (cfg.Sticky.Enabled || cfg.DynamicRouting) && s.sticky != nil {
 		s.cleaner = sticky.NewLeaseCleaner(s.sticky, 0, 0)
 		s.cleaner.Start()
 	}
@@ -156,7 +183,7 @@ func (s *Service) Start(ctx context.Context) error {
 			s.serveListener(ctx, ln)
 		}()
 	}
-	return nil
+	return ctx
 }
 
 func (s *Service) Stop() {
@@ -164,6 +191,9 @@ func (s *Service) Stop() {
 	defer s.lifecycleMu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
+	}
+	for _, child := range s.profiles {
+		child.Stop()
 	}
 	if s.cleaner != nil {
 		s.cleaner.Stop()
@@ -210,13 +240,15 @@ func (s *Service) serveListener(ctx context.Context, ln boundListener) {
 		go func() {
 			defer s.wg.Done()
 			defer release()
+			connectionCtx, finish := s.beginConnection(ctx, client)
+			defer finish()
 			switch ln.protocol {
 			case "http":
-				s.serveHTTPConn(ctx, client)
+				s.serveHTTPConn(connectionCtx, client)
 			case "socks":
-				s.serveSOCKSConn(ctx, client)
+				s.serveSOCKSConn(connectionCtx, client)
 			case "mixed":
-				s.serveMixedConn(ctx, client)
+				s.serveMixedConn(connectionCtx, client)
 			}
 		}()
 	}

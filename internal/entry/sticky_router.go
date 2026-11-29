@@ -64,7 +64,7 @@ func (v entryNodeView) NodeByID(id string) (sticky.Node, bool) {
 // proxyToStickyNode converts a model.Proxy to a sticky.Node, carrying the
 // fields the sticky kernel consumes (ID, EgressIP, LatencyMs).
 func proxyToStickyNode(p model.Proxy) sticky.Node {
-	return sticky.Node{ID: p.ID, EgressIP: p.EgressIP, LatencyMs: p.LatencyMs}
+	return sticky.Node{ID: p.ID, EgressIP: p.EgressIP, LatencyMs: p.LatencyMs, Reliability: p.SelectionReliability}
 }
 
 // proxyToRoutingNode converts a model.Proxy to a routing.Node for direct use
@@ -72,14 +72,14 @@ func proxyToStickyNode(p model.Proxy) sticky.Node {
 // path). The sticky.Node and routing.Node structs are structurally identical
 // but live in separate packages.
 func proxyToRoutingNode(p model.Proxy) routing.Node {
-	return routing.Node{ID: p.ID, EgressIP: p.EgressIP, LatencyMs: p.LatencyMs}
+	return routing.Node{ID: p.ID, EgressIP: p.EgressIP, LatencyMs: p.LatencyMs, Reliability: p.SelectionReliability}
 }
 
 // stickyNodeToRouting converts a sticky.Node to a routing.Node. The two
 // structs are structurally identical but live in separate packages, so a
 // direct assignment is not possible.
 func stickyNodeToRouting(n sticky.Node) routing.Node {
-	return routing.Node{ID: n.ID, EgressIP: n.EgressIP, LatencyMs: n.LatencyMs}
+	return routing.Node{ID: n.ID, EgressIP: n.EgressIP, LatencyMs: n.LatencyMs, Reliability: n.Reliability}
 }
 
 // stickyLoadAsRouting adapts a sticky.LoadStats to routing.LoadStats. The two

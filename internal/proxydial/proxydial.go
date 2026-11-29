@@ -51,6 +51,9 @@ func New(p model.Proxy) (Dialer, error) {
 
 // Forwardable is the entry listener capability; Exportable describes external clients.
 func Forwardable(p model.Proxy) bool {
+	if len(p.Relays) > 0 {
+		return false
+	}
 	switch p.Scheme {
 	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
 		return true
@@ -75,10 +78,16 @@ func Exportable(p model.Proxy) bool {
 }
 
 func transportSupported(p model.Proxy) error {
+	if len(p.Relays) > 0 {
+		return fmt.Errorf("%w: relay requires external engine", ErrUnsupported)
+	}
 	if p.Transport == nil {
 		return nil
 	}
 	t := p.Transport
+	if t.Encryption != "" && t.Encryption != "none" {
+		return fmt.Errorf("%w: VLESS encryption requires external engine", ErrUnsupported)
+	}
 	switch p.Scheme {
 	case model.SchemeVMess, model.SchemeVLESS, model.SchemeTrojan:
 		if t.Network != "" && t.Network != "tcp" {
@@ -96,6 +105,9 @@ func transportSupported(p model.Proxy) error {
 }
 
 func Probeable(p model.Proxy) bool {
+	if len(p.Relays) > 0 {
+		return false
+	}
 	switch p.Scheme {
 	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5:
 		return true

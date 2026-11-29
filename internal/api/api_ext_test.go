@@ -350,7 +350,7 @@ func TestSubV2RayProfileTitleBase64(t *testing.T) {
 	title := w.Header().Get("profile-title")
 	require.NotEmpty(t, title)
 	// Must be valid standard base64 of "Astroxy".
-	dec, err := base64.StdEncoding.DecodeString(title)
+	dec, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(title, "base64:"))
 	require.NoError(t, err)
 	assert.Equal(t, "Astroxy", string(dec))
 }
@@ -515,7 +515,7 @@ func TestSubSurge(t *testing.T) {
 	w := do(s, "GET", "/api/sub?format=surge&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
-	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	assert.Empty(t, w.Header().Get("subscription-userinfo"))
 	body := w.Body.String()
 	assert.True(t, strings.HasPrefix(body, "[Proxy]\n"), "Surge body must start with [Proxy] header")
 	// Each non-empty node line uses the Surge "Name = type,..." form.
@@ -534,7 +534,7 @@ func TestSubQuantumult(t *testing.T) {
 	w := do(s, "GET", "/api/sub?format=quantumult&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
-	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	assert.Empty(t, w.Header().Get("subscription-userinfo"))
 	body := w.Body.String()
 	assert.True(t, strings.HasPrefix(body, "[server_local]\n"),
 		"QuantumultX body must start with [server_local] header")
@@ -551,7 +551,7 @@ func TestSubLoon(t *testing.T) {
 	w := do(s, "GET", "/api/sub?format=loon&token="+extTestSubToken, "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
-	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	assert.Empty(t, w.Header().Get("subscription-userinfo"))
 	body := w.Body.String()
 	assert.True(t, strings.HasPrefix(body, "[Proxy]\n"), "Loon body must start with [Proxy] header")
 	for _, l := range nonEmptyLines(strings.TrimPrefix(body, "[Proxy]\n")) {

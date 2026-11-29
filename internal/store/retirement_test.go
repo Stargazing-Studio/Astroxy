@@ -41,6 +41,12 @@ func TestRetirementAtomicityCooldownAndBackup(t *testing.T) {
 			removed, err = st.RetireNodes(ctx, []model.Proxy{p}, now.Add(time.Hour), now)
 			require.NoError(t, err)
 			require.Empty(t, removed, "manual takeover must invalidate an old cleanup candidate")
+			blocked := p
+			blocked.Observation = &model.ProbeObservation{CheckedAt: now.Add(time.Second), Skipped: "policy_blocked"}
+			require.NoError(t, st.Save(ctx, blocked))
+			removed, err = st.RetireNodes(ctx, []model.Proxy{p}, now.Add(time.Hour), now)
+			require.NoError(t, err)
+			require.Empty(t, removed, "a skipped attempt must invalidate an old cleanup candidate")
 			require.NoError(t, st.Save(ctx, p))
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()

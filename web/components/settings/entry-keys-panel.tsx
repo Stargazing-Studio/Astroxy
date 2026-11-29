@@ -1,5 +1,7 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
+import { ValidatedForm } from '@/components/ui/validated-form'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Copy, Eye, EyeOff, Key, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -100,7 +102,7 @@ export function EntryKeysPanel() {
   </div>
 
   return <>
-    <form className="grid gap-3 border-b border-border pb-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end" onSubmit={event => {
+    <ValidatedForm className="grid gap-3 border-b border-border pb-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end" onSubmit={event => {
       event.preventDefault()
       if (loading || error || writing.current || !name.trim() || !key.trim()) return
       const operation: KeyOperation = { kind: keys.some(item => item.name.trim() === name.trim()) ? 'replace' : 'add', name: name.trim(), key: key.trim() }
@@ -119,7 +121,7 @@ export function EntryKeysPanel() {
         {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
         {t('settings.addApiKey')}
       </Button>
-    </form>
+    </ValidatedForm>
 
     {error ? <div className="py-6 text-center">
       <p className="text-sm text-destructive">{t('settings.apiKeysLoadFailed')}</p>
@@ -135,16 +137,16 @@ export function EntryKeysPanel() {
       </div> : <div className="divide-y divide-border">{keys.map(item => <div key={item.name} className="flex items-center gap-2 py-3">
         <Key className="h-4 w-4 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium" title={item.name}>{item.name}</p>
-          <p className="break-all font-mono text-sm text-muted-foreground">{revealed.has(item.name) ? item.key : '••••••••••••'}</p>
+          <Hint content={item.name}><p tabIndex={0} className="truncate text-sm font-medium" >{item.name}</p></Hint>
+          <p className="break-all font-mono text-sm text-muted-foreground">{item.key ? (revealed.has(item.name) ? item.key : '••••••••••••') : t('clients.hashedKey')}</p>
         </div>
-        <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" aria-label={t(revealed.has(item.name) ? 'settings.hideApiKey' : 'settings.showApiKey', { name: item.name })} onClick={() => setRevealed(current => {
+        <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" disabled={!item.key} aria-label={t(revealed.has(item.name) ? 'settings.hideApiKey' : 'settings.showApiKey', { name: item.name })} onClick={() => setRevealed(current => {
           const next = new Set(current)
           if (next.has(item.name)) next.delete(item.name)
           else next.add(item.name)
           return next
         })}>{revealed.has(item.name) ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</Button>
-        <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" aria-label={t('settings.copyApiKey', { name: item.name })} onClick={() => { void copyKey(item.key) }}><Copy className="h-4 w-4" /></Button>
+        <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" disabled={!item.key} aria-label={t('settings.copyApiKey', { name: item.name })} onClick={() => { void copyKey(item.key) }}><Copy className="h-4 w-4" /></Button>
         <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0 text-destructive hover:text-destructive" disabled={busy} aria-label={t('settings.deleteApiKey', { name: item.name })} onClick={() => setPending({ kind: 'delete', name: item.name })}><Trash2 className="h-4 w-4" /></Button>
       </div>)}</div>}
     </>}

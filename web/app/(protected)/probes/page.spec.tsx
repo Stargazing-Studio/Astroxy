@@ -1,3 +1,4 @@
+import { selectChoice } from '@/lib/test-controls'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n'
@@ -109,7 +110,7 @@ it('preserves saved custom settings and unsaved edits after a failed update', as
   fireEvent.click(await screen.findByRole('button', { name: 'Configure Shanghai' }))
   expect((screen.getByLabelText('Source IP lookup URLs') as HTMLTextAreaElement).value).toBe('https://source.example/ip')
   fireEvent.click(screen.getByText('Check parameters'))
-  expect((screen.getByLabelText('Inherit proxy exit IP lookups from controller') as HTMLInputElement).checked).toBe(false)
+  expect(screen.getByLabelText('Inherit proxy exit IP lookups from controller').getAttribute('aria-checked')).toBe('false')
   fireEvent.change(screen.getByLabelText('Base timeout (seconds)'), { target: { value: '12' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(mock.update).toHaveBeenCalledWith(expect.objectContaining({ timeout_s: 12, concurrency: 2, echo_urls: [] })))
@@ -125,7 +126,7 @@ it('compares independent observations and filters one probe', async () => {
   expect(await screen.findByText('Shared proxy')).toBeTruthy()
   expect(screen.getByText('Available · 42 ms')).toBeTruthy()
   expect(mock.matrix.mock.calls.at(-1)?.[0].summary).toBe(true)
-  expect(screen.getByText('Unavailable', { selector: 'span' })).toBeTruthy()
+  expect(screen.getByText('Unavailable', { selector: 'span:not([data-slot])' })).toBeTruthy()
   fireEvent.click(screen.getAllByRole('button', { name: 'View results' })[0])
   await waitFor(() => expect(mock.results).toHaveBeenCalled())
   expect(mock.results.mock.calls.at(-1)?.[1].summary).toBe(true)
@@ -212,8 +213,8 @@ it('sends regional comparison filters to the server and exports the same full sc
   try {
     showPage()
     await screen.findByText('Shared proxy')
-    fireEvent.change(screen.getByLabelText('Probe A'), { target: { value: 'jp' } })
-    fireEvent.change(screen.getByLabelText('Probe B'), { target: { value: 'cn' } })
+    await selectChoice(screen.getByLabelText('Probe A'), 'jp' )
+    await selectChoice(screen.getByLabelText('Probe B'), 'cn' )
     await waitFor(() => expect(mock.matrix).toHaveBeenCalledWith(expect.objectContaining({ agent_a: 'jp', state_a: 'healthy', agent_b: 'cn', state_b: 'unavailable', comparable: true }), expect.anything()))
     fireEvent.click(screen.getByRole('button', { name: 'Export matches available at A' }))
     await waitFor(() => expect(mock.exportMatrix).toHaveBeenCalledWith(expect.objectContaining({ agent_a: 'jp', agent_b: 'cn', comparable: true }), 'jp'))
@@ -239,7 +240,7 @@ it('clears an empty regional comparison without losing the result view', async (
   mock.matrix.mockResolvedValue({ agents: [agent], items: [], total: 0 })
   showPage()
   await screen.findByRole('button', { name: 'Configure Shanghai' })
-  fireEvent.change(screen.getByLabelText('Probe A'), { target: { value: 'cn' } })
+  await selectChoice(screen.getByLabelText('Probe A'), 'cn' )
   await waitFor(() => expect(mock.matrix.mock.calls.at(-1)?.[0].agent_a).toBe('cn'))
   fireEvent.click(await screen.findByRole('button', { name: 'Clear filters' }))
   await waitFor(() => expect(mock.matrix.mock.calls.at(-1)?.[0].agent_a).toBeUndefined())

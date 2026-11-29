@@ -1,6 +1,6 @@
 'use client'
 
-import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import { LucideIcon } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
@@ -21,18 +21,23 @@ interface KPICardProps {
 const variantStyles = {
   default: {
     icon: 'text-muted-foreground',
+    bg: 'bg-muted/50',
   },
   healthy: {
     icon: 'text-status-healthy',
+    bg: 'bg-status-healthy/10',
   },
   warning: {
     icon: 'text-status-pending',
+    bg: 'bg-status-pending/10',
   },
   danger: {
     icon: 'text-status-unavailable',
+    bg: 'bg-status-unavailable/10',
   },
   info: {
     icon: 'text-primary',
+    bg: 'bg-primary/10',
   },
 }
 
@@ -45,33 +50,57 @@ export function KPICard({
   variant = 'default',
   href,
 }: KPICardProps) {
+  const router = useRouter()
   const { t } = useI18n()
   const styles = variantStyles[variant]
+  const isClickable = !!href
 
-  const content = (
-    <>
+  const handleClick = () => {
+    if (href) {
+      router.push(href)
+    }
+  }
+
+  return (
+    <div
+      className={cn(
+        "group relative flex h-[100px] flex-col justify-between overflow-hidden rounded-2xl border border-border bg-card p-4 transition-all duration-300",
+        isClickable && "cursor-pointer hover:border-primary/50 hover:shadow-lg hover:shadow-primary/5",
+        !isClickable && "hover:border-border/80 hover:shadow-lg hover:shadow-black/5"
+      )}
+      onClick={handleClick}
+      role={isClickable ? "button" : undefined}
+      tabIndex={isClickable ? 0 : undefined}
+      onKeyDown={(e) => {
+        if (isClickable && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault()
+          handleClick()
+        }
+      }}
+    >
       {/* Top row: title + icon */}
       <div className="flex items-start justify-between gap-2">
-        <p className="text-sm text-muted-foreground">{title}</p>
+        <p className="text-xs font-medium text-muted-foreground truncate">{title}</p>
         <div
           className={cn(
-            'flex h-5 w-5 shrink-0 items-center justify-center'
+            'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-transform duration-300 group-hover:scale-110',
+            styles.bg
           )}
         >
           <Icon className={cn('h-4 w-4', styles.icon)} />
         </div>
       </div>
-      
+
       {/* Bottom row: value + subtitle/trend */}
-      <div className="mt-3">
-        <p className="text-2xl font-semibold tracking-tight tabular-nums text-foreground break-words">
+      <div>
+        <p className="text-xl font-semibold tracking-tight text-foreground truncate">
           {value}
         </p>
         {subtitle && (
-          <p className="text-xs text-muted-foreground truncate">{subtitle}</p>
+          <p className="text-[10px] text-muted-foreground truncate">{subtitle}</p>
         )}
         {trend && (
-          <p className="text-xs">
+          <p className="text-[10px]">
             <span
               className={cn(
                 'font-medium',
@@ -84,9 +113,11 @@ export function KPICard({
           </p>
         )}
       </div>
-      
-    </>
+
+      {/* Hover indicator for clickable cards */}
+      {isClickable && (
+        <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary scale-x-0 transition-transform duration-300 group-hover:scale-x-100" />
+      )}
+    </div>
   )
-  const className = 'group block h-full min-h-[112px] rounded-lg p-4 transition-colors hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-primary'
-  return href ? <Link href={href} className={className}>{content}</Link> : <div className={className}>{content}</div>
 }

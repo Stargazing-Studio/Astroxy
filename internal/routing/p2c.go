@@ -37,9 +37,10 @@ const fallbackPenalty = 10000
 // look up per-IP load, and a global liveness-probe latency used as the final
 // fallback when no per-domain latency is known.
 type Node struct {
-	ID        string
-	EgressIP  string
-	LatencyMs int // global liveness-probe latency (fallback)
+	Reliability float64
+	ID          string
+	EgressIP    string
+	LatencyMs   int // global liveness-probe latency (fallback)
 }
 
 // LatencyLookup is the per-target-domain latency query, bound at integration
@@ -168,6 +169,9 @@ func P2C(nodes []Node, targetDomain string, lat LatencyLookup, load LoadStats, s
 // is nil).
 func calculateScore(n Node, targetDomain string, lat LatencyLookup, load LoadStats, strategy Strategy, nowNs int64) float64 {
 	latency := resolveLatency(n, targetDomain, lat, nowNs)
+	if n.Reliability > 0 && n.Reliability < 1 {
+		latency = int(float64(latency) / n.Reliability)
+	}
 
 	var ipLoad float64
 	if load != nil {

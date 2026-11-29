@@ -40,8 +40,7 @@ const (
 
 // --- Anonymity -------------------------------------------------------------
 
-// Anonymity classification produced by the checker based on the response
-// headers observed while requesting through the proxy.
+// Anonymity requires evidence from the request received by a trusted echo service.
 const (
 	AnonymityTransparent = "transparent" // original IP leaked (X-Forwarded-For == client)
 	AnonymityAnonymous   = "anonymous"   // proxy used but IP hidden (Via present, no XFF)
@@ -108,6 +107,7 @@ func SpeedTier(latencyMs int) string {
 // It carries only the fields that can be inferred from the source material;
 // the checker enriches it into a full Proxy before storing.
 type RawProxy struct {
+	Relays   []RelayHop
 	Host     string
 	Port     int
 	Scheme   string
@@ -141,7 +141,9 @@ type Transport struct {
 	SkipCert    bool              `json:"skip_cert,omitempty"`    // skip-cert-verify
 	HTTPOpts    map[string]any    `json:"http_opts,omitempty"`    // http-opts (raw)
 	H2Opts      map[string]any    `json:"h2_opts,omitempty"`      // h2-opts (raw)
-	ALPN        []string          `json:"alpn,omitempty"`         // hy2/anytls/trojan alpn
+	XHTTPOpts   map[string]any    `json:"xhttp_opts,omitempty"`
+	Encryption  string            `json:"vless_encryption,omitempty"`
+	ALPN        []string          `json:"alpn,omitempty"` // hy2/anytls/trojan alpn
 
 	// Hysteria 2 (hy2) transport. up/down are bandwidth hints (e.g. "100 Mbps");
 	// obfs is the obfuscation type (salamander); obfsPassword its password; ports
@@ -182,32 +184,44 @@ type Transport struct {
 const HealthMaxAge = 15 * time.Minute
 
 type Proxy struct {
-	Observation        *ProbeObservation `json:"observation,omitempty"`
-	ID                 string            // stable hash of host:port:scheme
-	Host               string
-	Port               int
-	Scheme             string
-	Username           string
-	Password           string
-	Source             string    // name of the source that produced this proxy
-	SourceID           string    `json:"source_id,omitempty"`
-	Country            string    // ISO-3166 alpha-2 code, e.g. "US"
-	CountryName        string    // human-readable country name
-	Region             string    // derived region (Asia Pacific / Europe / ...)
-	HealthExpiresAt    time.Time `json:"health_expires_at,omitempty"`
-	AutoBlacklisted    bool      `json:"auto_blacklisted,omitempty"`
-	QuarantinedUntil   time.Time `json:"quarantined_until,omitempty"`
-	ProbeFailureSince  time.Time `json:"probe_failure_since,omitempty"`
-	UserManaged        bool      `json:"user_managed,omitempty"`
-	ProbeFailureStreak int       `json:"probe_failure_streak,omitempty"`
-	NextCheckAt        time.Time `json:"next_check_at,omitempty"`
-	Alive              bool
-	LatencyMs          int
-	SpeedKBps          float64
-	Anonymity          string
-	LastCheck          time.Time
-	LastSeen           time.Time
-	CreatedAt          time.Time
+	AllowedClientIDs     []string          `json:"allowed_client_ids,omitempty"`
+	Pinned               bool              `json:"pinned,omitempty"`
+	Retained             bool              `json:"retained,omitempty"`
+	Asset                AssetMetadata     `json:"asset,omitempty"`
+	CheckSkipped         string            `json:"-"`
+	Relays               []RelayHop        `json:"relays,omitempty"`
+	Scenarios            []ScenarioResult  `json:"scenarios,omitempty"`
+	AnonymityValidUntil  time.Time         `json:"anonymity_valid_until,omitempty"`
+	Stability            *ProbeStability   `json:"stability"`
+	SelectionReliability float64           `json:"-"`
+	AnonymityEvidence    string            `json:"anonymity_evidence,omitempty"`
+	Observation          *ProbeObservation `json:"observation,omitempty"`
+	ID                   string            // stable hash of host:port:scheme
+	Host                 string
+	Port                 int
+	Scheme               string
+	Username             string
+	Password             string
+	Source               string            // name of the source that produced this proxy
+	SourceID             string            `json:"source_id,omitempty"`
+	Discoveries          []SourceDiscovery `json:"discoveries,omitempty"`
+	Country              string            // ISO-3166 alpha-2 code, e.g. "US"
+	CountryName          string            // human-readable country name
+	Region               string            // derived region (Asia Pacific / Europe / ...)
+	HealthExpiresAt      time.Time         `json:"health_expires_at,omitempty"`
+	AutoBlacklisted      bool              `json:"auto_blacklisted,omitempty"`
+	QuarantinedUntil     time.Time         `json:"quarantined_until,omitempty"`
+	ProbeFailureSince    time.Time         `json:"probe_failure_since,omitempty"`
+	UserManaged          bool              `json:"user_managed,omitempty"`
+	ProbeFailureStreak   int               `json:"probe_failure_streak,omitempty"`
+	NextCheckAt          time.Time         `json:"next_check_at,omitempty"`
+	Alive                bool
+	LatencyMs            int
+	SpeedKBps            float64
+	Anonymity            string
+	LastCheck            time.Time
+	LastSeen             time.Time
+	CreatedAt            time.Time
 	// ExpiresAt is the absolute expiry timestamp managed by the node TTL reaper
 	// (scheduler reaperLoop). A zero value means "never expires" — this is the
 	// default for manually-added nodes and when scheduler.NodeTTL is 0. When
@@ -330,10 +344,11 @@ func ProxyID(host string, port int, scheme string) string {
 
 // ProxyIdentity includes credentials and transport; plain endpoints keep their legacy IDs.
 func ProxyIdentity(p Proxy) string {
-	if p.Username == "" && p.Password == "" && p.Transport == nil {
+	if p.Username == "" && p.Password == "" && p.Transport == nil && len(p.Relays) == 0 {
 		return ProxyID(p.Host, p.Port, p.Scheme)
 	}
 	type identityView struct {
+		Relays    []RelayHop `json:"relays,omitempty"`
 		Host      string
 		Port      int
 		Scheme    string
@@ -342,6 +357,7 @@ func ProxyIdentity(p Proxy) string {
 		Transport *Transport
 	}
 	iv := identityView{
+		Relays:    canonicalRelays(p.Relays),
 		Host:      strings.ToLower(strings.TrimSpace(p.Host)),
 		Port:      p.Port,
 		Scheme:    strings.ToLower(strings.TrimSpace(p.Scheme)),
@@ -431,6 +447,7 @@ type legacyStore interface {
 // ConfigHashOf covers scheme, endpoint, credentials and transport, excluding display and health fields.
 func ConfigHashOf(p Proxy) string {
 	type configView struct {
+		Relays    []RelayHop `json:"relays,omitempty"`
 		Scheme    string
 		Host      string
 		Port      int
@@ -439,6 +456,7 @@ func ConfigHashOf(p Proxy) string {
 		Transport *Transport
 	}
 	cv := configView{
+		Relays:    canonicalRelays(p.Relays),
 		Scheme:    strings.ToLower(strings.TrimSpace(p.Scheme)),
 		Host:      strings.ToLower(strings.TrimSpace(p.Host)),
 		Port:      p.Port,
@@ -475,6 +493,9 @@ func (p Proxy) StatusFromChecks() NodeStatus {
 		return StatusDisabled
 	}
 	if p.LastCheck.IsZero() {
+		return StatusPending
+	}
+	if p.CheckBlockReason() != "" {
 		return StatusPending
 	}
 	if p.HealthFresh(time.Now()) {
@@ -518,17 +539,19 @@ func (p Proxy) DisplayName() string {
 	return p.Host + ":" + strconv.Itoa(p.Port)
 }
 
-// AnonymityOrUnknown returns the anonymity classification, defaulting to
-// "unknown" when never set (so the API always emits a contract value).
+// Old response-header classifications have no request-side evidence.
 func (p Proxy) AnonymityOrUnknown() string {
-	if p.Anonymity == "" {
+	if !p.AnonymityValidUntil.IsZero() && !time.Now().Before(p.AnonymityValidUntil) {
+		return AnonymityUnknown
+	}
+	if p.AnonymityEvidence != "request-echo" || p.Anonymity == "" {
 		return AnonymityUnknown
 	}
 	return p.Anonymity
 }
 
 func (p Proxy) HealthFresh(now time.Time) bool {
-	if !p.Alive || p.LastCheck.IsZero() {
+	if !p.Alive || p.LastCheck.IsZero() || p.CheckBlockReason() != "" {
 		return false
 	}
 	until := p.HealthExpiresAt
@@ -557,7 +580,10 @@ func Deduplicate(nodes []Proxy) []Proxy {
 		p.ConfigHash = ConfigHashOf(p)
 		if i, ok := positions[p.ConfigHash]; ok {
 			if p.LastCheck.After(out[i].LastCheck) {
+				p.MergeDiscoveries(out[i])
 				out[i] = p
+			} else {
+				out[i].MergeDiscoveries(p)
 			}
 			continue
 		}

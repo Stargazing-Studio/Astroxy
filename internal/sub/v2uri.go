@@ -58,6 +58,9 @@ func Plain(ps []model.Proxy) []byte {
 // plain scheme://[user:pass@]host:port form; ss/vmess/trojan/vless/tuic/hy2/
 // anytls re-emit their full transport metadata.
 func URI(p model.Proxy) (string, bool) {
+	if len(p.Relays) > 0 {
+		return "", false
+	}
 	switch p.Scheme {
 	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5, model.SchemeSocks4:
 		return httpURI(p), true
@@ -180,10 +183,10 @@ func trojanURI(p model.Proxy) string {
 		if t.Network != "" {
 			q.Set("type", t.Network)
 		}
-		if t.WSPath != "" {
+		if t.WSPath != "" && q.Get("path") == "" {
 			q.Set("path", t.WSPath)
 		}
-		if h, ok := t.WSHeaders["Host"]; ok && h != "" {
+		if h, ok := t.WSHeaders["Host"]; ok && h != "" && q.Get("host") == "" {
 			q.Set("host", h)
 		}
 		if t.GRPCService != "" {
@@ -246,6 +249,19 @@ func vlessURI(p model.Proxy) string {
 	}
 	q := url.Values{}
 	if t := p.Transport; t != nil {
+		if t.Encryption != "" {
+			q.Set("encryption", t.Encryption)
+		}
+		for _, field := range []string{"path", "host", "mode"} {
+			if value, ok := t.XHTTPOpts[field].(string); ok && value != "" {
+				q.Set(field, value)
+			}
+		}
+		if extra, ok := t.XHTTPOpts["extra"]; ok {
+			if encoded, err := json.Marshal(extra); err == nil {
+				q.Set("extra", string(encoded))
+			}
+		}
 		if t.Network != "" {
 			q.Set("type", t.Network)
 		}
@@ -276,10 +292,10 @@ func vlessURI(p model.Proxy) string {
 		if len(t.ALPN) > 0 {
 			q.Set("alpn", strings.Join(t.ALPN, ","))
 		}
-		if t.WSPath != "" {
+		if t.WSPath != "" && q.Get("path") == "" {
 			q.Set("path", t.WSPath)
 		}
-		if h, ok := t.WSHeaders["Host"]; ok && h != "" {
+		if h, ok := t.WSHeaders["Host"]; ok && h != "" && q.Get("host") == "" {
 			q.Set("host", h)
 		}
 		if t.GRPCService != "" {

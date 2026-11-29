@@ -25,10 +25,10 @@ type eventRecord struct {
 // each bus event into a record so /api/events reflects real fetch/check/node
 // activity instead of an always-empty array.
 type eventRing struct {
-	mu    sync.Mutex
-	cap   int
-	recs  []eventRecord
-	seq   int64
+	mu   sync.Mutex
+	cap  int
+	recs []eventRecord
+	seq  int64
 }
 
 // newEventRing builds a ring with the given capacity.

@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/auth"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/probe"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/Stargazing-Studio/Astroxy/internal/sub"
@@ -17,7 +19,11 @@ import (
 func (s *Server) probes() *probe.Service {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
-	return &probe.Service{Store: s.store, Now: s.nowT, Parameters: probe.Parameters{Targets: append([]string{s.cfg.Checker.SpeedtestURL}, s.cfg.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), s.cfg.Checker.EgressEchoURLs...)}}
+	var grace time.Duration
+	if s.cfg.Scheduler.Cleanup != nil {
+		grace = time.Duration(s.cfg.Scheduler.Cleanup.OfflineGraceS) * time.Second
+	}
+	return &probe.Service{Store: s.store, Now: s.nowT, OfflineCleanupGrace: grace, Parameters: probe.Parameters{Scenarios: append([]model.ScenarioTemplate(nil), s.cfg.Checker.Scenarios...), CheckTargets: append([]model.ProbeTarget(nil), s.cfg.Checker.Targets...), Targets: append([]string{s.cfg.Checker.SpeedtestURL}, s.cfg.Checker.SpeedtestFallbacks...), EchoURLs: append([]string(nil), s.cfg.Checker.EgressEchoURLs...)}}
 }
 
 func (s *Server) handleProbeMatrix(w http.ResponseWriter, r *http.Request) {
@@ -246,6 +252,8 @@ func (s *Server) handleProbeHeartbeat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 func (s *Server) handleProbeClaim(w http.ResponseWriter, r *http.Request) {
+	s.nodeWriteGuard.Lock()
+	defer s.nodeWriteGuard.Unlock()
 	assignment, err := s.probes().Claim(r.Context(), chi.URLParam(r, "id"), workerToken(r))
 	if err != nil {
 		probeError(w, err)
@@ -284,3 +292,5 @@ func (s *Server) handleProbeReport(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(204)
 }
+
+func (s *Server) ProbeViewProjector() *probe.Service { return s.probes() }

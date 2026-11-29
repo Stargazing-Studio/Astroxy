@@ -1,6 +1,6 @@
 # Astroxy CI — the quality gate for every push to main and every PR.
 #
-# Three jobs run in parallel:
+# Build, concurrency, protocol integration and frontend checks:
 #   go        — build + vet + full test suite (the `make build`/`make vet`/`make test` path)
 #   race      — `-race` on the concurrency-heavy packages. This is the ONLY place
 #               `-race` ever runs: the maintainer's Windows box has no C compiler,
@@ -8,6 +8,7 @@
 #               made continue-on-error.
 #   frontend  — the `make web` path: tsc --noEmit (web/package.json "lint")
 #               followed by `vitest run` (web/package.json "test").
+#   protocol-cores — pinned sing-box/Xray binaries, local tunnel fixtures.
 #
 # The dist build tag is deliberately NOT used in CI: `make build` with `-tags dist`
 # needs a populated internal/web/dist/, and the frontend job has no use for the
@@ -76,6 +77,8 @@ jobs:
           go test -race -count=1
           ./internal/auth/...
           ./internal/checker/...
+          ./internal/alerts ./internal/proxyrequest ./internal/netguard/...
+          ./internal/outboundengine/...
           ./internal/ipquality/...
           ./internal/probe/...
           ./internal/geo/...
@@ -83,9 +86,36 @@ jobs:
           ./internal/source/...
           ./internal/store/...
           ./internal/scheduler/...
+          ./internal/usage/...
           ./internal/entry/...
           ./internal/api/...
           ./cmd/astroxy/...
+
+  protocol-cores:
+    name: real protocol core integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install pinned test cores
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/astroxy-cores/xray"
+          curl --fail --location --retry 3 https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz -o "$RUNNER_TEMP/astroxy-cores/sing-box.tar.gz"
+          tar -xzf "$RUNNER_TEMP/astroxy-cores/sing-box.tar.gz" -C "$RUNNER_TEMP/astroxy-cores"
+          curl --fail --location --retry 3 https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o "$RUNNER_TEMP/astroxy-cores/xray.zip"
+          unzip -q "$RUNNER_TEMP/astroxy-cores/xray.zip" -d "$RUNNER_TEMP/astroxy-cores/xray"
+          chmod +x "$RUNNER_TEMP/astroxy-cores/xray/xray"
+          echo "ASTROXY_TEST_SINGBOX=$RUNNER_TEMP/astroxy-cores/sing-box-1.14.4-linux-amd64/sing-box" >> "$GITHUB_ENV"
+          echo "ASTROXY_SINGBOX_TEST_BINARY=$RUNNER_TEMP/astroxy-cores/sing-box-1.14.4-linux-amd64/sing-box" >> "$GITHUB_ENV"
+          echo "ASTROXY_TEST_XRAY=$RUNNER_TEMP/astroxy-cores/xray/xray" >> "$GITHUB_ENV"
+      - name: Exercise real tunnels and batch lifecycle
+        run: go test ./internal/outboundengine ./internal/singbox ./internal/xray -count=1 -timeout=2m
 
   frontend:
     name: frontend tsc + vitest

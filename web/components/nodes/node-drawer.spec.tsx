@@ -6,7 +6,8 @@ import { api } from '@/lib/api'
 import type { ProxyNode } from '@/lib/types'
 import { toast } from 'sonner'
 
-vi.mock('@/lib/api', () => ({ ApiError: class extends Error {}, api: { probes: { matrix: vi.fn() }, nodes: { get: vi.fn(), probe: vi.fn(), enable: vi.fn(), disable: vi.fn(), blacklist: vi.fn(), remove: vi.fn() }, events: { list: vi.fn() } } }))
+vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ role: 'operator' }) }))
+vi.mock('@/lib/api', () => ({ ApiError: class extends Error {}, api: { probes: { matrix: vi.fn() }, nodes: { list: vi.fn(), get: vi.fn(), probe: vi.fn(), enable: vi.fn(), disable: vi.fn(), blacklist: vi.fn(), remove: vi.fn() }, events: { list: vi.fn() } } }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 const node = { id: 'first', name: 'First node', protocol: 'HTTP', host: 'example.test', port: 8080, status: 'healthy', latency: 12, successCount: 1, failureCount: 0, createdAt: '2026-11-09T00:00:00Z', uri: 'http://example.test:8080' } as ProxyNode
@@ -14,6 +15,7 @@ const callbacks = { onClose: vi.fn(), onChanged: vi.fn() }
 beforeEach(() => {
   vi.resetAllMocks()
   localStorage.setItem('ep_locale', 'en')
+  vi.mocked(api.nodes.list).mockResolvedValue({ items: [], total: 0 })
   vi.mocked(api.nodes.get).mockResolvedValue(node)
   vi.mocked(api.events.list).mockResolvedValue([])
 })
@@ -23,6 +25,14 @@ const actions = async () => {
   await screen.findByText('12ms')
   fireEvent.mouseDown(screen.getByRole('tab', { name: 'Actions' }), { button: 0 })
 }
+
+it('shows stability sample counts and coverage without presenting them as daily uptime', async () => {
+  const value = { ...node, stability: { samples: 8, successes: 5, transitions: 4, since: '2026-11-20T00:00:00Z', until: '2026-11-20T01:00:00Z' } }
+  vi.mocked(api.nodes.get).mockResolvedValue(value)
+  render(view(value))
+  expect(await screen.findByText('8 checks · 5 successes · 4 outcome changes')).toBeTruthy()
+  expect(screen.getByText(/Sample success rate is not daily uptime/)).toBeTruthy()
+})
 
 it('shows fresh health after probing and reads events only when the timeline opens', async () => {
   vi.mocked(api.nodes.probe).mockResolvedValue({ healthy: true, latency: 87 })
@@ -38,6 +48,18 @@ it('shows fresh health after probing and reads events only when the timeline ope
   await waitFor(() => expect(api.events.list).toHaveBeenCalledWith(100, expect.any(AbortSignal)))
 })
 
+it('refreshes skipped check details without inventing a zero-percent success rate', async () => {
+  vi.mocked(api.nodes.probe).mockRejectedValue(new Error('check skipped: policy_blocked'))
+  render(view())
+  await actions()
+  vi.mocked(api.nodes.get).mockResolvedValue({ ...node, successCount: 0, failureCount: 0, status: 'pending', statusReason: 'policy_blocked', observation: { checkedAt: new Date().toISOString(), durationMs: 0, skipped: 'policy_blocked', steps: [] } })
+  fireEvent.click(screen.getByRole('button', { name: /Probe node/ }))
+  await waitFor(() => expect(callbacks.onChanged).toHaveBeenCalled())
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Overview' }), { button: 0 })
+  expect(await screen.findAllByText(/Availability was not measured/)).toHaveLength(1)
+  expect(screen.queryByText('0%')).toBeNull()
+})
+
 it('does not invent an incomplete share link when the backend cannot export a node', async () => {
   const unexportable = { ...node, uri: '' }
   vi.mocked(api.nodes.get).mockResolvedValue(unexportable)
@@ -46,7 +68,9 @@ it('does not invent an incomplete share link when the backend cannot export a no
   render(view(unexportable))
   await screen.findByText('12ms')
   fireEvent.click(screen.getByRole('button', { name: 'Copy URI' }))
-  await waitFor(() => expect(toast.error).toHaveBeenCalledWith('This node has no exportable share link.'))
+  expect((screen.getByRole('button', { name: 'Copy URI' }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Actions' }), { button: 0 })
+  expect(await screen.findByText('This node has no exportable share link.')).toBeTruthy()
   expect(copy).not.toHaveBeenCalled()
 })
 

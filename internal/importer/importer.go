@@ -49,6 +49,7 @@ type ParseResult struct {
 
 // ImportResult is the output of Import.
 type ImportResult struct {
+	Existing  int      `json:"existing"`
 	NodeIDs   []string `json:"nodeIDs"`
 	Imported  int      `json:"imported"`
 	Valid     int      `json:"valid"`
@@ -59,7 +60,7 @@ type ImportResult struct {
 // Parse parses content using the requested format (or auto-detect when "auto").
 // It does NOT persist; it classifies each parsed node. Duplicates are detected
 // within the input set (same ID) and reported but not added to Valid twice.
-func Parse(content, format string) ParseResult {
+func Parse(content, format string, options ...Options) ParseResult {
 	if strings.TrimSpace(content) == "" {
 		return ParseResult{DetectedFormat: detectFormat(content, format)}
 	}
@@ -68,7 +69,18 @@ func Parse(content, format string) ParseResult {
 		detected = detectFormat(content, FormatAuto)
 	}
 
-	raws, parseErrs, err := parseWith(detected, content)
+	var opt Options
+	if len(options) > 0 {
+		opt = options[0]
+	}
+	var raws []model.RawProxy
+	var parseErrs []ParseError
+	var err error
+	if detected == FormatFreeText {
+		raws, parseErrs, err = parseFreeText(content, opt)
+	} else {
+		raws, parseErrs, err = parseWith(detected, content)
+	}
 	res := ParseResult{DetectedFormat: detected, Errors: []ParseError{}}
 	if err != nil {
 		// A hard parse failure (e.g. invalid JSON/YAML) is one error covering the
@@ -106,14 +118,14 @@ func Parse(content, format string) ParseResult {
 // Import parses content and, for each valid, non-duplicate node, saves it to the
 // store under a manual source record (created/updated by sourceID). It returns
 // the import summary. The store is injected for tests.
-func Import(ctx context.Context, st store.Store, content, format string, sourceName string) (ImportResult, error) {
+func Import(ctx context.Context, st store.Store, content, format string, sourceName string, options ...Options) (ImportResult, error) {
 	if st == nil {
 		return ImportResult{}, errors.New("no store")
 	}
 	if strings.TrimSpace(sourceName) == "" {
 		sourceName = "manual"
 	}
-	res := Parse(content, format)
+	res := Parse(content, format, options...)
 	out := ImportResult{
 		NodeIDs:   []string{},
 		Valid:     len(res.Valid),
@@ -128,6 +140,7 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 		p.UserManaged = true
 		p.Source = sourceName
 		p.SourceID = store.SourceID(sourceName, "")
+		p.RecordDiscovery(p.SourceID, sourceName, time.Now())
 		if p.CreatedAt.IsZero() {
 			p.CreatedAt = time.Now()
 		}
@@ -158,6 +171,25 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 		}
 	}
 	mergePreserved(ps, preserved)
+	if format == FormatFreeText {
+		known := make(map[string]bool, len(preserved))
+		for _, p := range preserved {
+			known[p.ID] = true
+		}
+		fresh := ps[:0]
+		for _, p := range ps {
+			if known[p.ID] {
+				out.Existing++
+				continue
+			}
+			fresh = append(fresh, p)
+		}
+		ps = fresh
+		legacy = nil
+		if len(ps) == 0 {
+			return out, nil
+		}
+	}
 	if err := st.BulkSave(ctx, ps); err != nil {
 		return out, fmt.Errorf("save nodes: %w", err)
 	}
@@ -178,7 +210,11 @@ func Import(ctx context.Context, st store.Store, content, format string, sourceN
 		NodeCount: out.Imported,
 		Quality:   "good",
 	}
-	if err := st.SaveSource(ctx, src); err != nil {
+	err = st.UpdateSource(ctx, src.ID, func(current *store.Source) error { current.NodeCount = src.NodeCount; return nil })
+	if errors.Is(err, store.ErrSourceNotFound) {
+		err = st.SaveSource(ctx, src)
+	}
+	if err != nil {
 		return out, fmt.Errorf("save import source: %w", err)
 	}
 	for _, p := range ps {
@@ -209,7 +245,11 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 			continue // genuinely new node: keep rawToProxy's defaults
 		}
 		// Preserve check/lifecycle/traffic state.
+		f.MergeDiscoveries(old)
 		f.Observation = old.Observation
+		f.Scenarios = old.Scenarios
+		f.AnonymityValidUntil = old.AnonymityValidUntil
+		f.Stability = old.Stability
 		f.Alive = old.Alive
 		f.HealthExpiresAt = old.HealthExpiresAt
 		f.AutoBlacklisted = old.AutoBlacklisted
@@ -221,6 +261,7 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 		f.LatencyMs = old.LatencyMs
 		f.SpeedKBps = old.SpeedKBps
 		f.Anonymity = old.Anonymity
+		f.AnonymityEvidence = old.AnonymityEvidence
 		f.LastCheck = old.LastCheck
 		f.LastSeen = old.LastSeen
 		f.CreatedAt = old.CreatedAt
@@ -244,6 +285,8 @@ func mergePreserved(fresh []model.Proxy, existing []model.Proxy) {
 		f.ASN = old.ASN
 		f.ASOrg = old.ASOrg
 		f.Name = old.Name
+		f.Pinned, f.Retained, f.Asset = old.Pinned, old.Retained, old.Asset
+		f.AllowedClientIDs = append([]string(nil), old.AllowedClientIDs...)
 		f.Tags = old.Tags
 		// EgressIP is the measured exit identity; a re-import of an unchanged
 		// config must not erase it. A changed config gets a different ID (see
@@ -447,6 +490,7 @@ func rawToProxy(rp model.RawProxy, sourceName string) model.Proxy {
 		Source:    sourceName,
 		Raw:       rp.Raw,
 		Transport: rp.Transport,
+		Relays:    rp.Relays,
 		Enabled:   true,
 		Status:    model.StatusPending,
 		CreatedAt: time.Now(),

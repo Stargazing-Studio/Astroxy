@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { I18nProvider } from '@/lib/i18n'
 import { api } from '@/lib/api'
+import { NavigationGuard } from '@/lib/navigation-guard'
 import { ManualNodesPanel } from '@/components/sources/manual-nodes-panel'
 import NodesPage from '@/app/(protected)/nodes/page'
 import SourcesPage from '@/app/(protected)/sources/page'
@@ -87,7 +88,7 @@ it('round-trips source protocol, timeout and a custom refresh interval through t
   render(page(<SourcesPage />))
   fireEvent.click(await screen.findByRole('button', { name: 'Edit SOCKS list' }))
   expect((screen.getByLabelText('Fetch timeout (seconds)') as HTMLInputElement).value).toBe('42')
-  expect(screen.getByText('45m')).toBeTruthy()
+  expect(screen.getByRole('combobox', { name: 'Refresh interval' }).textContent).toBe('45m')
   fireEvent.change(screen.getByLabelText('Fetch timeout (seconds)'), { target: { value: '60' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await waitFor(() => expect(api.sources.update).toHaveBeenCalledWith('source', expect.objectContaining({ scheme: 'socks5', timeout_s: 60, refreshInterval: '45m', format: 'raw' })))
@@ -110,4 +111,22 @@ it('disables source changes and refresh for a viewer', async () => {
   for (const add of screen.getAllByRole('button', { name: 'Add source' })) {
     expect((add as HTMLButtonElement).disabled).toBe(true)
   }
+})
+
+it('preserves a source draft when cancelling close and blocks closing during save', async () => {
+  vi.mocked(api.sources.list).mockResolvedValue([{ id: 'source', name: 'Draft', url: 'https://example.com/list', status: 'active', enabled: true, nodeCount: 0, format: 'raw' }])
+  let resolve!: (value: unknown) => void
+  vi.mocked(api.sources.update).mockReturnValue(new Promise(done => { resolve = done }) as never)
+  render(page(<NavigationGuard><SourcesPage /></NavigationGuard>))
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit Draft' }))
+  fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Edited draft' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await screen.findByRole('alertdialog')
+  fireEvent.click(screen.getByRole('button', { name: 'Stay' }))
+  expect((screen.getByLabelText(/Name/) as HTMLInputElement).value).toBe('Edited draft')
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+  expect(screen.getByRole('dialog')).toBeTruthy()
+  resolve({})
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 })

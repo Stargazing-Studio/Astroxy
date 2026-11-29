@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 	"github.com/stretchr/testify/require"
 )
@@ -110,4 +111,27 @@ func TestProbeSettingsValidation(t *testing.T) {
 		require.Error(t, ValidateAgent(a))
 	}
 	require.NoError(t, ValidateAgent(Agent{Name: "valid", Controller: "http://127.0.0.1:8080", TimeoutS: 30, Concurrency: 8}))
+}
+
+func TestResponseConditionChangesInvalidateResults(t *testing.T) {
+	stores(t, func(t *testing.T, st store.Store) {
+		ctx := context.Background()
+		seed(t, st, 1)
+		svc := New(st)
+		a, token, err := svc.Create(ctx, Agent{Name: "conditions", CheckTargets: []model.ProbeTarget{{URL: "https://check.example/content", Status: 200, BodyContains: "expected"}}})
+		require.NoError(t, err)
+		require.NoError(t, svc.Heartbeat(ctx, a.ID, token, "203.0.113.1", "peer"))
+		_, err = svc.Start(ctx, a.ID, nil)
+		require.NoError(t, err)
+		job, err := svc.Claim(ctx, a.ID, token)
+		require.NoError(t, err)
+		require.Equal(t, a.CheckTargets, job.Parameters.CheckTargets)
+		require.Equal(t, []string{"https://check.example/content"}, job.Parameters.Targets)
+		require.NoError(t, svc.Report(ctx, a.ID, token, response(job, true)))
+		a.CheckTargets[0].BodyContains = "changed"
+		require.NoError(t, svc.Update(ctx, a.ID, a))
+		results, err := svc.Results(ctx, a.ID)
+		require.NoError(t, err)
+		require.Equal(t, "parameters_changed", results[0].StaleReason)
+	})
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
 	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
+	"github.com/Stargazing-Studio/Astroxy/internal/singbox"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
@@ -32,23 +34,29 @@ var ErrLease = errors.New("probe assignment expired or was replaced")
 var ErrSourceIP = errors.New("probe source IP does not match the configured IP")
 
 type Agent struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	Region       string    `json:"region"`
-	ExpectedIP   string    `json:"expected_ip"`
-	SourceIP     string    `json:"source_ip"`
-	PeerIP       string    `json:"peer_ip"`
-	Enabled      bool      `json:"enabled"`
-	IntervalS    int       `json:"interval_s"`
-	LastSeen     time.Time `json:"last_seen"`
-	Status       string    `json:"status,omitempty"`
-	Run          *Run      `json:"run,omitempty"`
-	Controller   string    `json:"controller"`
-	SourceIPURLs []string  `json:"source_ip_urls"`
-	Targets      []string  `json:"targets"`
-	EchoURLs     []string  `json:"echo_urls"`
-	TimeoutS     int       `json:"timeout_s"`
-	Concurrency  int       `json:"concurrency"`
+	Scope             Scope                    `json:"scope"`
+	Scenarios         []model.ScenarioTemplate `json:"scenarios"`
+	EnabledSince      time.Time                `json:"enabled_since"`
+	CleanupProtection string                   `json:"cleanup_protection,omitempty"`
+	CleanupGraceUntil *time.Time               `json:"cleanup_grace_until,omitempty"`
+	CheckTargets      []model.ProbeTarget      `json:"check_targets,omitempty"`
+	ID                string                   `json:"id"`
+	Name              string                   `json:"name"`
+	Region            string                   `json:"region"`
+	ExpectedIP        string                   `json:"expected_ip"`
+	SourceIP          string                   `json:"source_ip"`
+	PeerIP            string                   `json:"peer_ip"`
+	Enabled           bool                     `json:"enabled"`
+	IntervalS         int                      `json:"interval_s"`
+	LastSeen          time.Time                `json:"last_seen"`
+	Status            string                   `json:"status,omitempty"`
+	Run               *Run                     `json:"run,omitempty"`
+	Controller        string                   `json:"controller"`
+	SourceIPURLs      []string                 `json:"source_ip_urls"`
+	Targets           []string                 `json:"targets"`
+	EchoURLs          []string                 `json:"echo_urls"`
+	TimeoutS          int                      `json:"timeout_s"`
+	Concurrency       int                      `json:"concurrency"`
 }
 type identity struct {
 	Agent     Agent  `json:"agent"`
@@ -68,6 +76,7 @@ type Run struct {
 	FinishedAt time.Time `json:"finished_at"`
 }
 type runRecord struct {
+	Scope          Scope      `json:"scope"`
 	Run            Run        `json:"run"`
 	LeaseID        string     `json:"lease_id"`
 	LeaseUntil     time.Time  `json:"lease_until"`
@@ -86,10 +95,12 @@ type Work struct {
 	Skip string       `json:"skip,omitempty"`
 }
 type Parameters struct {
-	Targets     []string `json:"targets"`
-	EchoURLs    []string `json:"echo_urls"`
-	TimeoutS    int      `json:"timeout_s,omitempty"`
-	Concurrency int      `json:"concurrency,omitempty"`
+	Scenarios    []model.ScenarioTemplate `json:"scenarios"`
+	CheckTargets []model.ProbeTarget      `json:"check_targets,omitempty"`
+	Targets      []string                 `json:"targets"`
+	EchoURLs     []string                 `json:"echo_urls"`
+	TimeoutS     int                      `json:"timeout_s,omitempty"`
+	Concurrency  int                      `json:"concurrency,omitempty"`
 }
 type Assignment struct {
 	RunID      string     `json:"run_id"`
@@ -99,6 +110,7 @@ type Assignment struct {
 	Parameters Parameters `json:"parameters"`
 }
 type Measurement struct {
+	Scenarios   []model.ScenarioResult  `json:"scenarios,omitempty"`
 	Observation *model.ProbeObservation `json:"observation,omitempty"`
 	NodeID      string                  `json:"node_id"`
 	ConfigHash  string                  `json:"config_hash"`
@@ -128,9 +140,10 @@ type Result struct {
 	Parameters Parameters `json:"parameters"`
 }
 type Service struct {
-	Store      store.Store
-	Now        func() time.Time
-	Parameters Parameters
+	OfflineCleanupGrace time.Duration
+	Store               store.Store
+	Now                 func() time.Time
+	Parameters          Parameters
 }
 
 func New(st store.Store) *Service { return &Service{Store: st, Now: time.Now} }
@@ -197,6 +210,15 @@ func (s *Service) auth(tx store.ProbeTx, id, token string) (identity, error) {
 }
 
 func ValidateAgent(a Agent) error {
+	if err := a.Scope.validate(); err != nil {
+		return err
+	}
+	if err := model.ValidateProbeTargets(a.CheckTargets); err != nil {
+		return err
+	}
+	if err := model.ValidateScenarios(a.Scenarios); err != nil {
+		return err
+	}
 	if a.Controller != "" {
 		if err := validateController(a.Controller); err != nil {
 			return err
@@ -236,6 +258,9 @@ func (s *Service) Create(ctx context.Context, a Agent) (Agent, string, error) {
 	}
 	a.ID = randomID()
 	a.Enabled = true
+	a.EnabledSince = s.Now()
+	a.CleanupProtection = ""
+	a.CleanupGraceUntil = nil
 	a.SourceIP = ""
 	a.LastSeen = time.Time{}
 	a.Run = nil
@@ -261,6 +286,7 @@ func (s *Service) List(ctx context.Context) ([]Agent, error) {
 				return err
 			}
 			a := r.Agent
+			a.CleanupProtection, a.CleanupGraceUntil = s.cleanupParticipation(a)
 			a.Status = "offline"
 			if s.Now().Sub(a.LastSeen) < 45*time.Second {
 				a.Status = "online"
@@ -292,6 +318,13 @@ func (s *Service) Update(ctx context.Context, id string, a Agent) error {
 			return err
 		}
 		previousIP := r.Agent.ExpectedIP
+		scopeChanged := a.Scope.Mode != "" && !r.Agent.Scope.equal(a.Scope)
+		if a.Scope.Mode != "" {
+			r.Agent.Scope = a.Scope
+		}
+		if !r.Agent.Enabled && a.Enabled {
+			r.Agent.EnabledSince = s.Now()
+		}
 		previousParameters := s.parameters(r.Agent)
 		r.Agent.Name = strings.TrimSpace(a.Name)
 		r.Agent.Region = strings.TrimSpace(a.Region)
@@ -301,13 +334,15 @@ func (s *Service) Update(ctx context.Context, id string, a Agent) error {
 		r.Agent.Controller = a.Controller
 		r.Agent.SourceIPURLs = a.SourceIPURLs
 		r.Agent.Targets = a.Targets
+		r.Agent.CheckTargets = a.CheckTargets
+		r.Agent.Scenarios = a.Scenarios
 		r.Agent.EchoURLs = a.EchoURLs
 		r.Agent.TimeoutS = a.TimeoutS
 		r.Agent.Concurrency = a.Concurrency
 		if a.ExpectedIP != "" {
 			r.Agent.ExpectedIP = netip.MustParseAddr(a.ExpectedIP).Unmap().String()
 		}
-		if !a.Enabled || previousIP != r.Agent.ExpectedIP || !previousParameters.Equivalent(s.parameters(r.Agent)) {
+		if scopeChanged || !a.Enabled || previousIP != r.Agent.ExpectedIP || !previousParameters.Equivalent(s.parameters(r.Agent)) {
 			if err := cancel(tx, id, s.Now()); err != nil {
 				return err
 			}
@@ -371,7 +406,7 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 }
 
 func eligibleAt(p model.Proxy, now time.Time) bool {
-	return p.Enabled && p.Status != model.StatusDisabled && !(p.Status == model.StatusBlacklisted && !p.AutoBlacklisted) && proxydial.Probeable(p) && (p.ExpiresAt.IsZero() || now.Before(p.ExpiresAt))
+	return p.Enabled && p.Status != model.StatusDisabled && !(p.Status == model.StatusBlacklisted && !p.AutoBlacklisted) && (proxydial.Probeable(p) || singbox.Renderable(p)) && (p.ExpiresAt.IsZero() || now.Before(p.ExpiresAt))
 }
 func (s *Service) Start(ctx context.Context, id string, ids []string) (Run, error) {
 	var nodes []model.Proxy
@@ -409,6 +444,24 @@ func (s *Service) Start(ctx context.Context, id string, ids []string) (Run, erro
 		if !a.Agent.Enabled {
 			return errors.New("probe is disabled")
 		}
+		allowedIDs := map[string]bool{}
+		for _, p := range nodes {
+			if a.Agent.Scope.allows(p) {
+				allowedIDs[p.ID] = true
+			}
+		}
+		allowed := refs[:0]
+		for _, ref := range refs {
+			if allowedIDs[ref.ID] {
+				allowed = append(allowed, ref)
+			}
+		}
+		refs = allowed
+		run.Total = len(refs)
+		if len(refs) == 0 {
+			run.State = "complete"
+			run.FinishedAt = s.Now()
+		}
 		var previous runRecord
 		err := read(tx, "run/"+id, &previous)
 		if err == nil && previous.Run.State == "running" {
@@ -428,7 +481,7 @@ func (s *Service) Start(ctx context.Context, id string, ids []string) (Run, erro
 				return err
 			}
 		}
-		return put(tx, "run/"+id, runRecord{Run: run, Parameters: s.parameters(a.Agent)})
+		return put(tx, "run/"+id, runRecord{Run: run, Parameters: s.parameters(a.Agent), Scope: a.Agent.Scope})
 	})
 	return run, err
 }
@@ -486,8 +539,9 @@ func (s *Service) Claim(ctx context.Context, id, token string) (Assignment, erro
 		}
 	}
 	assignment := Assignment{Work: []Work{}}
+	var assignedScope Scope
 	err = s.Store.ProbeTransaction(ctx, true, func(tx store.ProbeTx) error {
-		a, err := s.auth(tx, id, token)
+		a, err = s.auth(tx, id, token)
 		if err != nil {
 			return err
 		}
@@ -510,6 +564,7 @@ func (s *Service) Claim(ctx context.Context, id, token string) (Assignment, erro
 		assignment.LeaseID = r.LeaseID
 		assignment.SourceIP = r.SourceIP
 		assignment.Parameters = r.Parameters
+		assignedScope = r.Scope
 		for i := r.Run.Done; i < r.Run.Done+r.Count; i++ {
 			var ref Ref
 			if err := read(tx, taskKey(id, i), &ref); err != nil {
@@ -534,6 +589,10 @@ func (s *Service) Claim(ctx context.Context, id, token string) (Assignment, erro
 		}
 		if !eligibleAt(p, s.Now()) || model.ConfigHashOf(p) != w.Ref.Hash {
 			w.Skip = "changed"
+			continue
+		}
+		if !a.Agent.Scope.allows(p) || !assignedScope.allows(p) {
+			w.Skip = "out_of_scope"
 			continue
 		}
 		w.Node = &p
@@ -597,7 +656,7 @@ func (s *Service) Report(ctx context.Context, id, token string, report Report) e
 				return errors.New("invalid measurement")
 			}
 			if m.Observation != nil {
-				if len(m.Observation.Steps) > 32 || m.Observation.DurationMS < 0 || m.Observation.DurationMS > 3600000 {
+				if len(m.Observation.Skipped) > 80 || m.Observation.Skipped != "" && m.Observation.Skipped != m.Skipped || len(m.Observation.Steps) > 32 || m.Observation.DurationMS < 0 || m.Observation.DurationMS > 3600000 {
 					return errors.New("invalid probe observation")
 				}
 				for _, step := range m.Observation.Steps {
@@ -605,6 +664,28 @@ func (s *Service) Report(ctx context.Context, id, token string, report Report) e
 						return errors.New("invalid probe observation step")
 					}
 				}
+			}
+			if len(m.Scenarios) > len(r.Parameters.Scenarios) {
+				return errors.New("too many scenario results")
+			}
+			seenScenarios := map[string]bool{}
+			for i := range m.Scenarios {
+				result := &m.Scenarios[i]
+				if !slices.Contains(r.Parameters.Scenarios, result.Template) || seenScenarios[result.Template.Name] || len(result.Error) > 1024 || result.DurationMS < 0 || result.DurationMS > 30000 || result.StatusCode < 0 || result.StatusCode > 599 {
+					return errors.New("invalid scenario result")
+				}
+				seenScenarios[result.Template.Name] = true
+				if !slices.Contains([]string{"", model.AnonymityUnknown, model.AnonymityElite, model.AnonymityAnonymous, model.AnonymityTransparent}, result.Anonymity) {
+					return errors.New("invalid scenario anonymity")
+				}
+				if !slices.Contains([]string{"network_error", "reachable", "success", "auth_required", "access_denied", "rate_limited", "region_restricted", "response_mismatch", "http_error", "redirect", "unknown"}, result.State) {
+					return errors.New("invalid scenario state")
+				}
+				result.CheckedAt = r.LeaseStartedAt
+				if result.CheckedAt.IsZero() {
+					result.CheckedAt = now
+				}
+				result.ExpiresAt = result.CheckedAt.Add(time.Duration(result.Template.TTLSeconds) * time.Second)
 			}
 			if m.EgressIP != "" {
 				if _, err := netip.ParseAddr(m.EgressIP); err != nil {
@@ -617,6 +698,10 @@ func (s *Service) Report(ctx context.Context, id, token string, report Report) e
 			}
 			result := Result{Measurement: m, AgentID: id, RunID: r.Run.ID, SourceIP: r.SourceIP, CheckedAt: checkedAt, ExpiresAt: checkedAt.Add(max(ResultTTL, 2*time.Duration(a.Agent.IntervalS)*time.Second)), Parameters: r.Parameters}
 			p, ok := current[m.NodeID]
+			if ok && (!a.Agent.Scope.allows(p) || !r.Scope.allows(p)) {
+				r.Run.Skipped++
+				continue
+			}
 			if !ok || !eligibleAt(p, s.Now()) || model.ConfigHashOf(p) != ref.Hash {
 				result.Skipped = "changed"
 			}
@@ -687,6 +772,9 @@ func (s *Service) QueryResults(ctx context.Context, id string, q ResultQuery) ([
 	out := make([]Result, 0, len(nodes))
 	for _, p := range nodes {
 		r, found := results[p.ID]
+		if !a.Agent.Scope.allows(p) {
+			continue
+		}
 		if !found {
 			if !eligibleAt(p, s.Now()) {
 				continue

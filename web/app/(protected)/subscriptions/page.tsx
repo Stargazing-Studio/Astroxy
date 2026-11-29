@@ -1,6 +1,10 @@
 'use client'
 
+import { requestNavigation } from '@/lib/navigation-guard'
+import { EntrySubscription } from '@/components/entry-subscription'
+
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { SubscriptionGrants } from '@/components/subscription-grants'
 import { AppShell } from '@/components/app-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -38,11 +42,20 @@ import {
   AlertTriangle,
 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
+import { ScenarioSelect } from '@/components/scenario-select'
+import { ProbeViewSelect } from '@/components/probe-view-select'
+import { SelectionSelect } from '@/components/selection-select'
+import { NameTemplateField } from '@/components/name-template-field'
+import { ExitSelection } from '@/components/exit-selection'
+import { PACBuilder } from '@/components/pac-builder'
+import { ClientTemplates } from '@/components/client-templates'
 
-type FormatKey = 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon'
+type FormatKey = 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon' | 'sing-box' | 'mihomo'
 
 const formats = [
   { key: 'clash', icon: FileCode, filename: 'astroxy-clash.yaml' },
+  { key: 'mihomo', icon: FileCode, filename: 'astroxy-mihomo.yaml' },
+  { key: 'sing-box', icon: FileCode, filename: 'astroxy-sing-box.json' },
   { key: 'v2ray', icon: Binary, filename: 'astroxy-v2ray.txt' },
   { key: 'surge', icon: Apple, filename: 'astroxy-surge.conf' },
   { key: 'quantumult', icon: Smartphone, filename: 'astroxy-quantumult.conf' },
@@ -59,7 +72,13 @@ export default function SubscriptionsPage() {
   const { t } = useI18n()
   const { role } = useAuth()
 
-  const meta = useFetch<SubMeta>((signal) => api.sub.meta(signal), [])
+  const [selectionID, setSelectionID] = useState('')
+  const [nameTemplate, setNameTemplate] = useState('')
+  const [scenario, setScenario] = useState('')
+  const [probeView, setProbeView] = useState('local')
+  const [uniqueExit, setUniqueExit] = useState(false)
+  const [unknownExit, setUnknownExit] = useState(false)
+  const meta = useFetch<SubMeta>((signal) => api.sub.meta(signal, probeView === 'local' ? undefined : probeView), [probeView])
 
   useEffect(() => () => downloadController.current?.abort(), [])
   useEffect(() => {
@@ -104,6 +123,12 @@ export default function SubscriptionsPage() {
   }, [clashUrl])
 
   const builderParams = {
+    selection_id: selectionID || undefined,
+    name_template: nameTemplate || undefined,
+    unique_exit_ip: uniqueExit || undefined,
+    unknown_exit_ip: uniqueExit && unknownExit ? 'include' as const : undefined,
+    probe_view: probeView === 'local' ? undefined : probeView,
+      scenario: scenario || undefined,
     country: country !== 'any' ? country : undefined,
     tier: tier !== 'any' ? tier : undefined,
     limit: limit && limitValid ? Number(limit) : undefined,
@@ -256,6 +281,11 @@ export default function SubscriptionsPage() {
             </div>
           </CardHeader>
           <CardContent className="p-5 space-y-4">
+            <ProbeViewSelect value={probeView} onChange={setProbeView} />
+            <ScenarioSelect value={scenario} options={meta.data?.scenarios} onChange={setScenario} />
+            <SelectionSelect value={selectionID} onChange={setSelectionID} groupsOnly />
+            <NameTemplateField value={nameTemplate} onChange={setNameTemplate} />
+            <ExitSelection unique={uniqueExit} unknown={unknownExit} onUnique={setUniqueExit} onUnknown={setUnknownExit} />
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div className="space-y-1.5">
                 <Label htmlFor="sub-country" className="text-xs text-muted-foreground">
@@ -377,6 +407,9 @@ export default function SubscriptionsPage() {
             </CardContent>
           </Card>
         ))}
+
+      <PACBuilder token={token || subToken} base={subOrigin ? `${subOrigin}${subPath}` : '/api/sub'} />
+      {role === 'admin' && <SubscriptionAdministration />}
 
         {/* Subscription Overview (stats) */}
         <Card className="rounded-2xl border-border bg-card">
@@ -550,6 +583,20 @@ export default function SubscriptionsPage() {
           </CardContent>
         </Card>
       </div>
+      <EntrySubscription />
     </AppShell>
   )
+}
+
+function SubscriptionAdministration() {
+  const { t } = useI18n()
+  const [active,setActive]=useState<'grants'|'templates'|null>(null)
+  return <section className="rounded-2xl border border-border bg-card p-5">
+    <h2 className="text-sm font-semibold">{t('workspace.subscriptionAdmin')}</h2>
+    <div className="mt-3 flex flex-wrap gap-2">
+      <Button variant={active==='grants'?'default':'outline'} aria-expanded={active==='grants'} onClick={()=>requestNavigation(()=>setActive(active==='grants'?null:'grants'))}>{t('grants.title')}</Button>
+      <Button variant={active==='templates'?'default':'outline'} aria-expanded={active==='templates'} onClick={()=>requestNavigation(()=>setActive(active==='templates'?null:'templates'))}>{t('clientTemplates.title')}</Button>
+    </div>
+    {active && <div className="mt-5">{active==='grants'?<SubscriptionGrants />:<ClientTemplates />}</div>}
+  </section>
 }

@@ -48,6 +48,14 @@ func WithAfterRefresh(fn func(context.Context)) UpdaterOption {
 // UpdaterOption configures an Updater.
 type UpdaterOption func(*Updater)
 
+func WithUpdaterClient(client *http.Client) UpdaterOption {
+	return func(u *Updater) {
+		if client != nil {
+			u.client = client
+		}
+	}
+}
+
 // WithUpdaterUserAgent sets the User-Agent header on downloads.
 func WithUpdaterUserAgent(ua string) UpdaterOption {
 	return func(u *Updater) { u.userAgent = ua }

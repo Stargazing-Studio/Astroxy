@@ -28,6 +28,15 @@ func TestRetriesShareConnectionBudget(t *testing.T) {
 	}}, WithDialer(dial))
 	started := time.Now()
 	svc.handleConnection(context.Background(), &fakeConn{}, "target.test:443", "", nil)
-	require.Equal(t, int32(1), dial.calls.Load(), "the first timeout consumed the shared budget")
+	require.Equal(t, int32(3), dial.calls.Load(), "each candidate retains part of the shared budget")
 	require.Less(t, time.Since(started), 300*time.Millisecond)
+}
+
+func TestDelayedHedgeCannotConsumeAllRetrySlots(t *testing.T) {
+	dial := &deadlineDial{}
+	svc := New(Config{MaxRetries: 2, HandshakeTimeout: 120 * time.Millisecond, HedgeDelay: time.Second}, &stubSource{nodes: []model.Proxy{{ID: "a", Host: "a", Port: 80, Scheme: "http"}, {ID: "b", Host: "b", Port: 80, Scheme: "http"}, {ID: "c", Host: "c", Port: 80, Scheme: "http"}}}, WithDialer(dial))
+	start := time.Now()
+	svc.handleConnection(context.Background(), &fakeConn{}, "target.test:443", "", nil)
+	require.EqualValues(t, 3, dial.calls.Load())
+	require.Less(t, time.Since(start), 300*time.Millisecond)
 }

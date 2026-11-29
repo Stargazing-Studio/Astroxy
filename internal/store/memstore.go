@@ -232,8 +232,8 @@ func (s *memStore) UpdateSource(_ context.Context, id string, update func(*Sourc
 	}
 	if src.ID != id || src.Name != oldName {
 		for key, proxy := range s.proxies {
-			if proxy.SourceID == id {
-				proxy.SourceID, proxy.Source = src.ID, src.Name
+			if proxy.DiscoveredBy(id) {
+				proxy.RenameDiscovery(id, src.ID, src.Name)
 				s.proxies[key] = proxy
 			}
 		}

@@ -46,6 +46,9 @@ func (d *proxyDialDoer) Probe(ctx context.Context, p model.Proxy, target string,
 	if err = validateProbeResponse(req, resp); err != nil {
 		return Result{}, err
 	}
+	if err = validateExpectedResponse(ctx, req, resp); err != nil {
+		return Result{}, err
+	}
 	return Result{LatencyMs: max(1, int(time.Since(start).Milliseconds())), StatusCode: resp.StatusCode, Headers: resp.Header, EgressIP: egressIPFromResponse(resp)}, nil
 }
 

@@ -4,8 +4,19 @@ import { useState, useEffect, useCallback, useRef, useId, cloneElement, isValidE
 import { AppShell } from '@/components/app-shell'
 import { useFetch } from '@/hooks/use-fetch'
 import { EntryKeysPanel } from '@/components/settings/entry-keys-panel'
+import { ListenerProfiles } from '@/components/settings/listener-profiles'
+import { RouteDryRun } from '@/components/route-dry-run'
+import { EngineFields } from '@/components/settings/engine-fields'
+import { AlertsEditor, alertDraftValid } from '@/components/settings/alerts-editor'
+import { ScenarioEditor, scenarioDraftValid } from '@/components/scenario-editor'
+import type { ScenarioTemplate, AlertSettings, EngineSettings } from '@/lib/types'
+import type { ListenerProfile } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { ChoiceSelect, ChoiceOption } from '@/components/ui/choice-select'
+import { Textarea } from '@/components/ui/textarea'
+import { ProbeTargetsEditor } from '@/components/probe-targets-editor'
+import type { ProbeTarget } from '@/lib/types'
 import { Switch } from '@/components/ui/switch'
 import { Slider } from '@/components/ui/slider'
 import {
@@ -86,7 +97,7 @@ function SettingsSection({
 }: SettingsSectionProps) {
   const { t } = useI18n()
   return (
-    <section id={id} className="scroll-mt-44 rounded-xl border border-border bg-card">
+    <section id={id} className="scroll-mt-44 rounded-2xl border border-border bg-card">
       <div className="flex items-start justify-between border-b border-border p-5">
         <div className="flex items-start gap-4">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted">
@@ -131,7 +142,7 @@ interface SettingRowProps {
 // thumbs by components/ui/slider.tsx). Without this the controls had no
 // accessible name (WCAG 1.3.1 / 3.3.2 / 4.1.2 — see
 // docs/DEEP_REVIEW_2026-09-08.md R35).
-const LABELABLE_CONTROLS = new Set<unknown>([Input, Switch, SelectTrigger])
+const LABELABLE_CONTROLS = new Set<unknown>([Input, Textarea, Switch, SelectTrigger, ChoiceSelect])
 
 // assignControlA11y walks the (possibly nested) control tree and stamps the
 // labelling/description attributes onto the actual control, recursing through
@@ -218,6 +229,18 @@ export function SettingRow({ label, description, recommended, error, children }:
 
 // Initial settings values
 const initialSettings = {
+  subscriptionTitle: '',
+  subscriptionInterval: '1',
+  engine: undefined as EngineSettings | undefined,
+  alerts: undefined as AlertSettings | undefined,
+  scenarios: [] as ScenarioTemplate[],
+	checkTargets: [] as ProbeTarget[],
+	allowInsecureProxyTLS: false,
+	proxyAllowedCIDRs: '',
+	proxyDNS: '',
+	fetchAllowedCIDRs: '',
+  fetchProxyMode: 'auto',
+  fetchProxyURL: '',
   systemName: 'Astroxy',
   logLevel: 'info',
   enableMetrics: true,
@@ -232,6 +255,8 @@ const initialSettings = {
   strategy: 'round-robin',
   maxRetries: [3],
   retryDelay: [1000],
+  connectTimeoutSeconds: '30',
+  hedgeDelayMilliseconds: '0',
   healthCheckInterval: '60',
   healthCheckTimeout: '10',
   unhealthyThreshold: [3],
@@ -240,6 +265,7 @@ const initialSettings = {
   cleanupFailures: '3',
   cleanupAfter: '1800',
   cleanupCooldown: '86400',
+  cleanupOfflineGrace: '0',
   autoRefresh: true,
   refreshInterval: '6',
   refreshOnStartup: true,
@@ -255,6 +281,18 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
   const num = (v: unknown, fallback: number) =>
     typeof v === 'number' && Number.isFinite(v) ? v : fallback
   return {
+	checkTargets: cfg.checkTargets ?? [],
+    subscriptionTitle: cfg.subscription?.title ?? '',
+    subscriptionInterval: String(cfg.subscription?.updateIntervalHours ?? 1),
+    engine: cfg.engine,
+    alerts: cfg.alerts ? { ...cfg.alerts, rules: cfg.alerts.rules ?? [] } : undefined,
+    scenarios: cfg.scenarios ?? [],
+	allowInsecureProxyTLS: cfg.outbound?.allowInsecureProxyTLS ?? false,
+	proxyAllowedCIDRs: cfg.outbound?.proxyAllowedCIDRs?.join('\n') ?? '',
+	proxyDNS: cfg.outbound?.proxyDNS ?? '',
+	fetchAllowedCIDRs: cfg.outbound?.fetchAllowedCIDRs?.join('\n') ?? '',
+    fetchProxyMode: !cfg.outbound?.fetchProxy || cfg.outbound.fetchProxy === 'auto' ? 'auto' : cfg.outbound.fetchProxy === 'direct' ? 'direct' : 'custom',
+    fetchProxyURL: cfg.outbound?.fetchProxy && !['auto', 'direct'].includes(cfg.outbound.fetchProxy) ? cfg.outbound.fetchProxy : '',
     systemName: cfg.systemName ?? initialSettings.systemName,
     logLevel: (cfg.logLevel as FormSettings['logLevel']) ?? initialSettings.logLevel,
     enableMetrics: cfg.enableMetrics ?? initialSettings.enableMetrics,
@@ -269,6 +307,8 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
     strategy: (cfg.strategy as FormSettings['strategy']) ?? initialSettings.strategy,
     maxRetries: [num(cfg.maxRetries, 3)],
     retryDelay: [num(cfg.retryDelay, 1000)],
+    connectTimeoutSeconds: String(num(cfg.connectTimeoutSeconds, 30)),
+    hedgeDelayMilliseconds: String(num(cfg.hedgeDelayMilliseconds, 0)),
     healthCheckInterval: String(num(cfg.healthCheckInterval, 60)),
     healthCheckTimeout: String(num(cfg.healthCheckTimeout, 10)),
     unhealthyThreshold: [num(cfg.unhealthyThreshold, 3)],
@@ -277,6 +317,7 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
     cleanupFailures: String(cfg.cleanup?.failures ?? 3),
     cleanupAfter: String(cfg.cleanup?.afterSeconds ?? 1800),
     cleanupCooldown: String(cfg.cleanup?.cooldownSeconds ?? 86400),
+    cleanupOfflineGrace: String(cfg.cleanup?.offlineGraceSeconds ?? 0),
     autoRefresh: cfg.autoRefresh ?? initialSettings.autoRefresh,
     refreshInterval: String(num(cfg.refreshInterval, 6)),
     refreshOnStartup: cfg.refreshOnStartup ?? initialSettings.refreshOnStartup,
@@ -290,6 +331,12 @@ function mapConfigToForm(cfg: Partial<SettingsType>): FormSettings {
 // Map the form back to the contract Settings JSON (numbers where required).
 function mapFormToConfig(s: FormSettings): SettingsType {
   return {
+    subscription: { title: s.subscriptionTitle, updateIntervalHours: Number(s.subscriptionInterval) },
+    engine: s.engine,
+    alerts: s.alerts,
+    scenarios: s.scenarios,
+	checkTargets: s.checkTargets,
+	outbound: { proxyDNS: s.proxyDNS.trim(), fetchProxy: s.fetchProxyMode === 'auto' ? '' : s.fetchProxyMode === 'direct' ? 'direct' : s.fetchProxyURL.trim(), allowInsecureProxyTLS: s.allowInsecureProxyTLS, proxyAllowedCIDRs: s.proxyAllowedCIDRs.split(/\s+/).filter(Boolean), fetchAllowedCIDRs: s.fetchAllowedCIDRs.split(/\s+/).filter(Boolean) },
     systemName: s.systemName,
     logLevel: s.logLevel as LogLevelSetting,
     enableMetrics: s.enableMetrics,
@@ -304,11 +351,13 @@ function mapFormToConfig(s: FormSettings): SettingsType {
     strategy: s.strategy as Strategy,
     maxRetries: s.maxRetries[0] ?? 0,
     retryDelay: s.retryDelay[0] ?? 0,
+    connectTimeoutSeconds: Number(s.connectTimeoutSeconds),
+    hedgeDelayMilliseconds: Number(s.hedgeDelayMilliseconds),
     healthCheckInterval: Number(s.healthCheckInterval) || 0,
     healthCheckTimeout: Number(s.healthCheckTimeout) || 0,
     unhealthyThreshold: s.unhealthyThreshold[0] ?? 1,
     autoBlacklist: s.autoBlacklist,
-    cleanup: { enabled: s.cleanupEnabled, failures: Number(s.cleanupFailures), afterSeconds: Number(s.cleanupAfter), cooldownSeconds: Number(s.cleanupCooldown) },
+    cleanup: { enabled: s.cleanupEnabled, failures: Number(s.cleanupFailures), afterSeconds: Number(s.cleanupAfter), cooldownSeconds: Number(s.cleanupCooldown), offlineGraceSeconds: Number(s.cleanupOfflineGrace) },
     autoRefresh: s.autoRefresh,
     refreshInterval: parseInt(s.refreshInterval) || 0,
     refreshOnStartup: s.refreshOnStartup,
@@ -332,6 +381,10 @@ export default function SettingsPage() {
   const [isReloading, setIsReloading] = useState(false)
 
   const [keysRevision, setKeysRevision] = useState(0)
+	const [listenerProfiles, setListenerProfiles] = useState<ListenerProfile[]>([])
+	const [profilesDirty, setProfilesDirty] = useState(false)
+	const [profilesBusy, setProfilesBusy] = useState(false)
+	const [profilesRevision, setProfilesRevision] = useState(0)
 
   // Subscription token visibility (settings page). The token is a shared
   // credential for the public /api/sub feed; the field is masked by default.
@@ -362,6 +415,7 @@ export default function SettingsPage() {
   const restoreInputRef = useRef<HTMLInputElement>(null)
 
   // Settings state
+  const [clientKeys,setClientKeys]=useState<SettingsType["entryAPIKeys"]>([])
   const [settings, setSettings] = useState(initialSettings)
   // The baseline loaded from the backend — used to compute "changed" fields.
   const [baseline, setBaseline] = useState<typeof initialSettings | null>(null)
@@ -388,7 +442,7 @@ export default function SettingsPage() {
     (key) => JSON.stringify(settings[key]) !== JSON.stringify((baseline || initialSettings)[key]),
   ))
   const hasChanges = changedFields.size > 0
-  useUnsavedChanges(hasChanges)
+  useUnsavedChanges(hasChanges || profilesDirty)
 
   // Load through a stable ref for `t` so the initial fetch does not re-run when
   // the locale hydrates on mount (which would double-fetch the config).
@@ -402,9 +456,11 @@ export default function SettingsPage() {
     try {
       const cfg = await api.config.get()
       if (!mountedRef.current || seq !== loadSeqRef.current) return
+      setClientKeys(cfg.entryAPIKeys || [])
       const mapped = mapConfigToForm(cfg)
       setSettings(mapped)
       setBaseline(mapped)
+	  setListenerProfiles(cfg.listenerProfiles ?? [])
       setRequiresReload(!!cfg.requiresReload)
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return
@@ -602,6 +658,25 @@ export default function SettingsPage() {
 
   const validateSettings = (): boolean => {
     const errors: ValidationError[] = []
+    if (settings.proxyDNS.trim()) {
+      try {
+        const url = new URL(settings.proxyDNS.trim())
+        if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname === '/' || !(/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) || url.hostname.startsWith('['))) throw new Error('invalid')
+      } catch { errors.push({ field: 'proxyDNS', message: t('settings.proxyDNSInvalid') }) }
+    }
+    if (settings.fetchProxyMode === 'custom') {
+      try {
+        const url = new URL(settings.fetchProxyURL.trim())
+        if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname) || (url.port && (Number(url.port) < 1 || Number(url.port) > 65535))) throw new Error()
+      } catch { errors.push({ field: 'fetchProxyURL', message: t('downloadProxy.invalid') }) }
+    }
+    if (settings.engine?.enabled && (!(settings.engine.path || settings.engine.xrayPath) || ![settings.engine.maxProcesses, settings.engine.batchSize].every(Number.isInteger))) errors.push({ field: 'engine', message: t('engine.invalid') })
+    if (!Number.isInteger(Number(settings.subscriptionInterval)) || Number(settings.subscriptionInterval) < 1 || Number(settings.subscriptionInterval) > 168 || [...settings.subscriptionTitle].length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(settings.subscriptionTitle)) errors.push({ field: 'subscription', message: t('subscriptionMeta.invalid') })
+    if (!alertDraftValid(settings.alerts)) errors.push({ field: 'alerts', message: t('alerts.invalid') })
+    if (!scenarioDraftValid(settings.scenarios)) errors.push({ field: 'scenarios', message: t('scenarios.invalid') })
+	const connectBudget = Number(settings.connectTimeoutSeconds), hedgeDelay = Number(settings.hedgeDelayMilliseconds)
+	if (!Number.isInteger(connectBudget) || connectBudget < 1 || connectBudget > 300) errors.push({ field: 'connectTimeoutSeconds', message: t('connectionBudget.invalid') })
+	if (!settings.hedgeDelayMilliseconds.trim() || !Number.isInteger(hedgeDelay) || (hedgeDelay !== 0 && (hedgeDelay < 10 || hedgeDelay > 5000))) errors.push({ field: 'hedgeDelayMilliseconds', message: t('connectionBudget.invalid') })
     
     // Port validation
     const httpPort = Number(settings.httpPort)
@@ -652,6 +727,8 @@ export default function SettingsPage() {
       const value = Number(settings[field])
       if (!Number.isSafeInteger(value) || value < min || value > max) errors.push({ field, message: t('settings.cleanupRange', { min, max }) })
     }
+    const offlineGrace = Number(settings.cleanupOfflineGrace)
+    if (!Number.isSafeInteger(offlineGrace) || offlineGrace !== 0 && (offlineGrace < 3600 || offlineGrace > 2592000)) errors.push({ field: 'cleanupOfflineGrace', message: t('cleanupGrace.range') })
     setValidationErrors(errors)
     return errors.length === 0
   }
@@ -716,6 +793,7 @@ export default function SettingsPage() {
   }
 
   const handleReset = () => {
+	setProfilesRevision(value => value + 1)
     if (baseline) {
       setSettings(baseline)
     } else {
@@ -746,7 +824,7 @@ export default function SettingsPage() {
       <div className="space-y-6 animate-fade-in">
         {/* Save bar */}
         <div className={cn(
-          "relative z-20 mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3 transition-colors lg:sticky lg:top-[76px]",
+          "relative z-20 -mt-4 mb-6 flex flex-wrap items-center justify-between gap-3 sm:sticky sm:top-16 md:-mt-6 border-b bg-background/95 px-0 py-4 backdrop-blur-sm transition-colors",
           hasChanges ? "border-primary/30 bg-primary/5" : "border-border"
         )}>
           <div className="flex flex-wrap items-center gap-3">
@@ -768,6 +846,7 @@ export default function SettingsPage() {
                 {t('settings.savedTitle')}
               </span>
             )}
+            {profilesDirty && <a href="#settings-listeners" className="text-sm text-primary underline underline-offset-4">{t('listeners.unsaved')}</a>}
             {requiresReload && (
               <span className="flex items-center gap-1.5 rounded-full bg-status-pending/10 px-2.5 py-1 text-xs font-medium text-status-pending">
                 <AlertTriangle className="h-3 w-3" />
@@ -793,7 +872,7 @@ export default function SettingsPage() {
               )}
               {isReloading ? t('settings.reloading') : t('settings.reloadTitle')}
             </Button>
-            <Button variant="outline" onClick={handleReset} className="gap-2" disabled={isSaving || !canEdit || !baseline}>
+            <Button variant="outline" onClick={handleReset} className="gap-2" disabled={isSaving || profilesBusy || !canEdit || !baseline}>
               <RotateCcw className="h-4 w-4" />
               {t('settings.resetAll')}
             </Button>
@@ -891,6 +970,7 @@ export default function SettingsPage() {
             )}
             <nav aria-label={t('nav.settings')} className="flex flex-wrap gap-2">
               {['Mode', 'General', 'Subscription', 'Entry', 'MultiPort', 'Strategy', 'Health', 'Refresh', 'Geoip', 'ConfigIo', 'Backup'].map(section => <a key={section} href={`#settings-${section.toLowerCase()}`} className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary">{t(`settings.sec${section}Title`)}</a>)}
+              {isAdmin && [['listeners','listeners.title'],['dryrun','dryRun.title']].map(([id,label])=><a key={id} href={`#settings-${id}`} className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground hover:text-primary">{t(label)}</a>)}
             </nav>
             <fieldset disabled={!canEdit} className="m-0 min-w-0 space-y-6 border-0 p-0">
         {/* Run Mode */}
@@ -1178,13 +1258,37 @@ export default function SettingsPage() {
           )}
         </SettingsSection>
 
+        {isAdmin && <ListenerProfiles key={profilesRevision} initialProfiles={listenerProfiles} health={listenerStatus} onDirtyChange={setProfilesDirty} onBusyChange={setProfilesBusy} onSaved={(profiles, reload) => { setListenerProfiles(profiles); setRequiresReload(reload) }} />}
+
+        {isAdmin && <RouteDryRun settings={{entryAPIKeys:clientKeys,listenerProfiles}} />}
+        {isAdmin && <SettingsSection icon={Network} title={t('subscriptionMeta.title')} description={t('subscriptionMeta.description')} onReset={() => resetSection(['subscriptionTitle', 'subscriptionInterval'])}>
+          <SettingRow label={t('subscriptionMeta.name')} description={t('subscriptionMeta.nameHint')}>
+            <Input value={settings.subscriptionTitle} maxLength={120} placeholder="Astroxy" onChange={e => updateSetting('subscriptionTitle', e.target.value)} />
+          </SettingRow>
+          <SettingRow label={t('subscriptionMeta.interval')} description={t('subscriptionMeta.intervalHint')}>
+            <Input type="number" min={1} max={168} step={1} value={settings.subscriptionInterval} onChange={e => updateSetting('subscriptionInterval', e.target.value)} />
+          </SettingRow>
+        </SettingsSection>}
+
+        {isAdmin && <SettingsSection icon={Network} title={t('engine.title')} description={t('engine.description')} onReset={() => resetSection(['engine'])}>
+          <EngineFields value={settings.engine ?? { enabled: false, path: '', maxProcesses: 2, batchSize: 64 }} onChange={value => updateSetting('engine', value)} />
+        </SettingsSection>}
+
+        {isAdmin && <SettingsSection icon={Network} title={t('alerts.title')} description={t('alerts.description')} onReset={() => resetSection(['alerts'])}>
+          <AlertsEditor value={settings.alerts ?? { enabled: false, url: '', rules: [] }} onChange={value => updateSetting('alerts', value)} />
+        </SettingsSection>}
+
+        <SettingsSection icon={Network} title={t('scenarios.title')} description={t('scenarios.description')} onReset={() => resetSection(['scenarios'])}>
+          <ScenarioEditor value={settings.scenarios} onChange={value => updateSetting('scenarios', value)} />
+        </SettingsSection>
+
         {/* Pool Strategy */}
         <SettingsSection
           icon={Layers}
           id="settings-strategy"
           title={t('settings.secStrategyTitle')}
           description={t('settings.secStrategyDesc')}
-          onReset={() => resetSection(['strategy', 'preferredRegions', 'maxRetries', 'retryDelay'])}
+          onReset={() => resetSection(['strategy', 'preferredRegions', 'maxRetries', 'retryDelay', 'connectTimeoutSeconds', 'hedgeDelayMilliseconds'])}
         >
           <SettingRow
             label={t('settings.strategy')}
@@ -1203,6 +1307,12 @@ export default function SettingsPage() {
                 <SelectItem value="weighted">{t('settings.strategyWeighted')}</SelectItem>
               </SelectContent>
             </Select>
+          </SettingRow>
+          <SettingRow label={t('connectionBudget.timeout')} description={t('connectionBudget.timeoutHint')} error={getFieldError('connectTimeoutSeconds')}>
+            <Input type="number" min={1} max={300} step={1} className="w-36" value={settings.connectTimeoutSeconds} onChange={e => updateSetting('connectTimeoutSeconds', e.target.value)} />
+          </SettingRow>
+          <SettingRow label={t('connectionBudget.hedge')} description={t('connectionBudget.hedgeHint')} error={getFieldError('hedgeDelayMilliseconds')}>
+            <Input type="number" min={0} max={5000} step={1} className="w-36" value={settings.hedgeDelayMilliseconds} onChange={e => updateSetting('hedgeDelayMilliseconds', e.target.value)} />
           </SettingRow>
           <SettingRow
             label={t('settings.preferredRegions')}
@@ -1328,7 +1438,40 @@ export default function SettingsPage() {
           </SettingRow>
         </SettingsSection>
 
+        <SettingsSection icon={Shield} title={t('checks.targetsTitle')} description={t('checks.globalHint')}>
+          <ProbeTargetsEditor showTitle={false} value={settings.checkTargets} onChange={(value) => updateSetting('checkTargets', value)} />
+        </SettingsSection>
+
+        <SettingsSection icon={Shield} title={t('settings.outboundTitle')} description={t('settings.outboundDescription')}>
+          <SettingRow label={t('downloadProxy.mode')} description={t('downloadProxy.hint')}>
+            <ChoiceSelect value={settings.fetchProxyMode} onValueChange={value => updateSetting('fetchProxyMode', value)} disabled={!isAdmin} className="lg:w-80">
+              <ChoiceOption value="auto">{t('downloadProxy.auto')}</ChoiceOption>
+              <ChoiceOption value="direct">{t('downloadProxy.direct')}</ChoiceOption>
+              <ChoiceOption value="custom">{t('downloadProxy.custom')}</ChoiceOption>
+            </ChoiceSelect>
+          </SettingRow>
+          {settings.fetchProxyMode === 'custom' && <SettingRow label={t('downloadProxy.url')} description={t('downloadProxy.urlHint')} error={getFieldError('fetchProxyURL')}>
+            <Input value={settings.fetchProxyURL} onChange={event => updateSetting('fetchProxyURL', event.target.value)} disabled={!isAdmin} placeholder="http://127.0.0.1:7890" className="w-full font-mono lg:w-80" />
+          </SettingRow>}
+          <SettingRow label={t('checks.insecureTLS')} description={t('checks.insecureTLSHint')}>
+            <Switch checked={settings.allowInsecureProxyTLS} onCheckedChange={(value) => updateSetting('allowInsecureProxyTLS', value)} disabled={!isAdmin} />
+          </SettingRow>
+          <SettingRow label={t('settings.proxyDNS')} description={t('settings.proxyDNSDescription')} error={getFieldError('proxyDNS')}>
+            <Input aria-label={t('settings.proxyDNS')} value={settings.proxyDNS} onChange={event => updateSetting('proxyDNS', event.target.value)} disabled={!isAdmin} placeholder="https://1.1.1.1/dns-query" className="w-full font-mono lg:w-80" />
+          </SettingRow>
+          <SettingRow label={t('settings.proxyAllowedCIDRs')} description={t('settings.proxyAllowedCIDRsDescription')}>
+            <Textarea value={settings.proxyAllowedCIDRs} onChange={(e) => updateSetting('proxyAllowedCIDRs', e.target.value)} disabled={!isAdmin} rows={3} placeholder="10.20.0.0/16" className="w-full font-mono lg:w-80" />
+          </SettingRow>
+          <SettingRow label={t('settings.fetchAllowedCIDRs')} description={t('settings.fetchAllowedCIDRsDescription')}>
+            <Textarea value={settings.fetchAllowedCIDRs} onChange={(e) => updateSetting('fetchAllowedCIDRs', e.target.value)} disabled={!isAdmin} rows={3} placeholder="192.168.1.10/32" className="w-full font-mono lg:w-80" />
+          </SettingRow>
+        </SettingsSection>
+
         <SettingsSection icon={Database} title={t('settings.cleanupTitle')} description={t('settings.cleanupDescription')}>
+          <SettingRow label={t('cleanupGrace.label')} description={t('cleanupGrace.hint')} error={getFieldError('cleanupOfflineGrace')}>
+            <Input type="number" min={0} max={2592000} step={1} required value={settings.cleanupOfflineGrace}
+              onChange={e => updateSetting('cleanupOfflineGrace', e.target.value)} aria-invalid={!!getFieldError('cleanupOfflineGrace')} />
+          </SettingRow>
           <SettingRow label={t('settings.cleanupEnabled')} description={t('settings.cleanupProtection')}>
             <Switch checked={settings.cleanupEnabled} onCheckedChange={(v) => updateSetting('cleanupEnabled', v)} />
           </SettingRow>

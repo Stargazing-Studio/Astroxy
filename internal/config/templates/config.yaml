@@ -5,6 +5,11 @@
 #   distributor — node distribution only: no entry listener is started; the API
 #                 serves nodes for clients to use directly.
 mode: proxy
+outbound:
+    fetch_proxy: "" # auto: environment, then Windows system proxy; direct disables proxy
+    allow_insecure_proxy_tls: false
+    proxy_allowed_cidrs: []
+    fetch_allowed_cidrs: []
 sources:
     - name: proxyscrape-http
       type: listparser
@@ -176,6 +181,65 @@ sources:
       enabled: true
       scheme: ""
       timeout_s: 30
+    # Additional public feeds; large aggregators are opt-in.
+    - name: vakhov-http
+      type: listparser
+      url: https://vakhov.github.io/fresh-proxy-list/http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+      refresh_interval: 1h
+    - name: vakhov-socks4
+      type: listparser
+      url: https://vakhov.github.io/fresh-proxy-list/socks4.txt
+      enabled: true
+      scheme: socks4
+      timeout_s: 30
+      refresh_interval: 1h
+    - name: vakhov-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+      refresh_interval: 1h
+    - name: hideip-http
+      type: listparser
+      url: https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt
+      enabled: true
+      scheme: http
+      timeout_s: 30
+      refresh_interval: 1h
+      extract_regex: '(?m)^([0-9.]+:[0-9]+):'
+    - name: hideip-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt
+      enabled: true
+      scheme: socks5
+      timeout_s: 30
+      refresh_interval: 1h
+      extract_regex: '(?m)^([0-9.]+:[0-9]+):'
+    - name: proxifly-http
+      type: listparser
+      url: https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt
+      enabled: false
+      scheme: http
+      timeout_s: 30
+      refresh_interval: 1h
+    - name: proxifly-socks4
+      type: listparser
+      url: https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks4/data.txt
+      enabled: false
+      scheme: socks4
+      timeout_s: 30
+      refresh_interval: 1h
+    - name: proxifly-socks5
+      type: listparser
+      url: https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt
+      enabled: false
+      scheme: socks5
+      timeout_s: 30
+      refresh_interval: 1h
 checker:
     concurrency: 100
     timeout_s: 5
@@ -206,6 +270,7 @@ scheduler:
         failures: 3
         after_s: 1800
         cooldown_s: 86400
+        offline_grace_s: 0
     fetch_interval_s: 600
     check_interval_s: 300
     # Per-node time-to-live. When > 0, every fetched node gets
@@ -329,6 +394,8 @@ auth:
     # echoed to anonymous callers of /api/sub/meta.
     sub_token: ""
 entry:
+    connect_timeout_s: 30
+    hedge_delay_ms: 0
     http_port: 8081
     socks_port: 1080
     bind_address: 127.0.0.1

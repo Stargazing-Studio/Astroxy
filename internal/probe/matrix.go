@@ -17,6 +17,9 @@ type MatrixRow struct {
 }
 
 func (s *Service) state(r Result, p model.Proxy, a Agent) string {
+	if !a.Scope.allows(p) {
+		return "stale"
+	}
 	if r.State == "pending" {
 		return r.State
 	}
@@ -27,6 +30,9 @@ func (s *Service) state(r Result, p model.Proxy, a Agent) string {
 }
 
 func (s *Service) staleReason(r Result, p model.Proxy, a Agent) string {
+	if !a.Scope.allows(p) {
+		return "out_of_scope"
+	}
 	if r.State == "pending" {
 		return ""
 	}
@@ -106,6 +112,10 @@ func (s *Service) QueryMatrix(ctx context.Context, q ResultQuery) ([]Agent, []Ma
 		}
 		row := MatrixRow{NodeID: p.ID, Name: p.DisplayName(), Protocol: p.Scheme, Results: map[string]Result{}}
 		for _, a := range agents {
+			if !a.Scope.allows(p) {
+				row.Results[a.ID] = Result{AgentID: a.ID, State: "skipped", Measurement: Measurement{NodeID: p.ID, Skipped: "out_of_scope"}}
+				continue
+			}
 			if r, ok := results[p.ID][a.ID]; ok {
 				row.Results[a.ID] = s.presentResult(r, p, a)
 			}
@@ -117,10 +127,16 @@ func (s *Service) QueryMatrix(ctx context.Context, q ResultQuery) ([]Agent, []Ma
 }
 
 func (s *Service) presentResult(r Result, p model.Proxy, a Agent) Result {
+	view := model.Proxy{Scenarios: r.Scenarios}
+	view.ScenarioView(s.parameters(a).Scenarios, s.Now())
+	r.Scenarios = view.Scenarios
 	r.Name, r.Protocol = p.DisplayName(), p.Scheme
 	r.StaleReason = s.staleReason(r, p, a)
 	if r.StaleReason != "" {
 		r.State = "stale"
+		for i := range r.Scenarios {
+			r.Scenarios[i].State = "stale"
+		}
 	}
 	return r
 }

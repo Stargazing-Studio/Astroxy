@@ -19,17 +19,23 @@ import (
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/eventbus"
 	"github.com/Stargazing-Studio/Astroxy/internal/geo"
 	"github.com/Stargazing-Studio/Astroxy/internal/latency"
+	"github.com/Stargazing-Studio/Astroxy/internal/logbuf"
 	"github.com/Stargazing-Studio/Astroxy/internal/logx"
 	"github.com/Stargazing-Studio/Astroxy/internal/metrics"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 	"github.com/Stargazing-Studio/Astroxy/internal/sticky"
+	"github.com/Stargazing-Studio/Astroxy/internal/usage"
 )
 
 // Strategy names matching API_CONTRACT.md §8.
@@ -43,6 +49,11 @@ const (
 
 // Config configures the entry service.
 type Config struct {
+	Scenarios          []model.ScenarioTemplate
+	HedgeDelay         time.Duration
+	DynamicRouting     bool
+	MaxDynamicSessions int
+	Profiles           []config.ListenerProfile
 	BindAddress        string
 	HTTPPort           int
 	SOCKSPort          int
@@ -122,8 +133,11 @@ type StickyConfig struct {
 // human-readable label surfaced in logs/metrics; the Key is the secret clients
 // present. Names are unique within the list (validated by the config layer).
 type APIKey struct {
-	Name string
-	Key  string
+	KeyHash string
+	Policy  *config.ClientPolicy
+	ID      string
+	Name    string
+	Key     string
 }
 
 // NodeSource supplies the candidate nodes the selector picks from. The
@@ -196,15 +210,30 @@ type Recorder interface {
 // Service is the entry listener service. It is safe to construct even when
 // disabled (ports == 0); Start then does nothing.
 type Service struct {
-	activeNodesMu sync.Mutex
-	activeNodes   map[string]int
-	cfg           Config
-	source        NodeSource
-	selector      Selector
-	forwarder     Forwarder
-	recorder      Recorder
-	blacklist     Blacklister
-	filter        targetFilterConfig
+	usage          *usage.Ledger
+	clients        clientRuntime
+	feedback       feedbackState
+	logs           *logbuf.Buffer
+	liveMu         sync.Mutex
+	live           map[string]*liveConnection
+	engine         proxydial.OutboundEngine
+	dynamicMu      sync.Mutex
+	profileName    string
+	profileID      string
+	profileErr     error
+	profiles       []*Service
+	leaseStore     sticky.LeaseStore
+	verifyProxyTLS bool
+	proxyPolicy    *netguard.Policy
+	activeNodesMu  sync.Mutex
+	activeNodes    map[string]int
+	cfg            Config
+	source         NodeSource
+	selector       Selector
+	forwarder      Forwarder
+	recorder       Recorder
+	blacklist      Blacklister
+	filter         targetFilterConfig
 
 	// sticky is the per-account lease table. It is long-lived across config
 	// reloads (a reload only updates stickyCfg, not this table) so existing
@@ -293,6 +322,18 @@ func WithDialer(d Dialer) Option {
 	}
 }
 
+func WithProxyPolicy(p *netguard.Policy) Option {
+	return func(s *Service) { s.proxyPolicy = p }
+}
+
+func WithTLSVerification(required bool) Option {
+	return func(s *Service) { s.verifyProxyTLS = required }
+}
+
+func WithEngine(engine proxydial.OutboundEngine) Option {
+	return func(s *Service) { s.engine = engine }
+}
+
 // WithDirectDialer injects a DirectDialer used by the "direct" routing action
 // to bypass the pool and dial the target locally. Tests inject a stub to avoid
 // opening real sockets.
@@ -321,6 +362,7 @@ func WithLeaseStore(ls sticky.LeaseStore) Option {
 		if ls == nil {
 			return
 		}
+		s.leaseStore = ls
 		s.sticky = sticky.NewLeaseTableWithStore(ls)
 	}
 }
@@ -331,7 +373,12 @@ func WithLeaseStore(ls sticky.LeaseStore) Option {
 // decision path. A Restore failure is non-fatal: the table is left empty and
 // the service continues with fresh lease creation.
 func (s *Service) RestoreLeases(ctx context.Context) error {
-	return s.sticky.Restore(ctx)
+	err := s.sticky.Restore(ctx)
+	s.migrateClientLeases(s.snapshotConfig().APIKeys)
+	for _, child := range s.profiles {
+		err = errors.Join(err, child.RestoreLeases(ctx))
+	}
+	return errors.Join(err, s.profileErr)
 }
 
 // PersistLeases writes a full snapshot of the live leases to the configured
@@ -339,7 +386,11 @@ func (s *Service) RestoreLeases(ctx context.Context) error {
 // concurrently with the decision path (Persist snapshots lock-free then
 // writes outside the table mutex).
 func (s *Service) PersistLeases(ctx context.Context) error {
-	return s.sticky.Persist(ctx)
+	err := s.sticky.Persist(ctx)
+	for _, child := range s.profiles {
+		err = errors.Join(err, child.PersistLeases(ctx))
+	}
+	return err
 }
 
 // LeaseLoadStats returns the per-egress-IP active-lease counter, used by the
@@ -349,7 +400,7 @@ func (s *Service) PersistLeases(ctx context.Context) error {
 // scheduler.WithLeaseLookup(nil) so the reaper falls back to DeleteStale). The
 // returned sticky.LoadStats is safe to call concurrently with lease mutations.
 func (s *Service) LeaseLoadStats() sticky.LoadStats {
-	return s.sticky.Stats()
+	return combinedLeaseStats{s}
 }
 
 // UpdateAPIKeys replaces the per-client API key set at runtime (called by the
@@ -358,9 +409,12 @@ func (s *Service) LeaseLoadStats() sticky.LoadStats {
 func (s *Service) UpdateAPIKeys(keys []APIKey) {
 	cp := make([]APIKey, len(keys))
 	copy(cp, keys)
+	old := s.snapshotConfig().APIKeys
 	s.cfgMu.Lock()
 	s.cfg.APIKeys = cp
 	s.cfgMu.Unlock()
+	s.closeChangedClients(old, cp)
+	s.migrateClientLeases(old)
 }
 
 // UpdateRules replaces the domain-routing rule set at runtime (called by the
@@ -377,6 +431,7 @@ func (s *Service) UpdateRules(rules []RuleConfig) {
 // Global and per-client credentials change together; rules use UpdateRules.
 func (s *Service) UpdateConfig(cfg Config) {
 	cfg.PreferredRegions, _ = geo.NormalizeRegionPreference(cfg.PreferredRegions)
+	oldClients := s.snapshotConfig().APIKeys
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfg.APIKeys = append([]APIKey(nil), cfg.APIKeys...)
@@ -389,6 +444,9 @@ func (s *Service) UpdateConfig(cfg Config) {
 	// Keep existing leases and latency samples.
 	s.stickyCfg = cfg.Sticky
 	s.cfgMu.Unlock()
+	s.closeChangedClients(oldClients, cfg.APIKeys)
+	s.migrateClientLeases(oldClients)
+	s.updateProfileDefaults(cfg)
 }
 
 // snapshotConfig returns a copy of the current config under cfgMu.RLock. It is
@@ -444,7 +502,7 @@ func (s *Service) ValidateAPIKey(presented string) (matchedName string, ok bool)
 	}
 	keys := s.snapshotConfig().APIKeys
 	for _, k := range keys {
-		if constTimeEq([]byte(k.Key), []byte(presented)) {
+		if k.matches(presented) && k.Policy.Allows("distribute", time.Now()) {
 			return k.Name, true
 		}
 	}
@@ -488,6 +546,7 @@ func New(cfg Config, source NodeSource, opts ...Option) *Service {
 	if s.directDialer == nil {
 		s.directDialer = netDialer{}
 	}
+	s.buildProfiles(cfg, opts)
 	return s
 }
 
@@ -598,7 +657,7 @@ func (cfg Config) checkAuth(presented string) (string, bool) {
 		return "token", true
 	}
 	for _, k := range cfg.APIKeys {
-		if constTimeEq([]byte(k.Key), []byte(presented)) {
+		if k.matches(presented) && k.Policy.Allows("entry", time.Now()) {
 			return k.Name, true
 		}
 	}
@@ -640,7 +699,10 @@ func (s *Service) selectConnectionNode(ctx context.Context, target, account stri
 		return model.Proxy{}, false
 	}
 	if targetID := s.pinnedNodeID(target); targetID != "" {
-		if node, err := s.source.NodeByID(ctx, targetID); err == nil && node.ID != "" {
+		if node, err := s.source.NodeByID(ctx, targetID); err == nil && node.ID != "" && len(s.feedbackCandidates(ctx, s.clientCandidates(ctx, []model.Proxy{node}, account), target, account)) > 0 && routeFromContext(ctx).matches(node) {
+			if routeFromContext(ctx).Active {
+				return s.stickySelectContext(ctx, target, account, []model.Proxy{node})
+			}
 			return node, true
 		}
 	}
@@ -648,7 +710,7 @@ func (s *Service) selectConnectionNode(ctx context.Context, target, account stri
 	if err != nil {
 		return model.Proxy{}, false
 	}
-	return s.stickySelect(target, account, nodes)
+	return s.stickySelectContext(ctx, target, account, nodes)
 }
 
 // writeExhaustedReply runs before the protocol's success response.
@@ -689,6 +751,16 @@ func (s *Service) handleConnection(ctx context.Context, client net.Conn, target 
 }
 
 func (s *Service) forwardConnection(ctx context.Context, client net.Conn, node model.Proxy, target, account string) {
+	ctx, finish := s.beginConnection(ctx, client)
+	defer finish()
+	s.identifyConnection(ctx, account, target)
+	if s.engine != nil {
+		ctx = proxydial.WithEngine(ctx, s.engine)
+	}
+	ctx = proxydial.WithTLSVerification(ctx, s.verifyProxyTLS)
+	if s.proxyPolicy != nil {
+		ctx = netguard.WithPolicy(ctx, s.proxyPolicy)
+	}
 	// Thread the hot-path timeouts through the context so the default
 	// forwarder (which the Service does not hold a back-reference to) can apply
 	// the same idle / handshake deadlines the direct path uses. This keeps the
@@ -740,6 +812,12 @@ func (s *Service) forwardConnection(ctx context.Context, client net.Conn, node m
 			return
 		}
 		recorded = true
+		liveEstablished(ctx, node)
+		if c := liveFrom(ctx); c != nil {
+			info := c.snapshot()
+			s.issueReceipt(info.ID, info.ClientID, node.ID, target)
+		}
+		s.connectionLog(ctx, "info", "upstream connected", "active")
 		s.recorder.RecordSuccess(node.ID)
 		if s.latency != nil {
 			if dom := targetDomainForLatency(target); dom != "" {
@@ -753,14 +831,52 @@ retry:
 		if ctx.Err() != nil || !time.Now().Before(connectDeadline) {
 			return
 		}
+		if activeID == "" {
+			inc(node.ID)
+		}
 		sample.connectMs = 0
 		sample.established = false
 		sample.trafficReported = false
-		sample.traffic = func(up, down uint64) { s.recorder.RecordTraffic(node.ID, up, down) }
+		sample.traffic = func(up, down uint64) { s.recorder.RecordTraffic(node.ID, up, down); liveTraffic(ctx, up, down) }
 		start = time.Now()
-		up, down, ferr = s.forwarder.Forward(ctx, client, node, target)
+		remaining := maxRetries - attempt + 1
+		failureRecorded := false
+		if native, ok := s.forwarder.(*tcpForwarder); ok && cfg.HedgeDelay > 0 && remaining > 1 {
+			dec()
+			selectionCtx, cancel := context.WithDeadline(ctx, connectDeadline)
+			alternate, hasAlternate := s.hedgeCandidate(selectionCtx, node, target, account, failed)
+			cancel()
+			batch := 1
+			if hasAlternate && cfg.HedgeDelay < time.Until(connectDeadline)*2/time.Duration(remaining) {
+				batch = 2
+			} else {
+				alternate = model.Proxy{}
+			}
+			attemptCtx := context.WithValue(ctx, connectDeadlineKey{}, attemptDeadline(connectDeadline, remaining, batch))
+			result, used := s.connectRace(attemptCtx, native, node, alternate, target, cfg.HedgeDelay, failed)
+			attempt += used - 1
+			ferr = result.err
+			failureRecorded = true
+			if ferr == nil {
+				node = result.node
+				inc(node.ID)
+				result.release()
+				if account != "" {
+					s.stickySelectContext(ctx, target, account, []model.Proxy{node})
+				}
+				start = result.started
+				up, down, ferr = native.forwardConnected(ctx, client, result.conn, start)
+			}
+		} else {
+			liveAttempt(ctx, node)
+			attemptCtx := context.WithValue(ctx, connectDeadlineKey{}, attemptDeadline(connectDeadline, remaining, 1))
+			up, down, ferr = s.forwarder.Forward(attemptCtx, client, node, target)
+		}
 		if ferr == nil {
 			break
+		}
+		if ctx.Err() == nil {
+			s.connectionLog(ctx, "warn", "upstream attempt failed", "connect")
 		}
 		if !sample.trafficReported {
 			s.recorder.RecordTraffic(node.ID, up, down)
@@ -772,7 +888,9 @@ retry:
 		if sample.established || up > 0 || down > 0 || acknowledged && tunnel.started.Load() {
 			return
 		}
-		s.recordNodeFailure(node, ferr)
+		if !failureRecorded {
+			s.recordNodeFailure(node, ferr)
+		}
 		failed[node.ID] = struct{}{}
 		if attempt >= maxRetries {
 			return
@@ -793,8 +911,9 @@ retry:
 			inc(node.ID)
 		}
 		if retryDelay > 0 {
+			delay := min(retryDelay, max(0, time.Until(connectDeadline))/time.Duration(maxRetries-attempt+1))
 			select {
-			case <-time.After(min(retryDelay, max(0, time.Until(connectDeadline)))):
+			case <-time.After(delay):
 			case <-ctx.Done():
 				ferr = ctx.Err()
 				break retry
@@ -823,6 +942,12 @@ retry:
 // honours the same same-egress-IP preference and updates the lease as the
 // initial selection. Returns ok=false when nothing can be selected.
 func (s *Service) stickySelect(target, account string, candidates []model.Proxy) (model.Proxy, bool) {
+	return s.stickySelectContext(context.Background(), target, account, candidates)
+}
+
+func (s *Service) stickySelectContext(ctx context.Context, target, account string, candidates []model.Proxy) (model.Proxy, bool) {
+	candidates = s.feedbackCandidates(ctx, s.clientCandidates(ctx, candidates, account), target, account)
+	candidates = routeCandidates(ctx, candidates)
 	if len(candidates) == 0 {
 		return model.Proxy{}, false
 	}
@@ -840,7 +965,32 @@ func (s *Service) stickySelect(target, account string, candidates []model.Proxy)
 		}
 	}
 	dom := targetDomainForLatency(target)
+	route := routeFromContext(ctx)
+	account = s.clientID(account)
 	sc := s.snapshotStickyCfg()
+	if s.leaseCooled(account, target, route) {
+		return s.feedbackOverrideNode(account, target, route, candidates)
+	}
+	if sc.Enabled || route.Session != "" || s.snapshotConfig().Strategy == StrategyWeighted {
+		now := time.Now()
+		passive, _ := s.recorder.(interface{ ForwardReliability(string) float64 })
+		for i := range candidates {
+			factor := candidates[i].Stability.Reliability(now)
+			if passive != nil {
+				factor = min(factor, passive.ForwardReliability(candidates[i].ID))
+			}
+			candidates[i].SelectionReliability = factor
+		}
+	}
+	if route.Active && (route.Session != "" || sc.Enabled) {
+		if route.TTL == 0 {
+			route.TTL = sc.TTLSeconds
+			if route.TTL <= 0 {
+				route.TTL = 600
+			}
+		}
+		return s.dynamicSelect(route, account, target, candidates)
+	}
 	if sc.Enabled && account != "" {
 		view := newEntryNodeViewFromProxies(candidates)
 		nowNs := time.Now().UnixNano()
@@ -874,6 +1024,7 @@ func (s *Service) selectRetryNode(ctx context.Context, target, account string, e
 	if err != nil || len(nodes) == 0 {
 		return model.Proxy{}, false
 	}
+	nodes = s.feedbackCandidates(ctx, s.clientCandidates(ctx, routeCandidates(ctx, nodes), account), target, account)
 	candidates := make([]model.Proxy, 0, len(nodes))
 	for _, n := range nodes {
 		if _, bad := exclude[n.ID]; bad {
@@ -889,7 +1040,7 @@ func (s *Service) selectRetryNode(ctx context.Context, target, account string, e
 		}
 		return model.Proxy{}, false
 	}
-	return s.stickySelect(target, account, candidates)
+	return s.stickySelectContext(ctx, target, account, candidates)
 }
 
 // handleConnectionDirect bypasses the pool and dials the target locally. It
@@ -900,6 +1051,8 @@ func (s *Service) selectRetryNode(ctx context.Context, target, account string, e
 // filter defensively in case the rule matched a domain that resolved to a
 // private IP, which would be an SSRF vector if allowed through.
 func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, target string) {
+	ctx, finish := s.beginConnection(ctx, client)
+	defer finish()
 	defer func() { _ = client.Close() }()
 	host, _, splitErr := net.SplitHostPort(target)
 	if splitErr != nil {
@@ -914,6 +1067,9 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 		return
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout())
+	if !s.snapshotFilter().allowPrivate {
+		dialCtx = netguard.WithPolicy(dialCtx, &netguard.Policy{})
+	}
 	upstream, err := s.directDialer.DialContext(dialCtx, "tcp", target)
 	cancel()
 	if err != nil {
@@ -921,7 +1077,8 @@ func (s *Service) handleConnectionDirect(ctx context.Context, client net.Conn, t
 		return
 	}
 	defer upstream.Close()
-	_, _, _ = pipeContext(ctx, client, upstream, s.idleTimeout())
+	liveEstablished(ctx, model.Proxy{ID: "direct", Name: "DIRECT"})
+	_, _, _ = pipeContext(ctx, client, upstream, s.idleTimeout(), func(up, down uint64) { liveTraffic(ctx, up, down) })
 }
 
 // serveHTTPConn reads the CONNECT request line and bridges to the target via
@@ -945,13 +1102,13 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	_ = client.SetReadDeadline(time.Now().Add(inboundHandshakeTimeout))
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
-	go func() {
+	go func(watchCtx context.Context, watchClient net.Conn) {
 		select {
-		case <-ctx.Done():
-			_ = client.Close()
+		case <-watchCtx.Done():
+			_ = watchClient.Close()
 		case <-stopWatch:
 		}
-	}()
+	}(ctx, client)
 	target, proxyAuth, err := readCONNECTRequest(br)
 	if err != nil {
 		_ = client.Close()
@@ -973,6 +1130,23 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 		}
 		account = name
 	}
+	route, routeErr := s.httpRoute(authCfg, proxyAuth)
+	ctx, releaseClient, policyErr := s.authorizeClient(ctx, account, target)
+	if policyErr != nil {
+		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+		_ = client.Close()
+		return
+	}
+	defer releaseClient()
+	s.identifyConnection(ctx, account, target)
+	if routeErr != nil {
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
+		_ = client.Close()
+		return
+	}
+	var selectionErr error
+	route.failure = &selectionErr
+	ctx = context.WithValue(ctx, routeKey{}, route)
 	// SSRF check: refuse to tunnel to private / loopback / link-local /
 	// cloud-metadata addresses before acknowledging the tunnel. The host part
 	// of the target is resolved (if a domain) then every resolved IP is checked.
@@ -1003,6 +1177,9 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	// is the default pool-forwarding path. The rule is consulted on the host
 	// part of the target so an IP-literal target falls through to proxy.
 	action, _ := s.resolveRule(host)
+	if route.Active && action == RuleActionDirect {
+		action = RuleActionReject
+	}
 	switch action {
 	case RuleActionReject:
 		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
@@ -1015,6 +1192,11 @@ func (s *Service) serveHTTPConn(ctx context.Context, client net.Conn) {
 	// Select once before acknowledging; exhaustion cannot append a 503 to a 200.
 	node, ok := s.selectConnectionNode(ctx, target, account)
 	if !ok {
+		if errors.Is(selectionErr, errDynamicSessionLimit) {
+			_, _ = client.Write([]byte("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"))
+			_ = client.Close()
+			return
+		}
 		s.writeExhaustedReply(client, "http", target)
 		_ = client.Close()
 		return
@@ -1044,19 +1226,37 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 	_ = client.SetReadDeadline(time.Now().Add(inboundHandshakeTimeout))
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
-	go func() {
+	go func(watchCtx context.Context, watchClient net.Conn) {
 		select {
-		case <-ctx.Done():
-			_ = client.Close()
+		case <-watchCtx.Done():
+			_ = watchClient.Close()
 		case <-stopWatch:
 		}
-	}()
+	}(ctx, client)
 	authCfg := s.snapshotConfig()
-	target, successReply, account, err := socks5HandshakeWithAuth(client, authCfg.authForSocks(), authCfg.checkAuth)
+	var route dynamicRoute
+	target, successReply, account, err := socks5HandshakeWithCredentials(client, authCfg.authForSocks(), func(username, password string) (string, bool) {
+		name, ok := authCfg.checkAuth(password)
+		if !ok {
+			return "", false
+		}
+		var err error
+		route, err = parseDynamicRoute(username, authCfg.DynamicRouting)
+		return name, err == nil
+	})
+	ctx = context.WithValue(ctx, routeKey{}, route)
 	if err != nil {
 		_ = client.Close()
 		return
 	}
+	ctx, releaseClient, policyErr := s.authorizeClient(ctx, account, target)
+	if policyErr != nil {
+		_ = writeSocksReply(client, 0x02)
+		_ = client.Close()
+		return
+	}
+	defer releaseClient()
+	s.identifyConnection(ctx, account, target)
 	_ = client.SetReadDeadline(time.Time{})
 	host, _, splitErr := net.SplitHostPort(target)
 	if splitErr != nil {
@@ -1079,6 +1279,9 @@ func (s *Service) serveSOCKSConn(ctx context.Context, client net.Conn) {
 	//   direct -> local dial, then 0x00 success
 	//   proxy  -> upstream setup, then 0x00 success
 	action, _ := s.resolveRule(host)
+	if route.Active && action == RuleActionDirect {
+		action = RuleActionReject
+	}
 	switch action {
 	case RuleActionReject:
 		_ = writeSocksReply(client, 0x02) // connection not allowed
@@ -1202,7 +1405,7 @@ func (s *Service) handshakeTimeout() time.Duration {
 
 func (netDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	d := net.Dialer{Timeout: dialTimeout}
-	return d.DialContext(ctx, network, address)
+	return netguard.Dial(ctx, network, address, d.DialContext)
 }
 
 // ErrNoHealthy is returned when no healthy node is available.
@@ -1231,7 +1434,13 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 			_ = b.Close()
 		})
 	}
+	var throttling atomic.Int32
 	refreshIdle := func() {
+		if throttling.Load() > 0 {
+			_ = a.SetReadDeadline(time.Time{})
+			_ = b.SetReadDeadline(time.Time{})
+			return
+		}
 		deadline := time.Now().Add(idleTimeout)
 		_ = a.SetReadDeadline(deadline)
 		_ = b.SetReadDeadline(deadline)
@@ -1275,24 +1484,45 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 	}()
 
 	// Either direction keeps the tunnel active; a clean EOF only closes its write half.
-	copyTo := func(dst net.Conn, src net.Conn, counter *uint64) {
+	copyTo := func(dst net.Conn, src net.Conn, counter *uint64, upload bool) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {
-				refreshIdle()
-				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
-				written, werr := dst.Write(buf[:n])
-				if written != n && werr == nil {
-					werr = io.ErrShortWrite
+				offset := 0
+				for offset < n {
+					allowed := n - offset
+					control, _ := ctx.Value(trafficControlKey{}).(*clientTraffic)
+					if control != nil {
+						throttling.Add(1)
+						_ = a.SetReadDeadline(time.Time{})
+						_ = b.SetReadDeadline(time.Time{})
+						var policyErr error
+						allowed, policyErr = control.take(ctx, allowed, upload)
+						throttling.Add(-1)
+						if policyErr != nil {
+							stop(nil)
+							return
+						}
+					}
+					refreshIdle()
+					_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+					written, werr := dst.Write(buf[offset : offset+allowed])
+					if control != nil {
+						control.record(allowed, written, upload)
+					}
+					atomic.AddUint64(counter, uint64(written))
+					if written != allowed && werr == nil {
+						werr = io.ErrShortWrite
+					}
+					if werr != nil {
+						stop(werr)
+						return
+					}
+					offset += written
+					refreshIdle()
 				}
-				atomic.AddUint64(counter, uint64(written))
-				if werr != nil {
-					stop(werr)
-					return
-				}
-				refreshIdle()
 			}
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
@@ -1310,8 +1540,8 @@ func pipeContext(ctx context.Context, a, b net.Conn, idleTimeout time.Duration, 
 			}
 		}
 	}
-	go copyTo(b, a, &upN)
-	go copyTo(a, b, &downN)
+	go copyTo(b, a, &upN, true)
+	go copyTo(a, b, &downN, false)
 	wg.Wait()
 	close(doneCh)
 	<-monitorDone
@@ -1365,6 +1595,9 @@ func sleepAccept(d time.Duration) {
 var nowE = func() time.Time { return time.Now() }
 
 func (s *Service) recordNodeFailure(node model.Proxy, err error) {
+	if errors.Is(err, ErrClientPolicy) || proxydial.IsTargetRejection(err) || errors.Is(err, context.Canceled) || errors.Is(err, proxydial.ErrEngineUnavailable) {
+		return
+	}
 	streak := s.recorder.RecordFailure(node.ID)
 	cfg := s.snapshotConfig()
 	if !cfg.AutoBlacklist || cfg.UnhealthyThreshold <= 0 || streak < int64(cfg.UnhealthyThreshold) {
@@ -1387,8 +1620,12 @@ func (s *Service) recordNodeFailure(node model.Proxy, err error) {
 
 func (s *Service) ActiveNodeConnections(id string) int {
 	s.activeNodesMu.Lock()
-	defer s.activeNodesMu.Unlock()
-	return s.activeNodes[id]
+	n := s.activeNodes[id]
+	s.activeNodesMu.Unlock()
+	for _, child := range s.profiles {
+		n += child.ActiveNodeConnections(id)
+	}
+	return n
 }
 func (s *Service) changeActiveNode(id string, delta int) {
 	s.activeNodesMu.Lock()
@@ -1399,5 +1636,32 @@ func (s *Service) changeActiveNode(id string, delta int) {
 	s.activeNodes[id] += delta
 	if s.activeNodes[id] <= 0 {
 		delete(s.activeNodes, id)
+	}
+}
+
+func (s *Service) closeChangedClients(old, updated []APIKey) {
+	changed := map[string]bool{}
+	for _, before := range old {
+		found := false
+		for _, after := range updated {
+			if before.ID == after.ID && before.ID != "" || before.ID == "" && before.Name == after.Name {
+				found = true
+				if !reflect.DeepEqual(before.Policy, after.Policy) {
+					changed[before.ID] = true
+				}
+				break
+			}
+		}
+		if !found {
+			changed[before.ID] = true
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	for _, connection := range s.Connections("") {
+		if changed[connection.ClientID] {
+			s.CloseConnection(connection.ID)
+		}
 	}
 }

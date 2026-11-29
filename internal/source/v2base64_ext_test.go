@@ -819,7 +819,7 @@ func TestSubscriptionFetcherSizeCap(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	f := &SubscriptionFetcher{Client: srv.Client(), Timeout: 10 * time.Second}
 	_, err := f.Fetch(context.Background(), srv.URL)
 	require.Error(t, err, "body over the 10 MiB cap must be rejected")
 	assert.Contains(t, err.Error(), "exceeds")
@@ -833,7 +833,7 @@ func TestSubscriptionFetcherHappyPath(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	f := &SubscriptionFetcher{Client: srv.Client(), Timeout: 10 * time.Second}
 	body, err := f.Fetch(context.Background(), srv.URL)
 	require.NoError(t, err)
 	assert.Contains(t, string(body), "trojan://")
@@ -846,7 +846,7 @@ func TestSubscriptionFetcherRejects4xx(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	f := &SubscriptionFetcher{Client: srv.Client(), Timeout: 10 * time.Second}
 	_, err := f.Fetch(context.Background(), srv.URL)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "404")
@@ -862,7 +862,7 @@ func TestSubscriptionFetcherUserAgent(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := &SubscriptionFetcher{UserAgent: "clash-verge/v2", Timeout: 10 * time.Second}
+	f := &SubscriptionFetcher{Client: srv.Client(), UserAgent: "clash-verge/v2", Timeout: 10 * time.Second}
 	_, err := f.Fetch(context.Background(), srv.URL)
 	require.NoError(t, err)
 	assert.Equal(t, "clash-verge/v2", gotUA, "configured User-Agent must be sent")
@@ -878,7 +878,7 @@ func TestFetchSubscriptionEndToEnd(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := &SubscriptionFetcher{Timeout: 10 * time.Second}
+	f := &SubscriptionFetcher{Client: srv.Client(), Timeout: 10 * time.Second}
 	out, err := FetchSubscription(context.Background(), f, srv.URL)
 	require.NoError(t, err)
 	require.Len(t, out, 2)

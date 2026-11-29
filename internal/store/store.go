@@ -78,11 +78,19 @@ type Filter struct {
 
 // Source persists configuration and runtime state; ID is derived from name and URL.
 type Source struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	URL    string `json:"url"`
-	Type   string `json:"type"`   // subscription|manual|list|geonode|clash|base64
-	Format string `json:"format"` // auto|base64|clash|json|raw|csv
+	Asset             model.AssetMetadata `json:"asset,omitempty"`
+	ExtractRegex      string              `json:"extract_regex,omitempty"`
+	LastYield         SourceYield         `json:"last_yield"`
+	AssociatedCount   int                 `json:"associated_count"`
+	HighQualityCount  int                 `json:"high_quality_count"`
+	ScoredCount       int                 `json:"scored_count"`
+	ConsecutiveErrors int                 `json:"consecutive_errors"`
+	QualityUpdatedAt  time.Time           `json:"quality_updated_at"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	URL               string              `json:"url"`
+	Type              string              `json:"type"`   // subscription|manual|list|geonode|clash|base64
+	Format            string              `json:"format"` // auto|base64|clash|json|raw|csv
 	// Scheme is the default proxy scheme for type-less listparser entries
 	// (e.g. "socks5"). Empty falls back to the adapter default (http). It is
 	// persisted so a socks-only source survives the store→config round trip;
@@ -446,7 +454,7 @@ func (s *bboltStore) Delete(_ context.Context, id string) error {
 // predicate shared by bboltStore.DeleteStale, memStore.DeleteStale, and
 // scheduler.reapExpired (which layers lease-pinned retention on top).
 func IsStale(p model.Proxy, before time.Time) bool {
-	return !p.UserManaged && p.Source != "manual" && !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(before)
+	return !p.Retained && !p.UserManaged && p.Source != "manual" && !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(before)
 }
 
 // DeleteStale removes every expired proxy (ExpiresAt non-zero and before the
@@ -686,7 +694,7 @@ func matches(p model.Proxy, f Filter) bool {
 	if f.Source != "" && p.Source != f.Source {
 		return false
 	}
-	if f.SourceID != "" && p.SourceID != f.SourceID {
+	if f.SourceID != "" && !p.DiscoveredBy(f.SourceID) {
 		return false
 	}
 	if f.Enabled != nil && p.Enabled != *f.Enabled {
@@ -781,8 +789,8 @@ func (s *bboltStore) UpdateSource(_ context.Context, id string, update func(*Sou
 				if err := json.Unmarshal(raw, &proxy); err != nil {
 					return err
 				}
-				if proxy.SourceID == id {
-					proxy.SourceID, proxy.Source = src.ID, src.Name
+				if proxy.DiscoveredBy(id) {
+					proxy.RenameDiscovery(id, src.ID, src.Name)
 					changed = append(changed, proxy)
 				}
 				return nil

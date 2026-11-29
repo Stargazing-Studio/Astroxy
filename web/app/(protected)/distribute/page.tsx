@@ -1,5 +1,7 @@
 'use client'
 
+import { ClientSnippets } from '@/components/client-snippets'
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppShell } from '@/components/app-shell'
 import { StatusBadge } from '@/components/status-badge'
@@ -43,6 +45,11 @@ import {
 import { toast } from 'sonner'
 import { useI18n } from '@/lib/i18n'
 import { useAuth } from '@/lib/auth-context'
+import { ScenarioSelect } from '@/components/scenario-select'
+import { ProbeViewSelect } from '@/components/probe-view-select'
+import { SelectionSelect } from '@/components/selection-select'
+import { NameTemplateField } from '@/components/name-template-field'
+import { ExitSelection } from '@/components/exit-selection'
 import {
   Download,
   RefreshCw,
@@ -57,11 +64,13 @@ import {
 // The seven output formats /api/distribute accepts. json is the in-browser
 // inspection format (returned to the table); the other six are subscription
 // files the backend renders with content-disposition attachment.
-type FormatKey = 'json' | 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon'
+type FormatKey = 'json' | 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon' | 'sing-box' | 'mihomo'
 
 const FORMAT_OPTIONS: { value: FormatKey; labelKey: string }[] = [
   { value: 'json', labelKey: 'distribute.formatJson' },
   { value: 'clash', labelKey: 'distribute.formatClash' },
+  { value: 'mihomo', labelKey: 'distribute.formatMihomo' },
+  { value: 'sing-box', labelKey: 'distribute.formatSingBox' },
   { value: 'v2ray', labelKey: 'distribute.formatV2ray' },
   { value: 'plain', labelKey: 'distribute.formatPlain' },
   { value: 'surge', labelKey: 'distribute.formatSurge' },
@@ -83,6 +92,8 @@ const ANON_OPTIONS = ['transparent', 'anonymous', 'elite', 'unknown'] as const
 // File extension per format, used for the <a download> attribute so json
 // (which the server returns inline) still downloads as a file.
 const FORMAT_EXT: Record<FormatKey, string> = {
+  mihomo: 'yaml',
+  'sing-box': 'json',
   json: 'json',
   clash: 'yaml',
   v2ray: 'txt',
@@ -111,6 +122,12 @@ export default function DistributePage() {
   const [count, setCount] = useState<string>('5')
   const [strategy, setStrategy] = useState<string>('round-robin')
   const [country, setCountry] = useState<string>('any')
+  const [selectionID, setSelectionID] = useState('')
+  const [nameTemplate, setNameTemplate] = useState('')
+  const [scenario, setScenario] = useState('')
+  const [probeView, setProbeView] = useState('local')
+  const [uniqueExit, setUniqueExit] = useState(false)
+  const [unknownExit, setUnknownExit] = useState(false)
   const [tier, setTier] = useState<string>('any')
   const [anonymity, setAnonymity] = useState<string>('any')
   const [source, setSource] = useState<string>('any')
@@ -137,7 +154,7 @@ export default function DistributePage() {
 
   // Stats + sources are auto-polled so the filter dropdowns and the overview
   // panel stay current as the pool changes.
-  const statsFetch = useFetch<DistributeStats>((signal) => api.distribute.stats(signal), [], {
+  const statsFetch = useFetch<DistributeStats>((signal) => api.distribute.stats(signal, probeView === 'local' ? undefined : probeView), [probeView], {
     pollMs: 30000,
   })
   const sourcesFetch = useFetch<Source[]>((signal) => api.sources.list(signal), [], {
@@ -203,6 +220,12 @@ export default function DistributePage() {
   // default request stays clean.
   const buildParams = useCallback(
     () => ({
+      selection_id: selectionID || undefined,
+    name_template: nameTemplate || undefined,
+    unique_exit_ip: uniqueExit || undefined,
+      unknown_exit_ip: uniqueExit && unknownExit ? 'include' as const : undefined,
+      probe_view: probeView === 'local' ? undefined : probeView,
+      scenario: scenario || undefined,
       count: Number(count),
       strategy,
       country: country !== 'any' ? country : undefined,
@@ -210,7 +233,7 @@ export default function DistributePage() {
       anonymity: anonymity !== 'any' ? anonymity : undefined,
       sourceId: source !== 'any' ? source : undefined,
     }),
-    [count, strategy, country, tier, anonymity, source],
+    [selectionID, nameTemplate, scenario, uniqueExit, unknownExit, probeView, count, strategy, country, tier, anonymity, source],
   )
 
   const handleFetch = useCallback(async () => {
@@ -269,6 +292,7 @@ export default function DistributePage() {
   }
 
   const handleRefreshSelected = useCallback(async () => {
+    if (result?.healthView) return
     if (!canEdit || refreshing || fetching || downloading || refreshPending.current || requestController.current) return
     if (selectedNodes.length === 0) {
       toast.error(t('distribute.refreshError'))
@@ -305,7 +329,7 @@ export default function DistributePage() {
       refreshPending.current = false
       if (mounted.current) setRefreshing(false)
     }
-  }, [canEdit, refreshing, fetching, downloading, selectedNodes, nodes_, t, statsFetch])
+  }, [result?.healthView, canEdit, refreshing, fetching, downloading, selectedNodes, nodes_, t, statsFetch])
 
   const allSelected = nodes_.length > 0 && nodes_.every((node) => selectedNodes.includes(node.id))
 
@@ -390,6 +414,7 @@ export default function DistributePage() {
               </div>
 
               {/* Country */}
+                <ProbeViewSelect value={probeView} disabled={fetching || refreshing || downloading} onChange={value => { setProbeView(value); setResult(null); setSelectedNodes([]); setShowLinks(false) }} />
               <div className="space-y-1.5">
                 <Label htmlFor="distribute-country" className="text-xs text-muted-foreground">
                   {t('distribute.country')}
@@ -513,6 +538,11 @@ export default function DistributePage() {
               </Button>
             </div>
             <p className="text-sm text-muted-foreground">{t('distribute.downloadScope')}</p>
+            <ScenarioSelect value={scenario} options={stats?.scenarios} onChange={setScenario} disabled={fetching || refreshing || downloading} />
+            <SelectionSelect value={selectionID} onChange={setSelectionID} groupsOnly />
+            <NameTemplateField value={nameTemplate} onChange={setNameTemplate} />
+            <ExitSelection unique={uniqueExit} unknown={unknownExit} onUnique={setUniqueExit} onUnknown={setUnknownExit} disabled={fetching || refreshing || downloading} />
+            {result && <p className="text-sm text-muted-foreground">{t('exitSelection.counts', { returned: result.returned ?? result.nodes.length, known: result.uniqueExitIPs ?? '—', unknown: result.unknownExitIPs ?? '—' })}</p>}
           </CardContent>
         </Card>
 
@@ -547,14 +577,14 @@ export default function DistributePage() {
                 size="sm"
                 className="h-8 gap-2"
                 onClick={handleRefreshSelected}
-                disabled={!canEdit || refreshing || fetching || downloading || selectedNodes.length === 0}
+                disabled={!!result?.healthView || !canEdit || refreshing || fetching || downloading || selectedNodes.length === 0}
               >
                 {refreshing ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <RefreshCw className="h-4 w-4" />
                 )}
-                {refreshing ? t('distribute.refreshing') : t('distribute.refreshSelected')}
+                {result?.healthView ? t('probeView.recheck') : refreshing ? t('distribute.refreshing') : t('distribute.refreshSelected')}
               </Button>
             </CardAction>
           </CardHeader>
@@ -761,6 +791,7 @@ export default function DistributePage() {
 
 
       </div>
+      <ClientSnippets />
     </AppShell>
   )
 }

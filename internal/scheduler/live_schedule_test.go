@@ -70,7 +70,7 @@ func TestShorterIntervalsApplyBeforeTheOldTick(t *testing.T) {
 
 func TestReaperCanBeEnabledAfterStartup(t *testing.T) {
 	st := store.NewMemStore()
-	require.NoError(t, st.Save(context.Background(), model.Proxy{ID: "expired", Source: "source", ExpiresAt: time.Now().Add(-time.Hour)}))
+	require.NoError(t, st.Save(context.Background(), model.Proxy{ID: "expired", Scheme: "http", Source: "source", ExpiresAt: time.Now().Add(-time.Hour)}))
 	cfg := Config{FetchInterval: time.Hour, CheckInterval: time.Hour}
 	s := New(nil, nil, st, cfg)
 	startTestScheduler(t, s)

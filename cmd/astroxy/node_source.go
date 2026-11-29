@@ -8,15 +8,26 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
+	"github.com/Stargazing-Studio/Astroxy/internal/selection"
 	"github.com/Stargazing-Studio/Astroxy/internal/store"
 )
 
 type storeNodeSource struct {
+	groups  *selection.Runtime
+	engine  proxydial.OutboundEngine
 	st      store.Store
 	mu      sync.Mutex
 	version uint64
 	valid   bool
 	nodes   []model.Proxy
+}
+
+func (s *storeNodeSource) SelectGroup(ctx context.Context, nodes []model.Proxy, id string) ([]model.Proxy, error) {
+	if s.groups == nil {
+		return nil, entry.ErrNoHealthy
+	}
+	return s.groups.Filter(ctx, nodes, id)
 }
 
 func (s *storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, error) {
@@ -36,7 +47,7 @@ func (s *storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, erro
 			}
 			eligible := nodes[:0]
 			for _, p := range nodes {
-				if entryEligible(p) {
+				if s.eligible(p) {
 					eligible = append(eligible, p)
 				}
 			}
@@ -59,7 +70,7 @@ func (s *storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, erro
 	}
 	out := ps[:0]
 	for _, p := range ps {
-		if entryEligible(p) {
+		if s.eligible(p) {
 			out = append(out, p)
 		}
 	}
@@ -68,7 +79,7 @@ func (s *storeNodeSource) HealthyNodes(ctx context.Context) ([]model.Proxy, erro
 
 func (s *storeNodeSource) NodeByID(ctx context.Context, id string) (model.Proxy, error) {
 	p, err := s.st.Get(ctx, id)
-	if err != nil || !entryEligible(p) {
+	if err != nil || !s.eligible(p) {
 		return model.Proxy{}, entry.ErrNoHealthy
 	}
 	return p, nil
@@ -78,7 +89,15 @@ func entryEligible(p model.Proxy) bool {
 	return p.Enabled && p.CurrentStatus() == model.StatusHealthy && forwardable(p)
 }
 
+func (s *storeNodeSource) eligible(p model.Proxy) bool {
+	return p.Enabled && p.CurrentStatus() == model.StatusHealthy && (forwardable(p) || proxydial.SupportedBy(s.engine, p))
+}
+
 func cloneEntryProxy(p model.Proxy) model.Proxy {
+	p.Relays = slices.Clone(p.Relays)
+	for i, hop := range p.Relays {
+		p.Relays[i].Transport = cloneEntryProxy(hop.Proxy()).Transport
+	}
 	p.Tags = slices.Clone(p.Tags)
 	if p.Transport != nil {
 		t := *p.Transport

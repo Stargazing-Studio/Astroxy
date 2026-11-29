@@ -4,10 +4,10 @@ proxies:
       type: vmess
       server: 5.5.5.5
       port: 443
+      cipher: auto
       uuid: uuid-1234
-      network: ws
-      ws-opts:
-        path: /
+      alterId: 0
+      network: tcp
     - name: http-us-1.1.1.1:8080
       type: http
       server: 1.1.1.1

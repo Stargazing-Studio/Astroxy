@@ -2,6 +2,7 @@
 
 import { useMemo } from 'react'
 import Link from 'next/link'
+import { SelectionsManager } from '@/components/selections-manager'
 import { AppShell } from '@/components/app-shell'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -38,6 +39,7 @@ export default function GroupsPage() {
   return (
     <AppShell title={t('nav.groups')} subtitle={t('groups.subtitle')}>
       <div className="space-y-6 animate-fade-in">
+        <SelectionsManager />
         {/* Country × Speed tier matrix */}
         <div className="rounded-2xl border border-border bg-card p-5">
           <div className="mb-4 flex items-center gap-3">

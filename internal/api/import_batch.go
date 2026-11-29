@@ -63,9 +63,45 @@ func (c *importBatchCache) get(id string, now time.Time) ([]string, error) {
 }
 
 func (s *Server) listNodeSelection(r *http.Request, f store.Filter) ([]model.Proxy, error) {
+	rec, err := s.requestSelection(r)
+	if err != nil {
+		return nil, err
+	}
+	remote := rec != nil && rec.Spec.ProbeView != "" && rec.Spec.ProbeView != "local"
+	query := f
+	query.Anonymity = ""
+	s.cfgMu.RLock()
+	plans := append([]model.ScenarioTemplate(nil), s.cfg.Checker.Scenarios...)
+	s.cfgMu.RUnlock()
+	filter := func(nodes []model.Proxy) []model.Proxy {
+		out := nodes[:0]
+		for _, p := range nodes {
+			if !remote {
+				p.ScenarioView(plans, s.nowT())
+			}
+			if f.Matches(p) {
+				out = append(out, p)
+			}
+		}
+		return filterCapabilityEngine(out, r.URL.Query().Get("capability"), s.engine)
+	}
+	apply := func(nodes []model.Proxy) ([]model.Proxy, error) {
+		selected, err := s.applySelection(r, nodes)
+		if err != nil {
+			return nil, err
+		}
+		return filter(selected), nil
+	}
+	if r.URL.Query().Get("selection_id") != "" {
+		query = store.Filter{}
+	}
 	id := r.URL.Query().Get("batch")
 	if id == "" {
-		return s.store.List(r.Context(), f)
+		nodes, err := s.store.List(r.Context(), query)
+		if err != nil {
+			return nil, err
+		}
+		return apply(nodes)
 	}
 	ids, err := s.importBatches.get(id, s.nowT())
 	if err != nil {
@@ -77,9 +113,9 @@ func (s *Server) listNodeSelection(r *http.Request, f store.Filter) ([]model.Pro
 	}
 	nodes := make([]model.Proxy, 0, len(found))
 	for _, id := range ids {
-		if p, ok := found[id]; ok && f.Matches(p) {
+		if p, ok := found[id]; ok {
 			nodes = append(nodes, p)
 		}
 	}
-	return nodes, nil
+	return apply(nodes)
 }

@@ -215,17 +215,17 @@ export function SourceCard({ source, onEdit, onDelete, onChanged, readOnly = fal
               )}
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-foreground">{source.name}</h3>
+              <h3 className="break-words text-sm font-semibold text-foreground">{source.name}</h3>
               <p className="mt-0.5 truncate text-xs text-muted-foreground font-mono max-w-[200px]">
                 {source.url}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <span
               className={cn(
-                'rounded-full border px-2.5 py-0.5 text-[10px] font-medium',
+                'whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium',
                 qualityStyles[source.quality ?? 'unknown']
               )}
             >
@@ -297,6 +297,15 @@ export function SourceCard({ source, onEdit, onDelete, onChanged, readOnly = fal
           </div>
         </div>
 
+        {source.lastYield && !source.lastYield.at.startsWith('0001') && <div className="mt-4 space-y-2 border-t pt-3 text-sm">
+          <p className="font-medium">{t('sourceYield.latest')}</p>
+          <p className="text-muted-foreground">{t('sourceYield.counts', { parsed: source.lastYield.parsed, added: source.lastYield.new, existing: source.lastYield.existing, duplicate: source.lastYield.duplicate, skipped: source.lastYield.skipped })}</p>
+        </div>}
+        {source.qualityUpdatedAt && <div className="mt-3 space-y-1 text-sm">
+          <p>{t('sourceYield.contribution', { associated: source.associatedCount ?? 0, healthy: source.healthyCount ?? 0, scored: source.scoredCount ?? 0, high: source.highQualityCount ?? 0 })}</p>
+          <p className="text-muted-foreground">{t('sourceYield.updated', { time: formatRelativeTimeI18n(source.qualityUpdatedAt, locale) })}</p>
+        </div>}
+        {!!source.consecutiveErrors && <p className="mt-3 text-sm text-destructive">{t('sourceYield.errors', { count: source.consecutiveErrors })}</p>}
         {/* Error message */}
         {source.lastError && (
           <div className="mt-4 flex items-start gap-2 rounded-lg border border-status-unavailable/20 bg-status-unavailable/5 p-3">

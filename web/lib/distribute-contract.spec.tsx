@@ -1,3 +1,4 @@
+import { selectChoice } from '@/lib/test-controls'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -9,21 +10,49 @@ import { toast } from 'sonner'
 
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ role: 'admin' }) }))
 vi.mock('@/components/app-shell', () => ({ AppShell: ({ children }: { children: ReactNode }) => <div>{children}</div> }))
-vi.mock('@/lib/api', () => ({ ApiError: class extends Error {}, api: { distribute: { get: vi.fn(), stats: vi.fn(), download: vi.fn(), refresh: vi.fn() }, sources: { list: vi.fn() } } }))
+vi.mock('@/lib/api', () => ({ ApiError: class extends Error {}, api: { selections: { list: vi.fn() }, probes: { list: vi.fn() }, distribute: { get: vi.fn(), stats: vi.fn(), download: vi.fn(), refresh: vi.fn() }, sources: { list: vi.fn() } } }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 const node = (id: string) => ({ id, name: id, status: 'healthy', protocol: 'HTTP', latency: 10 } as ProxyNode)
 
 beforeEach(() => {
   vi.resetAllMocks()
+  vi.mocked(api.selections.list).mockResolvedValue({ items: [], references: {} })
   localStorage.setItem('ep_locale', 'en')
   vi.mocked(api.distribute.stats).mockResolvedValue({ totalAvailable: 0, byCountry: {}, byTier: {}, byProtocol: {} })
   vi.mocked(api.sources.list).mockResolvedValue([])
+  vi.mocked(api.probes.list).mockResolvedValue([])
   vi.mocked(api.distribute.get).mockResolvedValue({ nodes: [node('first'), node('second')], total: 2 })
 })
 afterEach(() => { cleanup(); localStorage.clear() })
 
 function showPage() { return render(<I18nProvider><DistributePage /></I18nProvider>) }
+
+it('applies the scenario condition to node requests', async () => {
+  vi.mocked(api.distribute.stats).mockResolvedValue({ totalAvailable: 0, byCountry: {}, byTier: {}, byProtocol: {}, scenarios: ['business'] })
+  showPage()
+
+  await selectChoice(screen.getByLabelText('Scenario requirement'), 'business' )
+  fireEvent.click(screen.getByRole('button', { name: 'Fetch Nodes' }))
+  await waitFor(() => expect(api.distribute.get).toHaveBeenCalledWith(expect.objectContaining({ scenario: 'business' }), expect.any(AbortSignal)))
+})
+
+it('keeps regional results separate from local refresh and sends exit options', async () => {
+  vi.mocked(api.probes.list).mockResolvedValue([{ id: 'tokyo', name: 'Tokyo ISP', enabled: true }] as never)
+  vi.mocked(api.distribute.get).mockResolvedValue({ nodes: [node('first')], total: 1, healthView: 'tokyo', returned: 1, uniqueExitIPs: 1, unknownExitIPs: 0 })
+  showPage()
+
+  await selectChoice(screen.getByLabelText('Availability from'), 'tokyo' )
+  fireEvent.click(screen.getByLabelText('One node per exit IP'))
+  fireEvent.click(screen.getByRole('button', { name: 'Fetch Nodes' }))
+  await waitFor(() => expect(api.distribute.get).toHaveBeenCalledWith(expect.objectContaining({ probe_view: 'tokyo', unique_exit_ip: true }), expect.anything()))
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'first' }))
+  const recheck = screen.getByRole('button', { name: 'Recheck on the Regional probes page' }) as HTMLButtonElement
+  expect(recheck.disabled).toBe(true)
+  fireEvent.click(recheck)
+  expect(api.distribute.refresh).not.toHaveBeenCalled()
+  expect(screen.getByText('Returned 1 nodes · 1 known independent exits · 0 unknown exits')).toBeTruthy()
+})
 
 it.each(['', '-1', '0', '1.5', '501'])('blocks invalid count %s instead of requesting the default count', async (count) => {
   showPage()

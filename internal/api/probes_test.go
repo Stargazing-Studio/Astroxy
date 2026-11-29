@@ -68,7 +68,7 @@ func TestProbeWorkerEndToEndAndRegionalExport(t *testing.T) {
 		require.NoError(t, err)
 		echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprint(w, sourceIP) }))
 		defer echo.Close()
-		worker, err := probe.NewWorker(probe.WorkerConfig{Controller: controller.URL, ID: a.ID, Token: token, SourceIPURLs: []string{echo.URL}})
+		worker, err := probe.NewWorker(probe.WorkerConfig{ProxyAllowedCIDRs: []string{"127.0.0.1/32"}, FetchAllowedCIDRs: []string{"127.0.0.1/32"}, Controller: controller.URL, ID: a.ID, Token: token, SourceIPURLs: []string{echo.URL}})
 		require.NoError(t, err)
 		allowed.Store(i == 0)
 		require.NoError(t, worker.Cycle(ctx))

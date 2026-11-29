@@ -15,7 +15,7 @@ import (
 )
 
 func TestWorkerControllerValidationAndSourceFallback(t *testing.T) {
-	cfg := WorkerConfig{ID: strings.Repeat("a", 48), Token: strings.Repeat("b", 48), Controller: "http://remote.example"}
+	cfg := WorkerConfig{FetchAllowedCIDRs: []string{"127.0.0.1/32"}, ID: strings.Repeat("a", 48), Token: strings.Repeat("b", 48), Controller: "http://remote.example"}
 	_, err := NewWorker(cfg)
 	require.Error(t, err)
 	cfg.Controller = "https://owner:secret@controller.example"
@@ -62,9 +62,22 @@ func TestWorkerDrainsQueuedBatchesWithoutFixedDelay(t *testing.T) {
 		}
 	}))
 	defer controller.Close()
-	worker, err := NewWorker(WorkerConfig{Controller: controller.URL, ID: strings.Repeat("a", 48), Token: strings.Repeat("b", 48)})
+	worker, err := NewWorker(WorkerConfig{FetchAllowedCIDRs: []string{"127.0.0.1/32"}, Controller: controller.URL, ID: strings.Repeat("a", 48), Token: strings.Repeat("b", 48)})
 	require.NoError(t, err)
 	err = worker.Run(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int32(3), reports.Load())
+}
+
+func TestRemoteSettingsCannotGrantPrivateFetchPermission(t *testing.T) {
+	var requests atomic.Int32
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); fmt.Fprint(w, "203.0.113.1") }))
+	defer echo.Close()
+	w, err := NewWorker(WorkerConfig{Controller: "https://controller.example", ID: strings.Repeat("a", 48), Token: strings.Repeat("b", 48)})
+	require.NoError(t, err)
+	defer w.sourceClient.CloseIdleConnections()
+	w.Config.SourceIPURLs = []string{echo.URL}
+	_, err = w.SourceIP(context.Background())
+	require.Error(t, err)
+	require.Zero(t, requests.Load())
 }

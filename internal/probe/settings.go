@@ -39,8 +39,21 @@ func validateURLs(name string, values []string, limit int) error {
 
 func (s *Service) parameters(a Agent) Parameters {
 	p := s.Parameters
+	if a.Scenarios != nil {
+		p.Scenarios = slices.Clone(a.Scenarios)
+	}
 	if len(a.Targets) > 0 {
 		p.Targets = slices.Clone(a.Targets)
+		p.CheckTargets = nil
+	}
+	if len(a.CheckTargets) > 0 {
+		p.CheckTargets = slices.Clone(a.CheckTargets)
+	}
+	if len(p.CheckTargets) > 0 {
+		p.Targets = make([]string, len(p.CheckTargets))
+		for i, target := range p.CheckTargets {
+			p.Targets[i] = target.URL
+		}
 	}
 	if a.EchoURLs != nil {
 		p.EchoURLs = slices.Clone(a.EchoURLs)
@@ -63,10 +76,14 @@ func (p Parameters) concurrency() int {
 	return BatchSize
 }
 func (p Parameters) budget() time.Duration {
-	return max(2*time.Minute, time.Duration(30+p.timeout()*(len(p.Targets)+len(p.EchoURLs)+2))*time.Second)
+	extra := 0
+	for _, scenario := range p.Scenarios {
+		extra += scenario.TimeoutSeconds
+	}
+	return max(2*time.Minute, time.Duration(30+extra+p.timeout()*(len(p.Targets)+len(p.EchoURLs)+2))*time.Second)
 }
 func (p Parameters) Equivalent(other Parameters) bool {
-	return slices.Equal(p.Targets, other.Targets) && slices.Equal(p.EchoURLs, other.EchoURLs) && p.timeout() == other.timeout()
+	return slices.Equal(p.Scenarios, other.Scenarios) && slices.Equal(p.Targets, other.Targets) && slices.Equal(p.EchoURLs, other.EchoURLs) && slices.Equal(p.CheckTargets, other.CheckTargets) && p.timeout() == other.timeout()
 }
 
 type RuntimeSettings struct {
@@ -90,4 +107,19 @@ func (s *Service) Settings(ctx context.Context, id, token string) (RuntimeSettin
 
 func (a Agent) Deployment(token string) WorkerConfig {
 	return WorkerConfig{Controller: a.Controller, ID: a.ID, Token: token, SourceIPURLs: slices.Clone(a.SourceIPURLs)}
+}
+
+func (s *Service) ScenarioNames(ctx context.Context, id string) ([]string, error) {
+	names := []string{}
+	err := s.Store.ProbeTransaction(ctx, false, func(tx store.ProbeTx) error {
+		var a identity
+		if err := read(tx, "agent/"+id, &a); err != nil {
+			return err
+		}
+		for _, plan := range s.parameters(a.Agent).Scenarios {
+			names = append(names, plan.Name)
+		}
+		return nil
+	})
+	return names, err
 }

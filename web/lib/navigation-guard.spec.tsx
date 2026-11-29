@@ -17,6 +17,21 @@ function Editor({ navigate }: { navigate: () => void }) {
   </>
 }
 
+it('keeps another editor protected when a clean editor unmounts', async () => {
+  const navigate = vi.fn()
+  function CleanEditor() { useUnsavedChanges(false); return null }
+  function Workspace() {
+    const [open, setOpen] = useState(true)
+    return <><Editor navigate={navigate} />{open && <CleanEditor />}<button onClick={() => setOpen(false)}>Hide clean panel</button></>
+  }
+  render(<NavigationGuard><Workspace /></NavigationGuard>)
+  fireEvent.change(screen.getByLabelText('draft'), { target: { value: 'keep' } })
+  fireEvent.click(screen.getByText('Hide clean panel'))
+  fireEvent.click(screen.getByRole('button', { name: 'Navigate' }))
+  await screen.findByRole('alertdialog')
+  expect(navigate).not.toHaveBeenCalled()
+})
+
 it('preserves edits on cancelled link navigation and allows navigation after saving', async () => {
   const navigate = vi.fn()
   history.replaceState({}, '', '/settings')

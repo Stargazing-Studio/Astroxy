@@ -1,9 +1,9 @@
 'use client'
 
+import { CheckProgress } from '@/components/check-progress'
+
 import { AppSidebar } from '@/components/app-sidebar'
 import { TopBar } from '@/components/top-bar'
-import { CheckProgress } from '@/components/check-progress'
-import { useI18n } from '@/lib/i18n'
 
 interface AppShellProps {
   children: React.ReactNode
@@ -12,14 +12,15 @@ interface AppShellProps {
 }
 
 export function AppShell({ children, title, subtitle }: AppShellProps) {
-  const { t } = useI18n()
   return (
-    <div className="workspace min-h-screen bg-background">
-      <a href="#main-content" className="skip-link">{t('workspace.skipContent')}</a>
+    <div className="min-h-screen bg-background">
       <AppSidebar />
-      <div className="flex min-h-screen min-w-0 flex-col md:ml-[232px]">
+      {/* On < md the sidebar is a slide-in Sheet, so the main column is
+          full-width; the 240px gutter only applies from md up where the fixed
+          aside is visible. */}
+      <div className="flex min-h-screen flex-col md:ml-[240px]">
         <TopBar title={title} subtitle={subtitle} />
-        <main id="main-content" tabIndex={-1} className="workspace-content flex-1 px-4 py-5 outline-none sm:px-6 lg:px-8 lg:py-7"><div className="mx-auto w-full max-w-[1600px]"><CheckProgress />{children}</div></main>
+        <main className="min-w-0 flex-1 p-4 animate-page-enter md:p-6"><CheckProgress />{children}</main>
       </div>
     </div>
   )

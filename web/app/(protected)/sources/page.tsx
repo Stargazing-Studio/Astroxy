@@ -1,9 +1,13 @@
 'use client'
 
-import { Suspense, useEffect, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
+import { AssetFields } from '@/components/asset-fields'
+import { ValidatedForm } from '@/components/ui/validated-form'
+import { AssetMetadata } from '@/lib/types'
 import { AppShell } from '@/components/app-shell'
 import { SourceCard } from '@/components/sources/source-card'
+import { SourceCatalog } from '@/components/sources/source-catalog'
 import { ImportPanel } from '@/components/sources/import-panel'
 import { ManualNodesPanel } from '@/components/sources/manual-nodes-panel'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -33,6 +37,7 @@ import { cn } from '@/lib/utils'
 import { Plus, RefreshCw, Rss, Upload, Database, Loader2 } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { useAuth } from '@/lib/auth-context'
+import { requestNavigation, useUnsavedChanges } from '@/lib/navigation-guard'
 
 export default function SourcesPage() {
   return (
@@ -76,8 +81,15 @@ function SourcesPageInner() {
     enabled: true,
     scheme: 'default',
     timeout: '0',
+    extractRegex: '',
+    asset: {} as AssetMetadata,
   })
   const [formErrors, setFormErrors] = useState<Record<string, string>>({})
+  const initialDraft = useRef('')
+  const saving = useRef(false)
+  useUnsavedChanges(isAddDialogOpen && (isSaving || JSON.stringify(formData) !== initialDraft.current))
+  const setDraft = (draft: typeof formData) => { initialDraft.current = JSON.stringify(draft); setFormData(draft) }
+  const closeEditor = () => { if (!saving.current) requestNavigation(() => setIsAddDialogOpen(false)) }
 
   const activeSources = sources.filter((s) => s.status === 'active').length
   const totalNodes = sources.reduce((acc, s) => acc + (s.nodeCount || 0), 0)
@@ -129,7 +141,7 @@ function SourcesPageInner() {
 
   const openAddDialog = () => {
     setEditingSource(null)
-    setFormData({
+    setDraft({
       name: '',
       url: '',
       refreshInterval: 'global',
@@ -137,6 +149,8 @@ function SourcesPageInner() {
       enabled: true,
       scheme: 'default',
       timeout: '0',
+      extractRegex: '',
+      asset: {} as AssetMetadata,
     })
     setFormErrors({})
     setIsAddDialogOpen(true)
@@ -144,7 +158,7 @@ function SourcesPageInner() {
 
   const openEditDialog = (source: Source) => {
     setEditingSource(source)
-    setFormData({
+    setDraft({
       name: source.name,
       url: source.url,
       refreshInterval: source.refreshInterval || 'global',
@@ -152,15 +166,18 @@ function SourcesPageInner() {
       enabled: source.enabled ?? source.status === 'active',
       scheme: source.scheme || 'default',
       timeout: String(source.timeout_s ?? 0),
+      extractRegex: source.extractRegex ?? '',
+      asset: source.asset ?? {},
     })
     setFormErrors({})
     setIsAddDialogOpen(true)
   }
 
   const handleSave = async () => {
-    if (!canEdit) return
+    if (!canEdit || saving.current) return
     if (!validateForm()) return
 
+    saving.current = true
     setIsSaving(true)
     try {
       if (editingSource) {
@@ -172,6 +189,8 @@ function SourcesPageInner() {
           enabled: formData.enabled,
           scheme: formData.scheme === 'default' ? '' : formData.scheme,
           timeout_s: Number(formData.timeout),
+          extractRegex: formData.extractRegex,
+          asset: formData.asset,
         })
         toast.success(t('sources.updatedTitle'), {
           description: t('sources.updatedDesc', { name: formData.name }),
@@ -185,6 +204,8 @@ function SourcesPageInner() {
           enabled: formData.enabled,
           scheme: formData.scheme === 'default' ? '' : formData.scheme,
           timeout_s: Number(formData.timeout),
+          extractRegex: formData.extractRegex,
+          asset: formData.asset,
         })
         toast.success(t('sources.addedTitle'), {
           description: t('sources.addedDesc', { name: formData.name }),
@@ -196,6 +217,7 @@ function SourcesPageInner() {
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('sources.saveFailed')
       toast.error(t('sources.saveFailed'), { description: msg })
     } finally {
+      saving.current = false
       setIsSaving(false)
     }
   }
@@ -207,6 +229,7 @@ function SourcesPageInner() {
   return (
     <AppShell title={t('nav.sources')} subtitle={t('sources.subtitle')}>
       <div className="space-y-6 animate-fade-in">
+        {canEdit && <SourceCatalog sources={sources} onAdded={() => { void sourcesFetch.refresh() }} disabled={sourcesFetch.loading || !!sourcesFetch.error} />}
         {/* Summary Card */}
         <div className="rounded-2xl border border-border bg-card p-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -322,7 +345,7 @@ function SourcesPageInner() {
       </div>
 
       {/* Add/Edit Source Dialog */}
-      <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
+      <Dialog open={isAddDialogOpen} onOpenChange={open => { if (!open) closeEditor() }}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[500px]">
           <DialogHeader>
             <DialogTitle>{editingSource ? t('sources.editTitle') : t('sources.addNewTitle')}</DialogTitle>
@@ -333,12 +356,15 @@ function SourcesPageInner() {
               }
             </DialogDescription>
           </DialogHeader>
+          <ValidatedForm onSubmit={event => { event.preventDefault(); void handleSave() }}>
+          <fieldset disabled={isSaving}>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">
+              <label htmlFor="source-name" className="text-sm font-medium text-foreground">
                 {t('common.name')} <span className="text-destructive">*</span>
               </label>
               <Input
+                id="source-name"
                 placeholder={t('sources.namePlaceholder')}
                 value={formData.name}
                 onChange={(e) => {
@@ -352,10 +378,11 @@ function SourcesPageInner() {
               )}
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">
+              <label htmlFor="source-url" className="text-sm font-medium text-foreground">
                 {t('sources.urlLabel')} <span className="text-destructive">*</span>
               </label>
               <Input
+                id="source-url"
                 placeholder="https://example.com/subscribe?token=xxx"
                 value={formData.url}
                 onChange={(e) => {
@@ -367,6 +394,11 @@ function SourcesPageInner() {
               {formErrors.url && (
                 <p className="text-xs text-destructive">{formErrors.url}</p>
               )}
+            </div>
+            <div className="space-y-2">
+              <label htmlFor="source-extract" className="text-sm font-medium">{t('sourceYield.extract')}</label>
+              <Input id="source-extract" value={formData.extractRegex} maxLength={2048} onChange={e => setFormData(prev => ({ ...prev, extractRegex: e.target.value }))} />
+              <p className="text-sm text-muted-foreground">{t('sourceYield.extractHint')}</p>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
@@ -450,11 +482,12 @@ function SourcesPageInner() {
               />
             </div>
           </div>
+          <AssetFields value={formData.asset} onChange={asset => setFormData(current => ({ ...current, asset }))} disabled={isSaving} />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setIsAddDialogOpen(false)} disabled={isSaving}>
+            <Button variant="outline" onClick={closeEditor} disabled={isSaving}>
               {t('common.cancel')}
             </Button>
-            <Button onClick={handleSave} disabled={isSaving}>
+            <Button type="submit" disabled={isSaving}>
               {isSaving ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -465,6 +498,8 @@ function SourcesPageInner() {
               )}
             </Button>
           </DialogFooter>
+          </fieldset>
+          </ValidatedForm>
         </DialogContent>
       </Dialog>
     </AppShell>

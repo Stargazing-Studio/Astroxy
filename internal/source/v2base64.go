@@ -404,6 +404,23 @@ func parseVless(uri string) (model.RawProxy, bool) {
 	}
 	t := &model.Transport{}
 	q := u.Query()
+	t.Encryption = q.Get("encryption")
+	if t.Encryption == "none" {
+		t.Encryption = ""
+	}
+	if q.Get("type") == "xhttp" || q.Get("type") == "splithttp" {
+		t.XHTTPOpts = map[string]any{"path": q.Get("path"), "host": q.Get("host")}
+		if mode := q.Get("mode"); mode != "" {
+			t.XHTTPOpts["mode"] = mode
+		}
+		if extra := q.Get("extra"); extra != "" {
+			var opts map[string]any
+			if jsonUnmarshal([]byte(extra), &opts) != nil {
+				return model.RawProxy{}, false
+			}
+			t.XHTTPOpts["extra"] = opts
+		}
+	}
 	if v := q.Get("type"); v != "" {
 		t.Network = v
 	}
@@ -573,6 +590,9 @@ func parseVmess(uri string) (model.RawProxy, bool) {
 	}
 	if scy, ok := v["scy"].(string); ok && scy != "" {
 		t.Cipher = scy
+	}
+	if t.Network == "grpc" {
+		t.GRPCService = t.WSPath
 	}
 	// The vmess JSON "ps" field carries the node name (the label v2rayN displays
 	// in its node list). It is the vmess equivalent of a v2ray share-link

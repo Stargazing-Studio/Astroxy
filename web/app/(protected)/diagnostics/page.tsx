@@ -1,9 +1,14 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
 import type { RefreshRequest } from '@/lib/page-refresh'
 import { useTrafficSpeed } from '@/hooks/use-traffic-speed'
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { LiveConnections } from '@/components/live-connections'
+import { LiveTail } from '@/components/live-tail'
+import { CheckCoverage } from '@/components/check-coverage'
 import { AppShell } from '@/components/app-shell'
 import { cn } from '@/lib/utils'
 import {
@@ -99,6 +104,22 @@ const levelBadgeStyles = {
 }
 
 export default function DiagnosticsPage() {
+  const { t } = useI18n()
+  return <AppShell title={t('nav.diagnostics')} subtitle={t('diagnostics.subtitle')}>
+    <Tabs defaultValue="overview">
+      <TabsList className="mb-6 flex h-auto w-fit max-w-full flex-wrap" aria-label={t('nav.diagnostics')}>
+        <TabsTrigger value="overview">{t('workspace.diagnosticOverview')}</TabsTrigger>
+        <TabsTrigger value="connections">{t('connections.title')}</TabsTrigger>
+        <TabsTrigger value="logs">{t('liveTail.title')}</TabsTrigger>
+      </TabsList>
+      <TabsContent value="overview"><DiagnosticsOverview /></TabsContent>
+      <TabsContent value="connections"><LiveConnections /></TabsContent>
+      <TabsContent value="logs"><LiveTail /></TabsContent>
+    </Tabs>
+  </AppShell>
+}
+
+function DiagnosticsOverview() {
   const { role } = useAuth()
   const canEdit = role === 'admin' || role === 'operator'
   const { t, locale } = useI18n()
@@ -272,7 +293,7 @@ export default function DiagnosticsPage() {
     const logText = filteredEventLog
       .map(e => `[${e.time}] [${e.level.toUpperCase()}] ${e.message}`)
       .join('\n')
-    
+
     const blob = new Blob([logText], { type: 'text/plain' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -280,7 +301,7 @@ export default function DiagnosticsPage() {
     a.download = `diagnostics-log-${new Date().toISOString().split('T')[0]}.txt`
     a.click()
     URL.revokeObjectURL(url)
-    
+
     toast.success(t('diagnostics.logsExported'), {
       description: t('diagnostics.logsExportedDesc', { count: filteredEventLog.length }),
     })
@@ -297,8 +318,9 @@ export default function DiagnosticsPage() {
   // the live backend without this page polling /api/health on its own.
 
   return (
-    <AppShell title={t('nav.diagnostics')} subtitle={t('diagnostics.subtitle')}>
+    <>
       <div className="space-y-6 animate-fade-in">
+        <CheckCoverage />
         {loadError && <div role="alert" className="rounded-xl border border-destructive/30 p-4 text-sm text-destructive">
           {t('common.loadFailed')}: {loadError}
           <Button variant="outline" className="ml-3" onClick={() => loadAll()}>{t('common.retry')}</Button>
@@ -741,7 +763,7 @@ export default function DiagnosticsPage() {
                       key={event.id}
                       className="flex gap-2 rounded px-1.5 py-1 hover:bg-muted/30 transition-colors"
                     >
-                      <time className="text-muted-foreground shrink-0" dateTime={event.timestamp.toISOString()} title={event.timestamp.toLocaleString(locale)}>{event.timestamp.toLocaleTimeString(locale, { hour12: false })}</time>
+                      <Hint content={event.timestamp.toLocaleString(locale)}><time tabIndex={0} className="text-muted-foreground shrink-0" dateTime={event.timestamp.toISOString()} >{event.timestamp.toLocaleTimeString(locale, { hour12: false })}</time></Hint>
                       <span
                         className={cn(
                           'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase',
@@ -813,6 +835,7 @@ export default function DiagnosticsPage() {
         </div>
       </div>
 
+
       {/* Health Check Dialog */}
       <Dialog
         open={showHealthCheckDialog}
@@ -864,6 +887,6 @@ export default function DiagnosticsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </AppShell>
+    </>
   )
 }

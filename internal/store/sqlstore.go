@@ -393,6 +393,13 @@ func (s *sqlStore) createSchema() error {
 	if err := s.createIndexIfMissing("idx_proxies_expires", "proxies", "expires_at"); err != nil {
 		return err
 	}
+	if s.driver == driverSQLite {
+		for name, expr := range map[string]string{"idx_proxies_pinned_id": queryPinned + " DESC, id", "idx_proxies_country_id": queryCountry + ", id", "idx_proxies_scheme_id": queryScheme + ", id"} {
+			if err := s.createIndexIfMissing(name, "proxies", expr); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -621,7 +628,7 @@ func (s *sqlStore) Delete(ctx context.Context, id string) error {
 // sizes are small, so per-row Exec inside the transaction is fine and keeps
 // the SQL dialect-neutral.
 func (s *sqlStore) DeleteStale(ctx context.Context, before time.Time) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return 0, fmt.Errorf("begin stale sweep tx: %w", err)
 	}
@@ -648,7 +655,7 @@ func (s *sqlStore) DeleteStale(ctx context.Context, before time.Time) (int, erro
 			// Skip unparseable rows rather than aborting the sweep.
 			continue
 		}
-		if p.Source == "manual" {
+		if !IsStale(p, before) {
 			continue
 		}
 		toDelete = append(toDelete, id)
@@ -784,8 +791,8 @@ func (s *sqlStore) UpdateSource(ctx context.Context, id string, update func(*Sou
 				rows.Close()
 				return err
 			}
-			if proxy.SourceID == id {
-				proxy.SourceID, proxy.Source = src.ID, src.Name
+			if proxy.DiscoveredBy(id) {
+				proxy.RenameDiscovery(id, src.ID, src.Name)
 				changed = append(changed, proxy)
 			}
 		}

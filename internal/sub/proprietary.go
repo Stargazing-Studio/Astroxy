@@ -40,6 +40,9 @@ import (
 
 // Renderable reports whether the requested subscription can represent a node.
 func Renderable(p model.Proxy, format string) bool {
+	if len(p.Relays) > 0 {
+		return false
+	}
 	switch format {
 	case "surge":
 		_, ok := surgeNode(p)
@@ -86,6 +89,9 @@ func Surge(ps []model.Proxy) []byte {
 // surgeNode emits one Surge proxy line for the node, or ok=false when the
 // protocol is not supported by Surge.
 func surgeNode(p model.Proxy) (string, bool) {
+	if len(p.Relays) > 0 {
+		return "", false
+	}
 	name := surgeName(p)
 	host := p.Host
 	port := strconv.Itoa(p.Port)
@@ -245,6 +251,9 @@ func Quantumult(ps []model.Proxy) []byte {
 // quanxNode emits one QuantumultX server_local line, or ok=false when the
 // protocol is unsupported.
 func quanxNode(p model.Proxy) (string, bool) {
+	if len(p.Relays) > 0 {
+		return "", false
+	}
 	name := p.DisplayName()
 	hp := p.Host + ":" + strconv.Itoa(p.Port)
 	switch p.Scheme {
@@ -376,6 +385,9 @@ func Loon(ps []model.Proxy) []byte {
 // loonNode emits one Loon proxy line, or ok=false when the protocol is
 // unsupported.
 func loonNode(p model.Proxy) (string, bool) {
+	if len(p.Relays) > 0 {
+		return "", false
+	}
 	name := p.DisplayName()
 	host := p.Host
 	port := strconv.Itoa(p.Port)

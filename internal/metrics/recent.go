@@ -22,6 +22,18 @@ func (m *Metrics) recordRecent(s *nodeStats, success bool) {
 	index := (minute%outcomeMinutes + outcomeMinutes) % outcomeMinutes
 	s.outcomeMu.Lock()
 	defer s.outcomeMu.Unlock()
+	value := 0.0
+	if success {
+		value = 1
+	}
+	if s.reliabilitySamples == 0 || m.now().Sub(s.reliabilityAt) > 15*time.Minute {
+		s.reliability = value
+		s.reliabilitySamples = 1
+	} else {
+		s.reliability = 0.2*value + 0.8*s.reliability
+		s.reliabilitySamples++
+	}
+	s.reliabilityAt = m.now()
 	b := &s.outcomes[index]
 	if b.minute != minute {
 		*b = outcomeBucket{minute: minute}
@@ -31,6 +43,21 @@ func (m *Metrics) recordRecent(s *nodeStats, success bool) {
 	} else {
 		b.failure++
 	}
+}
+
+func (m *Metrics) ForwardReliability(id string) float64 {
+	m.mu.Lock()
+	s := m.node[id]
+	m.mu.Unlock()
+	if s == nil {
+		return 1
+	}
+	s.outcomeMu.Lock()
+	defer s.outcomeMu.Unlock()
+	if s.reliabilitySamples < 4 || m.now().Sub(s.reliabilityAt) > 15*time.Minute {
+		return 1
+	}
+	return 0.1 + 0.9*s.reliability
 }
 
 // RecentForward reports the current minute and the preceding fourteen minutes.

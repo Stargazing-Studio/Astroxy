@@ -12,6 +12,7 @@ type ProbeStep struct {
 }
 
 type ProbeObservation struct {
+	Skipped    string      `json:"skipped,omitempty"`
 	CheckedAt  time.Time   `json:"checkedAt"`
 	DurationMS int64       `json:"durationMs"`
 	Steps      []ProbeStep `json:"steps"`

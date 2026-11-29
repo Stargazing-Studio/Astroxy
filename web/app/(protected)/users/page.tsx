@@ -1,5 +1,6 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
 import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { AppShell } from '@/components/app-shell'
@@ -453,28 +454,28 @@ function UserManagement() {
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-1">
                         {!u.totpEnabled && (
-                          <Button
+                          <Hint content={t('users.enable2fa')}><Button
                             variant="ghost"
                             size="sm"
                             className="gap-1"
                             onClick={() => openEnable2FA(u)}
-                            title={t('users.enable2fa')}
+                            aria-label={t('users.enable2fa')}
                           >
                             <ShieldCheck className="h-4 w-4" />
-                          </Button>
+                          </Button></Hint>
                         )}
                         {u.totpEnabled && (
-                          <Button
+                          <Hint content={t('users.disable2fa')}><Button
                             variant="ghost"
                             size="sm"
                             className="gap-1"
                             onClick={() => setDisable2faTarget(u)}
-                            title={t('users.disable2fa')}
+                            aria-label={t('users.disable2fa')}
                           >
                             <ShieldOff className="h-4 w-4" />
-                          </Button>
+                          </Button></Hint>
                         )}
-                        <Button
+                        <Hint content={t('users.changePassword')}><Button
                           variant="ghost"
                           size="sm"
                           className="gap-1"
@@ -483,29 +484,29 @@ function UserManagement() {
                             setNewPassword('')
                             setPwError('')
                           }}
-                          title={t('users.changePassword')}
+                          aria-label={t('users.changePassword')}
                         >
                           <KeyRound className="h-4 w-4" />
-                        </Button>
-                        <Button
+                        </Button></Hint>
+                        <Hint content={t('common.edit')}><Button
                           variant="ghost"
                           size="sm"
                           className="gap-1"
                           onClick={() => openEdit(u)}
-                          title={t('common.edit')}
+                          aria-label={t('common.edit')}
                         >
                           <Pencil className="h-4 w-4" />
-                        </Button>
-                        <Button
+                        </Button></Hint>
+                        <Hint content={t('users.deleteConfirm')}><Button
                           variant="ghost"
                           size="sm"
                           className="gap-1 text-destructive hover:text-destructive"
                           onClick={() => setDeleteTarget(u)}
-                          title={t('users.deleteConfirm')}
+                          aria-label={t('users.deleteConfirm')}
                           disabled={isSelf(u)}
                         >
                           <Trash2 className="h-4 w-4" />
-                        </Button>
+                        </Button></Hint>
                       </div>
                     </TableCell>
                   </TableRow>

@@ -121,7 +121,8 @@ func TestDisplayName(t *testing.T) {
 // TestAnonymityOrUnknown covers the contract default.
 func TestAnonymityOrUnknown(t *testing.T) {
 	assert.Equal(t, AnonymityUnknown, Proxy{}.AnonymityOrUnknown())
-	assert.Equal(t, AnonymityElite, Proxy{Anonymity: AnonymityElite}.AnonymityOrUnknown())
+	assert.Equal(t, AnonymityUnknown, Proxy{Anonymity: AnonymityElite}.AnonymityOrUnknown())
+	assert.Equal(t, AnonymityElite, Proxy{Anonymity: AnonymityElite, AnonymityEvidence: "request-echo"}.AnonymityOrUnknown())
 }
 
 // --- ConfigHashOf ----------------------------------------------------------

@@ -49,7 +49,42 @@ var ErrEmptyLeaseStorePath = errors.New("sticky: empty lease store path")
 // per sticky account), so the I/O cost is negligible compared to the proxy
 // store, and the simplicity of stateless read/write is worth it.
 type BoltLeaseStore struct {
-	db *bbolt.DB
+	db       *bbolt.DB
+	bucket   []byte
+	borrowed bool
+}
+
+func (s *BoltLeaseStore) Scoped(name string) LeaseStore {
+	return &BoltLeaseStore{db: s.db, bucket: []byte("leases/profile/" + name), borrowed: true}
+}
+
+func (s *BoltLeaseStore) ScopedIdentity(id, legacy string) (LeaseStore, error) {
+	next := s.Scoped(id).(*BoltLeaseStore)
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		if tx.Bucket(next.bucketName()) != nil {
+			return nil
+		}
+		bucket, err := tx.CreateBucket(next.bucketName())
+		if err != nil {
+			return err
+		}
+		if legacy == "" {
+			return nil
+		}
+		old := tx.Bucket([]byte("leases/profile/" + legacy))
+		if old == nil {
+			return nil
+		}
+		return old.ForEach(func(k, v []byte) error { return bucket.Put(k, v) })
+	})
+	return next, err
+}
+
+func (s *BoltLeaseStore) bucketName() []byte {
+	if len(s.bucket) > 0 {
+		return s.bucket
+	}
+	return leasesBucket
 }
 
 // OpenBoltLeaseStore opens (or creates) the bbolt database at path and ensures
@@ -91,6 +126,9 @@ func OpenBoltLeaseStore(path string) (*BoltLeaseStore, error) {
 // times; subsequent calls return nil (bbolt.Close on a closed db is a no-op).
 // After Close, SaveLeases/LoadLeases return an error.
 func (s *BoltLeaseStore) Close() error {
+	if s != nil && s.borrowed {
+		return nil
+	}
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -117,8 +155,8 @@ func (s *BoltLeaseStore) SaveLeases(_ context.Context, leases []Lease) error {
 		// Full-snapshot replace: drop the bucket and recreate it so no stale
 		// keys from the previous snapshot survive. DeleteBucket returns
 		// bbolt.ErrBucketNotFound when the bucket is absent, which we ignore.
-		_ = tx.DeleteBucket(leasesBucket)
-		b, err := tx.CreateBucket(leasesBucket)
+		_ = tx.DeleteBucket(s.bucketName())
+		b, err := tx.CreateBucket(s.bucketName())
 		if err != nil {
 			return fmt.Errorf("recreate leases bucket: %w", err)
 		}
@@ -156,7 +194,7 @@ func (s *BoltLeaseStore) LoadLeases(_ context.Context) ([]Lease, error) {
 	}
 	out := make([]Lease, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(leasesBucket)
+		b := tx.Bucket(s.bucketName())
 		if b == nil {
 			// The bucket should exist (OpenBoltLeaseStore creates it), but a
 			// missing bucket is not an error — it just means no leases.
@@ -195,7 +233,7 @@ func (s *BoltLeaseStore) SaveDirtyLeases(_ context.Context, upserts []Lease, del
 		return nil
 	}
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists(leasesBucket)
+		b, err := tx.CreateBucketIfNotExists(s.bucketName())
 		if err != nil {
 			return fmt.Errorf("ensure leases bucket: %w", err)
 		}

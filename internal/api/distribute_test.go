@@ -361,7 +361,7 @@ func TestDistributeFormatV2Ray(t *testing.T) {
 	w := do(s, "GET", "/api/distribute?count=2&format=v2ray", tok)
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Header().Get("content-type"), "text/plain")
-	assert.NotEmpty(t, w.Header().Get("subscription-userinfo"))
+	assert.Empty(t, w.Header().Get("subscription-userinfo"))
 }
 
 // TestDistributeFormatPlain verifies the plain format returns share-link URIs.

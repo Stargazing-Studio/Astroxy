@@ -1,8 +1,8 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AssetReminders } from '@/components/dashboard/asset-reminders'
 import { AppShell } from '@/components/app-shell'
-import { ResourceState } from '@/components/resource-state'
 import { KPICard } from '@/components/dashboard/kpi-card'
 import { TrafficChart } from '@/components/dashboard/traffic-chart'
 import { HealthDonut } from '@/components/dashboard/health-donut'
@@ -10,11 +10,8 @@ import { RegionalChart } from '@/components/dashboard/regional-chart'
 import { RecentEvents } from '@/components/dashboard/recent-events'
 import { QuickActions } from '@/components/dashboard/quick-actions'
 import { SourceSummary } from '@/components/dashboard/source-summary'
-import { WorkflowLinks } from '@/components/dashboard/workflow-links'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import { refreshPage } from '@/lib/page-refresh'
-import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useFetch } from '@/hooks/use-fetch'
 import { useTrafficSpeed } from '@/hooks/use-traffic-speed'
@@ -23,6 +20,7 @@ import {
   DistributeStats,
   HealthEvent,
   RegionGroup,
+  Settings,
   Source,
   TrafficData,
 } from '@/lib/types'
@@ -86,7 +84,6 @@ function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
             size="icon"
             className="h-8 w-8"
             onClick={() => setIsVisible(false)}
-            aria-label={t('common.close')}
           >
             <X className="h-4 w-4" />
           </Button>
@@ -97,18 +94,32 @@ function SystemHealthBanner({ events }: { events: HealthEvent[] | null }) {
 }
 
 // Last updated indicator
-function LastUpdated({ updatedAt }: { updatedAt: Date | null }) {
+function LastUpdated({ onRefresh }: { onRefresh: () => void }) {
   const { t, locale } = useI18n()
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
-  const handleRefresh = async () => {
-    if (isRefreshing) return
+  // Hold the refresh timer so we can clear it on unmount — the 800ms setState
+  // must not fire after the component has gone.
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    setLastUpdate(new Date())
+    return () => {
+      if (refreshTimer.current) clearTimeout(refreshTimer.current)
+    }
+  }, [])
+
+  const handleRefresh = () => {
     setIsRefreshing(true)
-    try {
-      const result = await refreshPage()
-      if (result.failed > 0) toast.error(t('topbar.refreshPartial'), { description: t('topbar.refreshPartialDesc', { succeeded: result.succeeded, total: result.total }) })
-    } finally { setIsRefreshing(false) }
+    onRefresh()
+    if (refreshTimer.current) clearTimeout(refreshTimer.current)
+    refreshTimer.current = setTimeout(() => {
+      setLastUpdate(new Date())
+      setIsRefreshing(false)
+      refreshTimer.current = null
+    }, 800)
   }
-  const lastUpdate = updatedAt
+
   const timeStr = lastUpdate
     ? lastUpdate.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
     : '--:--'
@@ -117,7 +128,6 @@ function LastUpdated({ updatedAt }: { updatedAt: Date | null }) {
     <div className="flex items-center gap-2 text-xs text-muted-foreground">
       <span>{t('dashboard.lastUpdated', { time: timeStr })}</span>
       <button
-        aria-label={t('common.refresh')}
         onClick={handleRefresh}
         disabled={isRefreshing}
         className="p-1 rounded hover:bg-muted transition-colors disabled:opacity-50"
@@ -135,16 +145,31 @@ export default function DashboardPage() {
   const trafficFetch = useFetch<TrafficData[]>(() => api.traffic.list(24), [], { pollMs: 15000 })
   const sourcesFetch = useFetch<Source[]>(() => api.sources.list(), [], { pollMs: 30000 })
   const regionsFetch = useFetch<RegionGroup[]>(() => api.groups.byRegion(), [], { pollMs: 30000 })
-  const healthFetch = useFetch(() => api.system.health(), [], { pollMs: 30000 })
-  const isDistributor = healthFetch.data?.mode === 'distributor'
-  const distributeStatsFetch = useFetch<DistributeStats>(() => api.distribute.stats(), [], { pollMs: 30000, skipInitial: !isDistributor })
+  const configFetch = useFetch<Settings>(() => api.config.get(), [], { pollMs: 60000 })
+  // Distribute stats are only meaningful in distributor mode, but the fetch is
+  // cheap and always enabled so the dashboard flips seamlessly when the
+  // operator switches mode without a reload. In proxy mode this data is
+  // simply not rendered.
+  const distributeStatsFetch = useFetch<DistributeStats>(() => api.distribute.stats(), [], { pollMs: 30000 })
 
   // Live traffic via WebSocket.
   const liveTraffic = useTrafficSpeed()
 
+  const refreshAll = useCallback(() => {
+    statsFetch.refresh()
+    eventsFetch.refresh()
+    trafficFetch.refresh()
+    sourcesFetch.refresh()
+    regionsFetch.refresh()
+    configFetch.refresh()
+    distributeStatsFetch.refresh()
+  }, [statsFetch, eventsFetch, trafficFetch, sourcesFetch, regionsFetch, configFetch, distributeStatsFetch])
+
   const stats = statsFetch.data
-  const uploadSpeed = liveTraffic.upload ?? stats?.currentUploadSpeed
-  const downloadSpeed = liveTraffic.download ?? stats?.currentDownloadSpeed
+  const uploadSpeed = liveTraffic.upload ?? stats?.currentUploadSpeed ?? 0
+  const downloadSpeed = liveTraffic.download ?? stats?.currentDownloadSpeed ?? 0
+
+  const isDistributor = configFetch.data?.mode === 'distributor'
 
   return (
     <AppShell title={t('dashboard.title')} subtitle={t('dashboard.subtitle')}>
@@ -153,9 +178,9 @@ export default function DashboardPage() {
         <SystemHealthBanner events={eventsFetch.data} />
 
         {/* Header with mode badge + last updated */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            {healthFetch.data?.mode && (
+            {configFetch.data?.mode && (
               <span
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium",
@@ -175,56 +200,52 @@ export default function DashboardPage() {
               </span>
             )}
           </div>
-          <LastUpdated updatedAt={statsFetch.updatedAt} />
+          <LastUpdated onRefresh={refreshAll} />
         </div>
 
-        <ResourceState label={t('dashboard.kpi.totalNodes')} state={statsFetch} />
-        <ResourceState label={t('nav.settings')} state={healthFetch} />
-        {isDistributor && <ResourceState label={t('nav.distribute')} state={distributeStatsFetch} />}
-
         {/* KPI Cards - responsive grid */}
-        <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-card p-1 sm:grid-cols-3 xl:grid-cols-6">
-          <div >
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 lg:gap-4">
+          <div className="animate-stagger-in stagger-1">
             <KPICard
               title={t('dashboard.kpi.totalNodes')}
-              value={stats?.totalNodes ?? (statsFetch.loading ? '…' : '—')}
+              value={stats?.totalNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Network}
               variant="info"
               href="/nodes"
             />
           </div>
-          <div >
+          <div className="animate-stagger-in stagger-2">
             <KPICard
               title={t('dashboard.kpi.healthy')}
-              value={stats?.healthyNodes ?? (statsFetch.loading ? '…' : '—')}
+              value={stats?.healthyNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={CheckCircle}
               variant="healthy"
               href="/nodes?status=healthy"
             />
           </div>
-          <div >
+          <div className="animate-stagger-in stagger-3">
             <KPICard
               title={t('dashboard.kpi.blacklisted')}
-              value={stats?.blacklistedNodes ?? (statsFetch.loading ? '…' : '—')}
+              value={stats?.blacklistedNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Ban}
               variant="danger"
               href="/nodes?status=blacklisted"
             />
           </div>
-          <div >
+          <div className="animate-stagger-in stagger-4">
             <KPICard
               title={t('dashboard.kpi.pending')}
-              value={stats?.pendingNodes ?? (statsFetch.loading ? '…' : '—')}
+              value={stats?.pendingNodes ?? (statsFetch.loading ? '…' : 0)}
               icon={Clock}
               variant="warning"
               href="/nodes?status=pending"
             />
           </div>
-          <div >
+          <div className="animate-stagger-in stagger-5">
             {isDistributor ? (
               <KPICard
                 title={t('dashboard.kpi.available')}
-                value={distributeStatsFetch.data?.totalAvailable ?? (distributeStatsFetch.loading ? '…' : '—')}
+                value={distributeStatsFetch.data?.totalAvailable ?? (distributeStatsFetch.loading ? '…' : 0)}
                 icon={Share2}
                 variant="info"
                 href="/distribute"
@@ -232,19 +253,19 @@ export default function DashboardPage() {
             ) : (
               <KPICard
                 title={t('dashboard.kpi.upload')}
-                value={uploadSpeed == null ? '—' : formatSpeedI18n(uploadSpeed, locale)}
-                subtitle={stats ? formatBytesI18n(stats.totalUpload, locale) : undefined}
+                value={formatSpeedI18n(uploadSpeed, locale)}
+                subtitle={formatBytesI18n(stats?.totalUpload ?? 0, locale)}
                 icon={ArrowUpRight}
                 variant="default"
                 href="/diagnostics"
               />
             )}
           </div>
-          <div >
+          <div className="animate-stagger-in stagger-6">
             {isDistributor ? (
               <KPICard
                 title={t('dashboard.kpi.sources')}
-                value={sourcesFetch.data?.length ?? (sourcesFetch.loading ? '…' : '—')}
+                value={sourcesFetch.data?.length ?? (sourcesFetch.loading ? '…' : 0)}
                 icon={Layers}
                 variant="default"
                 href="/sources"
@@ -252,8 +273,8 @@ export default function DashboardPage() {
             ) : (
               <KPICard
                 title={t('dashboard.kpi.download')}
-                value={downloadSpeed == null ? '—' : formatSpeedI18n(downloadSpeed, locale)}
-                subtitle={stats ? formatBytesI18n(stats.totalDownload, locale) : undefined}
+                value={formatSpeedI18n(downloadSpeed, locale)}
+                subtitle={formatBytesI18n(stats?.totalDownload ?? 0, locale)}
                 icon={ArrowDownRight}
                 variant="default"
                 href="/diagnostics"
@@ -262,14 +283,12 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <WorkflowLinks />
-
         {/* Main content - 2 rows layout */}
         <div className="space-y-6">
           {/* Row 1: Traffic Chart (proxy mode) / distributor notice (distributor mode) + Quick Actions */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
             {isDistributor ? (
-              <div className="lg:col-span-3">
+              <div className="lg:col-span-3 animate-stagger-in stagger-2">
                 <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-border bg-card p-8 text-center">
                   <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
                     <Share2 className="h-6 w-6 text-primary" />
@@ -283,36 +302,37 @@ export default function DashboardPage() {
                 </div>
               </div>
             ) : (
-              <div className="lg:col-span-3">
-                <ResourceState label={t('trafficChart.title')} state={trafficFetch}><TrafficChart
+              <div className="lg:col-span-3 animate-stagger-in stagger-2">
+                <TrafficChart
                   data={trafficFetch.data}
                   loading={trafficFetch.loading}
                   liveUpload={liveTraffic.upload}
                   liveDownload={liveTraffic.download}
-                /></ResourceState>
+                />
               </div>
             )}
-            <div className="lg:col-span-2">
+            <div className="lg:col-span-2 animate-stagger-in stagger-3">
               <QuickActions />
             </div>
           </div>
 
           {/* Row 2: Health + Regional + Source Summary */}
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
-            <div >
-              {stats && <HealthDonut stats={stats} loading={statsFetch.loading} />}
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
+            <div className="animate-stagger-in stagger-4">
+              <HealthDonut stats={stats} loading={statsFetch.loading} />
             </div>
-            <div >
-              <ResourceState label={t('regionalChart.title')} state={regionsFetch}><RegionalChart data={regionsFetch.data} loading={regionsFetch.loading} /></ResourceState>
+            <div className="animate-stagger-in stagger-5">
+              <RegionalChart data={regionsFetch.data} loading={regionsFetch.loading} />
             </div>
-            <div className="md:col-span-2 xl:col-span-1">
-              <ResourceState label={t('nav.sources')} state={sourcesFetch}><SourceSummary sources={sourcesFetch.data} loading={sourcesFetch.loading} /></ResourceState>
+            <div className="md:col-span-2 lg:col-span-2 animate-stagger-in stagger-6">
+              <SourceSummary sources={sourcesFetch.data} loading={sourcesFetch.loading} />
             </div>
           </div>
 
+          <AssetReminders />
           {/* Row 3: Recent Events - full width */}
-          <div >
-            <ResourceState label={t('recentEvents.title')} state={eventsFetch}><RecentEvents events={eventsFetch.data} loading={eventsFetch.loading} /></ResourceState>
+          <div className="animate-stagger-in stagger-6">
+            <RecentEvents events={eventsFetch.data} loading={eventsFetch.loading} />
           </div>
         </div>
       </div>

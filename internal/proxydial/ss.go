@@ -12,10 +12,11 @@ import (
 
 // ssDialer implements ss (AEAD ciphers: aes-128-gcm, aes-256-gcm,
 // chacha20-ietf-poly1305) via go-shadowsocks2. The ss client protocol is:
-//   1. TCP connect to the node.
-//   2. The first write emits a random salt; the cipher is AEAD and the
-//      framing is length-prefixed AEAD records handled by shadowaead.NewConn.
-//   3. The first application bytes are the SOCKS target address (atyp+addr+port).
+//  1. TCP connect to the node.
+//  2. The first write emits a random salt; the cipher is AEAD and the
+//     framing is length-prefixed AEAD records handled by shadowaead.NewConn.
+//  3. The first application bytes are the SOCKS target address (atyp+addr+port).
+//
 // After that, the conn is a plain duplex tunnel.
 type ssDialer struct{}
 

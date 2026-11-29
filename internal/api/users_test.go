@@ -229,12 +229,12 @@ func TestReEnableUserDoesNotRevokeSessions(t *testing.T) {
 	hash, err := store.HashPassword("alice-pw")
 	require.NoError(t, err)
 	u := store.User{
-		ID:        store.UserID("alice"),
-		Username:  "alice",
+		ID:           store.UserID("alice"),
+		Username:     "alice",
 		PasswordHash: hash,
-		Role:      store.RoleOperator,
-		Disabled:  true,
-		CreatedAt: time.Now(),
+		Role:         store.RoleOperator,
+		Disabled:     true,
+		CreatedAt:    time.Now(),
 	}
 	require.NoError(t, st.SaveUser(ctx, u))
 

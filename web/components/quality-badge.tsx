@@ -1,5 +1,6 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 
@@ -57,22 +58,22 @@ export function QualityBadge({ score, type, status, showScore = true, size = 'sm
 
   if (!evaluated) {
     return (
-      <span
+      <Hint content={reason ? t(`quality.status.${reason}Hint`) : t('quality.notEvaluatedHint')}><span tabIndex={0}
         className={cn(
           'inline-flex items-center gap-1 rounded-md border px-1.5 font-mono text-[10px] font-semibold',
           size === 'sm' ? 'h-5 min-w-[1.75rem]' : 'h-6 min-w-[2rem] px-2 text-xs',
           cfg.className,
         )}
-        title={reason ? t(`quality.status.${reason}Hint`) : t('quality.notEvaluatedHint')}
+
       >
         {reason ? t(`quality.status.${reason}`) : '—'}
-      </span>
+      </span></Hint>
     )
   }
 
   return (
-    <span
-      title={t('quality.hint', { score: score ?? 0, type: label })}
+    <Hint content={t('quality.hint', { score: score ?? 0, type: label })}><span tabIndex={0}
+
       className={cn(
         'inline-flex items-center gap-1 rounded-md border px-1.5 font-mono text-[10px] font-semibold',
         size === 'sm' ? 'h-5 min-w-[1.75rem]' : 'h-6 min-w-[2rem] px-2 text-xs',
@@ -82,6 +83,6 @@ export function QualityBadge({ score, type, status, showScore = true, size = 'sm
       <span className={cn('h-1.5 w-1.5 rounded-full', cfg.dotClass)} />
       <span>{t(`quality.type.${label}`)}</span>
       {showScore && (score ?? 0) > 0 && <span className="opacity-70">{score}</span>}
-    </span>
+    </span></Hint>
   )
 }

@@ -193,6 +193,15 @@ var socks5SuccessReply = []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 // appropriate failure reply (0x02 ruleset / 0x01 exhaustion). A failure leaves
 // the connection in a state the caller should close.
 func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword func(password string) (string, bool)) (target string, successReply []byte, account string, err error) {
+	return socks5HandshakeWithCredentials(client, authToken, func(_, password string) (string, bool) {
+		if authPassword != nil {
+			return authPassword(password)
+		}
+		return "", constTimeEq([]byte(authToken), []byte(password))
+	})
+}
+
+func socks5HandshakeWithCredentials(client net.Conn, authToken string, credentials func(username, password string) (string, bool)) (target string, successReply []byte, account string, err error) {
 	// Read exactly the handshake bytes; pipelined payload belongs to the tunnel.
 	var br io.Reader = client
 	// Greeting: version, nmethods, methods.
@@ -222,7 +231,7 @@ func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword fun
 		if _, err := client.Write([]byte{0x05, 0x02}); err != nil { // select user/pass
 			return "", nil, "", err
 		}
-		name, authErr := socks5ServerAuth(br, client, authToken, authPassword)
+		name, authErr := socks5ServerCredentials(br, client, credentials)
 		if authErr != nil {
 			return "", nil, "", authErr
 		}
@@ -298,6 +307,15 @@ func socks5HandshakeWithAuth(client net.Conn, authToken string, authPassword fun
 // and returns an error so the caller closes the connection; the client MUST
 // close on 0x01 per the RFC.
 func socks5ServerAuth(br io.Reader, client net.Conn, authToken string, authPassword func(password string) (string, bool)) (account string, err error) {
+	return socks5ServerCredentials(br, client, func(_, password string) (string, bool) {
+		if authPassword != nil {
+			return authPassword(password)
+		}
+		return "", constTimeEq([]byte(authToken), []byte(password))
+	})
+}
+
+func socks5ServerCredentials(br io.Reader, client net.Conn, credentials func(username, password string) (string, bool)) (account string, err error) {
 	// Sub-negotiation version (0x01), username length, username, password
 	// length, password.
 	var ver [1]byte
@@ -323,21 +341,12 @@ func socks5ServerAuth(br io.Reader, client net.Conn, authToken string, authPassw
 	if _, err := io.ReadFull(br, pass); err != nil {
 		return "", err
 	}
-	// The username is not used for auth (single shared token); it is still
-	// consumed so the request framing stays aligned. Only the password must
-	// match. When a custom authPassword hook is provided (per-client keys),
-	// delegate to it; otherwise constant-time compare against authToken.
-	if authPassword != nil {
-		name, ok := authPassword(string(pass))
-		if !ok {
-			_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
-			return "", errors.New("socks: auth failed")
-		}
-		account = name
-	} else if !constTimeEq([]byte(authToken), pass) {
+	name, ok := credentials(string(user), string(pass))
+	if !ok {
 		_, _ = client.Write([]byte{0x01, 0x01}) // v1, failure
 		return "", errors.New("socks: auth failed")
 	}
+	account = name
 	if _, err := client.Write([]byte{0x01, 0x00}); err != nil { // v1, success
 		return "", err
 	}
@@ -456,18 +465,18 @@ type tcpForwarder struct {
 func (f *tcpForwarder) Forward(ctx context.Context, client net.Conn, node model.Proxy, target string) (uint64, uint64, error) {
 	start := time.Now()
 	upstream, err := f.dialNode(ctx, node, target)
-	if s, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok {
-		if err != nil {
-			s.connectMs = 0
-		} else {
-			s.connectMs = max(1, time.Since(start).Milliseconds())
-			s.established = true
-		}
-	}
 	if err != nil {
 		return 0, 0, err
 	}
+	return f.forwardConnected(ctx, client, upstream, start)
+}
+
+func (f *tcpForwarder) forwardConnected(ctx context.Context, client, upstream net.Conn, start time.Time) (uint64, uint64, error) {
 	defer upstream.Close()
+	if sample, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok {
+		sample.connectMs = max(1, time.Since(start).Milliseconds())
+		sample.established = true
+	}
 	if sample, ok := ctx.Value(forwardSampleKey{}).(*forwardSample); ok && sample.onEstablished != nil {
 		sample.onEstablished()
 	}
@@ -546,7 +555,16 @@ func (f *tcpForwarder) dialNode(ctx context.Context, node model.Proxy, target st
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	return proxydial.DialWith(ctx, node, target, f.dialer)
+	release, err := reserveNetwork(ctx, node, target)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := proxydial.DialWith(ctx, node, target, f.dialer)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &networkConn{Conn: conn, release: release}, nil
 }
 
 // readHTTPConnectReply reads the CONNECT response status line + headers from r

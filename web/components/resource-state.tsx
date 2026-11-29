@@ -1,5 +1,6 @@
 'use client'
 
+import { Disclosure, DisclosureTitle } from '@/components/ui/disclosure'
 import type { ReactNode } from 'react'
 import type { FetchState } from '@/hooks/use-fetch'
 import { Button } from '@/components/ui/button'
@@ -17,7 +18,7 @@ export function ResourceState({ label, state, children }: {
       <div className="min-w-0 flex-1 space-y-1">
         <p>{t('resourceState.failed', { label })}</p>
         {state.updatedAt && <p className="text-muted-foreground">{t('resourceState.stale', { time: state.updatedAt.toLocaleString(locale) })}</p>}
-        <details className="text-muted-foreground"><summary className="cursor-pointer">{t('resourceState.details')}</summary><p className="mt-1 break-words">{state.error}</p></details>
+        <Disclosure className="text-muted-foreground"><DisclosureTitle className="cursor-pointer">{t('resourceState.details')}</DisclosureTitle><p className="mt-1 break-words">{state.error}</p></Disclosure>
       </div>
       <Button variant="outline" size="sm" disabled={state.loading} onClick={() => { void state.refresh() }}>{t('common.retry')}</Button>
     </div>

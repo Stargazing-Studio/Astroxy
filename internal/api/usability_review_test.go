@@ -89,7 +89,7 @@ func TestSubscriptionFiltersClientSupportBeforeLimit(t *testing.T) {
 			w := do(s, "GET", "/api/sub?format="+format+"&limit=1&token="+testSubToken, "")
 			require.Equal(t, 200, w.Code, w.Body.String())
 			assert.Contains(t, w.Body.String(), "192.0.2.2")
-			assert.Contains(t, w.Header().Get("subscription-userinfo"), "upload=222;")
+			assert.Empty(t, w.Header().Get("subscription-userinfo"), "node totals are not a client allowance")
 			tok, _ := issueTestSession(t, s, a, "review", "admin")
 			w = do(s, "GET", "/api/distribute?format="+format+"&count=1&strategy=least-latency", tok)
 			require.Equal(t, 200, w.Code, w.Body.String())

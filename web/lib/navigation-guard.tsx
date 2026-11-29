@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { useI18n } from '@/lib/i18n'
 
-const GuardContext = createContext<((dirty: boolean) => void) | null>(null)
+const GuardContext = createContext<((owner: symbol, dirty: boolean) => void) | null>(null)
 const entryKey = '__astroxyEntry'
 
 export function requestNavigation(action: () => void) {
@@ -14,19 +14,26 @@ export function requestNavigation(action: () => void) {
 
 export function useUnsavedChanges(dirty: boolean) {
   const setDirty = useContext(GuardContext)
+  const owner = useRef(Symbol('draft'))
   useEffect(() => {
-    setDirty?.(dirty)
-    return () => setDirty?.(false)
+    setDirty?.(owner.current, dirty)
+    return () => setDirty?.(owner.current, false)
   }, [dirty, setDirty])
 }
 
 export function NavigationGuard({ children }: { children: React.ReactNode }) {
   const { t } = useI18n()
   const dirty = useRef(false)
+  const drafts = useRef(new Set<symbol>())
   const leaving = useRef(false)
   const pending = useRef<(() => void) | null>(null)
   const [open, setOpen] = useState(false)
-  const setDirty = useCallback((value: boolean) => { dirty.current = value; leaving.current = false }, [])
+  const setDirty = useCallback((owner: symbol, value: boolean) => {
+    if (value) drafts.current.add(owner)
+    else drafts.current.delete(owner)
+    dirty.current = drafts.current.size > 0
+    leaving.current = false
+  }, [])
 
   useEffect(() => {
     let currentIndex = Number(history.state?.[entryKey]) || 0

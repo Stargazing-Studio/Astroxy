@@ -1,3 +1,4 @@
+import { selectChoice } from '@/lib/test-controls'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -9,16 +10,21 @@ import { toast } from 'sonner'
 const auth = vi.hoisted(() => ({ role: 'admin' }))
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => auth }))
 vi.mock('@/components/app-shell', () => ({ AppShell: ({ children }: { children: ReactNode }) => <div>{children}</div> }))
-vi.mock('@/lib/api', () => ({ api: { sub: { meta: vi.fn(), download: vi.fn() } } }))
+vi.mock('@/lib/api', () => ({ api: { grants: { list: vi.fn() }, entryKeys: { list: vi.fn() }, selections: { list: vi.fn().mockResolvedValue({ items: [], references: {} }), save: vi.fn() }, config: { get: vi.fn(), save: vi.fn() }, probes: { list: vi.fn() }, sub: { meta: vi.fn(), download: vi.fn() } } }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 const meta = { clashUrl: 'https://pool.test/api/sub?format=clash', v2rayUrl: '', plainUrl: '', subToken: 'subscription-secret', groups: [] }
 
 beforeEach(() => {
   vi.resetAllMocks()
+  vi.mocked(api.grants.list).mockResolvedValue({ items: [] })
+  vi.mocked(api.entryKeys.list).mockResolvedValue({ keys: [] })
+  vi.mocked(api.selections.list).mockResolvedValue({ items: [], references: {} })
   localStorage.setItem('ep_locale', 'en')
   auth.role = 'admin'
   vi.mocked(api.sub.meta).mockResolvedValue(meta)
+  vi.mocked(api.probes.list).mockResolvedValue([])
+  vi.mocked(api.config.get).mockResolvedValue({} as never)
   vi.mocked(api.sub.download).mockResolvedValue('proxies: []\n')
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = vi.fn(() => 'blob:subscription')
@@ -34,6 +40,17 @@ async function ready() {
   await waitFor(() => expect((screen.getByLabelText('clash subscription URL') as HTMLInputElement).value).toContain('subscription-secret'))
 }
 
+it('keeps a scenario requirement in copied and downloaded subscriptions', async () => {
+  vi.mocked(api.sub.meta).mockResolvedValue({ ...meta, scenarios: ['business'] })
+  showPage()
+  await ready()
+  await selectChoice(screen.getByLabelText('Scenario requirement'), 'business' )
+  const link = new URL((screen.getByLabelText('clash subscription URL') as HTMLInputElement).value)
+  expect(link.searchParams.get('scenario')).toBe('business')
+  fireEvent.click(screen.getAllByRole('button', { name: 'Download' })[0])
+  await waitFor(() => expect(api.sub.download).toHaveBeenCalledWith(expect.objectContaining({ scenario: 'business' }), expect.any(AbortSignal)))
+})
+
 it('downloads the same filters and token shown in the copied link', async () => {
   showPage()
   await ready()
@@ -46,6 +63,22 @@ it('downloads the same filters and token shown in the copied link', async () => 
   await waitFor(() => expect(api.sub.download).toHaveBeenCalledWith(expect.objectContaining({ format: 'clash', limit: 7, token: 'custom+/token' }), expect.any(AbortSignal)))
   await waitFor(() => expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce())
   expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:subscription')
+})
+
+it('uses the chosen probe and exit policy in links and downloads', async () => {
+  vi.mocked(api.probes.list).mockResolvedValue([{ id: 'shanghai', name: 'Shanghai ISP', enabled: true }] as never)
+  showPage()
+  await ready()
+
+  await selectChoice(screen.getByLabelText('Availability from'), 'shanghai' )
+  await waitFor(() => expect(api.sub.meta).toHaveBeenCalledWith(expect.anything(), 'shanghai'))
+  fireEvent.click(screen.getByLabelText('One node per exit IP'))
+  const link = new URL((screen.getByLabelText('clash subscription URL') as HTMLInputElement).value)
+  expect(link.searchParams.get('probe_view')).toBe('shanghai')
+  expect(link.searchParams.get('unique_exit_ip')).toBe('true')
+  expect(link.searchParams.has('unknown_exit_ip')).toBe(false)
+  fireEvent.click(screen.getAllByRole('button', { name: 'Download' })[0])
+  await waitFor(() => expect(api.sub.download).toHaveBeenCalledWith(expect.objectContaining({ probe_view: 'shanghai', unique_exit_ip: true }), expect.anything()))
 })
 
 it('keeps download errors in the page and allows a corrected token to retry', async () => {

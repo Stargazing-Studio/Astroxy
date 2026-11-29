@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/blake2b"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 )
 
 // hysteria2Dialer implements the Hysteria 2 (hy2) client protocol on top of
@@ -107,7 +108,13 @@ func (d *hysteria2Dialer) Dial(ctx context.Context, p model.Proxy, target string
 	}
 
 	udpAddr := &net.UDPAddr{IP: net.ParseIP(p.Host), Port: p.Port}
-	if udpAddr.IP == nil {
+	if policy := netguard.FromContext(ctx); policy != nil {
+		var err error
+		udpAddr, err = policy.UDPAddr(ctx, p.Host, p.Port)
+		if err != nil {
+			return nil, err
+		}
+	} else if udpAddr.IP == nil {
 		// p.Host is a domain name (common for free nodes), not a literal IP.
 		// Resolve it before QUIC dial — quic.Transport.DialEarly needs a
 		// *net.UDPAddr, not a hostname.

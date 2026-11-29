@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 )
 
 const handshakeTimeout = 30 * time.Second
@@ -26,6 +27,15 @@ func DialContext(ctx context.Context, p model.Proxy, target string) (net.Conn, e
 }
 
 func DialWith(ctx context.Context, p model.Proxy, target string, network NetworkDialer) (net.Conn, error) {
+	if engine, _ := ctx.Value(engineKey{}).(OutboundEngine); engine != nil && !Forwardable(p) && engine.Supports(p) {
+		return engine.Dial(ctx, p, target)
+	}
+	if required, _ := ctx.Value(verifyTLSKey{}).(bool); required {
+		p = VerifiedProxy(p)
+	}
+	if len(p.Relays) > 0 {
+		return nil, ErrUnsupported
+	}
 	switch p.Scheme {
 	case model.SchemeHTTP, model.SchemeHTTPS, model.SchemeSocks5:
 	default:
@@ -37,7 +47,7 @@ func DialWith(ctx context.Context, p model.Proxy, target string, network Network
 	}
 	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	conn, err := network.DialContext(ctx, "tcp", net.JoinHostPort(p.Host, strconv.Itoa(p.Port)))
+	conn, err := netguard.Dial(ctx, "tcp", net.JoinHostPort(p.Host, strconv.Itoa(p.Port)), network.DialContext)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +88,7 @@ func DialWith(ctx context.Context, p model.Proxy, target string, network Network
 
 func dialTCP(ctx context.Context, address string) (net.Conn, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	conn, err := netguard.Dial(ctx, "tcp", address, (&net.Dialer{}).DialContext)
 	if err != nil {
 		cancel()
 		return nil, nil, err
@@ -122,6 +132,9 @@ func connectHTTP(conn net.Conn, p model.Proxy, target string) (net.Conn, error) 
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
+			return nil, &TargetRejection{Protocol: "http", Code: resp.StatusCode}
+		}
 		return nil, fmt.Errorf("proxy CONNECT: %s", resp.Status)
 	}
 	return &bufferedConn{Conn: conn, reader: reader}, nil
@@ -192,6 +205,9 @@ func HandshakeSOCKS5(conn net.Conn, target, username, password string) error {
 	var response [4]byte
 	if _, err := io.ReadFull(conn, response[:]); err != nil {
 		return err
+	}
+	if response[0] == 5 && response[1] >= 2 && response[1] <= 6 {
+		return &TargetRejection{Protocol: "socks5", Code: int(response[1])}
 	}
 	if response[0] != 5 || response[1] != 0 {
 		return fmt.Errorf("socks5: connect rejected: %d", response[1])

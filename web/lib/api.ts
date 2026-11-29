@@ -1,3 +1,4 @@
+import type { ProxySession, FeedbackReceipt, ManagedClient, ClientPolicy, ClientUsage } from './types'
 // Typed fetch client for the Astroxy backend (docs/API_CONTRACT.md v2).
 //
 // Base URL: same origin `/api`, overridable via `NEXT_PUBLIC_API_BASE`.
@@ -13,6 +14,7 @@ import {
   ProbeSettings,
   ProbeDeployment,
   ActiveCheck,
+  CheckCoverage,
   CheckJobStatus,
   APIKeyConfig,
   CountryTierGroup,
@@ -261,6 +263,10 @@ export const auth = {
 // ---------------------------------------------------------------------------
 // 2. Stats
 // ---------------------------------------------------------------------------
+export const assets = {
+  due: (signal?: AbortSignal) => request<{ items: { kind: string; id: string; name: string; asset: import('./types').AssetMetadata }[]; total: number }>('assets/due', { signal }),
+}
+
 export const stats = {
   get: (signal?: AbortSignal) =>
     request<DashboardStats>('stats', { signal }),
@@ -270,6 +276,9 @@ export const stats = {
 // 3. Nodes
 // ---------------------------------------------------------------------------
 export interface NodeListParams {
+  selection_id?: string
+  name_template?: string
+  capability?: string
 	batch?: string
   search?: string
   protocol?: string
@@ -287,9 +296,11 @@ export interface NodeListParams {
   enabled?: boolean
 }
 
-export type NodeInput = Partial<ProxyNode> & { username?: string; password?: string; enabled?: boolean }
+export type NodeInput = Partial<ProxyNode> & { relayIds?: string[]; username?: string; password?: string; enabled?: boolean }
 
 export const nodes = {
+  aggregate: (params: NodeListParams & { by: string }, signal?: AbortSignal) => request<{ items: import('./types').NodeAggregate[]; total: number; nodeTotal: number }>('nodes/aggregate', { query: { ...params }, signal }),
+  request: (id: string, body: { url: string; method: string; headers: Record<string, string> }, signal?: AbortSignal) => request<import('./types').ProxyRequestResult>(`nodes/${encodeURIComponent(id)}/request`, { method: 'POST', body, signal }),
   cleanupStatus: (signal?: AbortSignal) => request<{ lastRun: string; removed: number; protected: number; error?: string }>('nodes/cleanup-status', { signal }),
   list: (params: NodeListParams = {}, signal?: AbortSignal) =>
     request<Paginated<ProxyNode>>('nodes', { query: params as RequestOptions['query'], signal }),
@@ -319,7 +330,7 @@ export const nodes = {
     request<ProxyNode>(`nodes/${encodeURIComponent(id)}/enable`, { method: 'POST' }),
   disable: (id: string) =>
     request<ProxyNode>(`nodes/${encodeURIComponent(id)}/disable`, { method: 'POST' }),
-  bulk: (ids: string[], action: 'probe' | 'blacklist' | 'enable' | 'disable' | 'remove') =>
+  bulk: (ids: string[], action: 'probe' | 'blacklist' | 'enable' | 'disable' | 'remove' | 'pin' | 'unpin' | 'retain' | 'unretain') =>
     request<{ affected: number; errors?: { id: string; error: string }[] }>('nodes/bulk', {
       method: 'POST',
       body: { ids, action },
@@ -341,6 +352,8 @@ export const nodes = {
 // 4. Sources
 // ---------------------------------------------------------------------------
 export interface SourceInput {
+  asset?: import('./types').AssetMetadata
+  extractRegex?: string
   name: string
   url: string
   format?: string
@@ -351,6 +364,7 @@ export interface SourceInput {
 }
 
 export const sources = {
+  catalog: (signal?: AbortSignal) => request<SourceCatalogItem[]>('sources/catalog', { signal }),
   list: (signal?: AbortSignal) => request<Source[]>('sources', { signal }),
   create: (body: SourceInput) =>
     request<Source>('sources', { method: 'POST', body }),
@@ -366,20 +380,29 @@ export const sources = {
     request<{ job_id: string }>('sources/refresh-all', { method: 'POST' }),
 }
 
+export interface SourceCatalogItem {
+  name: string
+  url: string
+  homepage: string
+  scheme: string
+  extractRegex?: string
+  large: boolean
+}
+
 // ---------------------------------------------------------------------------
 // 5. Import
 // ---------------------------------------------------------------------------
 export const importer = {
-  parse: (content: string, format?: string, signal?: AbortSignal) =>
+  parse: (content: string, format?: string, signal?: AbortSignal, bareScheme?: string) =>
     request<ImportParseResult>('import/parse', {
       method: 'POST',
-      body: { content, format },
+      body: { content, format, bareScheme },
       signal,
     }),
-  import: (content: string, format?: string) =>
+  import: (content: string, format?: string, bareScheme?: string) =>
     request<ImportResult>('import', {
       method: 'POST',
-      body: { content, format },
+      body: { content, format, bareScheme },
     }),
 }
 
@@ -403,8 +426,8 @@ export const events = {
 }
 
 export const logs = {
-  list: (params: { limit?: number; level?: string; search?: string } = {}, signal?: AbortSignal) =>
-    request<Paginated<LogEntry>>('logs', { query: params as RequestOptions['query'], signal }),
+  list: (params: { limit?: number; level?: string; search?: string; proxy_id?: string; client_id?: string; target?: string; stage?: string; connection_id?: string; profile?: string; after?: number } = {}, signal?: AbortSignal) =>
+    request<Paginated<LogEntry> & { dropped?: number }>('logs', { query: params as RequestOptions['query'], signal }),
 }
 
 export const traffic = {
@@ -413,6 +436,7 @@ export const traffic = {
 }
 
 export const diagnostics = {
+  checkCoverage: (signal?: AbortSignal) => request<CheckCoverage>('diagnostics/check-coverage', { signal }),
   problematic: (limit = 5) =>
     request<ProxyNode[]>('diagnostics/problematic', { query: { limit } }),
   topTraffic: (limit = 5) =>
@@ -430,7 +454,7 @@ export const diagnostics = {
 // ---------------------------------------------------------------------------
 export const config = {
   get: (signal?: AbortSignal) => request<Settings & { hasPassword?: boolean }>('config', { signal }),
-  save: (body: Settings) =>
+  save: (body: Partial<Settings>) =>
     request<{ ok: true; requiresReload: boolean }>('config', {
       method: 'PUT',
       body,
@@ -466,6 +490,19 @@ export interface EntryKeyInput {
   replace?: boolean
 }
 
+export const clients = {
+ list: (signal?: AbortSignal, profile?: string) => request<{items: ManagedClient[]}>('entry/clients', {signal, query:{profile}}),
+ create: (body: {name: string; policy: ClientPolicy}, profile?: string) => request<{client: ManagedClient; key: string}>('entry/clients', {method:'POST', body, query:{profile}}),
+ update: (id: string, body: {name: string; policy: ClientPolicy}, profile?: string) => request<{client: ManagedClient; key: string}>(`entry/clients/${encodeURIComponent(id)}`, {method:'PUT',body,query:{profile}}),
+ rotate: (id: string, profile?: string) => request<{client: ManagedClient; key: string}>(`entry/clients/${encodeURIComponent(id)}/rotate-key`, {method:'POST',query:{profile}}),
+ usage: (id: string, signal?: AbortSignal, profile?: string) => request<ClientUsage>(`entry/clients/${encodeURIComponent(id)}/usage`, {signal,query:{profile}}),
+}
+export const business = {
+ sessions: (clientId: string, profile: string, signal?: AbortSignal) => request<{items: ProxySession[]}>('sessions', {query: {clientId, profile}, signal}),
+ receipts: (clientId: string, profile: string, signal?: AbortSignal) => request<{items: FeedbackReceipt[]}>('client/receipts', {query: {clientId, profile}, signal}),
+ rotate: (clientId: string, profile: string, id: string, generation: number, idempotencyKey: string) => request<ProxySession>(`sessions/${encodeURIComponent(id)}/rotate`, {method: 'POST', query: {clientId, profile}, body: {generation, idempotencyKey}}),
+ feedback: (clientId: string, profile: string, body: {receipt: string; nodeId: string; target: string; cooldownSeconds: number}) => request<void>('feedback', {method: 'POST', query: {clientId, profile}, body}),
+}
 export const entryKeys = {
   list: (signal?: AbortSignal) =>
     request<{ keys: APIKeyConfig[] }>('entry/keys', { signal }),
@@ -488,8 +525,8 @@ export const distribute = {
       method: 'POST',
       body: { ids },
     }),
-  stats: (signal?: AbortSignal) =>
-    request<DistributeStats>('distribute/stats', { signal }),
+  stats: (signal?: AbortSignal, probe_view?: string) =>
+    request<DistributeStats>('distribute/stats', { signal, query: { probe_view } }),
 }
 
 // ---------------------------------------------------------------------------
@@ -505,12 +542,19 @@ export const groups = {
 }
 
 export const sub = {
-  meta: (signal?: AbortSignal) => request<SubMeta>('sub/meta', { signal }),
+  pac: (params: { token: string; host: string; profile?: string }) => request<string>('sub/pac', { query: params, raw: true }),
+  meta: (signal?: AbortSignal, probe_view?: string) => request<SubMeta>('sub/meta', { signal, query: { probe_view } }),
   // Returns text (clash YAML, v2ray base64, plain uri list, or iOS conf).
   // The format union mirrors the six subscription formats the backend
   // renders (docs/API_CONTRACT.md §9).
   download: (params: {
-    format: 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon'
+    scenario?: string
+    unique_exit_ip?: boolean
+    unknown_exit_ip?: 'exclude' | 'include'
+    probe_view?: string
+    selection_id?: string
+    name_template?: string
+    format: 'clash' | 'v2ray' | 'plain' | 'surge' | 'quantumult' | 'loon' | 'sing-box' | 'mihomo'
     group?: string
     country?: string
     tier?: string
@@ -861,7 +905,35 @@ export const probes = {
   exportMatrix: (query: ProbeMatrixQuery, export_agent: string) => request<string>('probes/matrix', { query: { ...query, export_agent, format: 'plain' }, raw: true }),
 }
 
+export const alerts = { status: () => request<{ items: import('./types').AlertDelivery[]; error?: string }>('alerts') }
+
+export const selections = {
+ list: (signal?: AbortSignal) => request<{ items: import('./types').SelectionRecord[]; references: Record<string, string[]> }>('selections', { signal }),
+ save: (record: import('./types').SelectionRecord) => request<import('./types').SelectionRecord>(record.id ? `selections/${encodeURIComponent(record.id)}` : 'selections', { method: record.id ? 'PUT' : 'POST', body: record }),
+ remove: (id: string, version: number) => request<void>(`selections/${encodeURIComponent(id)}`, { method: 'DELETE', query: { version } }),
+ preview: (spec: import('./types').SelectionSpec) => request<{ items: ProxyNode[]; total: number; excluded: number }>('selections/preview', { method: 'POST', body: spec }),
+}
+
+export const grants = {
+ list: (signal?: AbortSignal) => request<{ items: import('./types').SubscriptionGrant[] }>('subscription-grants', { signal }),
+ create: (body: Omit<import('./types').SubscriptionGrant, 'id' | 'version' | 'createdAt' | 'disabled'>) => request<{ grant: import('./types').SubscriptionGrant; path: string }>('subscription-grants', { method: 'POST', body }),
+ rotate: (id: string, version: number, graceSeconds: number) => request<{ grant: import('./types').SubscriptionGrant; path: string }>(`subscription-grants/${encodeURIComponent(id)}/rotate`, { method: 'POST', body: { version, graceSeconds } }),
+ revoke: (id: string, version: number) => request<void>(`subscription-grants/${encodeURIComponent(id)}`, { method: 'DELETE', query: { version } }),
+ audit: (id: string, signal?: AbortSignal) => request<{ items: import('./types').SubscriptionAudit[] }>(`subscription-grants/${encodeURIComponent(id)}/audit`, { signal }),
+}
+
+export const connections = {
+ dryRun: (body: { target: string; profile: string; clientId: string; username: string }) => request<import('./types').DryRunResult>('route/dry-run', { method: 'POST', body }),
+ list: (params: { search?: string; page?: number; size?: number }, signal?: AbortSignal) => request<{ items: import('./types').LiveConnection[]; total: number }>('connections', { query: params, signal }),
+ close: (ids: string[]) => request<{ closed: number }>('connections/close', { method: 'POST', body: { ids } }),
+}
+
 export const api = {
+ connections,
+ grants,
+  selections,
+  assets,
+  alerts,
   probes,
   auth,
   stats,
@@ -875,6 +947,8 @@ export const api = {
   diagnostics,
   config,
   entryKeys,
+  business,
+  clients,
   distribute,
   groups,
   sub,

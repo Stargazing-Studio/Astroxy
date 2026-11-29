@@ -17,6 +17,7 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 )
 
 type Subscription struct {
@@ -80,7 +81,8 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, url string) ([]byte, er
 	client := f.Client
 	if client == nil {
 		client = &http.Client{
-			Timeout: 30 * time.Second,
+			Transport: (&netguard.Policy{}).Transport(),
+			Timeout:   30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if err := entry.IsBlockedURL(req.URL.String()); err != nil {
 					return err

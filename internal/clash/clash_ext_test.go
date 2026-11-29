@@ -50,8 +50,7 @@ func TestNilTransportAnyTLS(t *testing.T) {
 	assert.Empty(t, n.ClientID)
 }
 
-// TestNilTransportVless verifies a vless node with nil Transport emits a minimal
-// tcp+tls config (applyVLESS nil → tcp+tls).
+// Missing transport does not invent TLS.
 func TestNilTransportVless(t *testing.T) {
 	p := model.Proxy{
 		Host: "vless.example", Port: 443, Scheme: model.SchemeVLESS, Alive: true,
@@ -65,7 +64,7 @@ func TestNilTransportVless(t *testing.T) {
 	assert.Equal(t, "vless", n.Type)
 	assert.Equal(t, "uuid-test", n.UUID)
 	assert.Equal(t, "tcp", n.Network)
-	assert.True(t, n.TLS)
+	assert.False(t, n.TLS)
 	assert.Nil(t, n.RealityOpts)
 }
 
@@ -87,7 +86,7 @@ func TestNilTransportTuic(t *testing.T) {
 	assert.Empty(t, n.SNIClash)
 }
 
-// TestNilTransportVMess verifies a vmess node with nil Transport falls back to ws.
+// Unspecified transport remains TCP.
 func TestNilTransportVMess(t *testing.T) {
 	p := model.Proxy{
 		Host: "v.example", Port: 443, Scheme: model.SchemeVMess, Alive: true,
@@ -99,9 +98,8 @@ func TestNilTransportVMess(t *testing.T) {
 	require.Len(t, c.Proxies, 1)
 	n := c.Proxies[0]
 	assert.Equal(t, "vmess", n.Type)
-	assert.Equal(t, "ws", n.Network)
-	require.NotNil(t, n.WSOpts)
-	assert.Equal(t, "/", n.WSOpts.Path)
+	assert.Equal(t, "tcp", n.Network)
+	assert.Nil(t, n.WSOpts)
 }
 
 // --- nodeName special characters (M3) --------------------------------------

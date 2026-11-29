@@ -502,7 +502,9 @@ func TestHTTPFetcherBlocksRedirectToLoopback(t *testing.T) {
 
 	// HTTPFetcher with Client == nil uses the package-level safeHTTPFetcher,
 	// whose CheckRedirect re-runs entry.IsBlockedURL on every redirect target.
-	f := &HTTPFetcher{Client: nil, UserAgent: "test"}
+	client := *safeHTTPFetcher
+	client.Transport = redirector.Client().Transport
+	f := &HTTPFetcher{Client: &client, UserAgent: "test"}
 	_, err := f.Fetch(context.Background(), redirector.URL)
 	require.Error(t, err, "redirect to loopback must be blocked, not followed")
 	assert.Contains(t, err.Error(), "entry:",
@@ -527,6 +529,9 @@ func TestHTTPFetcherNewHTTPFetcherBlocksRedirect(t *testing.T) {
 
 	f := NewHTTPFetcher("test")
 	require.NotNil(t, f.Client, "NewHTTPFetcher must wire the safe default client")
+	client := *f.Client
+	client.Transport = redirector.Client().Transport
+	f.Client = &client
 	_, err := f.Fetch(context.Background(), redirector.URL)
 	require.Error(t, err, "NewHTTPFetcher must block redirect to loopback")
 	assert.Contains(t, err.Error(), "entry:",

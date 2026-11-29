@@ -1,5 +1,6 @@
 'use client'
 
+import { Hint } from '@/components/ui/hint'
 import { useState } from 'react'
 import { cn } from '@/lib/utils'
 import { ProxyNode } from '@/lib/types'
@@ -219,18 +220,18 @@ export function NodesTable({
                 className="text-xs font-medium text-right cursor-pointer hover:text-foreground transition-colors"
                 aria-sort={sortColumn === 'successRate' ? sortDirection === 'asc' ? 'ascending' : 'descending' : 'none'}
               >
-                <button type="button" disabled={!onSort} onClick={() => handleSort('successRate')} className="w-full py-2 text-left focus-visible:outline-2 focus-visible:outline-primary flex items-center justify-end gap-1" title={t('nodeDrawer.probeRateHint')}>
+                <Hint content={t('nodeDrawer.probeRateHint')}><button type="button" disabled={!onSort} onClick={() => handleSort('successRate')} className="w-full py-2 text-left focus-visible:outline-2 focus-visible:outline-primary flex items-center justify-end gap-1" >
                   {t('nodesTable.success')}
                   <SortIndicator column="successRate" />
-                </button>
+                </button></Hint>
               </TableHead>}
               {visibleColumns.failures !== false && <TableHead className="text-xs font-medium text-right">{t('nodesTable.failures')}</TableHead>}
-              {visibleColumns.forward !== false && <TableHead className="text-xs font-medium text-right" title={t('nodeDrawer.forwardRateHint')}>
+              {visibleColumns.forward !== false && <Hint content={t('nodeDrawer.forwardRateHint')}><TableHead tabIndex={0} className="text-xs font-medium text-right" >
                 {t('nodesTable.forwardSuccess')}
-              </TableHead>}
-              {visibleColumns.quality !== false && <TableHead className="text-xs font-medium text-right" title={t('quality.labelHint')}>
+              </TableHead></Hint>}
+              {visibleColumns.quality !== false && <Hint content={t('quality.labelHint')}><TableHead tabIndex={0} className="text-xs font-medium text-right" >
                 {t('quality.label')}
-              </TableHead>}
+              </TableHead></Hint>}
               {visibleColumns.source !== false && <TableHead className="text-xs font-medium">{t('common.source')}</TableHead>}
               <TableHead className="w-[40px]" />
             </TableRow>
@@ -263,6 +264,8 @@ export function NodesTable({
                         onClick={(event) => { event.stopPropagation(); onNodeClick(node) }}>
                         {node.name}
                       </button>
+                      {node.pinned && <span className="text-xs text-primary">{t('assets.pinned')}</span>}
+                      {node.retained && <span className="text-xs text-muted-foreground">{t('assets.retained')}</span>}
                       {isLoading && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />}
                     </div>
                   </TableCell>}
@@ -308,11 +311,11 @@ export function NodesTable({
                       {node.failureCount.toLocaleString()}
                     </span>
                   </TableCell>}
-                  {visibleColumns.forward !== false && <TableCell className="text-right" title={t('nodeDrawer.forwardRateHint')}>
+                  {visibleColumns.forward !== false && <Hint content={t('nodeDrawer.forwardRateHint')}><TableCell tabIndex={0} className="text-right" >
                     <span className="text-sm tabular-nums text-muted-foreground">
                       {(node.forwardSuccessCount ?? 0).toLocaleString()}
                     </span>
-                  </TableCell>}
+                  </TableCell></Hint>}
                   {visibleColumns.quality !== false && <TableCell className="text-right">
                     <QualityBadge score={node.ipQualityScore} type={node.ipQualityType} status={node.ipQualityStatus} />
                   </TableCell>}
@@ -404,12 +407,12 @@ function CountryBadge({ code, name }: { code?: string; name?: string }) {
   const flag = getFlagEmoji(cc)
   if (!cc) {
     return (
-      <span
-        title={name || t('common.unknown')}
+      <Hint content={name || t('common.unknown')}><span tabIndex={0}
+
         className="inline-flex h-5 min-w-[2rem] items-center justify-center gap-1 rounded-md bg-muted px-1.5 font-mono text-[10px] font-semibold tracking-wide text-muted-foreground"
       >
         ?
-      </span>
+      </span></Hint>
     )
   }
   // Deterministic hue from the country code so each country always gets the
@@ -417,8 +420,8 @@ function CountryBadge({ code, name }: { code?: string; name?: string }) {
   // adapts to light/dark theme via color-mix.
   const hue = codeToHue(cc)
   return (
-    <span
-      title={name || cc}
+    <Hint content={name || cc}><span tabIndex={0}
+
       style={{
         backgroundColor: `hsl(${hue} 70% 45% / 0.14)`,
         color: `hsl(${hue} 70% 38%)`,
@@ -428,7 +431,7 @@ function CountryBadge({ code, name }: { code?: string; name?: string }) {
     >
       {flag && <span className="text-[11px] leading-none">{flag}</span>}
       <span>{cc}</span>
-    </span>
+    </span></Hint>
   )
 }
 

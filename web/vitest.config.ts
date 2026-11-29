@@ -13,7 +13,7 @@ export default defineConfig({
     maxWorkers: 2,
     minWorkers: 1,
     testTimeout: 15000,
-    setupFiles: [],
+    setupFiles: ['./lib/test-setup.ts'],
     // Everything under the app, not just lib/ — a spec placed next to the
     // component it covers (e.g. app/(protected)/settings/page.spec.tsx) must
     // actually run. A narrow include glob silently skips such files.

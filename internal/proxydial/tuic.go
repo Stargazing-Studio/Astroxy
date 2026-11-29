@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
 )
@@ -74,7 +75,13 @@ func (d *tuicDialer) Dial(ctx context.Context, p model.Proxy, target string) (ne
 	// p.Host may be a domain name (common for TUIC nodes) or a literal IP.
 	// quic.Transport.Dial needs a *net.UDPAddr, so resolve domains first.
 	var serverAddr *net.UDPAddr
-	if ip := net.ParseIP(p.Host); ip != nil {
+	if policy := netguard.FromContext(ctx); policy != nil {
+		var err error
+		serverAddr, err = policy.UDPAddr(ctx, p.Host, p.Port)
+		if err != nil {
+			return nil, err
+		}
+	} else if ip := net.ParseIP(p.Host); ip != nil {
 		serverAddr = &net.UDPAddr{IP: ip, Port: p.Port}
 	} else {
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, p.Host)

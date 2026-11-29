@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/Stargazing-Studio/Astroxy/internal/config"
 	"github.com/Stargazing-Studio/Astroxy/internal/entry"
@@ -16,6 +17,7 @@ var errEntryKeysNotConfigured = errors.New("entry key manager not configured")
 var errEntryKeyNameRequired = errors.New("name is required")
 
 type entryKeyDTO struct {
+	ID   string `json:"id"`
 	Name string `json:"name"`
 	Key  string `json:"key"`
 }
@@ -36,7 +38,7 @@ func (s *Server) handleEntryKeysList(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RUnlock()
 	out := make([]entryKeyDTO, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, entryKeyDTO{Name: k.Name, Key: k.Key})
+		out = append(out, entryKeyDTO{ID: k.ClientID("default"), Name: k.Name, Key: k.Key})
 	}
 	writeJSON(w, http.StatusOK, entryKeysResponse{Keys: out})
 }
@@ -67,20 +69,29 @@ func (s *Server) handleEntryKeyCreate(w http.ResponseWriter, r *http.Request) {
 	updated := make([]config.APIKeyConfig, 0, len(s.cfg.Entry.APIKeys)+1)
 	replaced := false
 	for _, k := range s.cfg.Entry.APIKeys {
-		if strings.TrimSpace(k.Name) == dto.Name {
+		if dto.ID != "" && k.ClientID("default") == dto.ID || dto.ID == "" && strings.TrimSpace(k.Name) == dto.Name {
 			if dto.Replace != nil && !*dto.Replace {
 				s.cfgMu.Unlock()
 				writeError(w, http.StatusConflict, errors.New("key name already exists; reload the key list before replacing it"))
 				return
 			}
-			updated = append(updated, config.APIKeyConfig{Name: dto.Name, Key: dto.Key})
+			dto.ID = k.ClientID("default")
+			updated = append(updated, config.APIKeyConfig{ID: dto.ID, Name: dto.Name, Key: dto.Key, Policy: k.Policy})
 			replaced = true
 			continue
 		}
 		updated = append(updated, k)
 	}
 	if !replaced {
-		updated = append(updated, config.APIKeyConfig{Name: dto.Name, Key: dto.Key})
+		if dto.ID != "" {
+			s.cfgMu.Unlock()
+			writeError(w, 404, errors.New("client no longer exists"))
+			return
+		}
+		key := config.APIKeyConfig{Name: dto.Name, Key: dto.Key}
+		key.ID = uuid.NewString()
+		dto.ID = key.ID
+		updated = append(updated, key)
 	}
 	cfg := *s.cfg
 	cfg.Entry.APIKeys = updated
@@ -111,7 +122,7 @@ func (s *Server) handleEntryKeyCreate(w http.ResponseWriter, r *http.Request) {
 	if onSave != nil {
 		_ = onSave(&cfg)
 	}
-	writeJSON(w, http.StatusCreated, entryKeyDTO{Name: dto.Name, Key: dto.Key})
+	writeJSON(w, http.StatusCreated, entryKeyDTO{ID: dto.ID, Name: dto.Name, Key: dto.Key})
 }
 
 func (s *Server) handleEntryKeyDelete(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +195,7 @@ func (s *Server) handleEntryKeyDelete(w http.ResponseWriter, r *http.Request) {
 func toEntryAPIKeysProxy(ks []config.APIKeyConfig) []entry.APIKey {
 	out := make([]entry.APIKey, len(ks))
 	for i, k := range ks {
-		out[i] = entry.APIKey{Name: k.Name, Key: k.Key}
+		out[i] = entry.APIKey{ID: k.ClientID("default"), Name: k.Name, Key: k.Key, KeyHash: k.KeyHash, Policy: k.Policy}
 	}
 	return out
 }

@@ -16,15 +16,28 @@ import (
 
 	"github.com/Stargazing-Studio/Astroxy/internal/checker"
 	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/netguard"
+	"github.com/Stargazing-Studio/Astroxy/internal/outboundengine"
+	"github.com/Stargazing-Studio/Astroxy/internal/proxydial"
 )
 
 type WorkerConfig struct {
-	Controller   string   `yaml:"controller" json:"controller"`
-	ID           string   `yaml:"id" json:"id"`
-	Token        string   `yaml:"token" json:"token"`
-	SourceIPURLs []string `yaml:"source_ip_urls" json:"source_ip_urls,omitempty"`
+	ProxyDNS              string                `yaml:"proxy_dns,omitempty" json:"proxy_dns,omitempty"`
+	Engine                outboundengine.Config `yaml:"engine" json:"engine"`
+	AllowInsecureProxyTLS bool                  `yaml:"allow_insecure_proxy_tls,omitempty" json:"allow_insecure_proxy_tls,omitempty"`
+	ProxyAllowedCIDRs     []string              `yaml:"proxy_allowed_cidrs,omitempty" json:"proxy_allowed_cidrs,omitempty"`
+	FetchAllowedCIDRs     []string              `yaml:"fetch_allowed_cidrs,omitempty" json:"fetch_allowed_cidrs,omitempty"`
+	Controller            string                `yaml:"controller" json:"controller"`
+	ID                    string                `yaml:"id" json:"id"`
+	Token                 string                `yaml:"token" json:"token"`
+	SourceIPURLs          []string              `yaml:"source_ip_urls" json:"source_ip_urls,omitempty"`
 }
 type Worker struct {
+	engine        *outboundengine.Engine
+	engineNodes   []model.Proxy
+	proxyPolicy   *netguard.Policy
+	fetchPolicy   *netguard.Policy
+	sourceClient  *http.Client
 	Config        WorkerConfig
 	Client        *http.Client
 	Logf          func(string, ...any)
@@ -41,6 +54,17 @@ func (e *HTTPError) Error() string {
 }
 
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
+	if err := cfg.Engine.Validate(); err != nil {
+		return nil, err
+	}
+	proxyPolicy, err := netguard.NewWithDNS(cfg.ProxyAllowedCIDRs, cfg.ProxyDNS)
+	if err != nil {
+		return nil, err
+	}
+	fetchPolicy, err := netguard.New(cfg.FetchAllowedCIDRs)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateController(cfg.Controller); err != nil {
 		return nil, err
 	}
@@ -55,7 +79,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 	cfg.Controller = strings.TrimRight(cfg.Controller, "/")
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext, MaxIdleConnsPerHost: 4}
-	return &Worker{Config: cfg, bootstrapURLs: append([]string(nil), cfg.SourceIPURLs...), Client: &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, Logf: func(string, ...any) {}}, nil
+	return &Worker{Config: cfg, fetchPolicy: fetchPolicy, proxyPolicy: proxyPolicy, sourceClient: &http.Client{Transport: fetchPolicy.Transport(), Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, bootstrapURLs: append([]string(nil), cfg.SourceIPURLs...), Client: &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, Logf: func(string, ...any) {}}, nil
 }
 func (w *Worker) request(ctx context.Context, endpoint string, body, out any) error {
 	raw, err := json.Marshal(body)
@@ -93,7 +117,7 @@ func (w *Worker) SourceIP(ctx context.Context) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			resp, err := w.Client.Do(req)
+			resp, err := w.sourceClient.Do(req)
 			if err != nil {
 				return "", err
 			}
@@ -199,7 +223,13 @@ func (w *Worker) Cycle(ctx context.Context) error {
 		}
 	}()
 	defer func() { cancel(); <-heartbeatDone }()
-	chk := checker.New(job.Parameters.concurrency(), job.Parameters.timeout(), job.Parameters.Targets[0], 64*1024, checker.WithSpeedtestFallbacks(job.Parameters.Targets[1:]), checker.WithEchoURLs(job.Parameters.EchoURLs))
+	if err := model.ValidateProbeTargets(job.Parameters.CheckTargets); err != nil {
+		return err
+	}
+	if err := model.ValidateScenarios(job.Parameters.Scenarios); err != nil {
+		return err
+	}
+	chk := checker.New(job.Parameters.concurrency(), job.Parameters.timeout(), job.Parameters.Targets[0], 64*1024, checker.WithTLSVerification(!w.Config.AllowInsecureProxyTLS), checker.WithTargets(job.Parameters.CheckTargets), checker.WithScenarios(job.Parameters.Scenarios, w.fetchPolicy), checker.WithEndpointPolicy(w.proxyPolicy), checker.WithSpeedtestFallbacks(job.Parameters.Targets[1:]), checker.WithEchoURLs(job.Parameters.EchoURLs))
 	nodes := []model.Proxy{}
 	results := []Measurement{}
 	for _, work := range job.Work {
@@ -208,21 +238,33 @@ func (w *Worker) Cycle(ctx context.Context) error {
 			continue
 		}
 		p := *work.Node
+		if !proxydial.Probeable(p) && (w.engine == nil || !w.engine.Supports(p)) {
+			results = append(results, Measurement{NodeID: work.Ref.ID, ConfigHash: work.Ref.Hash, Skipped: "unsupported"})
+			continue
+		}
 		p.Alive = false
 		p.LatestError = ""
 		p.EgressIP = ""
 		nodes = append(nodes, p)
+	}
+	w.engineNodes = nodes
+	if w.engine != nil {
+		checker.WithEngine(w.engine)(chk)
 	}
 	checked := chk.Check(checkCtx, nodes)
 	if checkCtx.Err() != nil {
 		return checkCtx.Err()
 	}
 	for _, p := range checked {
+		if p.CheckSkipped != "" {
+			results = append(results, Measurement{NodeID: p.ID, ConfigHash: model.ConfigHashOf(p), Skipped: p.CheckSkipped, Observation: p.Observation, Error: p.CheckBlockError()})
+			continue
+		}
 		errorText := p.LatestError
 		if len(errorText) > 2048 {
 			errorText = errorText[:2048]
 		}
-		results = append(results, Measurement{NodeID: p.ID, ConfigHash: model.ConfigHashOf(p), Alive: p.Alive, Observation: p.Observation, LatencyMs: p.LatencyMs, EgressIP: p.EgressIP, Error: errorText})
+		results = append(results, Measurement{NodeID: p.ID, ConfigHash: model.ConfigHashOf(p), Alive: p.Alive, Observation: p.Observation, Scenarios: p.Scenarios, LatencyMs: p.LatencyMs, EgressIP: p.EgressIP, Error: errorText})
 	}
 	after, err := w.SourceIP(checkCtx)
 	if err != nil {
@@ -260,7 +302,17 @@ func pause(ctx context.Context, d time.Duration) bool {
 	}
 }
 func (w *Worker) Run(ctx context.Context) error {
+	defer w.proxyPolicy.CloseIdleConnections()
+	if w.Config.Engine.Enabled {
+		engine, err := outboundengine.New(ctx, w.Config.Engine, w.proxyPolicy, !w.Config.AllowInsecureProxyTLS, func(context.Context) ([]model.Proxy, error) { return w.engineNodes, nil })
+		if err != nil {
+			return err
+		}
+		w.engine = engine
+		defer engine.Close()
+	}
 	defer w.Client.CloseIdleConnections()
+	defer w.sourceClient.CloseIdleConnections()
 	for ctx.Err() == nil {
 		delay := 15 * time.Second
 		if err := w.Cycle(ctx); err != nil {

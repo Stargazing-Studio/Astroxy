@@ -6,7 +6,12 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Stargazing-Studio/Astroxy/internal/alerts"
+	"github.com/Stargazing-Studio/Astroxy/internal/clienttemplate"
+	"github.com/Stargazing-Studio/Astroxy/internal/model"
+	"github.com/Stargazing-Studio/Astroxy/internal/outboundengine"
 	"gopkg.in/yaml.v3"
+	"slices"
 )
 
 // Settings is the wire JSON object saved by the settings page (API_CONTRACT.md
@@ -21,15 +26,25 @@ import (
 //     timing; we keep them in seconds here matching the contract.
 //   - refreshInterval is in hours (Config.RefreshIntervalH).
 type Settings struct {
-	Cleanup       *CleanupConfig `json:"cleanup,omitempty"`
-	SystemName    string         `json:"systemName"`
-	LogLevel      string         `json:"logLevel"`
-	EnableMetrics bool           `json:"enableMetrics"`
-	Mode          string         `json:"mode"`
-	HTTPPort      int            `json:"httpPort"`
-	SOCKSPort     int            `json:"socksPort"`
-	BindAddress   string         `json:"bindAddress"`
-	AllowLan      bool           `json:"allowLan"`
+	Subscription           *SubscriptionConfig       `json:"subscription,omitempty"`
+	Engine                 *outboundengine.Config    `json:"engine,omitempty"`
+	Alerts                 *alerts.Config            `json:"alerts,omitempty"`
+	Scenarios              []model.ScenarioTemplate  `json:"scenarios"`
+	ConnectTimeoutSeconds  int                       `json:"connectTimeoutSeconds"`
+	HedgeDelayMilliseconds int                       `json:"hedgeDelayMilliseconds"`
+	ListenerProfiles       []ListenerProfile         `json:"listenerProfiles,omitempty"`
+	SubscriptionTemplates  *clienttemplate.Templates `json:"subscriptionTemplates,omitempty"`
+	CheckTargets           []model.ProbeTarget       `json:"checkTargets"`
+	Outbound               *OutboundConfig           `json:"outbound,omitempty"`
+	Cleanup                *CleanupConfig            `json:"cleanup,omitempty"`
+	SystemName             string                    `json:"systemName"`
+	LogLevel               string                    `json:"logLevel"`
+	EnableMetrics          bool                      `json:"enableMetrics"`
+	Mode                   string                    `json:"mode"`
+	HTTPPort               int                       `json:"httpPort"`
+	SOCKSPort              int                       `json:"socksPort"`
+	BindAddress            string                    `json:"bindAddress"`
+	AllowLan               bool                      `json:"allowLan"`
 	// Inclusive mixed-protocol range; takes effect on restart.
 	EnableMultiPort     bool   `json:"enableMultiPort"`
 	PortRangeStart      int    `json:"portRangeStart"`
@@ -91,32 +106,48 @@ type Settings struct {
 // health check timing from the Checker section (timeout_s) and the scheduler
 // check interval. hasPassword is set when a non-empty password is configured.
 func ToSettings(c *Config) Settings {
+	subscription := c.Subscription
+	subscription.UpdateIntervalHours = subscription.IntervalHours()
+	engineConfig := c.Engine
+	alertConfig := c.Alerts.Clone()
+	templates := c.SubscriptionTemplates
+	outbound := c.Outbound.Clone()
 	s := Settings{
-		SystemName:         c.SystemName,
-		LogLevel:           c.LogLevel,
-		EnableMetrics:      c.EnableMetrics,
-		Mode:               c.Mode,
-		HTTPPort:           c.Entry.HTTPPort,
-		SOCKSPort:          c.Entry.SOCKSPort,
-		BindAddress:        c.Entry.BindAddress,
-		AllowLan:           c.Entry.AllowLan,
-		EnableMultiPort:    c.Entry.EnableMultiPort,
-		PortRangeStart:     c.Entry.PortRangeStart,
-		PortRangeEnd:       c.Entry.PortRangeEnd,
-		Strategy:           c.Strategy,
-		MaxRetries:         c.MaxRetries,
-		RetryDelay:         c.RetryDelayMs,
-		HealthCheckTimeout: c.Checker.TimeoutS,
-		UnhealthyThreshold: c.UnhealthyThreshold,
-		AutoBlacklist:      c.AutoBlacklist,
-		AutoRefresh:        c.AutoRefresh,
-		RefreshInterval:    c.RefreshIntervalH,
-		RefreshOnStartup:   c.RefreshOnStartup,
-		EnableGeoIP:        c.EnableGeoIP,
-		GeoIPDatabase:      c.GeoIPDatabase,
-		PreferredRegions:   c.PreferredRegions,
-		SubToken:           c.Auth.SubToken,
-		HasPassword:        c.Auth.Password != "",
+		Subscription:           &subscription,
+		Engine:                 &engineConfig,
+		Alerts:                 &alertConfig,
+		Scenarios:              slices.Clone(c.Checker.Scenarios),
+		ConnectTimeoutSeconds:  c.Entry.ConnectTimeoutS,
+		HedgeDelayMilliseconds: c.Entry.HedgeDelayMs,
+		ListenerProfiles:       CloneListenerProfiles(c.Entry.Profiles),
+		SubscriptionTemplates:  &templates,
+		CheckTargets:           slices.Clone(c.Checker.Targets),
+		Outbound:               &outbound,
+		SystemName:             c.SystemName,
+		LogLevel:               c.LogLevel,
+		EnableMetrics:          c.EnableMetrics,
+		Mode:                   c.Mode,
+		HTTPPort:               c.Entry.HTTPPort,
+		SOCKSPort:              c.Entry.SOCKSPort,
+		BindAddress:            c.Entry.BindAddress,
+		AllowLan:               c.Entry.AllowLan,
+		EnableMultiPort:        c.Entry.EnableMultiPort,
+		PortRangeStart:         c.Entry.PortRangeStart,
+		PortRangeEnd:           c.Entry.PortRangeEnd,
+		Strategy:               c.Strategy,
+		MaxRetries:             c.MaxRetries,
+		RetryDelay:             c.RetryDelayMs,
+		HealthCheckTimeout:     c.Checker.TimeoutS,
+		UnhealthyThreshold:     c.UnhealthyThreshold,
+		AutoBlacklist:          c.AutoBlacklist,
+		AutoRefresh:            c.AutoRefresh,
+		RefreshInterval:        c.RefreshIntervalH,
+		RefreshOnStartup:       c.RefreshOnStartup,
+		EnableGeoIP:            c.EnableGeoIP,
+		GeoIPDatabase:          c.GeoIPDatabase,
+		PreferredRegions:       c.PreferredRegions,
+		SubToken:               c.Auth.SubToken,
+		HasPassword:            c.Auth.Password != "",
 		// PasswordIsDefault flags that the configured password is still the
 		// well-known bootstrap default so the UI can show a "change it before
 		// exposing the API" banner. We compare against this package's
@@ -151,7 +182,7 @@ func apiKeyNamesOnly(keys []APIKeyConfig) []APIKeyConfig {
 	}
 	out := make([]APIKeyConfig, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, APIKeyConfig{Name: k.Name})
+		out = append(out, APIKeyConfig{ID: k.ClientID("default"), Name: k.Name, Policy: k.Policy})
 	}
 	return out
 }
@@ -159,6 +190,26 @@ func apiKeyNamesOnly(keys []APIKeyConfig) []APIKeyConfig {
 // ApplySettings merges typed settings; the API handles explicitly empty optional fields.
 // The return value is a legacy hint. The API compares against startup configuration.
 func ApplySettings(c *Config, s Settings) bool {
+	if s.Subscription != nil {
+		c.Subscription = *s.Subscription
+	}
+	if s.Engine != nil {
+		c.Engine = *s.Engine
+	}
+	if s.Alerts != nil {
+		c.Alerts = s.Alerts.Clone()
+	}
+	c.Checker.Scenarios = slices.Clone(s.Scenarios)
+	c.Entry.ConnectTimeoutS = s.ConnectTimeoutSeconds
+	c.Entry.HedgeDelayMs = s.HedgeDelayMilliseconds
+	c.Entry.Profiles = CloneListenerProfiles(s.ListenerProfiles)
+	if s.SubscriptionTemplates != nil {
+		c.SubscriptionTemplates = *s.SubscriptionTemplates
+	}
+	c.Checker.Targets = slices.Clone(s.CheckTargets)
+	if s.Outbound != nil {
+		c.Outbound = s.Outbound.Clone()
+	}
 	c.SystemName = s.SystemName
 	c.LogLevel = s.LogLevel
 	c.EnableMetrics = s.EnableMetrics
